@@ -8,7 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The private hardware helper sets this when its owner closes stdin. Its active command
+/// then follows the same kill/reap path as a timeout, including any descendants holding pipes.
+pub static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn output(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    if CANCELLED.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Operation cancelled".into());
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -26,6 +33,9 @@ pub fn output(command: &mut Command, timeout: Duration) -> Result<String, String
         let mut out = Vec::new();
         let mut err = Vec::new();
         loop {
+            if CANCELLED.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Operation cancelled".into());
+            }
             drain(&mut stdout, &mut out)?;
             drain(&mut stderr, &mut err)?;
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {

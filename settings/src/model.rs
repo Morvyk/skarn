@@ -83,7 +83,7 @@ impl Model {
     pub fn commit_field(&mut self, field: &Field, reset: bool) -> Result<(), String> {
         use crate::schema::Kind;
         let text = self.field_text(field);
-        let value = if reset {
+        let value = if reset || (field.default.is_none() && text.trim().is_empty()) {
             None
         } else {
             let value = match field.kind {

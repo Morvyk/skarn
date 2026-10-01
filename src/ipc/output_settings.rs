@@ -173,7 +173,10 @@ fn check_layout(
         }
         next_x = next_x.max(x + w);
         rects.push((x, y, x + w, y + h));
-        lit |= output.current.as_ref().is_none_or(|o| o.power == Power::On);
+        lit |= output
+            .current
+            .as_ref()
+            .map_or(true, |o| o.power == Power::On);
     }
     if !lit {
         return Err(invalid("the last lit monitor cannot be disabled"));
@@ -220,12 +223,17 @@ impl Skarn {
                 let caps = crate::backend::headless::hdr_capabilities(spec.hdr);
                 outputs.push(OutputSettings {
                     name: spec.name.clone(),
-                    modes: vec![Mode {
-                        width: spec.width,
-                        height: spec.height,
-                        refresh_mhz: spec.refresh_mhz as u32,
-                        preferred: true,
-                    }],
+                    modes: spec
+                        .modes()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| Mode {
+                            width: m.size.w,
+                            height: m.size.h,
+                            refresh_mhz: m.refresh as u32,
+                            preferred: i == 0,
+                        })
+                        .collect(),
                     hdr_capable: Some(spec.hdr && !self.backend.options.disable_hdr),
                     vrr_capable: Some(false),
                     edid_max_luminance: caps.max_luminance,
@@ -505,6 +513,14 @@ impl Skarn {
         let mut ready = true;
         let mut failure = None;
         for (name, config) in &lease.targets {
+            if serde_json::to_value(self.output_config(name)).ok()
+                != serde_json::to_value(config).ok()
+            {
+                failure = Some(format!(
+                    "{name}: the saved configuration differs from the approved target"
+                ));
+                break;
+            }
             let surface = self
                 .backend
                 .devices
@@ -520,6 +536,16 @@ impl Skarn {
                 break;
             };
             let desired = s.color.desired_state();
+            if config.hdr == ColorMode::Hdr && !s.color.hdr_capable {
+                failure = Some(format!("{name} cannot enable HDR"));
+                break;
+            }
+            ready &= s.color.mode == config.hdr
+                && s.color.sdr_white == config.sdr_white
+                && s.color.sdr_transfer == config.sdr_transfer
+                && s.color.max_luminance == config.max_luminance
+                && s.color.min_luminance == config.min_luminance
+                && s.color.max_fall == config.max_fall;
             if s.color.is_failed(&desired) {
                 failure = Some(format!("{name} rejected the colour state"));
                 break;
@@ -665,6 +691,9 @@ impl Skarn {
         let Some(lease) = self.ipc.output_previews.active.as_mut() else {
             return;
         };
+        if lease.phase == Phase::Verifying && lease.candidate == digest {
+            return;
+        }
         if lease.phase == Phase::Persisting
             && lease.candidate == digest
             && Instant::now() < lease.deadline

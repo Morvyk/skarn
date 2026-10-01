@@ -242,6 +242,7 @@ impl Skarn {
         self.ipc_session_changed();
         if locked {
             self.output_preview_locked();
+            self.clear_identify();
             self.screenshot_session_locked();
         }
         self.panel_lock_changed(locked);
@@ -407,6 +408,7 @@ impl Skarn {
     /// ([`crate::ipc::server`]) once per connection.
     pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
         self.output_preview_connection_closed(conn);
+        if self.ui.identify.owner == Some(conn) { self.clear_identify(); }
         self.synthetic_ipc_closed(conn);
         self.screenshot_connection_closed(conn.0);
         self.idle_ipc_closed(conn);

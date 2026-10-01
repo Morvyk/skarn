@@ -91,3 +91,118 @@ scenario! {
         Ok(())
     }
 }
+
+scenario! {
+    /// Keep is complete only after the exact candidate reloads and real resized HDR targets
+    /// reach the approved state; a disabled connector remains discoverable and can be enabled.
+    fn settings_keep_reloads_candidate_and_reconfigures_targets() -> Result<(), Skip> {
+        use skarn_ipc::request::*;
+        use skarn_ipc::action::ConfigureOutput;
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().hdr_output("TEST", 1024, 768, 60)
+            .output_modes("TEST", &["800x600@59.940", "1024x768@120"])
+            .output("SECOND", 800, 600, 60)
+            .config("[outputs.TEST]\nhdr = \"off\"\n[outputs.SECOND]\nenabled = false\n")
+            .start()?;
+        let snapshot = s.ipc().call(&OutputSettingsParams {}).unwrap();
+        assert_eq!(snapshot.outputs.len(), 2);
+        assert!(snapshot.outputs[1].current.is_none());
+        assert_eq!(snapshot.outputs[0].modes.len(), 3);
+        let original = std::fs::read_to_string(s.config_path()).unwrap();
+        let mut config: toml::Table = toml::from_str(&original).unwrap();
+        let target = config.get_mut("outputs").unwrap().as_table_mut().unwrap().get_mut("TEST").unwrap().as_table_mut().unwrap();
+        target.insert("scale".into(), toml::Value::Float(1.25));
+        target.insert("mode".into(), toml::Value::String("800x600@59.940".into()));
+        target.insert("hdr".into(), toml::Value::String("on".into()));
+        target.insert("brightness".into(), toml::Value::Float(0.8));
+        let candidate = toml::to_string(&config).unwrap();
+        let preview = s.ipc().call(&PreviewOutputsParams {
+            outputs: vec![ConfigureOutput { output: "TEST".into(), mode: Some("800x600@59.940".into()), scale: Some(1.25), hdr: Some("on".into()), brightness: Some(0.8), reset: true, ..Default::default() }],
+            revision: snapshot.revision, config_reloads: snapshot.config_reloads,
+            candidate_sha256: format!("{:x}", Sha256::digest(candidate.as_bytes())),
+        }).unwrap();
+        let output = &s.ipc().outputs()[0];
+        assert_eq!(output.mode.unwrap().width, 800);
+        assert_eq!(output.mode.unwrap().refresh_mhz, 59940);
+        assert!(output.hdr.active);
+        assert_eq!(output.logical.width, 640);
+        assert_eq!(std::fs::read_to_string(s.config_path()).unwrap(), original);
+        s.ipc().call(&KeepOutputPreviewParams { lease: preview.lease }).unwrap();
+        assert!(s.ipc().call(&KeepOutputPreviewParams { lease: preview.lease }).is_err(), "Keep cannot extend the handoff");
+        let temp = s.config_path().with_extension("candidate");
+        std::fs::write(&temp, candidate).unwrap();
+        std::fs::rename(&temp, s.config_path()).unwrap();
+        s.ipc().action(serde_json::json!("reload-config")).unwrap();
+        wait_until("confirmed candidate is kept", Duration::from_secs(5), || {
+            let status = s.ipc().call(&OutputPreviewStatusParams { lease: preview.lease }).unwrap();
+            (status.state == "kept").then_some(())
+        });
+        let output = &s.ipc().outputs()[0];
+        assert!(!output.overridden);
+        assert_eq!(output.scale, 1.25);
+        assert!(output.hdr.active);
+        s.ipc().action(serde_json::json!({"configure-output": {"output": "SECOND", "enabled": true}})).unwrap();
+        assert_eq!(s.ipc().outputs().len(), 2);
+        s.ipc().action(serde_json::json!({"configure-output": {"output": "TEST", "enabled": false}})).unwrap();
+        assert_eq!(s.ipc().outputs().len(), 1);
+        assert!(s.ipc().action(serde_json::json!({"configure-output": {"output": "SECOND", "enabled": false}})).is_err());
+        Ok(())
+    }
+}
+
+scenario! {
+    /// Identify is visible on every output, never enters a capture and needs no panel or focus.
+    fn settings_identify_is_a_temporary_nonmodal_overlay() -> Result<(), Skip> {
+        use skarn_ipc::request::*;
+        use std::time::Duration;
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().output("A", 800, 600, 60).output("B", 800, 600, 60).start()?;
+        s.park_pointer(); s.wait_idle();
+        let focus = s.ipc().call(&FocusParams {}).unwrap();
+        let baseline_a = s.readback("A", None);
+        let baseline_b = s.readback("B", None);
+        let capture_a = s.still("A");
+        s.ipc().call(&IdentifyOutputsParams {}).unwrap();
+        s.wait_idle();
+        assert_ne!(s.readback("A", None), baseline_a);
+        assert_ne!(s.readback("B", None), baseline_b);
+        assert_eq!(s.still("A"), capture_a);
+        assert_eq!(s.ipc().call(&FocusParams {}).unwrap(), focus);
+        wait_until("identify labels expire", Duration::from_secs(5), || (s.readback("A", None) == baseline_a).then_some(()));
+        assert_eq!(s.readback("B", None), baseline_b);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// A new external config wins over a trial, and a later hotplug cancels another trial
+    /// without restoring the obsolete file configuration.
+    fn settings_preview_external_reload_and_hotplug() -> Result<(), Skip> {
+        use skarn_ipc::request::*;
+        use skarn_ipc::action::ConfigureOutput;
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().output("A", 1024, 768, 60).output("B", 1024, 768, 60).start()?;
+        let begin = |scale| {
+            let snapshot = s.ipc().call(&OutputSettingsParams {}).unwrap();
+            s.ipc().call(&PreviewOutputsParams { outputs: vec![ConfigureOutput { output: "A".into(), scale: Some(scale), reset: true, ..Default::default() }], revision: snapshot.revision, config_reloads: snapshot.config_reloads, candidate_sha256: "0".repeat(64) }).unwrap()
+        };
+        let trial = begin(2.0);
+        let source = std::fs::read_to_string(s.config_path()).unwrap();
+        let mut config: toml::Table = toml::from_str(&source).unwrap();
+        let outputs = config.entry("outputs").or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().unwrap();
+        let a = outputs.entry("A").or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().unwrap();
+        a.insert("scale".into(), toml::Value::Float(1.25));
+        std::fs::write(s.config_path(), toml::to_string(&config).unwrap()).unwrap();
+        s.ipc().action(serde_json::json!("reload-config")).unwrap();
+        assert_eq!(s.ipc().call(&OutputPreviewStatusParams { lease: trial.lease }).unwrap().state, "superseded");
+        assert_eq!(s.ipc().outputs()[0].scale, 1.25);
+        let trial = begin(1.5);
+        s.ctl().output_remove("B");
+        let status = s.ipc().call(&OutputPreviewStatusParams { lease: trial.lease }).unwrap();
+        assert_eq!(status.state, "reverted");
+        assert_eq!(s.ipc().outputs()[0].scale, 1.25);
+        Ok(())
+    }
+}

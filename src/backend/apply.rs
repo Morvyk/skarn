@@ -50,6 +50,8 @@ use crate::{
 /// have a fractional part, e.g. `@59.94`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModeSpec {
+    /// Explicit preferred mode, including over an inherited `max`.
+    Preferred,
     /// The largest mode (most pixels), at its highest refresh rate.
     Max,
     /// A size, optionally with a refresh rate.
@@ -66,6 +68,7 @@ pub enum ModeSpec {
 /// Parses a `mode` value; `None` for anything that is not `max`, `WxH` or `WxH@R`.
 pub fn parse_mode_spec(spec: &str) -> Option<ModeSpec> {
     let spec = spec.trim();
+    if spec.eq_ignore_ascii_case("preferred") { return Some(ModeSpec::Preferred); }
     if spec.eq_ignore_ascii_case("max") || spec.eq_ignore_ascii_case("maximum") {
         return Some(ModeSpec::Max);
     }
@@ -141,6 +144,7 @@ pub fn pick_mode(candidates: &[ModeCandidate], spec: Option<&ModeSpec>) -> Optio
             .or((!candidates.is_empty()).then_some(0));
     };
     let (width, height, refresh_hz) = match *spec {
+        ModeSpec::Preferred => return pick_mode(candidates, None),
         ModeSpec::Max => {
             return candidates
                 .iter()
@@ -602,8 +606,7 @@ impl Skarn {
         let mut wanted = OutputOverrides::default().effective(&self.config, name);
         next.apply_to(&mut wanted);
         if let Some(mode) = wanted.mode.as_deref() {
-            let candidate = ModeCandidate { width: spec.width as u16, height: spec.height as u16, refresh_mhz: spec.refresh_mhz, preferred: true };
-            if parse_mode_spec(mode).and_then(|mode| pick_mode(&[candidate], Some(&mode))).is_none() { return Err(invalid(format!("{name} has no mode {mode}"))); }
+            if spec.selected_mode(Some(mode)).is_none() { return Err(invalid(format!("{name} has no mode {mode}"))); }
         }
         if !wanted.enabled && !self.space.outputs().any(|output| output.name() != *name && self.output_power(output) == crate::power::OutputPower::On) { return Err(invalid(format!("{name} is the only output on; it cannot be disabled"))); }
         if wanted.hdr == ColorMode::Hdr && !spec.hdr { return Err(invalid(format!("{name} does not support HDR"))); }

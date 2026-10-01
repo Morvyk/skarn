@@ -77,6 +77,7 @@
 pub mod color_picker;
 pub mod grab;
 pub mod indicator;
+mod identify;
 pub mod kit;
 pub mod pick_window;
 pub mod picker;
@@ -1034,6 +1035,7 @@ pub struct Ui {
     in_grab: bool,
     /// The sharing indicator, which shows whether dialogs are up or not.
     pub(crate) indicator: indicator::Indicator,
+    pub(crate) identify: identify::Identify,
     /// The session is locked ([`Skarn::ui_suspend`]): the dialogs up or waiting stay, but none
     /// shows, holds the seat or starts a session until the unlock.
     suspended: bool,

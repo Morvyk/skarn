@@ -318,6 +318,7 @@ impl Skarn {
                 DrmScanEvent::Disconnected { .. } => {}
             }
         }
+        self.ipc.notify(skarn_ipc::event::Event::OutputSettingsChanged {});
         self.fixup_window_positions();
     }
 

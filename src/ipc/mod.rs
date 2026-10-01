@@ -418,6 +418,7 @@ impl Dispatcher for Skarn {
             return Handled::Done(result);
         }
         let feature = match request {
+            Request::IdentifyOutputs(_) => return Handled::Done(self.identify_outputs(conn)),
             Request::OutputSettings(_) => return Handled::Done(serde_json::to_value(self.ipc_output_settings()).map_err(|e| IpcError::new(skarn_ipc::ErrorCode::InternalError, e.to_string()))),
             Request::PreviewOutputs(params) => return self.ipc_preview_outputs(conn, params),
             Request::KeepOutputPreview(params) => return Handled::Done(self.ipc_keep_output_preview(conn, params.lease)),
@@ -456,7 +457,7 @@ impl Dispatcher for Skarn {
         }
         features.push("runtime-binds");
         features.push("software-brightness");
-        features.extend(["configure-output", "output-settings", "output-preview"]);
+        features.extend(["configure-output", "output-settings", "output-preview", "identify-outputs"]);
         features.into_iter().map(str::to_owned).collect()
     }
 

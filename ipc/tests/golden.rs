@@ -59,6 +59,12 @@ fn reply_round_trip(method: &str, ok: &Value) {
         "workspace" => WorkspaceParams,
         "focused-workspace" => FocusedWorkspaceParams,
         "outputs" => OutputsParams,
+        "identify-outputs" => IdentifyOutputsParams,
+        "output-settings" => OutputSettingsParams,
+        "preview-outputs" => PreviewOutputsParams,
+        "keep-output-preview" => KeepOutputPreviewParams,
+        "revert-output-preview" => RevertOutputPreviewParams,
+        "output-preview-status" => OutputPreviewStatusParams,
         "output" => OutputParams,
         "focused-output" => FocusedOutputParams,
         "focus" => FocusParams,
@@ -163,6 +169,7 @@ fn clients_ignore_what_they_do_not_know() {
     assert_eq!(window.icon.source, skarn_ipc::model::IconSourceKind::Unknown);
 
     let output: skarn_ipc::model::Output = serde_json::from_str(r#"{"name":"DP-9","power":"standby"}"#).unwrap();
+    assert_eq!(output.brightness, 1.0, "older peers default to undimmed presentation");
     assert_eq!(output.power, skarn_ipc::model::Power::Unknown);
     assert_eq!(output.name, "DP-9", "missing fields take their defaults");
     let focus: skarn_ipc::model::Focus = serde_json::from_str(r#"{"keyboard":"eyes"}"#).unwrap();
@@ -193,6 +200,7 @@ fn every_method_has_its_class() {
         match method {
             "hello" | "permissions" | "unsubscribe" | "sync" | "batch" => None,
             "cursor" => Some(Class::Cursor),
+            "identify-outputs" | "preview-outputs" | "keep-output-preview" | "revert-output-preview" | "output-preview-status" => Some(Class::Output),
             "screenshot" | "pick-color" => Some(Class::Capture),
             "register-bind" | "unregister-bind" => Some(Class::Binds),
             _ => Some(Class::Read),

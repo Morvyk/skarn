@@ -85,6 +85,9 @@ pub(crate) fn overlay_elements(
     shell: Option<&mut ShellScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
+    if !ctx.ui.is_suspended() {
+        elements.extend(ctx.ui.identify.elements(output, renderer, ctx.decorations, scale, output_color));
+    }
     // While the session is locked only the sharing indicator: the strip shows the session, and
     // the dialogs are suspended (they draw nothing then).
     if debug_thumbnails() && !ctx.ui.is_suspended() {

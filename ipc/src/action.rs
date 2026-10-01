@@ -1215,7 +1215,7 @@ pub enum Action {
         #[serde(default = "all_outputs")]
         output: OutputRef,
     },
-    ConfigureOutput(ConfigureOutput),
+    ConfigureOutput(Box<ConfigureOutput>),
     /// Toggle HDR on an output until the next config reload; `"*"` is the output under the
     /// pointer.
     ToggleHdr {

@@ -42,7 +42,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.model.page == "Monitors" && app.model.search.is_empty() {
         use crate::monitor_canvas::{Canvas, Edit};
         content = content.push(iced::widget::canvas(Canvas { layout: &app.monitors }).width(Fill).height(330))
-            .push(row![button("Fit displays").on_press(Message::Monitor(Edit::Fit)), button("Arrange displays").on_press(Message::Monitor(Edit::Arrange))].spacing(8))
+            .push(row![button("Fit displays").on_press(Message::Monitor(Edit::Fit)), button("Identify displays").on_press_maybe(app.connection.as_ref().filter(|c| c.features.iter().any(|f| f == "identify-outputs")).map(|_| Message::Identify)), button("Arrange displays").on_press(Message::Monitor(Edit::Arrange))].spacing(8))
             .push(text("Drag displays to connect their edges. Arrows move by 1 pixel; Shift moves by 10. Scroll to zoom, middle-drag to pan.").size(13));
         if !app.monitors.valid() {
             content = content.push(text("The current layout has overlaps or disconnected groups. Arrange displays to preview a connected layout."));
@@ -61,6 +61,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .size(18),
             );
         }
+    }
+    if app.model.page == "Monitors" && app.model.search.is_empty() {
+        content = content.push(crate::monitor_options::view(app));
     }
     if app.model.page == "Advanced" {
         content = content.push(
@@ -145,7 +148,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     {
         apply = apply.on_press(Message::Apply);
     }
-    let footer = column![
+    let mut footer = column![
         text(app.options.config.display().to_string()).size(12),
         row![
             button("Undo").on_press(Message::Undo),
@@ -157,6 +160,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(8)
     .padding(12);
+    if let Some(trial) = &app.trial {
+        let seconds = trial
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            + 1;
+        let mut keep = button("Keep these settings");
+        let mut revert = button("Revert");
+        if !trial.persisting {
+            keep = keep.on_press(Message::KeepPreview);
+            revert = revert.on_press(Message::RevertPreview);
+        }
+        footer = column![
+            text(if trial.persisting {
+                "Saving confirmed settings…".into()
+            } else {
+                format!("Keep these settings? Reverting in {seconds} seconds")
+            })
+            .size(18),
+            row![revert, keep].spacing(12),
+            footer
+        ]
+        .spacing(10)
+        .padding(12);
+    }
     let mut body = column![scrollable(content).height(Fill)];
     if !app.report.is_empty() {
         body = body.push(container(scrollable(text(&app.report).size(13)).height(100)).padding(12));

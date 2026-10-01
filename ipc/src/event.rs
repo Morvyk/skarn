@@ -238,6 +238,8 @@ pub enum Event {
     OutputRemoved {
         name: OutputName,
     },
+    /// Physical connector inventory changed, including disabled monitors. Query output-settings.
+    OutputSettingsChanged {},
     FocusChanged {
         focus: Focus,
     },
@@ -344,6 +346,7 @@ impl Event {
         "output-added",
         "output-changed",
         "output-removed",
+        "output-settings-changed",
         "focus-changed",
         "keyboard-changed",
         "cursor-changed",
@@ -384,6 +387,7 @@ impl Event {
             Event::OutputAdded { .. } => "output-added",
             Event::OutputChanged { .. } => "output-changed",
             Event::OutputRemoved { .. } => "output-removed",
+            Event::OutputSettingsChanged {} => "output-settings-changed",
             Event::FocusChanged { .. } => "focus-changed",
             Event::KeyboardChanged { .. } => "keyboard-changed",
             Event::CursorChanged { .. } => "cursor-changed",
@@ -427,7 +431,7 @@ impl Event {
             Event::OutputsSnapshot { .. }
             | Event::OutputAdded { .. }
             | Event::OutputChanged { .. }
-            | Event::OutputRemoved { .. } => Topic::Outputs,
+            | Event::OutputRemoved { .. } | Event::OutputSettingsChanged {} => Topic::Outputs,
             Event::FocusChanged { .. } => Topic::Focus,
             Event::KeyboardChanged { .. } => Topic::Keyboard,
             Event::CursorChanged { .. } => Topic::Cursor,

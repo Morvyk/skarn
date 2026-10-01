@@ -487,12 +487,12 @@ fn every_action_parses_in_its_three_forms() {
         &[r#"{"set-output-power":"off"}"#],
     ));
     add(forms(
-        Action::ConfigureOutput(ConfigureOutput {
+        Action::ConfigureOutput(Box::new(ConfigureOutput {
             output: "DP-1".into(),
             scale: Some(1.25),
             position: Some([0, 0]),
             ..ConfigureOutput::default()
-        }),
+        })),
         &[r#"{ configure-output = { output = "DP-1", scale = 1.25, position = [0, 0] } }"#],
         &[],
     ));

@@ -498,6 +498,7 @@ pub fn output_spec(
         height,
         refresh_mhz,
         hdr,
+        extra_modes: Vec::new(),
     })
 }
 

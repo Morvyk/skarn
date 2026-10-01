@@ -280,6 +280,12 @@ peer may call it. Params in *italics* are optional, with their defaults. Every m
 | `workspace` | `id` | `{workspace}` | read |
 | `focused-workspace` | *`output`* (default: the focused output) | `{workspace: Workspace \| null}`: that output's active workspace | read |
 | `outputs` | – | `{outputs: [Output]}` by position (x, then y) | read |
+| `output-settings` | – | `{outputs: [OutputSettings], revision, config_reloads}`, including disabled connectors | read |
+| `identify-outputs` | – | `{}`, shows connector labels for three seconds | output |
+| `preview-outputs` | `outputs`: complete patches, `revision`, `config_reloads`, `candidate_sha256` | `{lease, state, remaining_ms, message}`, after applying the trial | output |
+| `keep-output-preview` | `lease` | preview state; enters one five-second persistence window | output |
+| `revert-output-preview` | `lease` | preview state after restoring the previous overrides | output |
+| `output-preview-status` | `lease` | `{lease, state, remaining_ms, message}` | output |
 | `output` | `name` | `{output}` | read |
 | `focused-output` | – | `{output: Output \| null}` | read |
 | `focus` | – | `{focus: Focus}` | read |
@@ -846,6 +852,7 @@ own binds, subscribed or not.
 | `output-added` | `output` | an output appeared |
 | `output-changed` | `output`, `changed` | any field of an output changed |
 | `output-removed` | `name` | an output is gone |
+| `output-settings-changed` | – | physical connector inventory changed; query `output-settings` |
 | `focus-changed` | `focus` | the snapshot of `focus`, and any change of it |
 | `keyboard-changed` | `keyboard` | the snapshot of `keyboard`, and any change (layout, lock keys, settings) |
 | `cursor-changed` | `cursor` | the snapshot of `cursor`, and pointer motion, at most every 16 ms |
@@ -1626,3 +1633,12 @@ The `output-preview` feature offers a connection-owned confirmation transaction:
 
 Headless connectors support the same scale, transform, enable, position and colour transaction,
 with real target reconfiguration. Their modes and hardware capabilities are those of the fixture.
+
+`identify-outputs {}` (class `output`, feature `identify-outputs`) shows each enabled connector's
+name for three seconds. The native labels take no input or keyboard focus, work with the panel
+disabled, follow geometry changes, and stay out of captures. Locking, owner disconnection or a
+replacement request clears them. The method replies with `{}` immediately.
+
+The outputs event topic also carries `output-settings-changed {}` when the physical connector
+inventory changes, including disabled connectors. Settings clients refresh `output-settings` in
+response; existing replicas may ignore this notification without changing their enabled outputs.

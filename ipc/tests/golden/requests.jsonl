@@ -43,3 +43,9 @@
 {"id":43,"method":"subscribe","params":{"snapshot":false}}
 {"id":"q","method":"focused-workspace","params":{"output":"HDMI-A-1"}}
 {"method":"sync","params":{}}
+{"id":44,"method":"identify-outputs","params":{}}
+{"id":45,"method":"output-settings","params":{}}
+{"id":46,"method":"preview-outputs","params":{"outputs":[{"output":"DP-1","scale":1.5,"reset":true}],"revision":"example-revision","config_reloads":4,"candidate_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}
+{"id":47,"method":"keep-output-preview","params":{"lease":1}}
+{"id":48,"method":"revert-output-preview","params":{"lease":1}}
+{"id":49,"method":"output-preview-status","params":{"lease":1}}

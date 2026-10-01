@@ -1,7 +1,11 @@
 //! A normal Wayland settings window. No session or service is started by the CLI.
 
 mod app;
+mod hardware_client;
+mod live;
 mod monitor_canvas;
+mod monitor_options;
+mod output_editor;
 mod process;
 mod theme;
 mod validate;

@@ -1751,3 +1751,15 @@ controls separately. It uses existing permissions, fixed VCP 10 operations with
 explicit I2C buses, real current/maximum values, device tokens, stale-identity checks,
 bounded subprocesses, and no idle polling. Sysfs and ddcutil fixtures exercise it
 without querying the host's hardware. The protocol is in `settings/src/hardware_protocol.rs`.
+
+The headless `--output` syntax accepts an optional fixture mode list, for example
+`TEST=1024x768@60,hdr,modes=800x600@59.940;1024x768@120` (quote the argument in a shell).
+The first mode stays preferred. `configure-output` and config reload allocate a replacement
+`HeadlessSink` target before changing the active mode; tests exercise real offscreen resizing and
+HDR format changes. A connector registry retains disabled monitors independently of their
+`wl_output` lifetime. KMS and headless backends share preview preflight and rollback ownership.
+
+`ui/identify.rs` paints temporary connector labels through the native UI kit's overlay painter.
+It owns no modal session or input region. Hardware brightness lives in the settings application's
+private helper; its subprocess cancellation, device permissions and debounce logic never run on
+the compositor thread.

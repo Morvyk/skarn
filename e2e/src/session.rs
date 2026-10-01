@@ -96,13 +96,15 @@ struct OutputSpec {
     hz: u32,
     hdr: bool,
     scale: Option<f64>,
+    modes: Vec<String>,
 }
 
 impl OutputSpec {
     /// `NAME=WxH@HZ[,hdr]`, as `--output` takes it.
     fn arg(&self) -> String {
         let hdr = if self.hdr { ",hdr" } else { "" };
-        format!("{}={}x{}@{}{hdr}", self.name, self.width, self.height, self.hz)
+        let modes = if self.modes.is_empty() { String::new() } else { format!(",modes={}", self.modes.join(";")) };
+        format!("{}={}x{}@{}{hdr}{modes}", self.name, self.width, self.height, self.hz)
     }
 }
 
@@ -143,6 +145,7 @@ impl SessionBuilder {
                 hz: 60,
                 hdr: false,
                 scale: Some(1.5),
+                modes: Vec::new(),
             }],
             snippets: Vec::new(),
             binds: Vec::new(),
@@ -171,7 +174,14 @@ impl SessionBuilder {
             hz,
             hdr: false,
             scale: None,
+            modes: Vec::new(),
         });
+        self
+    }
+
+    /// Advertises additional modes on an already added virtual output.
+    pub fn output_modes(mut self, name: &str, modes: &[&str]) -> SessionBuilder {
+        self.outputs.iter_mut().find(|o| o.name == name).expect("output exists").modes = modes.iter().map(|s| (*s).to_owned()).collect();
         self
     }
 
@@ -184,6 +194,7 @@ impl SessionBuilder {
             hz,
             hdr: true,
             scale: None,
+            modes: Vec::new(),
         });
         self
     }

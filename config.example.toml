@@ -181,7 +181,7 @@ focus_follows_mouse = false
 
 # ---------------------------------------------------------------------------
 # [outputs."<name>"]: one table per output, keyed by the connector name (DP-1,
-# HDMI-A-1, ...). "*" holds the defaults for every output without its own table.
+# HDMI-A-1, ...). "*" holds the per-setting defaults for all outputs.
 # ---------------------------------------------------------------------------
 # Inheritance is per setting: a connector table overrides only the keys it contains.
 # Migration: older Skarn ignored the whole "*" table when a connector table existed.
@@ -194,6 +194,7 @@ enabled = true
 # Mode as "WIDTHxHEIGHT@REFRESH", "WIDTHxHEIGHT" (the highest refresh rate of that
 # size) or "max" (the largest size at its highest refresh rate). Unset: the display's
 # preferred mode, which is often not its fastest one.
+# "preferred" explicitly selects the preferred mode, including over a wildcard "max".
 # mode = "max"
 
 # Logical position [x, y] of the top-left corner. Unset: outputs are laid out left to

@@ -26,21 +26,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut service = service::Service::new(sysfs, ddc, Duration::from_secs(8));
-    let mut input = std::io::stdin().lock();
+    // EOF cancels a running DDC process too. The GUI keeps stdin open for this helper's life.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            match std::io::Read::take(&mut input, 4097).read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(n) if n > 4096 => break,
+                Ok(_) => {
+                    if sender
+                        .send(serde_json::from_slice::<Request>(&line).map_err(|e| e.to_string()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        process::CANCELLED.store(true, std::sync::atomic::Ordering::Release);
+    });
     let mut output = std::io::stdout().lock();
-    loop {
-        // Read at most a small request, without unbounded allocation on a bad peer.
-        let mut line = Vec::new();
-        let n = std::io::Read::take(&mut input, 4097).read_until(b'\n', &mut line)?;
-        if n == 0 {
+    for request in receiver {
+        let reply = request.and_then(|request| service.handle(request));
+        if process::CANCELLED.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
-        if n > 4096 {
-            return Err("hardware request exceeds 4096 bytes".into());
-        }
-        let reply = serde_json::from_slice::<Request>(&line)
-            .map_err(|e| e.to_string())
-            .and_then(|request| service.handle(request));
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;

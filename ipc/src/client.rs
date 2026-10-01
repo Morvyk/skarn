@@ -102,6 +102,12 @@ impl fmt::Debug for Client {
     }
 }
 
+impl std::os::fd::AsFd for Client {
+    /// The connection descriptor, for cancellation with shutdown. Callers must not read from
+    /// it independently: Client owns the JSON framing and pending replies.
+    fn as_fd(&self) -> BorrowedFd<'_> { std::os::fd::AsFd::as_fd(&self.stream) }
+}
+
 impl Client {
     /// Finds the socket ([`discover`] over the process environment), connects and says `hello`.
     pub fn connect() -> Result<Client, ClientError> {

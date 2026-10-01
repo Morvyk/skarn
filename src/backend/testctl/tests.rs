@@ -525,6 +525,7 @@ fn output_specs_are_checked() {
             height: 1080,
             refresh_mhz: 60_000,
             hdr: true,
+            extra_modes: Vec::new(),
         })
     );
     assert!(output_spec("A", 64, 16384, 1_000, false).is_ok());

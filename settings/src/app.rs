@@ -25,6 +25,43 @@ pub enum Message {
     Key(iced::keyboard::Event),
     Icons(Vec<Option<iced::widget::svg::Handle>>),
     Monitor(crate::monitor_canvas::Edit),
+    OutputSelect(String),
+    OutputEdit(String, usize, String),
+    OutputReset(String, usize),
+    OutputName(String),
+    AdvancedHdr,
+    OutputPosition(String, usize, String),
+    CommitPosition(String),
+    OutputAdd,
+    HardwareRefresh,
+    HardwareReady(crate::hardware_client::Control),
+    HardwareSet(String, f64),
+    HardwareReply {
+        discover: bool,
+        sent: Option<(String, f64)>,
+        result: Result<skarn_settings::hardware_protocol::Reply, String>,
+    },
+    Identify,
+    Notice(Result<(), String>),
+    LiveConnect(Result<(crate::live::Connection, crate::live::Snapshot), String>),
+    LiveSnapshot(Result<crate::live::Snapshot, String>),
+    LiveRefresh,
+    LiveLost(String),
+    PointerOutput(Option<String>),
+    Reconnect,
+    PreviewReady(Result<Trial, SaveError>),
+    KeepPreview,
+    RevertPreview,
+    PreviewTick,
+    PreviewStatus(Result<skarn_ipc::request::OutputPreviewReply, String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Trial {
+    pub lease: u64,
+    pub deadline: std::time::Instant,
+    pub prepared: Arc<Mutex<Option<skarn_settings::document::Prepared>>>,
+    pub persisting: bool,
 }
 
 pub struct App {
@@ -38,6 +75,20 @@ pub struct App {
     pub monitors: skarn_settings::monitors::Layout,
     pub live_monitors: Vec<skarn_settings::monitors::Monitor>,
     session: Arc<Mutex<SaveSession>>,
+    pub connection: Option<crate::live::Connection>,
+    pub live: Option<crate::live::Snapshot>,
+    pub connection_notice: String,
+    pub output_name: String,
+    pub advanced_hdr: bool,
+    pub trial: Option<Trial>,
+    refreshing: bool,
+    refresh_again: bool,
+    keep_saving: bool,
+    pub hardware: Option<crate::hardware_client::Control>,
+    pub hardware_open: bool,
+    pub hardware_devices: Vec<skarn_settings::hardware_protocol::Device>,
+    pub hardware_notice: String,
+    pub hardware_drafts: std::collections::BTreeMap<String, f64>,
 }
 
 impl App {
@@ -64,11 +115,305 @@ impl App {
             monitors,
             live_monitors: Vec::new(),
             session: Arc::new(Mutex::new(session)),
+            connection: None,
+            live: None,
+            connection_notice: "Not connected — editing the file only".into(),
+            output_name: String::new(),
+            advanced_hdr: false,
+            trial: None,
+            refreshing: false,
+            refresh_again: false,
+            keep_saving: false,
+            hardware: None,
+            hardware_open: false,
+            hardware_devices: Vec::new(),
+            hardware_notice: String::new(),
+            hardware_drafts: Default::default(),
         })
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::AdvancedHdr => self.advanced_hdr = !self.advanced_hdr,
+            Message::OutputPosition(name, axis, value) if !self.saving => {
+                let Some((index, _)) =
+                    crate::output_editor::fields().find(|(_, f)| f.path[2] == "position")
+                else {
+                    return Task::none();
+                };
+                let mut parts = crate::monitor_options::position_parts(self, &name);
+                if axis > 1 {
+                    return Task::none();
+                }
+                parts[axis] = value;
+                let field = crate::output_editor::field(&self.model.document, index, &name);
+                self.model
+                    .edit(&field, format!("[{}, {}]", parts[0], parts[1]));
+            }
+            Message::CommitPosition(name) if !self.saving => {
+                let parts = crate::monitor_options::position_parts(self, &name);
+                match (
+                    parts[0].trim().parse::<i32>(),
+                    parts[1].trim().parse::<i32>(),
+                ) {
+                    (Ok(x), Ok(y)) => {
+                        if let Some(placement) = self.monitors.placement(&name, [x, y], 0.0) {
+                            self.move_monitors(vec![(name, [placement.rect.x, placement.rect.y])]);
+                        } else {
+                            self.report =
+                                "That position would separate or overlap enabled monitors".into();
+                        }
+                    }
+                    _ => self.report = "Positions must be whole logical pixels".into(),
+                }
+            }
+
+            Message::HardwareRefresh => {
+                self.hardware_open = true;
+                self.hardware_notice = "Discovering hardware brightness controls…".into();
+                if let Some(control) = &self.hardware {
+                    control.refresh();
+                }
+            }
+            Message::HardwareReady(control) => self.hardware = Some(control),
+            Message::HardwareSet(token, value) => {
+                self.hardware_drafts.insert(token.clone(), value);
+                if let Some(control) = &self.hardware {
+                    control.set(token, value);
+                }
+            }
+            Message::HardwareReply {
+                discover,
+                sent,
+                result,
+            } => match result {
+                Ok(reply) => {
+                    self.hardware_notice = reply.warning.unwrap_or_else(|| {
+                        if reply.devices.is_empty() {
+                            "No hardware controls found. Software brightness remains available."
+                                .into()
+                        } else {
+                            String::new()
+                        }
+                    });
+                    if discover {
+                        self.hardware_devices = reply.devices;
+                        self.hardware_drafts.clear();
+                    } else {
+                        for device in reply.devices {
+                            if let Some(previous) = self
+                                .hardware_devices
+                                .iter_mut()
+                                .find(|d| d.token == device.token)
+                            {
+                                *previous = device;
+                            }
+                        }
+                    }
+                    if let Some((token, value)) = sent {
+                        if self.hardware_drafts.get(&token) == Some(&value) {
+                            self.hardware_drafts.remove(&token);
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.hardware_notice = error;
+                    self.hardware = None;
+                    self.hardware_open = false;
+                }
+            },
+
+            Message::Identify => {
+                if let Some(connection) = self.connection.clone() {
+                    return Task::perform(
+                        async move {
+                            connection
+                                .call(&skarn_ipc::request::IdentifyOutputsParams {})
+                                .map(|_| ())
+                        },
+                        Message::Notice,
+                    );
+                }
+            }
+            Message::Notice(Err(error)) => self.report = error,
+            Message::Notice(Ok(())) => {}
+            Message::OutputSelect(name) => self.monitors.selected = Some(name),
+            Message::OutputName(name) => self.output_name = name,
+            Message::OutputAdd if !self.saving => {
+                let name = self.output_name.trim().to_owned();
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    self.report = "Enter a connector name".into();
+                } else {
+                    let result = self.model.transaction(|doc| {
+                        doc.set(
+                            &skarn_settings::document::key_path(&["outputs", &name, "enabled"]),
+                            Some(true.into()),
+                        )
+                    });
+                    if let Err(error) = result {
+                        self.report = error;
+                    } else {
+                        self.refresh_monitors();
+                        self.monitors.selected = Some(name);
+                        self.output_name.clear();
+                    }
+                }
+            }
+            Message::OutputEdit(name, index, value) if !self.saving => {
+                let field = crate::output_editor::field(&self.model.document, index, &name);
+                self.model.edit(&field, value);
+                self.refresh_monitors();
+            }
+            Message::OutputReset(name, index) if !self.saving => {
+                let field = crate::output_editor::field(&self.model.document, index, &name);
+                if let Err(error) = self.model.commit_field(&field, true) {
+                    self.report = error;
+                }
+                self.refresh_monitors();
+            }
+            Message::Reconnect if !self.options.offline => {
+                self.connection = None;
+                let options = self.options.clone();
+                return Task::perform(
+                    async move { crate::live::connect(&options) },
+                    Message::LiveConnect,
+                );
+            }
+            Message::LiveConnect(Ok((connection, snapshot))) => {
+                self.connection_notice = if crate::live::same_file(
+                    &self.options.config,
+                    std::path::Path::new(&snapshot.config.path),
+                ) {
+                    "Connected to Skarn".into()
+                } else {
+                    "Connected — this is a different config file; changes are saved to the file only".into()
+                };
+                self.connection = Some(connection);
+                self.set_live(snapshot);
+            }
+            Message::LiveConnect(Err(error)) => {
+                self.connection_notice = format!("Not connected — editing the file only. {error}")
+            }
+            Message::LiveRefresh if self.refreshing => self.refresh_again = true,
+            Message::LiveRefresh => {
+                if let Some(connection) = self.connection.clone() {
+                    self.refreshing = true;
+                    return Task::perform(
+                        async move { connection.snapshot() },
+                        Message::LiveSnapshot,
+                    );
+                }
+            }
+            Message::LiveSnapshot(result) => {
+                self.refreshing = false;
+                match result {
+                    Ok(snapshot) => self.set_live(snapshot),
+                    Err(error) => return self.update(Message::LiveLost(error)),
+                }
+                if std::mem::take(&mut self.refresh_again) {
+                    return self.update(Message::LiveRefresh);
+                }
+            }
+            Message::PointerOutput(name) => {
+                for monitor in &mut self.live_monitors {
+                    monitor.pointer = name.as_deref() == Some(&monitor.name);
+                }
+                for monitor in &mut self.monitors.monitors {
+                    monitor.pointer = name.as_deref() == Some(&monitor.name);
+                }
+            }
+            Message::LiveLost(error) => {
+                if let Some(connection) = self.connection.take() {
+                    connection
+                        .alive
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                self.live = None;
+                self.live_monitors.clear();
+                self.connection_notice = format!("Disconnected: {error}");
+                if self.trial.take().is_some() {
+                    self.saving = self.keep_saving;
+                    self.report = if self.keep_saving {
+                        "Connection lost during saving. Waiting for the file operation's result."
+                            .into()
+                    } else {
+                        "Connection lost during the trial. The compositor restores unconfirmed changes; your draft is retained.".into()
+                    };
+                }
+                self.refresh_monitors();
+            }
+            Message::PreviewReady(Ok(trial)) => {
+                if !self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.alive.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return self.update(Message::Saved(Err(SaveError::Io(
+                        "The compositor disconnected while preparing the trial".into(),
+                    ))));
+                }
+                self.report = trial
+                    .prepared
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.as_ref().map(|p| p.report().to_owned()))
+                    .unwrap_or_default();
+                self.trial = Some(trial);
+            }
+            Message::PreviewReady(Err(error)) => return self.update(Message::Saved(Err(error))),
+            Message::KeepPreview => return self.keep_preview(),
+            Message::RevertPreview => {
+                if let (Some(trial), Some(connection)) =
+                    (self.trial.as_ref(), self.connection.clone())
+                {
+                    if !trial.persisting {
+                        let lease = trial.lease;
+                        return Task::perform(
+                            async move {
+                                connection
+                                    .call(&skarn_ipc::request::RevertOutputPreviewParams { lease })
+                            },
+                            Message::PreviewStatus,
+                        );
+                    }
+                }
+            }
+            Message::PreviewTick => {
+                if let (Some(trial), Some(connection)) =
+                    (self.trial.as_ref(), self.connection.clone())
+                {
+                    let lease = trial.lease;
+                    return Task::perform(
+                        async move {
+                            connection
+                                .call(&skarn_ipc::request::OutputPreviewStatusParams { lease })
+                        },
+                        Message::PreviewStatus,
+                    );
+                }
+            }
+            Message::PreviewStatus(Ok(reply)) => {
+                if self
+                    .trial
+                    .as_ref()
+                    .is_none_or(|trial| trial.lease != reply.lease)
+                {
+                    return Task::none();
+                }
+                if !matches!(
+                    reply.state.as_str(),
+                    "applying" | "previewing" | "persisting" | "verifying"
+                ) {
+                    self.trial = None;
+                    self.saving = self.keep_saving;
+                    self.report = format!("{}: {}", reply.state, reply.message);
+                    return self.update(Message::LiveRefresh);
+                }
+            }
+            Message::PreviewStatus(Err(error)) => {
+                self.report = error;
+            }
+
             Message::Monitor(edit) if !self.saving => {
                 use crate::monitor_canvas::Edit;
                 match edit {
@@ -90,6 +435,9 @@ impl App {
                     return iced::widget::operation::focus("search");
                 }
                 if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+                    if self.trial.is_some() {
+                        return self.update(Message::RevertPreview);
+                    }
                     self.model.search.clear();
                 }
             }
@@ -130,6 +478,85 @@ impl App {
                         }
                     }
                 }
+                let mut names: BTreeSet<String> = self
+                    .monitors
+                    .monitors
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                names.insert("*".into());
+                for name in names {
+                    for (index, _) in crate::output_editor::fields() {
+                        let field = crate::output_editor::field(&self.model.document, index, &name);
+                        if self.model.drafts.contains_key(&field.id()) {
+                            if let Err(error) = self.model.commit_field(&field, false) {
+                                self.report = format!("{}: {error}", field.label);
+                                return Task::none();
+                            }
+                        }
+                    }
+                }
+                self.refresh_monitors();
+                if let (Some(connection), Some(live)) =
+                    (self.connection.clone(), self.live.as_ref())
+                {
+                    if crate::live::same_file(
+                        &self.options.config,
+                        std::path::Path::new(&live.config.path),
+                    ) && crate::output_editor::changed_live_outputs(
+                        &self.model.document,
+                        &live.outputs,
+                    ) {
+                        if !connection.features.iter().any(|f| f == "output-preview") {
+                            self.report = "This compositor cannot safely test output changes. Update Skarn or edit this file in offline mode.".into();
+                            return Task::none();
+                        }
+                        let outputs = match crate::output_editor::patches(
+                            &self.model.document,
+                            &live.outputs,
+                        ) {
+                            Ok(outputs) => outputs,
+                            Err(error) => {
+                                self.report = error;
+                                return Task::none();
+                            }
+                        };
+                        let revision = live.outputs.revision.clone();
+                        let config_reloads = live.outputs.config_reloads;
+                        self.saving = true;
+                        let bytes = self.model.document.text().into_bytes();
+                        let session = self.session.clone();
+                        let validator = self.options.validator.clone();
+                        return Task::perform(
+                            async move {
+                                use sha2::{Digest, Sha256};
+                                let prepared = session
+                                    .lock()
+                                    .map_err(|_| SaveError::Io("save worker stopped".into()))?
+                                    .prepare(&bytes, |path| validate::run(&validator, path))?;
+                                let candidate_sha256 =
+                                    format!("{:x}", Sha256::digest(prepared.bytes()));
+                                let started = std::time::Instant::now();
+                                let reply = connection
+                                    .call(&skarn_ipc::request::PreviewOutputsParams {
+                                        outputs,
+                                        revision,
+                                        config_reloads,
+                                        candidate_sha256,
+                                    })
+                                    .map_err(SaveError::Validation)?;
+                                Ok(Trial {
+                                    lease: reply.lease,
+                                    deadline: started
+                                        + std::time::Duration::from_millis(reply.remaining_ms),
+                                    prepared: Arc::new(Mutex::new(Some(prepared))),
+                                    persisting: false,
+                                })
+                            },
+                            Message::PreviewReady,
+                        );
+                    }
+                }
                 self.saving = true;
                 let bytes = self.model.document.text().into_bytes();
                 let session = self.session.clone();
@@ -145,7 +572,8 @@ impl App {
                 );
             }
             Message::Saved(result) => {
-                self.saving = false;
+                self.keep_saving = false;
+                self.saving = self.trial.is_some();
                 match result {
                     Ok(saved) => {
                         self.report = if saved.report.is_empty() { "Saved.".into() } else { saved.report };
@@ -198,37 +626,138 @@ impl App {
         Task::none()
     }
 
+    fn keep_preview(&mut self) -> Task<Message> {
+        let (Some(trial), Some(connection)) = (self.trial.as_mut(), self.connection.clone()) else {
+            return Task::none();
+        };
+        if trial.persisting || std::time::Instant::now() >= trial.deadline {
+            return Task::none();
+        }
+        trial.persisting = true;
+        self.keep_saving = true;
+        let lease = trial.lease;
+        let prepared = trial.prepared.clone();
+        let session = self.session.clone();
+        Task::perform(
+            async move {
+                let started = std::time::Instant::now();
+                let kept = connection
+                    .call(&skarn_ipc::request::KeepOutputPreviewParams { lease })
+                    .map_err(SaveError::Validation)?;
+                let deadline = started
+                    + std::time::Duration::from_millis(kept.remaining_ms.saturating_sub(200));
+                let candidate = prepared
+                    .lock()
+                    .map_err(|_| SaveError::Io("save worker stopped".into()))?
+                    .take()
+                    .ok_or_else(|| SaveError::Io("candidate was already discarded".into()))?;
+                let saved = session
+                    .lock()
+                    .map_err(|_| SaveError::Io("save worker stopped".into()))?
+                    .commit(candidate, || {
+                        let status = connection
+                            .call(&skarn_ipc::request::OutputPreviewStatusParams { lease })?;
+                        if status.state != "persisting"
+                            || status.remaining_ms < 200
+                            || std::time::Instant::now() >= deadline
+                            || !connection.alive.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return Err("The preview lease expired before saving".into());
+                        }
+                        Ok(())
+                    });
+                if saved.is_err() {
+                    let _ =
+                        connection.call(&skarn_ipc::request::RevertOutputPreviewParams { lease });
+                }
+                saved.map(|mut saved| {
+                    if let Err(error) = connection.call(&skarn_ipc::Action::ReloadConfig {}) {
+                        saved.report.push_str(&format!(
+                            "\nFile saved; live reload could not be confirmed: {error}"
+                        ));
+                    }
+                    saved
+                })
+            },
+            Message::Saved,
+        )
+    }
+
+    fn set_live(&mut self, snapshot: crate::live::Snapshot) {
+        use skarn_settings::{geometry::Rect, monitors::Monitor};
+        self.live_monitors = snapshot
+            .outputs
+            .outputs
+            .iter()
+            .map(|entry| {
+                let current = entry.current.as_ref();
+                let mode = current.and_then(|o| o.mode).or_else(|| {
+                    entry
+                        .modes
+                        .iter()
+                        .find(|m| m.preferred)
+                        .or(entry.modes.first())
+                        .copied()
+                });
+                Monitor {
+                    name: entry.name.clone(),
+                    label: current
+                        .map(|o| format!("{} {}", o.make, o.model))
+                        .unwrap_or_else(|| entry.name.clone()),
+                    mode: mode
+                        .map(|m| {
+                            format!(
+                                "{}x{} @ {:.3} Hz",
+                                m.width,
+                                m.height,
+                                f64::from(m.refresh_mhz) / 1000.0
+                            )
+                        })
+                        .unwrap_or_default(),
+                    rect: current
+                        .map(|o| Rect {
+                            x: o.logical.x,
+                            y: o.logical.y,
+                            width: o.logical.width,
+                            height: o.logical.height,
+                        })
+                        .or_else(|| {
+                            mode.map(|m| Rect {
+                                x: 0,
+                                y: 0,
+                                width: m.width,
+                                height: m.height,
+                            })
+                        }),
+                    scale: current.map(|o| o.scale).unwrap_or(1.0),
+                    transform: current
+                        .map(|o| o.transform.clone())
+                        .unwrap_or_else(|| "normal".into()),
+                    enabled: current.is_some(),
+                    connected: true,
+                    focused: current.is_some_and(|o| o.focused),
+                    pointer: snapshot.pointer_output.as_deref() == Some(&entry.name),
+                }
+            })
+            .collect();
+        self.live = Some(snapshot);
+        self.refresh_monitors();
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         view::view(self)
     }
 
     fn refresh_monitors(&mut self) {
         let mut live = self.live_monitors.clone();
-        let base = skarn_settings::document::Document::parse(self.model.document.original()).ok();
-        for monitor in &mut live {
-            let path = skarn_settings::document::key_path(&["outputs", &monitor.name, "position"]);
-            let value = self.model.document.value(&path).and_then(|v| v.as_value());
-            let previous = base
-                .as_ref()
-                .and_then(|base| base.value(&path))
-                .and_then(|v| v.as_value());
-            if value.map(toml_edit::Value::to_string) != previous.map(toml_edit::Value::to_string) {
-                if let (Some(rect), Some(array)) =
-                    (&mut monitor.rect, value.and_then(|v| v.as_array()))
-                {
-                    if let (Some(x), Some(y)) = (
-                        array.get(0).and_then(|v| v.as_integer()),
-                        array.get(1).and_then(|v| v.as_integer()),
-                    ) {
-                        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
-                            rect.x = x;
-                            rect.y = y;
-                        }
-                    }
-                }
-            }
+        if let Some(snapshot) = &self.live {
+            crate::output_editor::project(&self.model, &snapshot.outputs, &mut live);
         }
+        let defaults_selected = self.monitors.selected.as_deref() == Some("*");
         self.monitors.reconcile(&self.model.document, live);
+        if defaults_selected {
+            self.monitors.selected = Some("*".into());
+        }
     }
 
     fn move_monitors(&mut self, positions: Vec<(String, [i32; 2])>) {
@@ -247,6 +776,9 @@ impl App {
             return;
         }
         for (name, position) in positions {
+            self.model
+                .drafts
+                .remove(&format!("outputs.{name}.position"));
             self.monitors.move_to(&name, position);
         }
     }
@@ -254,7 +786,7 @@ impl App {
         theme::from_document(&self.model.document)
     }
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subscriptions = vec![
             Subscription::run_with(self.options.config.clone(), |path| {
                 crate::watch::events(path)
             }),
@@ -262,7 +794,19 @@ impl App {
                 iced::Event::Keyboard(key) => Some(Message::Key(key)),
                 _ => None,
             }),
-        ])
+        ];
+        if let Some(connection) = &self.connection {
+            subscriptions.push(Subscription::run_with(connection.clone(), |connection| {
+                crate::live::events(connection.clone())
+            }));
+        }
+        if self.hardware_open {
+            subscriptions.push(Subscription::run(crate::hardware_client::events));
+        }
+        if self.trial.is_some() {
+            subscriptions.push(Subscription::run(crate::monitor_options::ticks));
+        }
+        Subscription::batch(subscriptions)
     }
 }
 
@@ -280,9 +824,21 @@ pub fn run(options: Options) -> Result<(), String> {
     iced::application(
         move || {
             let (app, icons) = initial.lock().unwrap().take().expect("one settings window");
+            let connect = if app.options.offline {
+                Task::none()
+            } else {
+                let options = app.options.clone();
+                Task::perform(
+                    async move { crate::live::connect(&options) },
+                    Message::LiveConnect,
+                )
+            };
             (
                 app,
-                Task::perform(async move { theme::icons(icons) }, Message::Icons),
+                Task::batch([
+                    Task::perform(async move { theme::icons(icons) }, Message::Icons),
+                    connect,
+                ]),
             )
         },
         App::update,

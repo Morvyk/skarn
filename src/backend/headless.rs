@@ -110,6 +110,8 @@ pub struct HeadlessOutputSpec {
     /// Whether the output claims HDR (PQ, BT.2020) and can switch to it (`hdr = "on" | "auto"`,
     /// `toggle-hdr`).
     pub hdr: bool,
+    /// Extra explicitly advertised fixture modes; the first/native mode is preferred.
+    pub extra_modes: Vec<WlMode>,
 }
 
 impl HeadlessOutputSpec {
@@ -122,11 +124,20 @@ impl HeadlessOutputSpec {
                 "the name must be 1 to {MAX_NAME_LEN} of A-Z, a-z, 0-9 and '-'"
             )));
         }
-        let (mode, hdr) = match rest.split_once(',') {
-            Some((mode, "hdr")) => (mode, true),
-            Some((_, flag)) => return Err(bad(&format!("unknown flag {flag:?}"))),
-            None => (rest, false),
-        };
+        let mut parts = rest.split(',');
+        let mode = parts.next().unwrap_or_default();
+        let mut hdr = false;
+        let mut extra_modes = Vec::new();
+        for flag in parts {
+            if flag == "hdr" && !hdr { hdr = true; }
+            else if let Some(modes) = flag.strip_prefix("modes=") {
+                if !extra_modes.is_empty() { return Err(bad("duplicate mode list")); }
+                for mode in modes.split(';') {
+                    if extra_modes.len() >= 16 { return Err(bad("at most 16 extra modes")); }
+                    extra_modes.push(Self::parse(&format!("mode={mode}"))?.mode());
+                }
+            } else { return Err(bad(&format!("unknown flag {flag:?}"))); }
+        }
         let (size, refresh) = match mode.split_once('@') {
             Some((size, refresh)) => (size, Some(refresh)),
             None => (mode, None),
@@ -160,10 +171,26 @@ impl HeadlessOutputSpec {
             height,
             refresh_mhz,
             hdr,
+            extra_modes,
         })
     }
 
-    /// The output's only mode.
+    pub(crate) fn modes(&self) -> Vec<WlMode> {
+        let mut modes = vec![self.mode()];
+        for mode in &self.extra_modes { if !modes.contains(mode) { modes.push(*mode); } }
+        modes
+    }
+
+    pub(crate) fn selected_mode(&self, requested: Option<&str>) -> Option<WlMode> {
+        let modes = self.modes();
+        let candidates: Vec<_> = modes.iter().enumerate().map(|(index, mode)| super::apply::ModeCandidate {
+            width: mode.size.w as u16, height: mode.size.h as u16, refresh_mhz: mode.refresh, preferred: index == 0,
+        }).collect();
+        let spec = match requested { Some(value) => Some(super::apply::parse_mode_spec(value)?), None => None };
+        super::apply::pick_mode(&candidates, spec.as_ref()).map(|index| modes[index])
+    }
+
+    /// The output's preferred/native mode.
     pub fn mode(&self) -> WlMode {
         WlMode {
             size: (self.width, self.height).into(),
@@ -655,6 +682,7 @@ impl Skarn {
         if headless.connectors.iter().any(|entry| entry.name == spec.name) { return Err(HeadlessOutputError::Exists(spec.name.clone())); }
         headless.connectors.push(spec.clone());
         let result = self.create_headless_output(spec);
+        self.ipc.notify(skarn_ipc::event::Event::OutputSettingsChanged {});
         if result.is_err() { self.backend.headless.as_mut().unwrap().connectors.retain(|entry| entry.name != spec.name); }
         result
     }
@@ -676,9 +704,6 @@ impl Skarn {
             info!(output = name, "headless output disabled by the configuration");
             return Ok(None);
         }
-        if config.mode.is_some() {
-            debug!(output = name, "[outputs] mode does not apply to a headless output");
-        }
         if config.vrr != VrrMode::Off {
             debug!(output = name, "[outputs] vrr does not apply to a headless output");
         }
@@ -695,7 +720,7 @@ impl Skarn {
             unreachable!("the synthetic handles are not zero");
         };
 
-        let mode = spec.mode();
+        let mode = spec.selected_mode(config.mode.as_deref()).unwrap_or_else(|| spec.mode());
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
@@ -726,8 +751,8 @@ impl Skarn {
                 Transform::Normal
             }),
         };
-        output.set_preferred(mode);
-        output.add_mode(mode);
+        output.set_preferred(spec.mode());
+        for offered in spec.modes() { output.add_mode(offered); }
         let identity = OutputIdentity {
             make: "SKN".into(),
             model: "Headless".into(),
@@ -802,10 +827,17 @@ impl Skarn {
         let Some((crtc, output)) = output else {
             return self.create_headless_output(&spec).map(|_| ()).map_err(|e| format!("{e:?}"));
         };
+        let wanted_mode = spec.selected_mode(config.mode.as_deref()).ok_or("headless connector does not offer that mode")?;
         let scale = parse_scale(config.scale, name);
         let transform = config.transform.as_deref().and_then(parse_transform).unwrap_or(Transform::Normal);
+        let mode_changed = output.current_mode() != Some(wanted_mode);
+        if mode_changed {
+            let device = self.backend.devices.get_mut(&node).ok_or("render device gone")?;
+            let surface = device.surfaces.get_mut(&crtc).ok_or("output gone")?;
+            surface.sink.headless_mut().ok_or("not an offscreen target")?.resize(&mut device.renderer, &output, wanted_mode.size)?;
+        }
         let changed = output.current_scale().fractional_scale() != scale.fractional_scale() || output.current_transform() != transform;
-        output.change_current_state(None, Some(transform), Some(scale), None);
+        output.change_current_state(Some(wanted_mode), Some(transform), Some(scale), None);
         let surface = self.backend.devices.get_mut(&node).unwrap().surfaces.get_mut(&crtc).unwrap();
         if changed || surface.color.brightness != config.brightness { surface.sink.reset_buffers(); }
         surface.vrr.mode = config.vrr;
@@ -823,6 +855,7 @@ impl Skarn {
         let headless = self.backend.headless.as_mut().ok_or(HeadlessOutputError::NotHeadless)?;
         let index = headless.connectors.iter().position(|spec| spec.name == name).ok_or_else(|| HeadlessOutputError::NoSuchOutput(name.into()))?;
         headless.connectors.remove(index);
+        self.ipc.notify(skarn_ipc::event::Event::OutputSettingsChanged {});
         match self.disable_headless_output(name) {
             Err(HeadlessOutputError::NoSuchOutput(_)) => Ok(()),
             result => result,
@@ -874,6 +907,7 @@ mod tests {
             height,
             refresh_mhz,
             hdr,
+            extra_modes: Vec::new(),
         }
     }
 

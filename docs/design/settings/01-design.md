@@ -421,7 +421,7 @@ pretend a monitor's physical setting is a compositor preference; do not invent a
 reset when the device does not report one. Explain unavailable/permission-denied/not-supported
 states in the row. Hardware settings may persist in the monitor independently of Skarn.
 
-Implement `skarn-brightness-helper` as a small unprivileged process with request ids, bounded
+Implement `skarn-settings-hardware` as a small unprivileged process with request ids, bounded
 messages, discovery/read/set replies and a per-device queue. The settings process owns and reaps
 it. Discovery maps connector sysfs links and EDID identity to an I2C bus or laptop backlight;
 ambiguous/duplicate identities remain unassigned until explicitly selected. Never use a transient
@@ -713,3 +713,24 @@ Configured disconnected outputs remain visible without invented modes. Geometry
 checks include 2,000 deterministic randomized placements and idempotence; an actual
 iced canvas simulator exercises drag and keyboard input, with separate hotplug and
 viewport tests. Live IPC snapshots and output controls are connected in SET.4.
+
+### SET.4 implementation progress
+
+The server now owns monitor trials and compares an output/config revision before accepting one.
+`output-settings` includes physically connected disabled monitors without changing the enabled-only
+semantics of `outputs`; a separate notification covers connector inventory changes. Complete
+patches include colour metadata and explicit nullable clears. The first two commits are 233d6b5
+(server/inheritance) and dee5588 (prepared, validated file replacement).
+
+Headless fixture modes are explicitly advertised with `,modes=...;...`; target allocations and
+HDR transitions are real. Explicit `mode = "preferred"` makes it possible to override an inherited
+`mode = "max"`, whereas Reset still means inheritance. Identify is a three-second native overlay
+with no input ownership. The GUI now has live monitor controls, inheritance markers, complete
+patch generation and a server-backed confirmation bar. Hardware controls start their private helper
+only after Refresh, coalesce slider changes by device and cancel active commands on owner closure.
+
+Verified so far in isolated sessions: timeout restores the file state, connection death restores a
+prior override, competing writers and stale revisions are rejected, Keep requires the exact
+candidate reload, fractional refresh survives a resized HDR target, disabled outputs can be
+re-enabled, and Identify neither changes focus nor enters captures. Further gates and the remaining
+application packages follow before this work is considered complete.

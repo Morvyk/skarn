@@ -58,6 +58,8 @@ no_params! {
     OutputsParams,
     /// `output-settings`: includes disabled connectors and an optimistic revision.
     OutputSettingsParams,
+    /// `identify-outputs`: nonmodal labels for three seconds.
+    IdentifyOutputsParams,
     /// `focused-output`.
     FocusedOutputParams,
     /// `focus`.
@@ -778,6 +780,7 @@ requests! {
     Workspace(WorkspaceParams) => "workspace", WorkspaceReply;
     FocusedWorkspace(FocusedWorkspaceParams) => "focused-workspace", MaybeWorkspaceReply;
     Outputs(OutputsParams) => "outputs", OutputsReply;
+    IdentifyOutputs(IdentifyOutputsParams) => "identify-outputs", EmptyReply;
     OutputSettings(OutputSettingsParams) => "output-settings", OutputSettingsReply;
     PreviewOutputs(PreviewOutputsParams) => "preview-outputs", OutputPreviewReply;
     KeepOutputPreview(KeepOutputPreviewParams) => "keep-output-preview", OutputPreviewReply;
@@ -839,7 +842,7 @@ impl Request {
             Request::Cursor(_) => Some(Class::Cursor),
             Request::Screenshot(_) | Request::PickColor(_) => Some(Class::Capture),
             Request::RegisterBind(_) | Request::UnregisterBind(_) => Some(Class::Binds),
-            Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
+            Request::IdentifyOutputs(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
             | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => Some(Class::Output),
         }
     }

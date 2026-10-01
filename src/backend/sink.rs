@@ -256,6 +256,18 @@ pub struct HeadlessSink {
 }
 
 impl HeadlessSink {
+    /// Allocate before publishing a mode change, retaining the old target if allocation fails.
+    pub(crate) fn resize(&mut self, renderer: &mut VulkanRenderer, output: &Output, size: Size<i32, Physical>) -> Result<(), String> {
+        if self.size == size { return Ok(()); }
+        let target = renderer.create_buffer(self.format, (size.w, size.h).into()).map_err(|e| e.to_string())?;
+        self.target = target;
+        self.size = size;
+        self.damage = OutputDamageTracker::from_output(output);
+        self.full_redraw = true;
+        if !self.powered { self.clear(renderer).map_err(|_| "cannot clear resized target".to_owned())?; }
+        Ok(())
+    }
+
     /// A sink for `output` whose target is `size` (the mode's) in the first of `formats` the
     /// renderer can render into offscreen.
     pub fn new(
