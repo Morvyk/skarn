@@ -722,6 +722,47 @@ window_snap = "frame"
 
 
 # ---------------------------------------------------------------------------
+# [switcher]: the Alt+Tab window switcher. Hold the modifier of `forward` and
+# press its key: a card shows the windows as live pictures, most recently used
+# first; Tab / Shift+Tab, the arrows or the pointer move the selection, letting
+# go of the modifier raises and focuses the window (a minimized one is
+# restored), Esc cancels. Tapping Alt+Tab quickly switches to the previous
+# window without the card. Skarn's own chords are not added over yours: a
+# [binds] entry on the same chord wins (--check-config says so); a chord only
+# Skarn's defaults bind, such as Super+Tab (cycle-window), is taken over when
+# you name it here. { switch-window = "forward" } (or "backward") does the same
+# from a script (skarn msg switch-window forward).
+# ---------------------------------------------------------------------------
+[switcher]
+
+# false: no switcher chords, and switch-window does nothing.
+enabled = true
+
+# The chords. The modifiers of the chord that opened the card are the ones whose
+# release confirms, so "Super+Tab" and "Super+Shift+Tab" work as well.
+forward = "Alt+Tab"
+backward = "Alt+Shift+Tab"
+
+# Milliseconds the modifier must stay down before the card is drawn; released
+# sooner, the switch happens without it. 0 ... 5000; 0 = draw it at once.
+delay_ms = 150
+
+# Which windows: "workspace" (those of the workspaces the focused output shows),
+# "output" (those of every workspace on the focused output) or "all" (every
+# window; one on a hidden workspace brings its workspace to the focused output).
+scope = "workspace"
+
+# Offer minimized windows, which are restored when chosen.
+include_minimized = true
+
+# The most pictures in a row, 1 ... 16; unset: as many as fit the output.
+# columns_max = 5
+
+# Each picture's title and application icon under it.
+show_titles = true
+
+
+# ---------------------------------------------------------------------------
 # [idle]: what turns outputs that are off back on. Outputs go off with the
 # set-output-power action ({ set-output-power = "off" }, "on", "toggle"; skarn msg
 # set-output-power off) or an idle daemon's wlr-output-power request (wlopm,

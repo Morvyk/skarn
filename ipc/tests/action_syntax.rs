@@ -147,6 +147,24 @@ fn every_action_parses_in_its_three_forms() {
     ));
     add(forms(Action::CycleWindow {}, &[r#""cycle-window""#], &[]));
     add(forms(
+        Action::SwitchWindow {
+            direction: SwitchDirection::Forward,
+        },
+        &[
+            r#""switch-window""#,
+            r#"{ switch-window = "forward" }"#,
+            r#"{ switch-window = { direction = "forward" } }"#,
+        ],
+        &[r#""switch-window""#, r#"{"switch-window":{}}"#],
+    ));
+    forms(
+        Action::SwitchWindow {
+            direction: SwitchDirection::Backward,
+        },
+        &[r#"{ switch-window = "backward" }"#],
+        &[r#"{"switch-window":"backward"}"#],
+    );
+    add(forms(
         Action::CloseWindow { id: None },
         &[r#""close-window""#, "{ close-window = {} }"],
         &[],
@@ -808,6 +826,7 @@ fn malformed_actions_are_errors() {
         r#"{ volume = "5%" }"#,
         r#"{ volume = { change = "+5", target = "speakers" } }"#,
         r#"{ toggle-mute = "both" }"#,
+        r#"{ switch-window = "sideways" }"#,
         r#"{ media = "pause" }"#,
         r#""media""#,
     ] {

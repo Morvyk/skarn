@@ -403,7 +403,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         .map_err(|err| HeadlessError::Fatal(format!("cannot listen on the wayland socket: {err}")))?;
     // Before the outputs, which take their `[outputs.NAME]` from it.
     state.config = config.clone();
-    state.binds = crate::config::compile_binds(&config);
+    state.binds = crate::config::compile_all_binds(&config);
     state.cursor_selection = cursor_selection;
     // Before anything is started that would outlive a failure here; the loop serves it only
     // once it runs, after the ready line.

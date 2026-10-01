@@ -206,6 +206,13 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Which way `switch-window` goes: `forward` to the next window in most-recently-used order,
+    /// `backward` to the last.
+    #[derive(Default)]
+    pub enum SwitchDirection { #[default] Forward = "forward", Backward = "backward" }
+}
+
+keyword_enum! {
     /// What `media` asks the preferred player to do.
     pub enum MediaCommand { PlayPause = "play-pause", Next = "next", Previous = "previous", Stop = "stop" }
 }
@@ -1025,6 +1032,12 @@ pub enum Action {
     FocusWindowPrevious {},
     /// Focus the least recently used window, minimized ones first.
     CycleWindow {},
+    /// Open the window switcher on the next (or last) window in most-recently-used order, or
+    /// move it on when it is open; it confirms when the keys that opened it come up.
+    SwitchWindow {
+        #[serde(default)]
+        direction: SwitchDirection,
+    },
     CloseWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<WindowId>,
@@ -1335,6 +1348,7 @@ impl Action {
         "focus-window-direction",
         "focus-window-previous",
         "cycle-window",
+        "switch-window",
         "close-window",
         "kill-window",
         "move-window",
@@ -1420,6 +1434,7 @@ impl Action {
             Action::FocusWindowDirection { .. } => "focus-window-direction",
             Action::FocusWindowPrevious {} => "focus-window-previous",
             Action::CycleWindow {} => "cycle-window",
+            Action::SwitchWindow { .. } => "switch-window",
             Action::CloseWindow { .. } => "close-window",
             Action::KillWindow { .. } => "kill-window",
             Action::MoveWindow { .. } => "move-window",
@@ -1490,7 +1505,7 @@ impl Action {
             | "restore-window"
             | "raise-window"
             | "lower-window" => "id",
-            "focus-window-direction" => "direction",
+            "focus-window-direction" | "switch-window" => "direction",
             "maximize-window" | "fullscreen-window" | "minimize-window" | "set-window-urgent" | "set-output-power"
             | "inhibit-idle" => "state",
             "tag-window" => "tag",
@@ -1525,6 +1540,7 @@ impl Action {
             | Action::FocusWindowDirection { .. }
             | Action::FocusWindowPrevious {}
             | Action::CycleWindow {}
+            | Action::SwitchWindow { .. }
             | Action::CloseWindow { .. }
             | Action::KillWindow { .. }
             | Action::MoveWindow { .. }

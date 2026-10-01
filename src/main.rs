@@ -42,6 +42,7 @@ mod selection;
 mod shell;
 mod shortcuts_inhibit;
 mod state;
+mod switcher;
 mod synthetic;
 mod toplevel_management;
 mod ui;

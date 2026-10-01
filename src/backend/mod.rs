@@ -291,7 +291,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // The config must be in place before the outputs are created so `connector_connected`
     // honours mode/position/enabled/HDR on its first modeset instead of a second one later.
     state.config = config.clone();
-    state.binds = crate::config::compile_binds(&config);
+    state.binds = crate::config::compile_all_binds(&config);
     state.cursor_selection = cursor_selection;
     init_udev(&mut state, &event_loop.handle(), session, session_notifier)?;
 
