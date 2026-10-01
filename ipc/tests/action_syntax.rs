@@ -275,6 +275,64 @@ fn every_action_parses_in_its_three_forms() {
         &[],
     ));
     add(forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Set(0.8),
+            id: None,
+        },
+        &[
+            "{ set-window-opacity = 0.8 }",
+            "{ set-window-opacity = { opacity = 0.8 } }",
+        ],
+        &[
+            r#"{"set-window-opacity":0.8}"#,
+            r#"{"set-window-opacity":{"opacity":0.8}}"#,
+        ],
+    ));
+    forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Set(1.0),
+            id: window.clone(),
+        },
+        &[&format!(r#"{{ set-window-opacity = {{ opacity = 1, id = "{W}" }} }}"#)],
+        &[],
+    );
+    forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Reset,
+            id: None,
+        },
+        &[r#"{ set-window-opacity = "reset" }"#],
+        &[r#"{"set-window-opacity":"reset"}"#],
+    );
+    add(forms(
+        Action::SetWindowBlur {
+            state: BlurState::Toggle,
+            id: None,
+        },
+        &[
+            r#"{ set-window-blur = "toggle" }"#,
+            r#"{ set-window-blur = { state = "toggle" } }"#,
+        ],
+        &[r#"{"set-window-blur":"toggle"}"#],
+    ));
+    for (word, state) in [
+        ("on", BlurState::On),
+        ("off", BlurState::Off),
+        ("client", BlurState::Client),
+        ("reset", BlurState::Reset),
+    ] {
+        forms(
+            Action::SetWindowBlur {
+                state,
+                id: window.clone(),
+            },
+            &[&format!(
+                r#"{{ set-window-blur = {{ state = "{word}", id = "{W}" }} }}"#
+            )],
+            &[],
+        );
+    }
+    add(forms(
         Action::MoveWindowToWorkspace {
             workspace: WorkspaceRef::Number(4),
             id: None,
@@ -595,6 +653,85 @@ fn every_action_parses_in_its_three_forms() {
         &[],
     ));
 
+    // The native panel's (S2 contract A5).
+    add(forms(
+        Action::Lock {},
+        &[r#""lock""#, "{ lock = {} }"],
+        &[r#""lock""#, r#"{"lock":{}}"#],
+    ));
+    add(forms(
+        Action::PanelToggle {
+            popup: PanelPopupName::Launcher,
+            output: OutputRef::Focused,
+        },
+        &[
+            r#"{ panel-toggle = "launcher" }"#,
+            r#"{ panel-toggle = { popup = "launcher", output = "focused" } }"#,
+        ],
+        &[
+            r#"{"panel-toggle":"launcher"}"#,
+            r#"{"panel-toggle":{"popup":"launcher"}}"#,
+        ],
+    ));
+    forms(
+        Action::PanelToggle {
+            popup: PanelPopupName::ControlCentre,
+            output: OutputRef::Name("DP-1".into()),
+        },
+        &[r#"{ panel-toggle = { popup = "control-centre", output = "DP-1" } }"#],
+        &[],
+    );
+    add(forms(
+        Action::Volume {
+            change: VolumeChange::Raise(5),
+            target: AudioTarget::Output,
+        },
+        &[
+            r#"{ volume = "+5" }"#,
+            r#"{ volume = { change = "+5", target = "output" } }"#,
+        ],
+        &[r#"{"volume":"+5"}"#],
+    ));
+    forms(
+        Action::Volume {
+            change: VolumeChange::Set(40),
+            target: AudioTarget::Input,
+        },
+        &[r#"{ volume = { change = "40", target = "input" } }"#],
+        &[r#"{"volume":{"change":"40","target":"input"}}"#],
+    );
+    add(forms(
+        Action::ToggleMute {
+            target: AudioTarget::Output,
+        },
+        &[r#""toggle-mute""#, r#"{ toggle-mute = "output" }"#],
+        &[r#""toggle-mute""#, r#"{"toggle-mute":{}}"#],
+    ));
+    forms(
+        Action::ToggleMute {
+            target: AudioTarget::Input,
+        },
+        &[r#"{ toggle-mute = "input" }"#],
+        &[r#"{"toggle-mute":"input"}"#],
+    );
+    add(forms(
+        Action::Media {
+            command: MediaCommand::PlayPause,
+        },
+        &[
+            r#"{ media = "play-pause" }"#,
+            r#"{ media = { command = "play-pause" } }"#,
+        ],
+        &[r#"{"media":"play-pause"}"#],
+    ));
+    for (word, command) in [
+        ("next", MediaCommand::Next),
+        ("previous", MediaCommand::Previous),
+        ("stop", MediaCommand::Stop),
+    ] {
+        forms(Action::Media { command }, &[&format!("{{ media = \"{word}\" }}")], &[]);
+    }
+
     let all: BTreeSet<&str> = Action::NAMES.iter().copied().collect();
     assert_eq!(seen, all, "every action of 00 §1.4 is exercised");
 }
@@ -634,6 +771,18 @@ fn malformed_actions_are_errors() {
         r#"{ toggle-hdr = "" }"#,
         r#"{ resize-window = { width = "wide", height = 1 } }"#,
         r#"{ kill-window = { signal = "sigkill" } }"#,
+        // The opacity is 0.1 to 1.0 or `reset`; the blur one of five words; both are required.
+        "{ set-window-opacity = 0 }",
+        "{ set-window-opacity = 0.05 }",
+        "{ set-window-opacity = 1.5 }",
+        "{ set-window-opacity = -1 }",
+        r#"{ set-window-opacity = "0.8" }"#,
+        r#"{ set-window-opacity = "clear" }"#,
+        "{ set-window-opacity = true }",
+        r#""set-window-opacity""#,
+        r#"{ set-window-blur = "maybe" }"#,
+        "{ set-window-blur = true }",
+        r#""set-window-blur""#,
         // Rules beyond the types.
         r#""focus-window""#,
         r#"{ emit-event = "Bad Name" }"#,
@@ -646,6 +795,21 @@ fn malformed_actions_are_errors() {
         r#"{ screenshot = "all" }"#,
         // 01's field name for the window is `id`.
         r#"{ close-window = { window = "x" } }"#,
+        // The panel's (S2 A5): no `unlock`, closed word sets, the volume always a string.
+        r#""unlock""#,
+        r#""panel-toggle""#,
+        r#"{ panel-toggle = "settings" }"#,
+        r#"{ panel-toggle = "control-center" }"#,
+        r#"{ panel-toggle = { popup = "launcher", output = "" } }"#,
+        "{ lock = 1 }",
+        "{ volume = 5 }",
+        r#"{ volume = "+0" }"#,
+        r#"{ volume = "101" }"#,
+        r#"{ volume = "5%" }"#,
+        r#"{ volume = { change = "+5", target = "speakers" } }"#,
+        r#"{ toggle-mute = "both" }"#,
+        r#"{ media = "pause" }"#,
+        r#""media""#,
     ] {
         assert!(from_toml(bad).is_err(), "TOML {bad} parsed as {:?}", from_toml(bad));
     }
@@ -943,7 +1107,7 @@ fn bindable_pointer_only_and_classes_are_exact() {
     let pointer_only = ["move-window-interactive", "resize-window-interactive"];
     // 00 §1.4's class column.
     let class_of = |name: &str| match name {
-        "exit" | "vt" => Class::Session,
+        "exit" | "vt" | "lock" => Class::Session,
         "reload-config" | "spawn" => Class::Exec,
         "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" => Class::Output,
         "screenshot" | "stop-sharing" | "stop-capture" => Class::Capture,
@@ -984,6 +1148,7 @@ fn primary_expected(name: &str) -> bool {
             | "stop-sharing"
             | "move-window-interactive"
             | "resize-window-interactive"
+            | "lock"
     )
 }
 

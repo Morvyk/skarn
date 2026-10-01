@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 use serde_json::{json, Value};
 use skarn_ipc::{
     model::{
-        Anchor, BindOn, BindSource, DecorationMode, HdrInfo, IconSourceKind, KeyboardHolder, Mode, Peer, PidSource,
-        Power, Rect, SandboxInfo, Size, VrrInfo, WindowIcon, X11Info,
+        Anchor, BindOn, BindSource, BlurSource, DecorationMode, Effects, HdrInfo, IconSourceKind, KeyboardHolder, Mode,
+        Peer, PidSource, Power, Rect, SandboxInfo, Size, VrrInfo, WindowIcon, X11Info,
     },
     Action, Replica,
 };
@@ -772,6 +772,46 @@ fn a_geometry_change_during_a_move_is_throttled() {
 }
 
 #[test]
+fn an_effects_change_is_a_window_changed_naming_effects() {
+    let mut publisher = Publisher::default();
+    let mut sinks = BTreeMap::from([(ConnId(1), Buffer::default())]);
+    let now = Instant::now();
+    publisher.subscribe(ConnId(1), None, Topic::Windows.into(), false);
+    let mut window = Window {
+        id: "w".into(),
+        created_seq: 1,
+        ..Window::default()
+    };
+    let turn = |publisher: &mut Publisher, window: &Window, sinks: &mut BTreeMap<ConnId, Buffer>| {
+        let update = Update {
+            windows: Some(Windows::Some(vec![window.clone()])),
+            ..Update::default()
+        };
+        end_turn(publisher, update, sinks, now);
+    };
+    turn(&mut publisher, &window, &mut sinks);
+    sinks.get_mut(&ConnId(1)).unwrap().lines.clear();
+    window.effects = Effects {
+        opacity: 0.8,
+        blur: BlurSource::Ipc,
+        rules: vec![2],
+    };
+    turn(&mut publisher, &window, &mut sinks);
+    // The same effects again change nothing.
+    turn(&mut publisher, &window, &mut sinks);
+    let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+    let lines: Vec<Value> = std::iter::from_fn(|| buffer.read())
+        .filter(|line| line["event"] == "window-changed")
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["changed"], json!(["effects"]));
+    assert_eq!(
+        lines[0]["window"]["effects"],
+        json!({"opacity": 0.8, "blur": "ipc", "rules": [2]})
+    );
+}
+
+#[test]
 fn an_icon_change_also_sends_window_icon_changed() {
     let mut publisher = Publisher::default();
     let mut sinks = BTreeMap::from([(ConnId(1), Buffer::default())]);
@@ -899,6 +939,11 @@ fn changed_fields_names_every_field() {
             source: IconSourceKind::X11,
             ..WindowIcon::default()
         },
+        effects: Effects {
+            opacity: 0.5,
+            blur: BlurSource::Rule,
+            rules: vec![1],
+        },
     });
     check_fields(Workspace {
         id: "1".into(),
@@ -960,6 +1005,11 @@ fn changed_fields_names_every_field() {
         focused: true,
         pid: Some(1),
         program: Some("p".into()),
+        effects: Effects {
+            opacity: 0.5,
+            blur: BlurSource::Rule,
+            rules: vec![1],
+        },
     });
     check_fields(Bind {
         id: "config:Super+Q".into(),

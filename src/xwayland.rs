@@ -55,7 +55,12 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::cursor_env, hooks::WindowChange, selection::SkarnSelection, state::Skarn, window, x11_helper::X11HelperLink,
+    config::cursor_env,
+    hooks::{ClipboardOwner, WindowChange},
+    selection::SkarnSelection,
+    state::Skarn,
+    window,
+    x11_helper::X11HelperLink,
 };
 
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
@@ -702,14 +707,20 @@ impl XwmHandler for Skarn {
         let mime_types = offerable_mime_types(mime_types);
         let (dh, seat) = (&self.display_handle, &self.seat);
         match selection {
-            SelectionTarget::Clipboard => set_data_device_selection(dh, seat, mime_types, SkarnSelection::X11),
+            SelectionTarget::Clipboard => {
+                set_data_device_selection(dh, seat, mime_types.clone(), SkarnSelection::X11);
+                self.on_clipboard_changed(&ClipboardOwner::X11 { mime_types });
+            }
             SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types, SkarnSelection::X11),
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
         match selection {
-            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Clipboard => {
+                clear_data_device_selection(&self.display_handle, &self.seat);
+                self.on_clipboard_changed(&ClipboardOwner::None);
+            }
             SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
         }
     }

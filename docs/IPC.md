@@ -385,6 +385,26 @@ A window is an xdg toplevel or a managed X11 window: exactly the set the topleve
 | `captured` | bool | a capture session that counts as sharing (a screencast, a window capture) has it as its source |
 | `tags` | [string] | set with `tag-window`, sorted |
 | `icon` | [WindowIcon](#window-icons) | where its icon comes from |
+| `effects` | [Effects](#effects) | its opacity, blur and the window rules behind them |
+
+#### Effects
+
+The `effects` object of a window and of a [layer surface](#layer-surface) says how it is drawn and
+why (see `docs/EFFECTS.md` for the rules). Clients that do not know it ignore it.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `opacity` | number | the alpha multiplier it is drawn with now, rounded to four decimals: for a window the value of its current state (fullscreen, inactive or plain, as the rules and `set-window-opacity` set them), 1 when nothing sets one |
+| `blur` | `"off"` \| `"rule"` \| `"client"` \| `"ipc"` | where the blur behind it comes from: `"rule"` a `blur = "on"` rule, `"ipc"` `set-window-blur` (`on` or `toggle`), `"client"` the client's own request (`ext-background-effect-v1`, KDE blur) when the rules and `[blur] client_requests` let it through, `"off"` none (also when a backdrop cannot show) |
+| `rules` | [integer] | the 1-based indexes, in file order, of the `[[window_rule]]`s (for a layer surface the `[[layer_rule]]`s) that match it: `skarn msg windows` shows why a window looks as it does |
+
+```json
+"effects": {"opacity": 0.92, "blur": "rule", "rules": [1, 3]}
+```
+
+A change of any of the three (a rule, a reload, the focus moving under an `opacity_inactive`
+rule, `set-window-opacity`) is a `window-changed` with `"effects"` in `changed`, or a
+`layer-changed` for a layer surface.
 
 ### Workspace
 
@@ -476,6 +496,7 @@ How workspaces behave is `docs/WORKSPACES.md`.
 | `keyboard_interactivity` | `"none"` \| `"exclusive"` \| `"on-demand"` | |
 | `focused` | bool | it holds the keyboard |
 | `pid`, `program` | | its client's |
+| `effects` | [Effects](#effects) | its opacity, blur and the layer rules behind them (`opacity` is its single value) |
 
 ### Bind
 
@@ -582,6 +603,8 @@ Two kinds of actions are restricted:
 | button state | `"press"`, `"release"`, `"click"` |
 | scroll source | `"wheel"`, `"finger"`, `"continuous"` |
 | key sequence | one chord (`"ctrl+shift+t"`) or a list of chords, pressed in order |
+| volume change | `"+5"`, `"-5"` (percent points, 1–100) or `"40"` (the level, 0–100); always a string |
+| audio target | `"output"` (the default sink), `"input"` (the default source) |
 
 ### The catalogue
 
@@ -621,8 +644,16 @@ lists the [`ActionReply`](#the-reply) fields the action fills; `{}` is an empty 
 | `raise-window`, `lower-window` | **`id`** | window | puts the window at the top or bottom of the stack, without touching the focus | `{window}` |
 | `set-window-urgent` | **`state`** = on, *`id`* | window | sets or clears urgency | `{window}` |
 | `tag-window` | **`tag`**: 1–64 bytes, *`state`* = toggle, *`id`* | window | adds or removes a tag (at most 32 per window) | `{window}` |
+| `set-window-opacity` | **`opacity`**: 0.1 to 1.0, or `"reset"`, *`id`* | window | sets the window's opacity over its rules', all three variants (focused, inactive, fullscreen), until `"reset"` or until it closes; it survives a reload | `{window}` |
+| `set-window-blur` | **`state`**: `on`, `off`, `client`, `toggle` or `reset`, *`id`* | window | sets the blur behind the window over its rules': `on` and `off` force it, `client` only where the client asks, `toggle` flips what is shown now, `reset` returns to the rules; same lifetime as `set-window-opacity` | `{window}` |
 | `move-window-to-workspace` | **`workspace`**, *`id`*, *`follow`* = true | window | moves the window (and its dialogs) to a workspace, made if needed; with `follow` the workspace is shown and the window focused | `{window, workspace, output}` |
 | `move-window-to-output` | **`output`**, *`id`*, *`follow`* = true | window | moves the window to that output's active workspace; with `follow` it is focused there | `{window, workspace, output}` |
+
+`set-window-opacity` and `set-window-blur` act on the window `id` names, else on the focused one,
+like the other window actions. An opacity outside 0.1 to 1.0 is `invalid-params`. The rule's blur
+strength and look (`blur_size`, …) stay; only whether the window is blurred is overridden.
+`skarn msg set-window-opacity 0.8` and `skarn msg set-window-blur toggle` are the short forms;
+`{ set-window-opacity = 0.8 }` and `{ set-window-blur = "toggle" }` in `[binds]`.
 
 `move-window`, `resize-window`, `set-window-geometry` and `centre-window` refuse a fullscreen
 window (`unsupported`, `data.feature = "fullscreen-geometry"`), take a maximized one out of that
@@ -690,6 +721,29 @@ delivery explicitly and is what scripts want.
 | `resize-window-interactive` | window | on a pointer binding: resizes it from the edges of the quarter the pointer is in |
 
 Over the IPC both answer `invalid-params`.
+
+#### The native panel
+
+These act on Skarn's own panel (`[general] panel = true`). With the panel off they answer
+`unsupported` with `data.feature = "panel"`. There is no `unlock` action: only the lock screen
+unlocks.
+
+| Action | Fields | Class | Does | Reply |
+|--------|--------|-------|------|-------|
+| `lock` | – | session | locks the session with the panel's lock screen; already locked (by any locker), nothing happens. Refused locking is `unsupported` with `data.feature = "auth"` | `{}` |
+| `panel-toggle` | **`popup`**: `"launcher"`, `"calendar"`, `"notifications"`, `"mixer"`, `"control-centre"`, `"clipboard"`, `"wallpaper"`, `"power"`; *`output`* = `"focused"` | window | opens that popup on the output's panel (the clipboard manager at the pointer), or closes it if it is the one open there. While the session is locked it is `input-blocked` (`data.reason = "locked"`); `output` is resolved as `focus-output`'s is (`no-such-output`, `no-outputs`; `"*"` is `invalid-params`); an output without a bar (`[panel] outputs`) is `no-such-output`; a popup no component provides is `unsupported` (`data.feature = "panel-<popup>"`, none today) | `{output}` |
+| `volume` | **`change`**: `"+N"`, `"-N"` (percent points, 1–100) or `"N"` (0–100), always a string; *`target`* = `"output"` | window | the default sink's (`"output"`) or source's (`"input"`) volume, clamped to 0 up to `[panel.mixer] max_volume` (100 % by default); a change unmutes. Without the panel helper or a sound server, `unsupported` (`data.feature = "audio"`) | `{}` |
+| `toggle-mute` | **`target`** = `"output"` | window | mutes or unmutes the default sink or source; `unsupported` (`"audio"`) as `volume` | `{}` |
+| `media` | **`command`**: `"play-pause"`, `"next"`, `"previous"`, `"stop"` | window | the first player that is playing, else the first one listed (the control centre's order); `stop` pauses it (MPRIS's `Stop` is not offered, so the panel keeps showing its track); no player: nothing happens and the reply is ok. Without the panel helper, `unsupported` (`data.feature = "media"`) | `{}` |
+
+With the panel on and `[general] default_binds = true`, Skarn adds a second set of default
+bindings for these, after its own and before `[binds]` (which overrides them chord by chord, as
+it does the first set): `Super+Space` opens the launcher, `Super+C` the clipboard manager,
+`Super+W` the wallpaper picker, `Super+L` locks (`Super+Space` and `Super+C` are the chords of the
+launcher and the clipboard manager; there is no default for the control centre or the power grid),
+and the media keys (`XF86AudioRaiseVolume` and `XF86AudioLowerVolume` by 5 points with `repeat`,
+`XF86AudioMute`, `XF86AudioMicMute`, `XF86AudioPlay`, `XF86AudioPause`, `XF86AudioNext`,
+`XF86AudioPrev`) work while the session is locked. `docs/PANEL.md` has the whole table. `skarn --check-config` notes every `[binds]` entry that overrides one of them.
 
 ### While one of Skarn's dialogs is up
 
@@ -778,7 +832,7 @@ own binds, subscribed or not.
 |-------|--------|-----------|
 | `windows-snapshot` | `windows` | the snapshot of `windows` |
 | `window-opened` | `window` | a window is listed |
-| `window-changed` | `window`, `changed` | any field of a window changed |
+| `window-changed` | `window`, `changed` | any field of a window changed (`"effects"` when its opacity, blur or matching rules did) |
 | `window-closed` | `id` | a window is gone |
 | `window-icon-changed` | `id`, `icon` | a window's icon changed (after `window-changed` with `"icon"`), for icon caches |
 | `workspaces-snapshot` | `workspaces` | the snapshot of `workspaces` |
@@ -975,7 +1029,7 @@ runs with that connection's classes.
 |-------|---------------------|--------------------|
 | `read` | `version` and every query but `cursor` (`window-icon` and `config-get` included), `subscribe` to every topic but `cursor`, `pick-window` | the exposure ext-foreign-toplevel-list already gives regular clients |
 | `cursor` | `cursor`, the `cursor` topic | where the user is looking, continuously |
-| `window` | the window, workspace and keyboard-layout actions, `toggle-shortcuts-inhibit`, `emit-event` | rearranging the desktop |
+| `window` | the window (`set-window-opacity` and `set-window-blur` included), workspace and keyboard-layout actions, `toggle-shortcuts-inhibit`, `emit-event` | rearranging the desktop |
 | `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle` | modesets, dark screens, keeping the session awake |
 | `input` | `pointer-move`, `pointer-move-relative`, `pointer-button`, `pointer-scroll`, `key`, `send-keys`, `type`, `release-input` | driving other applications |
 | `capture` | `screenshot` (method and action), `pick-color`, `stop-sharing`, `stop-capture` | other applications' pixels |

@@ -57,7 +57,7 @@ pub mod toplevel_icon;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     thread::JoinHandle,
     time::Instant,
@@ -75,7 +75,13 @@ use smithay::{
         Color32F,
     },
     desktop::Window,
-    reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    reexports::{
+        calloop::{
+            channel::{self, Event},
+            ping::{make_ping, PingSource},
+        },
+        wayland_server::protocol::wl_buffer::WlBuffer,
+    },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::shm::{with_buffer_contents, BufferData},
 };
@@ -87,12 +93,20 @@ use crate::{
     render::{CornerClip, VulkanRenderer},
     shell::ResizeEdge,
     state::Skarn,
+    ui::kit::{
+        image::{Fit, ImageKey, ImageStore},
+        raster::{self, Raster, RasterDone, RasterJob, Submitted},
+        FontFamily,
+    },
 };
 
 pub use buttons::Button;
 pub use image::{Image, Rgba};
 use icons::IconLoader;
 use text::{FontSpec, TextRenderer};
+
+/// What an icon lookup that never blocks finds ([`Decorations::icon_async`]).
+pub use raster::Lookup as IconLookup;
 
 /// `[decorations]` in the config file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -127,10 +141,45 @@ pub struct DecorationsConfig {
     pub button_hover: Rgba,
     /// Highlight behind a hovered close button.
     pub close_hover: Rgba,
-    /// Border colour of the focused window.
+    /// Border colour of the focused window. Only a border: the dialogs' and the panel's accent is
+    /// [`DecorationsConfig::accent`] (contract A4).
     pub active_border: Rgba,
     /// Border colour of unfocused windows.
     pub inactive_border: Rgba,
+    /// The accent of Skarn's dialogs and of the panel: selections, focus rings, primary buttons,
+    /// switched-on switches, progress (Breeze's `DecorationFocus`).
+    pub accent: Rgba,
+    // The panel's colours (contract A4, 03 §1.4), with Breeze Dark's values. The panel keeps each
+    // colour's alpha; its theme (KIT.1) holds `panel_popup_background` at 90 % or more and
+    // `panel_desktop` opaque.
+    /// The bar.
+    pub panel_background: Rgba,
+    /// Popups, toasts, menus and the panel's dialogs.
+    pub panel_popup_background: Rgba,
+    /// Cards, tiles and fields.
+    pub panel_card: Rgba,
+    /// A hovered card or button.
+    pub panel_card_hover: Rgba,
+    /// A selected card, an open button, the current tab.
+    pub panel_card_active: Rgba,
+    /// The bar's top line and card edges.
+    pub panel_border: Rgba,
+    /// Dividers, slider and ring tracks.
+    pub panel_divider: Rgba,
+    /// Text.
+    pub panel_text: Rgba,
+    /// Secondary text.
+    pub panel_subtext: Rgba,
+    /// Text and glyphs on the accent.
+    pub panel_on_accent: Rgba,
+    /// Danger, errors, critical notifications, high readings.
+    pub panel_negative: Rgba,
+    /// Warnings, stale data, middling readings.
+    pub panel_neutral: Rgba,
+    /// Success.
+    pub panel_positive: Rgba,
+    /// Behind the wallpaper, and behind the lock screen without one.
+    pub panel_desktop: Rgba,
 }
 
 impl Default for DecorationsConfig {
@@ -144,19 +193,79 @@ impl Default for DecorationsConfig {
             font_size: 13.0,
             bold: false,
             icon_theme: String::new(),
-            active_background: Rgba::rgb(0x2b, 0x2b, 0x31),
-            inactive_background: Rgba::rgb(0x1e, 0x1e, 0x22),
-            active_text: Rgba::rgb(0xec, 0xec, 0xee),
-            inactive_text: Rgba::rgb(0x8c, 0x8c, 0x94),
+            // Breeze Dark (`/usr/share/color-schemes/BreezeDark.colors`, contract A4): `[WM]`
+            // activeBackground, inactiveBackground, activeForeground, inactiveForeground.
+            active_background: Rgba::rgb(0x27, 0x2c, 0x31),
+            inactive_background: Rgba::rgb(0x20, 0x24, 0x28),
+            active_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
+            inactive_text: Rgba::rgb(0xa1, 0xa9, 0xb1),
             button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
-            close_hover: Rgba::rgb(0xe0, 0x44, 0x3e),
-            active_border: Rgba::rgb(0x4c, 0x5a, 0x78),
-            inactive_border: Rgba::rgb(0x26, 0x26, 0x2c),
+            // ForegroundNegative.
+            close_hover: Rgba::rgb(0xda, 0x44, 0x53),
+            // DecorationFocus, and the inactive titlebar's colour.
+            active_border: Rgba::rgb(0x3d, 0xae, 0xe9),
+            inactive_border: Rgba::rgb(0x20, 0x24, 0x28),
+            accent: Rgba::rgb(0x3d, 0xae, 0xe9),
+            // `[Colors:Window] BackgroundNormal` at 94 % and 96 %; white at 5, 10, 25 (the accent),
+            // 8 and 10 %; ForegroundNormal and ForegroundInactive; the port's text on the accent
+            // (UX §14); ForegroundNegative, ForegroundNeutral, ForegroundPositive.
+            panel_background: Rgba::rgba(0x20, 0x23, 0x26, 0xf0),
+            panel_popup_background: Rgba::rgba(0x20, 0x23, 0x26, 0xf5),
+            panel_card: Rgba::rgba(0xff, 0xff, 0xff, 0x0d),
+            panel_card_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x1a),
+            panel_card_active: Rgba::rgba(0x3d, 0xae, 0xe9, 0x40),
+            panel_border: Rgba::rgba(0xff, 0xff, 0xff, 0x14),
+            panel_divider: Rgba::rgba(0xff, 0xff, 0xff, 0x1a),
+            panel_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
+            panel_subtext: Rgba::rgb(0xa1, 0xa9, 0xb1),
+            panel_on_accent: Rgba::rgb(0x1b, 0x1e, 0x20),
+            panel_negative: Rgba::rgb(0xda, 0x44, 0x53),
+            panel_neutral: Rgba::rgb(0xf6, 0x74, 0x00),
+            panel_positive: Rgba::rgb(0x27, 0xae, 0x60),
+            panel_desktop: Rgba::rgb(0x1b, 0x1e, 0x20),
         }
     }
 }
 
 impl DecorationsConfig {
+    /// Every colour key with its value, for `skarn --check-config` (`#rrggbb`, or `#rrggbbaa`
+    /// when not opaque), in the file's order.
+    pub fn describe_colours(&self) -> String {
+        let colours = [
+            ("active_background", self.active_background),
+            ("active_text", self.active_text),
+            ("inactive_background", self.inactive_background),
+            ("inactive_text", self.inactive_text),
+            ("button_hover", self.button_hover),
+            ("close_hover", self.close_hover),
+            ("active_border", self.active_border),
+            ("inactive_border", self.inactive_border),
+            ("accent", self.accent),
+            ("panel_background", self.panel_background),
+            ("panel_popup_background", self.panel_popup_background),
+            ("panel_card", self.panel_card),
+            ("panel_card_hover", self.panel_card_hover),
+            ("panel_card_active", self.panel_card_active),
+            ("panel_border", self.panel_border),
+            ("panel_divider", self.panel_divider),
+            ("panel_text", self.panel_text),
+            ("panel_subtext", self.panel_subtext),
+            ("panel_on_accent", self.panel_on_accent),
+            ("panel_negative", self.panel_negative),
+            ("panel_neutral", self.panel_neutral),
+            ("panel_positive", self.panel_positive),
+            ("panel_desktop", self.panel_desktop),
+        ];
+        let hex = |Rgba { r, g, b, a }: Rgba| match a {
+            255 => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        };
+        colours
+            .iter()
+            .map(|(key, colour)| format!("{key}={}", hex(*colour)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
     /// The config with sane bounds applied (a negative or absurd value in the file must not
     /// break layout maths).
     fn sanitised(&self) -> DecorationsConfig {
@@ -464,11 +573,13 @@ pub fn physical_rect(
     Rectangle::<i32, Physical>::from_extremities(top_left, bottom_right)
 }
 
-/// What is under the pointer: a client surface (with its global origin) or a decoration.
+/// What is under the pointer: a client surface (with its global origin), a decoration, or one of
+/// the panel's surfaces (02 §9.1).
 #[derive(Debug, Clone)]
 pub enum PointerTarget {
     Surface(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>),
     Decoration(Window, DecorationHit),
+    Shell(crate::panel::host::ShellHit),
 }
 
 /// What a window's icon can come from; [`icons::chain`] orders it.
@@ -575,8 +686,19 @@ impl SolidPart {
         rect: Rectangle<i32, Logical>,
         scale: Scale<f64>,
     ) -> SolidColorRenderElement {
-        let geometry = physical_rect(origin, rect, scale);
+        self.element_at(physical_rect(origin, rect, scale))
+    }
+
+    /// The element for the part covering `geometry` (physical, relative to the output): the
+    /// kit's painter, which slides surfaces by whole physical pixels, computes it itself.
+    pub(crate) fn element_at(&self, geometry: Rectangle<i32, Physical>) -> SolidColorRenderElement {
         SolidColorRenderElement::new(self.id.clone(), geometry, self.commit, self.color, Kind::Unspecified)
+    }
+
+    /// The commit counter, which moves only when the size or the colour changes.
+    #[cfg(test)]
+    pub(crate) fn commit(&self) -> CommitCounter {
+        self.commit
     }
 }
 
@@ -646,7 +768,9 @@ pub fn with_decoration<T>(window: &Window, f: impl FnOnce(&mut WindowDecoration)
 }
 
 /// The text renderer, loaded on a thread at startup because scanning the system fonts takes
-/// a while and nothing needs text before the first window appears.
+/// a while and nothing needs text before the first window appears. The titles and the dialogs
+/// wait for it on first use ([`Decorations::text_renderer`]); the panel never does
+/// ([`Decorations::text_ready`]).
 enum TextState {
     Loading(JoinHandle<TextRenderer>),
     Ready(Box<TextRenderer>),
@@ -663,19 +787,63 @@ pub struct Decorations {
     text: TextState,
     icons: IconLoader,
     glyphs: HashMap<(Button, bool, u32, Rgba), MemoryRenderBuffer>,
+    /// Pinged by the font loader thread when it is done, until the panel's host takes it
+    /// ([`Decorations::take_fonts_loaded`]).
+    fonts_loaded: Option<PingSource>,
+    /// `[panel] font`, trimmed (`""`: fontconfig's monospace), for [`FontFamily::Panel`].
+    panel_font: String,
+    /// The family of [`FontFamily::Glyphs`] for `panel_font`, once the fonts are there to look
+    /// for it ([`TextRenderer::glyphs_family`]); `None` until then (the panel font meanwhile).
+    glyphs_font: Option<String>,
+    /// The `skarn-ui-raster` thread (02 §5.3): icons, SVGs, downscales and local time offsets
+    /// off the main thread, once Skarn enabled it ([`Skarn::enable_ui_raster`]).
+    raster: Raster,
+    /// Which icon cache the icon lookups in flight are for: bumped whenever the cache is dropped,
+    /// so an answer for the old one is thrown away.
+    icon_epoch: u64,
+    /// The kit's pictures (02 §5.2).
+    images: ImageStore,
+    /// The local time zone's offset from UTC (seconds) by the minute it holds for (its first Unix
+    /// second), from the raster thread (02 §10.4).
+    local_offsets: BTreeMap<i64, i32>,
 }
+
+/// The most minutes [`Decorations::local_offset`] remembers.
+const LOCAL_OFFSETS_KEPT: usize = 8;
 
 impl Decorations {
     /// Creates the resources for `config` and starts loading the fonts in the background.
     pub fn new(config: &DecorationsConfig) -> Decorations {
         let config = config.sanitised();
         let icons = IconLoader::new(theme_option(&config));
+        let (ping, fonts_loaded) = match make_ping() {
+            Ok((ping, source)) => (Some(ping), Some(source)),
+            Err(err) => {
+                warn!("cannot create the font loader's wakeup ({err}); the panel draws its text late");
+                (None, None)
+            }
+        };
+        let loader = std::thread::spawn(move || {
+            let renderer = TextRenderer::new();
+            // Wakes the loop so the panel, which never waits for the fonts, draws its text now.
+            if let Some(ping) = ping {
+                ping.ping();
+            }
+            renderer
+        });
         Decorations {
             config,
             generation: 1,
-            text: TextState::Loading(std::thread::spawn(TextRenderer::new)),
+            text: TextState::Loading(loader),
             icons,
             glyphs: HashMap::new(),
+            fonts_loaded,
+            panel_font: crate::panel::config::PanelConfig::default().font,
+            glyphs_font: None,
+            raster: Raster::default(),
+            icon_epoch: 0,
+            images: ImageStore::default(),
+            local_offsets: BTreeMap::new(),
         }
     }
 
@@ -699,6 +867,9 @@ impl Decorations {
         } else {
             self.icons.clear();
         }
+        // The lookups in flight are for the dropped cache: their answers are thrown away.
+        self.icon_epoch += 1;
+        self.raster.forget_icons_before(self.icon_epoch);
         self.config = config;
         self.generation += 1;
         self.glyphs.clear();
@@ -713,8 +884,86 @@ impl Decorations {
         self.generation
     }
 
+    /// Whether the text renderer is loaded, without waiting for it (02 §4.1): the panel measures
+    /// and draws text only once this is true, and lays out provisionally until then. The loader
+    /// thread pings [`Decorations::take_fonts_loaded`]'s source when it finishes, so whoever
+    /// registered it knows when to lay out again.
+    pub(crate) fn text_ready(&mut self) -> bool {
+        let ready = match &self.text {
+            TextState::Loading(handle) if handle.is_finished() => {
+                // Finished: joining returns at once.
+                self.text_renderer().is_some()
+            }
+            TextState::Loading(_) | TextState::Failed => false,
+            TextState::Ready(_) => true,
+        };
+        if ready && self.glyphs_font.is_none() {
+            self.resolve_glyphs_font();
+        }
+        ready
+    }
+
+    /// Looks for the family of [`FontFamily::Glyphs`] (02 §4.4), once per panel font: without
+    /// one the icons are drawn with the panel font, tofu where it has none, and a warning says so.
+    fn resolve_glyphs_font(&mut self) {
+        let panel = self.family_name(FontFamily::Panel).unwrap_or_default();
+        let TextState::Ready(renderer) = &self.text else {
+            return;
+        };
+        let family = renderer.glyphs_family(&panel).unwrap_or_else(|| {
+            warn!(
+                font = panel,
+                "the panel font is no Nerd Font and no Nerd symbol font is installed; \
+                 the panel's icons may not be drawn"
+            );
+            panel
+        });
+        debug!(family, "the panel's icon glyphs");
+        self.glyphs_font = Some(family);
+    }
+
+    /// The source the font loader thread pings when it is done, once: the panel's host
+    /// registers it on the event loop and lays its surfaces out again when it fires. Until it
+    /// is registered the ping waits in it.
+    // Registered by the panel's host (KIT.7).
+    #[allow(dead_code)]
+    pub(crate) fn take_fonts_loaded(&mut self) -> Option<PingSource> {
+        self.fonts_loaded.take()
+    }
+
+    /// Sets the family of [`FontFamily::Panel`] (`[panel] font`); returns whether it changed.
+    /// A change moves the generation, since every text drawn in the old family is stale.
+    // Called when the panel's config is applied (CFG.3, KIT.7).
+    #[allow(dead_code)]
+    pub(crate) fn set_panel_font(&mut self, font: &str) -> bool {
+        let font = font.trim();
+        if font == self.panel_font {
+            return false;
+        }
+        self.panel_font = font.to_owned();
+        // Looked for again for the new font, the next time the text is asked for.
+        self.glyphs_font = None;
+        self.generation += 1;
+        true
+    }
+
+    /// The name to give fontconfig for `family` (`None`: its sans-serif default).
+    pub fn family_name(&self, family: FontFamily) -> Option<String> {
+        match family {
+            FontFamily::Ui => (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
+            // The glyphs are the panel font's until the fonts are there to look for a Nerd family.
+            FontFamily::Glyphs if self.glyphs_font.is_some() => self.glyphs_font.clone(),
+            FontFamily::Panel | FontFamily::Glyphs => Some(if self.panel_font.is_empty() {
+                "monospace".to_owned()
+            } else {
+                self.panel_font.clone()
+            }),
+        }
+    }
+
     /// The text renderer, waiting for the loader thread the first time. The compositor's
-    /// dialogs share it with the titles.
+    /// dialogs share it with the titles; the panel asks [`Decorations::text_ready`] first and
+    /// never waits.
     pub(crate) fn text_renderer(&mut self) -> Option<&mut TextRenderer> {
         if let TextState::Loading(_) = self.text {
             let TextState::Loading(handle) = std::mem::replace(&mut self.text, TextState::Failed) else {
@@ -738,7 +987,7 @@ impl Decorations {
     /// The title font at output scale `scale`: the configured family, size and weight.
     pub(crate) fn font_spec(&self, scale: f64) -> FontSpec {
         FontSpec {
-            family: (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
+            family: self.family_name(FontFamily::Ui),
             size_px: self.config.font_size * scale as f32,
             bold: self.config.bold,
         }
@@ -807,6 +1056,172 @@ impl Decorations {
             }
         }
         None
+    }
+
+    /// Has jobs go to the `skarn-ui-raster` thread from now on, which answers through `sink`
+    /// (whose owner hands each answer to [`Decorations::on_raster_done`]). Without it (the
+    /// previews, the unit tests) every lookup is done where it is asked, as S1 did.
+    pub(crate) fn enable_raster(&mut self, sink: raster::Sink) {
+        self.raster.enable(sink);
+    }
+
+    /// The icon image for `source` at `size_px`, as [`Decorations::icon`] finds it, without
+    /// ever touching the file system here (02 §5.3): the icon loader's cache answers, and a
+    /// theme icon it does not have yet is looked up on the raster thread (`Pending`; asked once
+    /// however often this is called). A pixel source (an `xdg_toplevel_icon_v1` buffer, an X11
+    /// icon) is already in memory and answers at once. Without the raster thread it is
+    /// [`Decorations::icon`].
+    pub(crate) fn icon_async(&mut self, source: &IconSource, size_px: u32) -> IconLookup {
+        use skarn_ipc::model::IconSourceKind;
+
+        if !self.raster.usable() {
+            return self
+                .icon(source, size_px)
+                .map_or(IconLookup::Missing, IconLookup::Ready);
+        }
+        let index = self.icons.index();
+        let chain = icons::chain(&source.facts(), index.as_deref());
+        for kind in &chain.order {
+            let name = match kind {
+                IconSourceKind::ToplevelName => chain.toplevel_name,
+                IconSourceKind::DesktopEntry => chain.entry_icon.as_ref().map(|icon| icon.as_str()),
+                IconSourceKind::ToplevelBuffer | IconSourceKind::X11 => {
+                    let images = if *kind == IconSourceKind::X11 {
+                        &source.x11
+                    } else {
+                        &source.buffers
+                    };
+                    match best_image(images, size_px) {
+                        Some(image) => return IconLookup::Ready(image.clone()),
+                        None => continue,
+                    }
+                }
+                _ => None,
+            };
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            match self.icons.cached(name, size_px) {
+                Some(Some(image)) => return IconLookup::Ready(image),
+                Some(None) => continue,
+                None => {}
+            }
+            let job = RasterJob::Icon {
+                name: name.to_owned(),
+                px: size_px,
+                theme: self.icons.theme().to_owned(),
+                epoch: self.icon_epoch,
+            };
+            match self.raster.submit(job) {
+                Submitted::Queued | Submitted::InFlight => return IconLookup::Pending,
+                // The thread is gone: S1's lookup, here, for the rest of the session.
+                Submitted::Unavailable(_) => {
+                    if let Some(image) = self.icons.load_named(name, size_px) {
+                        return IconLookup::Ready(image);
+                    }
+                }
+            }
+        }
+        IconLookup::Missing
+    }
+
+    /// The raster thread answered: its result goes where it belongs (the icon loader's cache,
+    /// the image store, the local offsets). Returns whether anything drawn may change (the
+    /// caller repaints).
+    pub(crate) fn on_raster_done(&mut self, done: RasterDone) -> bool {
+        self.raster.answered(&done);
+        match done {
+            RasterDone::Icon { name, px, epoch, image } => {
+                if epoch != self.icon_epoch {
+                    return false;
+                }
+                self.icons.insert_named(&name, px, image);
+            }
+            RasterDone::Svg { key, size, fit, image } => self.images.set_svg_raster(key, size, fit, image),
+            RasterDone::Downscale { key, to, image } => self.images.set_downscaled(key, to, image),
+            RasterDone::LocalOffsets(offsets) => {
+                for (unix_s, offset) in offsets {
+                    self.local_offsets.insert(unix_s - unix_s.rem_euclid(60), offset);
+                }
+                while self.local_offsets.len() > LOCAL_OFFSETS_KEPT {
+                    self.local_offsets.pop_first();
+                }
+            }
+        }
+        true
+    }
+
+    /// The kit's pictures.
+    pub(crate) fn images(&self) -> &ImageStore {
+        &self.images
+    }
+
+    /// The kit's pictures, to define, register and forget them.
+    pub(crate) fn images_mut(&mut self) -> &mut ImageStore {
+        &mut self.images
+    }
+
+    /// The bundled SVG `key` rasterised at `size` pixels with `fit`, on the raster thread when
+    /// there is one (`Pending` until it answers).
+    pub(crate) fn svg_image(&mut self, key: ImageKey, size: (u32, u32), fit: Fit) -> IconLookup {
+        if let Some(made) = self.images.svg_raster(key, size, fit) {
+            return made.map_or(IconLookup::Missing, IconLookup::Ready);
+        }
+        let Some(bytes) = self.images.svg(key) else {
+            return IconLookup::Missing;
+        };
+        match self.raster.submit(RasterJob::Svg { key, bytes, size, fit }) {
+            Submitted::Queued | Submitted::InFlight => IconLookup::Pending,
+            Submitted::Unavailable(job) => {
+                let RasterDone::Svg { image, .. } = raster::run(job) else {
+                    unreachable!("an SVG job answers with an SVG");
+                };
+                self.images.set_svg_raster(key, size, fit, image.clone());
+                image.map_or(IconLookup::Missing, IconLookup::Ready)
+            }
+        }
+    }
+
+    /// The picture `key` scaled down to `to` pixels (02 §5.2: a texture drawn below half its
+    /// size aliases), made on the raster thread: `Pending` until it is there, `Missing` when it
+    /// cannot be made (and always without the thread); the full-size texture is drawn meanwhile.
+    pub(crate) fn downscaled_image(&mut self, key: ImageKey, to: (u32, u32)) -> IconLookup {
+        if !self.raster.usable() {
+            return IconLookup::Missing;
+        }
+        match self.images.downscaled(key, to) {
+            Ok(Some(made)) => IconLookup::Ready(made),
+            Ok(None) if self.raster.in_flight(&raster::PendingKey::Downscale { key, to }) => IconLookup::Pending,
+            Ok(None) => IconLookup::Missing,
+            Err(job) => match self.raster.submit(job) {
+                Submitted::Queued | Submitted::InFlight => IconLookup::Pending,
+                Submitted::Unavailable(_) => {
+                    self.images.set_downscaled(key, to, None);
+                    IconLookup::Missing
+                }
+            },
+        }
+    }
+
+    /// Asks for the local time zone's offsets from UTC at the Unix times `at` (seconds), which
+    /// [`Decorations::local_offset`] answers once the raster thread has read them (at once
+    /// without it). A request while one is in flight is dropped: ask again after the answer.
+    // The wall clock's (KIT.6).
+    #[allow(dead_code)]
+    pub(crate) fn request_local_offsets(&mut self, at: &[i64]) -> bool {
+        match self.raster.submit(RasterJob::LocalOffsets { at: at.to_vec() }) {
+            Submitted::Queued => false,
+            Submitted::InFlight => false,
+            Submitted::Unavailable(job) => self.on_raster_done(raster::run(job)),
+        }
+    }
+
+    /// The local time zone's offset from UTC (seconds east) during the minute of `unix_s`, if it
+    /// was asked for and read.
+    // The wall clock's (KIT.6).
+    #[allow(dead_code)]
+    pub(crate) fn local_offset(&self, unix_s: i64) -> Option<i32> {
+        self.local_offsets.get(&(unix_s - unix_s.rem_euclid(60))).copied()
     }
 
     /// Builds the render elements of `window`'s decoration, front to back.
@@ -911,11 +1326,28 @@ impl Decorations {
             let icon_key = (deco.icon_generation, icon_px, self.generation);
             let stale = deco.cached_icon.as_ref().map(|cached| cached.key != icon_key).unwrap_or(true);
             if stale {
-                let buffer = self
-                    .icon(&deco.icon_source, icon_px)
-                    .filter(|image| !image.is_empty())
-                    .map(|image| (image.to_memory_buffer(1), Size::from((image.width as i32, image.height as i32))));
-                deco.cached_icon = Some(CachedIcon { key: icon_key, buffer });
+                // Never on this thread (02 §5.3): a theme icon not looked up yet arrives from the
+                // raster thread a frame or so later (its answer repaints), meanwhile the slot is
+                // empty and nothing is cached, so the next frame asks again.
+                let found = if has_titlebar {
+                    self.icon_async(&deco.icon_source, icon_px)
+                } else {
+                    IconLookup::Missing
+                };
+                deco.cached_icon = match found {
+                    IconLookup::Pending => None,
+                    IconLookup::Ready(image) if !image.is_empty() => Some(CachedIcon {
+                        key: icon_key,
+                        buffer: Some((
+                            image.to_memory_buffer(1),
+                            Size::from((image.width as i32, image.height as i32)),
+                        )),
+                    }),
+                    IconLookup::Ready(_) | IconLookup::Missing => Some(CachedIcon {
+                        key: icon_key,
+                        buffer: None,
+                    }),
+                };
             }
             if let Some((buffer, size)) = deco
                 .cached_icon
@@ -1088,15 +1520,27 @@ impl Skarn {
     /// and a client surface above a frame wins over it. A fullscreen window on the output
     /// takes everything (its letterbox bars included) but its dialogs, which are drawn above
     /// it (see `crate::backend::render_elements`).
+    ///
+    /// The panel's bands are in the stack where the scene draws them (02 §9.1): its secure band
+    /// in front of the lock surfaces while locked, the popup band in front of the overlay layer,
+    /// the toasts behind it (neither over a fullscreen window: the host does not show them
+    /// there), the bar behind the top layer and the wallpaper behind everything.
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        use crate::panel::host::Band;
         use smithay::desktop::WindowSurfaceType;
-        // While the session is locked only the lock surfaces are there.
+        // While the session is locked only the lock surfaces (the panel's among them) are there.
         if let Some(target) = crate::lock::lock_pointer_target(self, pos) {
-            return target;
+            return self.shell_target(Band::Secure, pos).or(target);
+        }
+        if let Some(target) = self.shell_target(Band::Popup, pos) {
+            return Some(target);
         }
         // The overlay layer is above everything, a fullscreen window included (see
         // `crate::layer`).
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[..1], pos) {
+            return Some(target);
+        }
+        if let Some(target) = self.shell_target(Band::Toast, pos) {
             return Some(target);
         }
         if let Some(output) = self.space.output_under(pos).next() {
@@ -1118,8 +1562,11 @@ impl Skarn {
                     .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
             }
         }
-        // Panels and launchers are above the windows.
+        // Panels and launchers are above the windows, and above Skarn's own bar.
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[1..], pos) {
+            return Some(target);
+        }
+        if let Some(target) = self.shell_target(Band::Bar, pos) {
             return Some(target);
         }
         let pointer_output = self
@@ -1135,8 +1582,22 @@ impl Skarn {
         {
             return Some(target);
         }
-        // Docks and the wallpaper, below every window.
+        // Docks and the wallpaper, below every window; Skarn's wallpaper behind them.
         self.layer_target(&crate::layer::BELOW, pos)
+            .or_else(|| self.shell_target(Band::Wallpaper, pos))
+    }
+
+    /// The panel's surface of `band` under `pos`, if one shows there and takes the pointer.
+    fn shell_target(&self, band: crate::panel::host::Band, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        if self.panel.host.is_empty() {
+            return None;
+        }
+        let output = self.space.output_under(pos).next()?;
+        let origin = self.space.output_geometry(output)?.loc.to_f64();
+        self.panel
+            .host
+            .hit(band, &output.name(), pos - origin)
+            .map(PointerTarget::Shell)
     }
 
     /// What of `window` the pointer is over at `pos`: one of its surfaces (popups included), else
@@ -1254,6 +1715,36 @@ impl Skarn {
             self.refresh_window_icon(window);
         }
         self.schedule_repaint_all();
+    }
+
+    /// Starts routing the kit's slow work to the `skarn-ui-raster` thread (02 §2.2, §5.3): icon
+    /// lookups, SVGs, downscales and local time offsets. The thread itself starts with its first
+    /// job; its answers come back through a calloop channel ([`Skarn::on_ui_raster_done`]).
+    /// Called once at startup; without it everything is done where it is asked, as in the
+    /// previews and the unit tests.
+    pub(crate) fn enable_ui_raster(&mut self) {
+        let (sender, receiver) = channel::channel();
+        let inserted = self.handle.insert_source(receiver, |event, _, state: &mut Skarn| {
+            if let Event::Msg(done) = event {
+                state.on_ui_raster_done(done);
+            }
+        });
+        match inserted {
+            Ok(_) => self.decorations.enable_raster(Box::new(move |done| {
+                // The loop is gone only when Skarn is exiting.
+                let _ = sender.send(done);
+            })),
+            Err(err) => warn!("cannot watch the UI raster thread ({err}); icons are looked up on the main thread"),
+        }
+    }
+
+    /// The raster thread answered: what was waiting for it is drawn. The titlebars and the
+    /// dialogs do not know which icons they asked for, so every output is repainted (an answer
+    /// comes once per icon and size, so this is rare).
+    fn on_ui_raster_done(&mut self, done: RasterDone) {
+        if self.decorations.on_raster_done(done) {
+            self.schedule_repaint_all();
+        }
     }
 
     /// Applies `[decorations]` from a (re)loaded config. A reload also has the icon thread
@@ -1529,5 +2020,204 @@ mod tests {
         assert!(layout.radius <= layout.size.w.min(layout.size.h) / 2);
         let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false, true);
         assert_eq!(tiny.client.size, Size::from((1, 1)));
+    }
+
+    /// Contract A4: the titlebars' and the panel's defaults are Breeze Dark's.
+    const BREEZE_DARK: [(&str, &str); 23] = [
+        ("active_background", "#272c31"),
+        ("active_text", "#fcfcfc"),
+        ("inactive_background", "#202428"),
+        ("inactive_text", "#a1a9b1"),
+        ("button_hover", "#ffffff28"),
+        ("close_hover", "#da4453"),
+        ("active_border", "#3daee9"),
+        ("inactive_border", "#202428"),
+        ("accent", "#3daee9"),
+        ("panel_background", "#202326f0"),
+        ("panel_popup_background", "#202326f5"),
+        ("panel_card", "#ffffff0d"),
+        ("panel_card_hover", "#ffffff1a"),
+        ("panel_card_active", "#3daee940"),
+        ("panel_border", "#ffffff14"),
+        ("panel_divider", "#ffffff1a"),
+        ("panel_text", "#fcfcfc"),
+        ("panel_subtext", "#a1a9b1"),
+        ("panel_on_accent", "#1b1e20"),
+        ("panel_negative", "#da4453"),
+        ("panel_neutral", "#f67400"),
+        ("panel_positive", "#27ae60"),
+        ("panel_desktop", "#1b1e20"),
+    ];
+
+    #[test]
+    fn the_default_colours_are_breeze_dark() {
+        let json = serde_json::to_value(DecorationsConfig::default()).unwrap();
+        for (key, colour) in BREEZE_DARK {
+            let written = Rgba::parse(json[key].as_str().unwrap()).unwrap();
+            assert_eq!(written, Rgba::parse(colour).unwrap(), "{key}");
+        }
+        let described = DecorationsConfig::default().describe_colours();
+        let expected: Vec<String> = BREEZE_DARK.iter().map(|(key, colour)| format!("{key}={colour}")).collect();
+        assert_eq!(described, expected.join(" "));
+    }
+
+    #[test]
+    fn a_cold_icon_arrives_through_the_raster_thread() {
+        use std::{sync::mpsc, time::Duration};
+
+        // A made-up theme directory with one 256 px icon, and a desktop entry naming it.
+        let dir = std::env::temp_dir().join(format!("skarn-kit-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let theme = dir.join("icons/hicolor/256x256/apps");
+        std::fs::create_dir_all(&theme).unwrap();
+        let path = theme.join("skarn-kit-test.png");
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 256, 256);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[0x20, 0x40, 0x80, 0xff].repeat(256 * 256))
+            .unwrap();
+        writer.finish().unwrap();
+        std::fs::write(&path, png).unwrap();
+        let apps = dir.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Kit test\nExec=true\nIcon={}\n",
+            path.display()
+        );
+        std::fs::write(apps.join("skarn-kit-test.desktop"), entry).unwrap();
+
+        // A theme is named, so nothing asks gsettings for one.
+        let config = DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        };
+        let mut deco = Decorations::new(&config);
+        deco.set_icon_index(Arc::new(icons::DesktopIndex::scan(&[apps])));
+        let (sender, answers) = mpsc::channel();
+        deco.enable_raster(Box::new(move |done| {
+            let _ = sender.send(done);
+        }));
+        let source = IconSource {
+            app_id: "skarn-kit-test".into(),
+            ..IconSource::default()
+        };
+        assert!(matches!(deco.icon_async(&source, 48), IconLookup::Pending));
+        assert!(
+            matches!(deco.icon_async(&source, 48), IconLookup::Pending),
+            "still pending"
+        );
+        let done = answers
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the raster thread answers");
+        assert!(
+            answers.recv_timeout(Duration::from_millis(200)).is_err(),
+            "asked for once however often it was looked up"
+        );
+        assert!(deco.on_raster_done(done), "the answer repaints");
+        let IconLookup::Ready(image) = deco.icon_async(&source, 48) else {
+            panic!("the icon is in the cache now");
+        };
+        assert_eq!((image.width, image.height), (48, 48), "scaled down on the thread");
+        assert_eq!(
+            &image.pixels[..4],
+            &[0x80, 0x40, 0x20, 0xff],
+            "premultiplied B, G, R, A"
+        );
+        // The file was read on the raster thread, and only there: never on the thread that asked.
+        assert_eq!(
+            icons::loads::threads_of(&path),
+            vec![Some(crate::ui::kit::raster::THREAD_NAME.to_owned())]
+        );
+
+        // A config change drops the icon cache: an answer for the old one is thrown away.
+        deco.set_config(&DecorationsConfig {
+            icon_theme: "Adwaita".into(),
+            ..config
+        });
+        let late = RasterDone::Icon {
+            name: path.display().to_string(),
+            px: 48,
+            epoch: 0,
+            image: None,
+        };
+        assert!(!deco.on_raster_done(late));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn local_offsets_are_read_where_asked_without_the_thread() {
+        let mut deco = Decorations::new(&DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        });
+        // 1 699 999 980 is a minute's first second.
+        assert_eq!(deco.local_offset(1_699_999_990), None);
+        assert!(deco.request_local_offsets(&[1_699_999_990]));
+        let offset = deco.local_offset(1_699_999_980).expect("the minute is known");
+        assert_eq!(deco.local_offset(1_700_000_039), Some(offset), "the whole minute");
+        assert_eq!(deco.local_offset(1_700_000_040), None);
+    }
+
+    #[test]
+    fn families_follow_the_config_and_the_fonts_are_never_waited_for() {
+        let mut deco = Decorations::new(&DecorationsConfig {
+            font: " Noto Sans ".into(),
+            ..DecorationsConfig::default()
+        });
+        assert_eq!(deco.family_name(FontFamily::Ui).as_deref(), Some("Noto Sans"));
+        assert_eq!(
+            deco.family_name(FontFamily::Panel).as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
+        let panel = deco.family_name(FontFamily::Panel);
+        assert_eq!(deco.family_name(FontFamily::Glyphs), panel);
+        let generation = deco.generation();
+        assert!(!deco.set_panel_font("JetBrainsMono Nerd Font "), "unchanged");
+        assert!(deco.set_panel_font(""));
+        assert_eq!(deco.generation(), generation + 1, "texts in the old family are stale");
+        assert_eq!(deco.family_name(FontFamily::Panel).as_deref(), Some("monospace"));
+        let plain = Decorations::new(&DecorationsConfig::default());
+        assert_eq!(plain.family_name(FontFamily::Ui), None);
+
+        // The loader pings its source when it is done; `text_ready` never waits for it.
+        let source = deco.take_fonts_loaded().expect("a wakeup for the fonts");
+        assert!(deco.take_fonts_loaded().is_none(), "taken once");
+        let mut event_loop: smithay::reexports::calloop::EventLoop<bool> =
+            smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |(), _, pinged| *pinged = true)
+            .unwrap();
+        let mut pinged = false;
+        let started = Instant::now();
+        while !pinged && started.elapsed() < std::time::Duration::from_secs(60) {
+            // Only asks; the loop's own wait is what blocks here.
+            let _ = deco.text_ready();
+            event_loop
+                .dispatch(std::time::Duration::from_millis(100), &mut pinged)
+                .unwrap();
+        }
+        assert!(pinged, "the loader pinged");
+        // The thread may still be returning after its ping.
+        while !deco.text_ready() && started.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::yield_now();
+        }
+        assert!(deco.text_ready());
+    }
+
+    #[test]
+    fn an_empty_colour_keeps_its_default_and_a_set_one_is_kept_with_its_alpha() {
+        for (key, _) in BREEZE_DARK {
+            let config = crate::config::parse(&format!("[decorations]\n{key} = \"\"\n")).unwrap();
+            assert_eq!(config.decorations, DecorationsConfig::default(), "{key}");
+            let config = crate::config::parse(&format!("[decorations]\n{key} = \"#12345678\"\n")).unwrap();
+            let json = serde_json::to_value(&config.decorations).unwrap();
+            assert_eq!(json[key], "#12345678", "{key}");
+        }
+        let err = crate::config::parse("[decorations]\npanel_text = \"white\"\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 14"), "{err}");
     }
 }

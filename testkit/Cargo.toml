@@ -1,0 +1,35 @@
+[package]
+name = "skarn-testkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Private buses, a private PipeWire and fake desktop services for the panel's tests"
+
+# One set of out-of-process fakes (contract A12), used by the panel helpers' crate tests and by
+# the headless end-to-end harness: private session and system `dbus-daemon`s, a private
+# `pipewire` with null sinks, and fakes of logind, polkit, its agent helper, a tray item, an MPRIS
+# player and a notification client. Nothing here ever talks to the user's buses or PipeWire.
+
+[dependencies]
+# The fakes' D-Bus side: zbus on a tokio runtime of their own (the portal's versions).
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false }
+# Each daemon's private directory.
+tempfile = { version = "3", default-features = false }
+# The inhibitor pipes, the parent-death signal of the daemons, the socket's peer. The version
+# Skarn uses.
+rustix = { version = "1", default-features = false, features = ["std", "pipe", "process", "fs"] }
+# The private PipeWire's test stream and the tests' registry client (the portal's version).
+pipewire = { version = "0.10.1", default-features = false }
+
+[dev-dependencies]
+# The tests' in-process agent talks to the fake agent-helper socket asynchronously.
+tokio = { version = "1", default-features = false, features = ["net", "io-util"] }
+# skarn-auth's polkit agent is tested here, against the fakes (tests/auth_polkit.rs), and not in
+# skarn-auth: a dev-dependency on this crate would put PipeWire in `cargo tree -p skarn-auth`,
+# which skarn-auth's own check forbids (contract §2 AUTH.1).
+skarn-auth = { path = "../auth", default-features = false }
+skarn-panel-proto = { path = "../panel-proto", default-features = false, features = ["auth"] }

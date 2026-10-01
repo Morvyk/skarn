@@ -34,6 +34,9 @@
 //! [`PhysicalTexture`] draws a texture onto exact physical pixels, whatever the target's scale:
 //! the screenshot tool's frozen pictures and export compositions must land on exactly the pixels
 //! they were made for, which a logical size cannot always say at fractional scales.
+//!
+//! [`ShadowElement`] is the drop shadow under a shell surface or a kit card: no texture, drawn
+//! analytically by the shadow pipeline at whatever scale the list is built at.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -58,11 +61,18 @@ use smithay::{
 };
 use tracing::warn;
 
+use super::padding::{Mark, PadElement, Slot};
 use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
-    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
+    effects::{
+        backdrop::BackdropElement,
+        blurred::{BlurScene, WindowPlace},
+        view::{layer_alpha, window_alpha, window_alpha_with, window_surface_elements, EffectsMode},
+    },
+    panel::host::{scene::ShellScene, Band},
+    render::{CornerClip, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
 /// Background colour behind the windows when nothing is fullscreen.
@@ -134,6 +144,11 @@ impl<E: Element> ColorManaged<E> {
     pub fn is_passthrough(&self) -> bool {
         self.passthrough
     }
+
+    /// The wrapped element.
+    pub fn inner(&self) -> &E {
+        &self.inner
+    }
 }
 
 impl<E: Element> Element for ColorManaged<E> {
@@ -189,6 +204,35 @@ impl<E: Element> Element for ColorManaged<E> {
     }
 }
 
+impl<E: RenderElement<VulkanRenderer>> ColorManaged<E> {
+    /// [`RenderElement::draw`] for an element that is drawn `offset` further to the top-left than it
+    /// is placed in its list: `dst` and `damage` are already where it lands, and the rounded clip,
+    /// which is in the list's coordinates, goes with them (a blurred backdrop's scene is drawn
+    /// relative to its region's corner).
+    pub fn draw_moved(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        offset: Point<i32, Physical>,
+    ) -> Result<(), VulkanError> {
+        frame.set_source_color(self.source);
+        frame.set_corner_clip(self.corner.map(|clip| CornerClip {
+            rect: Rectangle::new(clip.rect.loc - offset, clip.rect.size),
+            radii: clip.radii,
+        }));
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        // Leave the frame in the default state for anything drawn without a wrapper.
+        if self.source != ImageDescription::SDR_SRGB {
+            frame.set_source_color(ImageDescription::SDR_SRGB);
+        }
+        frame.set_corner_clip(None);
+        result
+    }
+}
+
 impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorManaged<E> {
     fn draw(
         &self,
@@ -210,7 +254,9 @@ impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorMa
     }
 
     fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
-        if self.passthrough && self.corner.is_none() {
+        // A translucent element (a rule's opacity, `wp_alpha_modifier_v1`) is blended by the shader:
+        // a plane would show it opaque.
+        if self.passthrough && self.corner.is_none() && self.inner.alpha() >= 1.0 {
             self.inner.underlying_storage(renderer)
         } else {
             None
@@ -233,6 +279,14 @@ smithay::backend::renderer::element::render_elements! {
     Thumbnail = ColorManaged<TextureRenderElement<VulkanTexture>>,
     /// A texture on exact physical pixels (the screenshot tool, [`PhysicalTexture`]).
     Physical = ColorManaged<PhysicalTexture>,
+    /// The drop shadow of a shell surface or a kit card ([`ShadowElement`], sRGB SDR).
+    Shadow = ColorManaged<ShadowElement>,
+    /// The blurred picture of what is behind a surface ([`BackdropElement`], the output's linear
+    /// working state).
+    Backdrop = ColorManaged<BackdropElement>,
+    /// A pixel that draws nothing, to keep the damage tracker's z-indices where they were
+    /// ([`crate::backend::padding`]).
+    Pad = PadElement,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -243,6 +297,9 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
+            Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
+            Self::Backdrop(e) => f.debug_tuple("Backdrop").field(e).finish(),
+            Self::Pad(e) => f.debug_tuple("Pad").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -364,6 +421,81 @@ impl RenderElement<VulkanRenderer> for PhysicalTexture {
         // Always composited: a frozen picture is never scanned out in place of the client
         // buffers under it (03 SH-8).
         None
+    }
+}
+
+/// A soft drop shadow (02 §6.2), drawn analytically by the GPU ([`VulkanFrame::draw_shadow`]):
+/// no texture, exact at every scale.
+///
+/// Its geometry is the shadow's box grown by the blur's reach (3σ), cut to wherever the shadow
+/// may show; the box is kept relative to that geometry, so a shadow that only moves (a sliding
+/// popup) keeps its commit and the damage tracker damages the old and the new place alone. The
+/// commit moves when the box, its corners, the blur or the colour change. A shadow is never
+/// opaque and never scanned out.
+#[derive(Debug)]
+pub struct ShadowElement {
+    id: Id,
+    commit: CommitCounter,
+    geometry: Rectangle<i32, Physical>,
+    /// The shadow, its box relative to `geometry`'s origin.
+    shadow: ShadowParams,
+}
+
+impl ShadowElement {
+    /// The shadow `shadow` (its box relative to `geometry`'s origin) drawn over `geometry`
+    /// (physical, relative to the output) as element `id` at `commit`.
+    pub fn new(id: Id, commit: CommitCounter, geometry: Rectangle<i32, Physical>, shadow: ShadowParams) -> Self {
+        ShadowElement {
+            id,
+            commit,
+            geometry,
+            shadow,
+        }
+    }
+
+    /// The shadow, its box in the output's physical space.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn shadow(&self) -> ShadowParams {
+        self.shadow.moved(self.geometry.loc)
+    }
+}
+
+impl Element for ShadowElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size(
+            self.geometry
+                .size
+                .to_f64()
+                .to_logical(1.0)
+                .to_buffer(1.0, Transform::Normal),
+        )
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geometry
+    }
+}
+
+impl RenderElement<VulkanRenderer> for ShadowElement {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        _src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), VulkanError> {
+        // `dst` is where the tracker placed the geometry this frame: the box goes with it.
+        frame.draw_shadow(dst, damage, &self.shadow.moved(dst.loc));
+        Ok(())
     }
 }
 
@@ -524,6 +656,17 @@ fn named_cursor_placement(
     (position.to_i32_round(), px, logical)
 }
 
+/// Whether the named pointer image of `pixels` across is drawn at exactly that size at `scale`. It
+/// is when rounding its logical size (`named_cursor_placement`) and scaling that back lands on the
+/// same pixel count; when it does not, the element is a pixel or so off its buffer's size and the DRM
+/// compositor cannot copy it to the cursor plane (its copy needs the element and the buffer the same
+/// size), so the pointer is composited into the primary plane. Themes have 24, 32, 48 px images:
+/// all fine at 1.5; 40 or 64 px are not.
+pub fn fits_cursor_plane(pixels: u32, scale: f64) -> bool {
+    let logical = (f64::from(pixels) / scale).round().max(1.0);
+    (logical * scale).round() as u32 == pixels
+}
+
 /// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
 /// `mapping` = (texture size in pixels, logical size to draw it at) for buffers whose own
 /// scale is not the output's; `None` draws the buffer at its own scale.
@@ -560,12 +703,33 @@ pub struct OutputContent {
     /// The session is locked: the generation of the lock the list shows, and whether the
     /// output's lock surface is in it ([`crate::lock`]; the backend reports it for `locked`).
     pub lock: Option<(u64, bool)>,
+    /// Where the elements below every window begin in the list (the layers below the windows and
+    /// the wallpaper band): the start of what an `xray` backdrop blurs. `None` in the fullscreen and
+    /// lock lists, which have no backdrops. The index is in the list as built; the padding moves it
+    /// ([`padded_index`]).
+    pub xray_start: Option<usize>,
+}
+
+/// The index in `padded` of the element that was at `original` in the list before
+/// [`crate::backend::padding::Padding::apply`] put pads into it (or `padded.len()` when there are
+/// not that many elements).
+pub fn padded_index(padded: &[SkarnRenderElement], original: usize) -> usize {
+    padded
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| !matches!(element, SkarnRenderElement::Pad(_)))
+        .nth(original)
+        .map_or(padded.len(), |(index, _)| index)
 }
 
 /// The elements of the layer surfaces of `map` that are on one of `layers`, front to back.
 ///
 /// `layers` is a set rather than one layer so that the caller keeps the stacking order the map
 /// gives (overlay above top, and within a layer the most recently mapped in front).
+///
+/// A layer surface that is blurred (`blur`, a rule or its client's request) gets its backdrop
+/// right behind its own elements.
+#[allow(clippy::too_many_arguments)]
 fn layer_elements(
     map: &LayerMap,
     layers: &[smithay::wayland::shell::wlr_layer::Layer],
@@ -574,6 +738,7 @@ fn layer_elements(
     output_color: &OutputColorState,
     content: &mut OutputContent,
     hidden: Hidden<'_>,
+    mut blur: Option<&mut BlurScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
     for surface in map
@@ -592,13 +757,20 @@ fn layer_elements(
                 renderer,
                 geometry.loc.to_physical_precise_round(scale),
                 scale,
-                1.0,
+                layer_alpha(surface, EffectsMode::Display),
             );
-        elements.extend(surface_elements.into_iter().map(|element| {
-            let source = descriptions.get(element.id());
-            content.hdr_content |= source.is_hdr();
-            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
-        }));
+        let surface_elements: Vec<SkarnRenderElement> = surface_elements
+            .into_iter()
+            .map(|element| {
+                let source = descriptions.get(element.id());
+                content.hdr_content |= source.is_hdr();
+                SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+            })
+            .collect();
+        let backdrop = blur.as_deref_mut().and_then(|blur| blur.layer(surface, geometry, &surface_elements));
+        elements.extend(surface_elements);
+        // Behind the surface's own elements: what is in front of the backdrop is drawn over it.
+        elements.extend(backdrop);
     }
     elements
 }
@@ -633,6 +805,12 @@ fn lock_surface_elements(
 
 /// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
 /// output's own scale.
+///
+/// `marks` receives the groups of the list (the overlays, the panel's front bands, the bar, each
+/// window), for [`crate::backend::padding::Padding::apply`]. `blur` is the display's blur
+/// ([`crate::effects::blurred`]): the backdrops of the blurred windows and layer surfaces go into the
+/// list; a capture's list has none.
+#[allow(clippy::too_many_arguments)]
 pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
@@ -640,9 +818,24 @@ pub fn output_elements(
     custom: Vec<SkarnRenderElement>,
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
+    shell: Option<&mut ShellScene<'_>>,
+    marks: &mut Vec<Mark>,
+    blur: Option<&mut BlurScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
-    output_elements_at(output, space, decorations, custom, renderer, output_color, scale)
+    output_elements_with(
+        output,
+        space,
+        decorations,
+        custom,
+        renderer,
+        output_color,
+        scale,
+        &|_| false,
+        shell,
+        Some(marks),
+        blur,
+    )
 }
 
 /// Assembles the complete element list for `output` drawn at `scale` for the colour state
@@ -658,6 +851,11 @@ pub fn output_elements(
 /// output's scale and colour state ([`output_elements`]); a capture passes the scale of its
 /// buffer and [`OutputColorState::SDR`], and the renderer has to be in the same colour state
 /// when the list is drawn.
+///
+/// `shell` is the panel's part (02 §11.1): its bands go where they belong in the list, drawn at
+/// the list's scale. `None` (the panel is off, or has no surface) is S1's list.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))] // Captures go through `output_elements_with` now; tests use these.
 pub fn output_elements_at(
     output: &Output,
     space: &Space<Window>,
@@ -666,8 +864,81 @@ pub fn output_elements_at(
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
     scale: Scale<f64>,
+    shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false)
+    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell, None)
+}
+
+/// A number per window, in the order the display first drew it, that stays with it.
+struct WindowSeq(u64);
+
+fn window_seq(window: &Window) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    window
+        .user_data()
+        .get_or_insert_threadsafe(|| WindowSeq(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        .0
+}
+
+/// The box around everything a group draws.
+fn bounding_box(group: &[SkarnRenderElement], scale: Scale<f64>) -> Rectangle<i32, Physical> {
+    let mut boxes = group.iter().map(|element| element.geometry(scale)).filter(|rect| !rect.is_empty());
+    let Some(first) = boxes.next() else {
+        return Rectangle::default();
+    };
+    let (mut x0, mut y0) = (first.loc.x, first.loc.y);
+    let (mut x1, mut y1) = (first.loc.x + first.size.w, first.loc.y + first.size.h);
+    for rect in boxes {
+        x0 = x0.min(rect.loc.x);
+        y0 = y0.min(rect.loc.y);
+        x1 = x1.max(rect.loc.x + rect.size.w);
+        y1 = y1.max(rect.loc.y + rect.size.h);
+    }
+    Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
+}
+
+/// Puts the windows of a display list (front to back) in the order that changes least: the order
+/// only matters between windows whose drawings overlap, shadows and popups included, so windows
+/// that do not overlap stay in the order they were first drawn in, whatever was raised last.
+/// Raising a window that overlaps nothing then changes nothing in the list, where it used to move
+/// the window to the front and redraw it and every window it passed over completely (the damage
+/// tracker damages an element whose position among the visible ones changed,
+/// [`crate::backend::padding`]). A window comes as soon as every window that overlaps it and is
+/// in front of it has come; among those that can, the oldest first.
+fn stable_order(groups: &mut Vec<(Window, Vec<SkarnRenderElement>)>, scale: Scale<f64>) {
+    if groups.len() < 2 {
+        return;
+    }
+    let boxes: Vec<Rectangle<i32, Physical>> = groups.iter().map(|(_, group)| bounding_box(group, scale)).collect();
+    let seqs: Vec<u64> = groups.iter().map(|(window, _)| window_seq(window)).collect();
+    let order = stable_permutation(&boxes, &seqs);
+    let mut taken: Vec<Option<(Window, Vec<SkarnRenderElement>)>> = std::mem::take(groups).into_iter().map(Some).collect();
+    groups.extend(order.into_iter().filter_map(|index| taken[index].take()));
+}
+
+/// The indices of `boxes` (front to back) in the order [`stable_order`] wants, `seqs` being the
+/// age of each.
+fn stable_permutation(boxes: &[Rectangle<i32, Physical>], seqs: &[u64]) -> Vec<usize> {
+    let n = boxes.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let next = (0..n)
+            .filter(|&i| !placed[i])
+            .filter(|&i| !(0..i).any(|front| !placed[front] && boxes[front].overlaps(boxes[i])))
+            .min_by_key(|&i| seqs[i])
+            .expect("the frontmost window left can always come");
+        placed[next] = true;
+        order.push(next);
+    }
+    order
+}
+
+/// Records where a group of the list is, if the caller wants to know ([`crate::backend::padding`]).
+fn note(marks: &mut Option<&mut Vec<Mark>>, slot: Slot, range: std::ops::Range<usize>) {
+    if let Some(marks) = marks.as_deref_mut() {
+        marks.push(Mark { slot, range });
+    }
 }
 
 /// Which client surfaces a list leaves out: the screenshot tool's `hide_pid` (contract A36).
@@ -683,7 +954,15 @@ fn is_hidden(window: &Window, hidden: Hidden<'_>) -> bool {
 /// [`output_elements_at`] without the windows and layer surfaces `hidden` names (a window goes
 /// with its popups and its decoration). What they covered shows through, as if they were not
 /// mapped; a hidden fullscreen window leaves its black background.
+///
+/// The panel's bands (`shell`), front to back: the popup band in front of the overlay layer, the
+/// toast band between the overlay and the top layer, the bar band in front of the windows, the
+/// wallpaper band behind the background layer. Over a fullscreen window only the popup band, and
+/// only while a popup is open there (else the list is S1's, and the window can still go straight
+/// to a plane). While the session is locked none: the lock screen's UI is the secure band, an
+/// overlay, which is in `custom` for the display and in no capture (A10, L3).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))] // Captures go through `output_elements_with` now; tests use these.
 pub fn output_elements_except(
     output: &Output,
     space: &Space<Window>,
@@ -693,13 +972,48 @@ pub fn output_elements_except(
     output_color: &OutputColorState,
     scale: Scale<f64>,
     hidden: Hidden<'_>,
+    shell: Option<&mut ShellScene<'_>>,
+    marks: Option<&mut Vec<Mark>>,
+) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
+    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None)
+}
+
+/// [`output_elements_except`] with the blur: every window and layer surface that is blurred has its
+/// backdrop placed behind its own elements (contract §4.7), and a fullscreen or locked output's
+/// list has none (there is nothing behind what it shows). `blur` is the display's; captures pass
+/// `None` until they have a context of their own.
+#[allow(clippy::too_many_arguments)]
+pub fn output_elements_with(
+    output: &Output,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    custom: Vec<SkarnRenderElement>,
+    renderer: &mut VulkanRenderer,
+    output_color: &OutputColorState,
+    scale: Scale<f64>,
+    hidden: Hidden<'_>,
+    mut shell: Option<&mut ShellScene<'_>>,
+    mut marks: Option<&mut Vec<Mark>>,
+    mut blur: Option<&mut BlurScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+    // The pointer leads the list; the overlays after it are the first group ([`crate::backend::padding`]).
+    let custom_len = elements.len();
+    let pointer_len = elements.iter().take_while(|element| element.kind() == Kind::Cursor).count();
+    note(&mut marks, Slot::Overlays, pointer_len..custom_len);
+    let band = |shell: &mut Option<&mut ShellScene<'_>>,
+                band: Band,
+                decorations: &mut Decorations,
+                renderer: &mut VulkanRenderer,
+                blur: Option<&mut BlurScene<'_>>| match shell {
+        Some(shell) => shell.band(band, output, renderer, decorations, scale, output_color, blur),
+        None => Vec::new(),
+    };
 
     // While the session is locked the output shows its lock surface over the lock's colour, and
     // nothing of the session: no window, no layer surface (01 W35). Captures of the output come
-    // through here too, so they show the lock screen.
+    // through here too, so they show the lock screen (and never the secure band).
     if let Some(view) = crate::lock::lock_view(output) {
         let surface = view.surface.as_ref().filter(|surface| surface.alive());
         if let Some(surface) = surface {
@@ -717,6 +1031,11 @@ pub fn output_elements_except(
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;
+        // An open popup of the panel is drawn over it (a key-opened launcher, 02 Q4); the bar,
+        // the toasts and the wallpaper are not.
+        if shell.as_ref().is_some_and(|shell| shell.has_popup(output)) {
+            elements.extend(band(&mut shell, Band::Popup, decorations, renderer, None));
+        }
         // A fullscreen window covers the panels and the wallpaper, but never the overlay
         // layer: a notification or a lock screen has to stay visible. With nothing on that
         // layer the list holds only the window, which is what lets it go straight to a plane.
@@ -728,6 +1047,7 @@ pub fn output_elements_except(
             output_color,
             &mut content,
             hidden,
+            None,
         ));
         // Its dialogs, front to back, between the overlay layer and the window.
         if let Some(output_geometry) = space.output_geometry(output) {
@@ -743,6 +1063,7 @@ pub fn output_elements_except(
                     scale,
                     output_color,
                     &mut content,
+                    EffectsMode::Display,
                 ));
             }
         }
@@ -755,7 +1076,13 @@ pub fn output_elements_except(
             .wl_surface()
             .and_then(|surface| ColorManagementState::surface_description(&surface));
         let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
-            AsRenderElements::<VulkanRenderer>::render_elements(&window, renderer, (0, 0).into(), scale, 1.0);
+            window_surface_elements(
+                &window,
+                renderer,
+                (0, 0).into(),
+                scale,
+                window_alpha_with(&window, EffectsMode::Display, true),
+            );
         elements.extend(window_elements.into_iter().map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
@@ -769,15 +1096,52 @@ pub fn output_elements_except(
         return (elements, CLEAR_COLOR, content);
     };
     let map = layer_map_for_output(output);
-    elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content, hidden));
-    let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content, hidden);
+    let (overlay_layer, top_layer) = if shell.is_some() {
+        // Each layer on its own, so the toast band goes between them.
+        let (overlay, top) = crate::layer::ABOVE.split_at(1);
+        (
+            layer_elements(&map, overlay, renderer, scale, output_color, &mut content, hidden, blur.as_deref_mut()),
+            layer_elements(&map, top, renderer, scale, output_color, &mut content, hidden, blur.as_deref_mut()),
+        )
+    } else {
+        let above = layer_elements(
+            &map,
+            &crate::layer::ABOVE,
+            renderer,
+            scale,
+            output_color,
+            &mut content,
+            hidden,
+            blur.as_deref_mut(),
+        );
+        (above, Vec::new())
+    };
+    let below = layer_elements(
+        &map,
+        &crate::layer::BELOW,
+        renderer,
+        scale,
+        output_color,
+        &mut content,
+        hidden,
+        blur.as_deref_mut(),
+    );
     drop(map);
+    elements.extend(band(&mut shell, Band::Popup, decorations, renderer, blur.as_deref_mut()));
+    elements.extend(overlay_layer);
+    elements.extend(band(&mut shell, Band::Toast, decorations, renderer, blur.as_deref_mut()));
+    elements.extend(top_layer);
+    note(&mut marks, Slot::Front, custom_len..elements.len());
+    let bar_start = elements.len();
+    elements.extend(band(&mut shell, Band::Bar, decorations, renderer, blur.as_deref_mut()));
+    note(&mut marks, Slot::Bar, bar_start..elements.len());
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
+    let mut groups: Vec<(Window, Vec<SkarnRenderElement>)> = Vec::new();
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
-        elements.extend(framed_window_elements(
+        let group = framed_window_elements_blurred(
             window,
             space,
             decorations,
@@ -786,15 +1150,37 @@ pub fn output_elements_except(
             scale,
             output_color,
             &mut content,
-        ));
+            EffectsMode::Display,
+            blur.as_deref_mut(),
+        );
+        if !group.is_empty() {
+            groups.push((window.clone(), group));
+        }
     }
+    // The display keeps windows that do not overlap in the same order whatever was raised last
+    // (see [`stable_order`]); captures keep the stacking order.
+    if marks.is_some() {
+        stable_order(&mut groups, scale);
+    }
+    for (window, group) in groups {
+        let start = elements.len();
+        elements.extend(group);
+        note(&mut marks, Slot::Window(window), start..elements.len());
+    }
+    // What an `xray` backdrop blurs begins here: below every window.
+    content.xray_start = Some(elements.len());
     elements.extend(below);
+    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer, blur));
     (elements, CLEAR_COLOR, content)
 }
 
 /// The elements of `window` on the output at `output_geometry`, front to back: its surfaces and
 /// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
 /// output. `content` learns whether any of its surfaces is HDR.
+///
+/// `mode` says whether the window shows its rules' opacity ([`EffectsMode::Display`]: the display
+/// and every output capture) or the client's own pixels ([`EffectsMode::Raw`]: a capture of the
+/// window). Its popups are never translucent, and neither is its decoration.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn framed_window_elements(
     window: &Window,
@@ -805,6 +1191,39 @@ pub(crate) fn framed_window_elements(
     scale: Scale<f64>,
     output_color: &OutputColorState,
     content: &mut OutputContent,
+    mode: EffectsMode,
+) -> Vec<SkarnRenderElement> {
+    framed_window_elements_blurred(
+        window,
+        space,
+        decorations,
+        output_geometry,
+        renderer,
+        scale,
+        output_color,
+        content,
+        mode,
+        None,
+    )
+}
+
+/// [`framed_window_elements`] with the window's backdrop: when `blur` has one for it (a rule or its
+/// client's request, and something of it translucent), it is the last element of the group, behind
+/// the surfaces and the decoration: what it blurs is everything behind the window, so the window's
+/// own titlebar and border, which a backdrop never covers, are in front of it and in no beneath
+/// list (a hover on the titlebar re-blurs nothing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn framed_window_elements_blurred(
+    window: &Window,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    output_geometry: Rectangle<i32, Logical>,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+    mode: EffectsMode,
+    blur: Option<&mut BlurScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
         return Vec::new();
@@ -829,14 +1248,13 @@ pub(crate) fn framed_window_elements(
         let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
         Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
     });
-    let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
-        AsRenderElements::<VulkanRenderer>::render_elements(
-            window,
-            renderer,
-            render_location.to_physical_precise_round(scale),
-            scale,
-            1.0,
-        );
+    let window_elements = window_surface_elements(
+        window,
+        renderer,
+        render_location.to_physical_precise_round(scale),
+        scale,
+        window_alpha(window, mode),
+    );
     let mut elements: Vec<SkarnRenderElement> = window_elements
         .into_iter()
         .map(|element| {
@@ -853,6 +1271,26 @@ pub(crate) fn framed_window_elements(
             SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
         })
         .collect();
+    // The blur is the display's: a window capture has none.
+    let backdrop = match blur.filter(|_| mode == EffectsMode::Display) {
+        Some(blur) => {
+            let geometry = match &frame {
+                Some((rect, layout)) => crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale),
+                None => crate::decor::physical_rect(
+                    location - output_geometry.loc,
+                    Rectangle::from_size(window.geometry().size),
+                    scale,
+                ),
+            };
+            let place = WindowPlace {
+                origin: render_location,
+                geometry,
+                client_clip,
+            };
+            blur.window(window, &place, &elements)
+        }
+        None => None,
+    };
     if let Some((rect, layout)) = frame {
         elements.extend(decorations.window_elements(
             renderer,
@@ -864,6 +1302,7 @@ pub(crate) fn framed_window_elements(
             output_color,
         ));
     }
+    elements.extend(backdrop);
     elements
 }
 
@@ -931,6 +1370,72 @@ mod tests {
         assert_eq!(cursor_icon(&CursorImageStatus::Named(CursorIcon::Text)), CursorIcon::Text);
         assert_eq!(cursor_icon(&CursorImageStatus::default_named()), CursorIcon::Default);
         assert_eq!(cursor_icon(&CursorImageStatus::Hidden), CursorIcon::Default);
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn windows_that_do_not_overlap_keep_their_age_order_and_overlapping_ones_their_stacking() {
+        // a (old) and b apart; c over a only. Named by age: a 1, b 2, c 3.
+        let (a, b, c) = (rect(0, 0, 100, 50), rect(300, 0, 50, 50), rect(90, 0, 90, 50));
+        let names = |order: &[usize], names: &[char]| -> String { order.iter().map(|&i| names[i]).collect() };
+        // Front to back c, a, b: c stays in front of a; b, apart from both, comes first by age.
+        let order = stable_permutation(&[c, a, b], &[3, 1, 2]);
+        assert_eq!(names(&order, &['c', 'a', 'b']), "bca");
+        // Raising b to the front changes nothing: it overlaps nothing.
+        let order = stable_permutation(&[b, c, a], &[2, 3, 1]);
+        assert_eq!(names(&order, &['b', 'c', 'a']), "bca");
+        // Raising a over c puts a before c, as it must; b, apart from both, is drawn between.
+        let order = stable_permutation(&[a, c, b], &[1, 3, 2]);
+        assert_eq!(names(&order, &['a', 'c', 'b']), "abc");
+        // Two windows that overlap keep the order they are stacked in, old or not.
+        let boxes = [rect(0, 0, 100, 100), rect(50, 50, 100, 100)];
+        assert_eq!(stable_permutation(&boxes, &[2, 1]), vec![0, 1]);
+        assert_eq!(stable_permutation(&boxes, &[1, 2]), vec![0, 1]);
+    }
+
+    #[test]
+    fn the_xray_start_follows_the_padding() {
+        use crate::backend::padding::{Mark, Padding, Slot};
+
+        let solid = |x: i32| {
+            let element = SolidColorRenderElement::new(
+                Id::new(),
+                rect(x, 0, 10, 10),
+                CommitCounter::default(),
+                Color32F::new(1.0, 1.0, 1.0, 1.0),
+                Kind::Unspecified,
+            );
+            SkarnRenderElement::Solid(ColorManaged::passthrough(element, &OutputColorState::SDR))
+        };
+        let scale = Scale::from(1.0);
+        // The front group (2 elements), a window group (1), then what is below every window (2).
+        let list = vec![solid(0), solid(20), solid(40), solid(60), solid(80)];
+        let marks = [
+            Mark { slot: Slot::Front, range: 0..2 },
+            Mark { slot: Slot::Bar, range: 2..3 },
+        ];
+        let below = list[3].id().clone();
+        let padded = Padding::default().apply(list, &marks, scale, (1000, 100).into());
+        assert!(padded.len() > 5, "the groups were padded");
+        let start = padded_index(&padded, 3);
+        assert_eq!(padded[start].id(), &below, "the start is the same element, wherever the pads put it");
+        // Past the end: the end.
+        assert_eq!(padded_index(&padded, 5), padded.len());
+    }
+
+    #[test]
+    fn cursor_images_that_are_not_drawn_at_their_size_cannot_use_the_cursor_plane() {
+        for pixels in [24, 32, 48, 72, 96] {
+            assert!(fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        for pixels in [40, 64] {
+            assert!(!fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        assert!(fits_cursor_plane(24, 1.0) && fits_cursor_plane(24, 2.0));
+        assert!(fits_cursor_plane(24, 1.25), "24 px at 1.25 are drawn as 19 * 1.25 = 23.75, which rounds back to 24");
     }
 
     #[test]

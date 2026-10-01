@@ -1,10 +1,21 @@
 # Build for this machine's CPU (AVX2/AVX-512 etc. for the text and icon rasterisation
-# paths). The binary is not portable to older CPUs; remove this line to build a generic one.
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# paths). The binary is not portable to older CPUs; remove the target-cpu pair below to build a
+# generic one.
+#
+# Link with mold, through clang: linking is most of an incremental rebuild's wall time, and mold
+# links Skarn several times faster than the default linker. It needs mold and clang installed;
+# without them, delete `linker` and the `link-arg` pair (the rest works as is).
+#
+# The flags live under [target] rather than [build]: Cargo does not merge the two tables'
+# rustflags (a [target] entry replaces [build]'s), so they are all here. RUSTFLAGS in the
+# environment replaces both.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "target-cpu=native", "-C", "link-arg=-fuse-ld=mold"]
 
 # `cargo run` starts Skarn through a script that first builds the programs Skarn starts itself
-# (xdg-desktop-portal-skarn and skarn-file-chooser), so `cargo run --release` leaves them next to
-# target/release/skarn, where Skarn finds them. Tests and examples run as usual.
+# (xdg-desktop-portal-skarn, skarn-file-chooser, skarn-panel-helper and skarn-auth), so
+# `cargo run --release` leaves them next to target/release/skarn, where Skarn finds them. Tests and
+# examples run as usual.
 [target.'cfg(target_os = "linux")']
 runner = "tools/cargo-runner.sh"

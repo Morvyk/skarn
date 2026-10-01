@@ -25,45 +25,88 @@ use crate::{color::HdrToSdr, decor::image::Rgba};
 /// `[screenshot] path` when the config does not set one (contract A19).
 pub const DEFAULT_PATH: &str = "$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png";
 
-/// The two directories a template may name: `~`/`$HOME` and `$XDG_PICTURES_DIR`.
+/// The directories a template may name: `~`/`$HOME` and `$XDG_PICTURES_DIR`, and in the panel's
+/// paths ([`crate::panel::config::ConfigPath`], 04 §1.2.1) also `$XDG_STATE_HOME`,
+/// `$XDG_DATA_HOME` and `$XDG_CACHE_HOME`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathEnv {
     pub home: PathBuf,
     pub pictures: PathBuf,
+    pub state: PathBuf,
+    pub data: PathBuf,
+    pub cache: PathBuf,
 }
 
 impl PathEnv {
     /// The running user's directories: `dirs::home_dir` (else `/`), and `dirs::picture_dir` (from
-    /// `user-dirs.dirs`) or else `$HOME/Pictures`, as the file chooser finds them.
+    /// `user-dirs.dirs`) or else `$HOME/Pictures`, as the file chooser finds them; the base
+    /// directories from `dirs`, else the base directory specification's defaults under `$HOME`.
     pub fn current() -> PathEnv {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let pictures = dirs::picture_dir().unwrap_or_else(|| home.join("Pictures"));
-        PathEnv { home, pictures }
+        let state = dirs::state_dir().unwrap_or_else(|| home.join(".local/state"));
+        let data = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
+        let cache = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
+        PathEnv {
+            home,
+            pictures,
+            state,
+            data,
+            cache,
+        }
     }
 
     /// A fixed environment for checking templates while the file is parsed, so whether a config
     /// parses does not depend on who parses it.
-    fn sample() -> PathEnv {
+    pub(crate) fn sample() -> PathEnv {
         PathEnv {
             home: PathBuf::from("/home/user"),
             pictures: PathBuf::from("/home/user/Pictures"),
+            state: PathBuf::from("/home/user/.local/state"),
+            data: PathBuf::from("/home/user/.local/share"),
+            cache: PathBuf::from("/home/user/.cache"),
+        }
+    }
+
+    /// The directory a variable piece stands for; `None` for text.
+    pub(crate) fn dir(&self, piece: &Piece<'_>) -> Option<&Path> {
+        match piece {
+            Piece::Text(_) => None,
+            Piece::Home => Some(&self.home),
+            Piece::Pictures => Some(&self.pictures),
+            Piece::State => Some(&self.state),
+            Piece::Data => Some(&self.data),
+            Piece::Cache => Some(&self.cache),
         }
     }
 }
 
-/// One piece of a template: text with strftime items, or a directory spliced in verbatim.
+/// One piece of a template: text (with strftime items, in a screenshot path), or a directory
+/// spliced in verbatim.
 #[derive(Debug, PartialEq, Eq)]
-enum Piece<'a> {
+pub(crate) enum Piece<'a> {
     Text(&'a str),
     Home,
     Pictures,
+    State,
+    Data,
+    Cache,
+}
+
+/// Which variables [`pieces`] expands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Variables {
+    /// `$HOME` and `$XDG_PICTURES_DIR`: the screenshot path, as S1 documents it.
+    Pictures,
+    /// Those and `$XDG_STATE_HOME`, `$XDG_DATA_HOME` and `$XDG_CACHE_HOME`: the panel's paths.
+    BaseDirs,
 }
 
 /// Splits a template into pieces. A leading `~/` is `$HOME/`; `$HOME`, `${HOME}`,
-/// `$XDG_PICTURES_DIR` and `${XDG_PICTURES_DIR}` are expanded anywhere. Any other `$NAME` is an
-/// error rather than left as it is: a misspelt variable would otherwise make a directory named
-/// after it.
-fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
+/// `$XDG_PICTURES_DIR` and `${XDG_PICTURES_DIR}` are expanded anywhere, and with
+/// [`Variables::BaseDirs`] the three base directories too. Any other `$NAME` is an error rather
+/// than left as it is: a misspelt variable would otherwise make a directory named after it.
+pub(crate) fn pieces(template: &str, variables: Variables) -> Result<Vec<Piece<'_>>, String> {
     let mut pieces = Vec::new();
     let mut rest = template;
     if let Some(after) = rest.strip_prefix("~/") {
@@ -87,9 +130,19 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
                 .unwrap_or(after.len());
             (&after[..end], &after[end..])
         };
+        let base_dirs = variables == Variables::BaseDirs;
         pieces.push(match name {
             "HOME" => Piece::Home,
             "XDG_PICTURES_DIR" => Piece::Pictures,
+            "XDG_STATE_HOME" if base_dirs => Piece::State,
+            "XDG_DATA_HOME" if base_dirs => Piece::Data,
+            "XDG_CACHE_HOME" if base_dirs => Piece::Cache,
+            _ if base_dirs => {
+                return Err(format!(
+                    "{template:?}: unknown variable \"${name}\" (only $HOME, $XDG_PICTURES_DIR, $XDG_STATE_HOME, \
+                     $XDG_DATA_HOME and $XDG_CACHE_HOME are expanded)"
+                ))
+            }
             _ => {
                 return Err(format!(
                     "{template:?}: unknown variable \"${name}\" (only $HOME and $XDG_PICTURES_DIR are expanded)"
@@ -123,10 +176,11 @@ impl PathTemplate {
     /// directory name is kept as it is.
     pub fn render(&self, time: &DateTime<Local>, env: &PathEnv) -> Result<PathBuf, String> {
         let mut out = String::new();
-        for piece in pieces(&self.0)? {
+        for piece in pieces(&self.0, Variables::Pictures)? {
             match piece {
-                Piece::Home => out.push_str(&env.home.to_string_lossy()),
-                Piece::Pictures => out.push_str(&env.pictures.to_string_lossy()),
+                Piece::Home | Piece::Pictures | Piece::State | Piece::Data | Piece::Cache => {
+                    out.push_str(&env.dir(&piece).unwrap_or(Path::new("")).to_string_lossy())
+                }
                 Piece::Text(text) => {
                     let items = StrftimeItems::new(text)
                         .parse()
@@ -575,6 +629,7 @@ mod tests {
         PathEnv {
             home: PathBuf::from("/home/me"),
             pictures: PathBuf::from("/data/Bilder"),
+            ..PathEnv::sample()
         }
     }
 
@@ -746,6 +801,7 @@ window_snap = "client"
         let odd = PathEnv {
             home: PathBuf::from("/home/100%Y"),
             pictures: PathBuf::from("/p"),
+            ..PathEnv::sample()
         };
         assert_eq!(
             template("$HOME/%Y.png").unwrap().render(&time, &odd).unwrap(),

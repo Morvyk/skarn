@@ -1,0 +1,831 @@
+//! The few SPA pods the mixer reads and writes (01 §7.3.6, [HS §4]): a node's `Props`, a card's
+//! `Route`, its `EnumProfile` and `Profile`.
+//!
+//! **Reading** walks the object's properties and takes only the keys the mixer needs, so an
+//! unusual value elsewhere in a pod (a `params` struct, a pointer, a key a newer PipeWire adds)
+//! never costs the whole parameter. Values that make no sense (a negative or non-finite volume, a
+//! thousand channels) are dropped here, before they reach the model.
+//!
+//! **Writing** builds exactly what WirePlumber's mixer-api and `wpctl` write (wireplumber
+//! `module-mixer-api.c:505-522`, `wpctl.c` set-profile): only the changed keys, and `save` on a
+//! route or a profile so that the session manager restores it. The tests compare the bytes with
+//! libspa's own builder's.
+
+use pipewire::spa;
+use skarn_panel_proto::panel::Availability;
+use spa::param::ParamType;
+use spa::pod::deserialize::PodDeserializer;
+use spa::pod::serialize::PodSerializer;
+use spa::pod::{Object, Pod, PodObject, Property, PropertyFlags, Value, ValueArray};
+use spa::utils::SpaTypes;
+
+/// The most channels a node has (`SPA_AUDIO_MAX_CHANNELS`); longer arrays are refused.
+pub const MAX_CHANNELS: usize = 64;
+
+/// A pod built here, in a buffer aligned as libspa reads pods (8 bytes; a `Vec<u8>` promises 1).
+pub struct PodBuf {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl PodBuf {
+    fn new(bytes: &[u8]) -> PodBuf {
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
+            let mut padded = [0u8; 8];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            *word = u64::from_ne_bytes(padded);
+        }
+        PodBuf {
+            words,
+            len: bytes.len(),
+        }
+    }
+
+    /// The pod's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `words` holds at least `len` initialised bytes (`new` sized it so), and a `u8`
+        // slice may alias any memory the vector owns for as long as `self` is borrowed.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    /// The pod itself, for `set_param`.
+    pub fn pod(&self) -> &Pod {
+        Pod::from_bytes(self.bytes()).expect("a pod built by PodSerializer has its whole body")
+    }
+}
+
+impl std::fmt::Debug for PodBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodBuf").field("len", &self.len).finish()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// What a `Props` object says of the volume: linear channel volumes, the mute, the mono volume
+/// (used only when there are no channel volumes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Volumes {
+    pub channels: Option<Vec<f32>>,
+    pub mute: Option<bool>,
+    pub volume: Option<f32>,
+    /// When the channel volumes were heard, on [`hearing`]'s clock: a card-backed node has two
+    /// sources (its own `Props` and its route's) and the one heard last is the newer.
+    pub heard: u64,
+}
+
+/// A number that grows with every call: the order in which volumes were heard.
+fn hearing() -> u64 {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Volumes {
+    /// The linear volume of each channel: the channel volumes, else the mono volume once.
+    pub fn linear(&self) -> Vec<f32> {
+        match (&self.channels, self.volume) {
+            (Some(channels), _) if !channels.is_empty() => channels.clone(),
+            (_, Some(volume)) => vec![volume],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes over what `newer` says; a key it leaves out keeps its value (a `Props` event may
+    /// carry only what changed).
+    pub fn merge(&mut self, newer: Volumes) {
+        if newer.channels.is_some() {
+            self.channels = newer.channels;
+            self.heard = newer.heard;
+        }
+        if newer.mute.is_some() {
+            self.mute = newer.mute;
+        }
+        if newer.volume.is_some() {
+            self.volume = newer.volume;
+        }
+    }
+}
+
+/// Which way a route goes: `Output` for a sink's (speakers, headphones), `Input` for a source's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteDirection {
+    Input,
+    Output,
+}
+
+/// A card's active route (`Route`), as far as the mixer needs it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Route {
+    pub index: i32,
+    /// The card device (`card.profile.device` of the node it feeds); absent in an `EnumRoute`.
+    pub device: Option<i32>,
+    pub direction: Option<RouteDirection>,
+    pub name: String,
+    pub description: String,
+    /// The route's own volumes, which a device node's volume is (wireplumber
+    /// `module-mixer-api.c:192-227`).
+    pub volumes: Option<Volumes>,
+}
+
+impl Route {
+    /// Takes over what the same route (`old`) said of the volumes that this event leaves out: a
+    /// `Route` may report only the mute, and reading it as a mono volume of 1.0 (the master's)
+    /// would make the sink 100 % loud on screen.
+    pub fn keep_volumes_of(&mut self, old: Option<&Route>) {
+        let Some(old) = old.filter(|old| old.index == self.index && old.device == self.device) else {
+            return;
+        };
+        match (&mut self.volumes, &old.volumes) {
+            (Some(volumes), Some(before)) => {
+                let mut merged = before.clone();
+                merged.merge(std::mem::take(volumes));
+                *volumes = merged;
+            }
+            (slot @ None, Some(before)) => *slot = Some(before.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// One of a card's profiles (`EnumProfile`, `Profile`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileParam {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+    pub priority: u32,
+    pub available: Availability,
+}
+
+/// `pod` as an object of `type_`, or `None`.
+fn object(pod: &Pod, type_: SpaTypes) -> Option<&PodObject> {
+    let object = pod.as_object().ok()?;
+    (object.type_() == type_).then_some(object)
+}
+
+fn string(pod: &Pod) -> Option<String> {
+    let raw = pod.get_string_raw().ok()??;
+    Some(raw.to_string_lossy().into_owned())
+}
+
+/// A volume the model accepts: finite and not negative.
+fn sane(volume: f32) -> Option<f32> {
+    (volume.is_finite() && volume >= 0.0).then_some(volume)
+}
+
+/// An array of floats, each sane, at most [`MAX_CHANNELS`] long.
+fn floats(pod: &Pod) -> Option<Vec<f32>> {
+    if !pod.is_array() {
+        return None;
+    }
+    let (_, value) = PodDeserializer::deserialize_any_from(pod.as_bytes()).ok()?;
+    match value {
+        Value::ValueArray(ValueArray::Float(values)) if values.len() <= MAX_CHANNELS => {
+            values.into_iter().map(sane).collect()
+        }
+        _ => None,
+    }
+}
+
+/// The volume keys of a `Props` object; `None` when `pod` is no `Props` object.
+pub fn parse_props(pod: &Pod) -> Option<Volumes> {
+    let object = object(pod, SpaTypes::ObjectParamProps)?;
+    let mut volumes = Volumes::default();
+    for prop in object.props() {
+        let value = prop.value();
+        match prop.key().0 {
+            // An empty array says nothing (the mono `volume` beside it is the master's 1.0).
+            spa::sys::SPA_PROP_channelVolumes => {
+                volumes.channels = floats(value).filter(|channels| !channels.is_empty());
+                volumes.heard = hearing();
+            }
+            spa::sys::SPA_PROP_mute => volumes.mute = value.get_bool().ok(),
+            spa::sys::SPA_PROP_volume => volumes.volume = value.get_float().ok().and_then(sane),
+            _ => {}
+        }
+    }
+    Some(volumes)
+}
+
+/// A `Route` or `EnumRoute` object; `None` when `pod` is none or has no index.
+pub fn parse_route(pod: &Pod) -> Option<Route> {
+    let object = object(pod, SpaTypes::ObjectParamRoute)?;
+    let mut route = Route::default();
+    let mut index = None;
+    for prop in object.props() {
+        let value = prop.value();
+        match prop.key().0 {
+            spa::sys::SPA_PARAM_ROUTE_index => index = value.get_int().ok(),
+            spa::sys::SPA_PARAM_ROUTE_device => route.device = value.get_int().ok(),
+            spa::sys::SPA_PARAM_ROUTE_direction => {
+                route.direction = match value.get_id().map(|id| id.0) {
+                    Ok(spa::sys::SPA_DIRECTION_INPUT) => Some(RouteDirection::Input),
+                    Ok(spa::sys::SPA_DIRECTION_OUTPUT) => Some(RouteDirection::Output),
+                    _ => None,
+                }
+            }
+            spa::sys::SPA_PARAM_ROUTE_name => route.name = string(value).unwrap_or_default(),
+            spa::sys::SPA_PARAM_ROUTE_description => route.description = string(value).unwrap_or_default(),
+            spa::sys::SPA_PARAM_ROUTE_props => route.volumes = parse_props(value),
+            _ => {}
+        }
+    }
+    route.index = index?;
+    Some(route)
+}
+
+/// An `EnumProfile` or `Profile` object; `None` when `pod` is none or has no index.
+pub fn parse_profile(pod: &Pod) -> Option<ProfileParam> {
+    let object = object(pod, SpaTypes::ObjectParamProfile)?;
+    let mut index = None;
+    let mut profile = ProfileParam {
+        index: 0,
+        name: String::new(),
+        description: String::new(),
+        priority: 0,
+        available: Availability::Unknown,
+    };
+    for prop in object.props() {
+        let value = prop.value();
+        match prop.key().0 {
+            spa::sys::SPA_PARAM_PROFILE_index => index = value.get_int().ok().and_then(|i| u32::try_from(i).ok()),
+            spa::sys::SPA_PARAM_PROFILE_name => profile.name = string(value).unwrap_or_default(),
+            spa::sys::SPA_PARAM_PROFILE_description => profile.description = string(value).unwrap_or_default(),
+            spa::sys::SPA_PARAM_PROFILE_priority => {
+                profile.priority = value.get_int().map_or(0, |priority| priority.max(0) as u32)
+            }
+            spa::sys::SPA_PARAM_PROFILE_available => {
+                profile.available = match value.get_id().map(|id| id.0) {
+                    Ok(spa::sys::SPA_PARAM_AVAILABILITY_yes) => Availability::Yes,
+                    Ok(spa::sys::SPA_PARAM_AVAILABILITY_no) => Availability::No,
+                    _ => Availability::Unknown,
+                }
+            }
+            _ => {}
+        }
+    }
+    profile.index = index?;
+    Some(profile)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------
+
+fn property(key: u32, value: Value) -> Property {
+    Property {
+        key,
+        flags: PropertyFlags::empty(),
+        value,
+    }
+}
+
+fn serialize(object: Object) -> PodBuf {
+    let (cursor, _) = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .expect("serialising into memory cannot fail");
+    PodBuf::new(&cursor.into_inner())
+}
+
+/// The `Props` object that sets what is given: the channel volumes (linear), the mute.
+fn props_object(channels: Option<&[f32]>, mute: Option<bool>) -> Object {
+    let mut properties = Vec::new();
+    if let Some(channels) = channels {
+        properties.push(property(
+            spa::sys::SPA_PROP_channelVolumes,
+            Value::ValueArray(ValueArray::Float(channels.to_vec())),
+        ));
+    }
+    if let Some(mute) = mute {
+        properties.push(property(spa::sys::SPA_PROP_mute, Value::Bool(mute)));
+    }
+    Object {
+        type_: SpaTypes::ObjectParamProps.as_raw(),
+        id: ParamType::Props.as_raw(),
+        properties,
+    }
+}
+
+/// A node's `Props` setting the channel volumes and/or the mute (a stream, a virtual node).
+pub fn props(channels: Option<&[f32]>, mute: Option<bool>) -> PodBuf {
+    serialize(props_object(channels, mute))
+}
+
+/// A card's `Route` setting the volumes and/or the mute of route `index` on card device
+/// `device`, saved (a node backed by a card).
+pub fn route(index: i32, device: i32, channels: Option<&[f32]>, mute: Option<bool>) -> PodBuf {
+    serialize(Object {
+        type_: SpaTypes::ObjectParamRoute.as_raw(),
+        id: ParamType::Route.as_raw(),
+        properties: vec![
+            property(spa::sys::SPA_PARAM_ROUTE_index, Value::Int(index)),
+            property(spa::sys::SPA_PARAM_ROUTE_device, Value::Int(device)),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_props,
+                Value::Object(props_object(channels, mute)),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(true)),
+        ],
+    })
+}
+
+/// A card's `Profile` choosing profile `index`, saved.
+pub fn profile(index: u32) -> PodBuf {
+    serialize(Object {
+        type_: SpaTypes::ObjectParamProfile.as_raw(),
+        id: ParamType::Profile.as_raw(),
+        properties: vec![
+            property(
+                spa::sys::SPA_PARAM_PROFILE_index,
+                Value::Int(i32::try_from(index).unwrap_or(i32::MAX)),
+            ),
+            property(spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(true)),
+        ],
+    })
+}
+
+/// Pods shaped as PipeWire 1.6 sends them for the user's real graph (a `pw-dump` of it: the ADI-2
+/// DAC's sink and card, the GB202's HDMI card), for the tests here and in the service.
+#[cfg(test)]
+pub(super) mod dump {
+    use spa::utils::Id;
+
+    use super::*;
+
+    fn id(key: u32, value: u32) -> Property {
+        property(key, Value::Id(Id(value)))
+    }
+
+    fn channel_map() -> Property {
+        property(
+            spa::sys::SPA_PROP_channelMap,
+            Value::ValueArray(ValueArray::Id(vec![
+                Id(spa::sys::SPA_AUDIO_CHANNEL_FL),
+                Id(spa::sys::SPA_AUDIO_CHANNEL_FR),
+            ])),
+        )
+    }
+
+    fn floats(key: u32, values: &[f32]) -> Property {
+        property(key, Value::ValueArray(ValueArray::Float(values.to_vec())))
+    }
+
+    /// A `params` struct: alternating keys and values.
+    fn params(pairs: &[(&str, Value)]) -> Property {
+        property(
+            spa::sys::SPA_PROP_params,
+            Value::Struct(
+                pairs
+                    .iter()
+                    .flat_map(|(key, value)| [Value::String((*key).into()), value.clone()])
+                    .collect(),
+            ),
+        )
+    }
+
+    fn props_of(properties: Vec<Property>) -> Object {
+        Object {
+            type_: SpaTypes::ObjectParamProps.as_raw(),
+            id: ParamType::Props.as_raw(),
+            properties,
+        }
+    }
+
+    /// The `Props` a sink's adapter reports first: the master `volume` 1.0 beside the channel
+    /// volumes (linear: 0.262143 is the 64 % `wpctl` shows), the soft and monitor volumes, and a
+    /// `params` struct.
+    pub fn adapter_props(channels: &[f32]) -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_volume, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, channels),
+            channel_map(),
+            property(spa::sys::SPA_PROP_softMute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_softVolumes, channels),
+            property(spa::sys::SPA_PROP_monitorMute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_monitorVolumes, &[1.0, 1.0]),
+            params(&[
+                ("monitor.channel-volumes", Value::Bool(false)),
+                ("channelmix.min-volume", Value::Float(0.0)),
+                ("channelmix.max-volume", Value::Float(10.0)),
+                ("resample.quality", Value::Int(4)),
+                ("audioconvert.filter-graph", Value::String(String::new())),
+            ]),
+        ]))
+    }
+
+    /// The second, empty `Props` the same node lists (the ALSA device's: a name and a `params`
+    /// struct, no volumes at all).
+    pub fn second_props() -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_device, Value::String("front:1".into())),
+            property(spa::sys::SPA_PROP_deviceName, Value::String(String::new())),
+            property(spa::sys::SPA_PROP_cardName, Value::String(String::new())),
+            property(spa::sys::SPA_PROP_latencyOffsetNsec, Value::Long(0)),
+            params(&[
+                ("audio.channels", Value::Int(2)),
+                ("api.alsa.multi-rate", Value::Bool(true)),
+            ]),
+        ]))
+    }
+
+    /// A `Props` carrying nothing but the master `volume` of 1.0.
+    pub fn master_only() -> PodBuf {
+        serialize(props_of(vec![property(spa::sys::SPA_PROP_volume, Value::Float(1.0))]))
+    }
+
+    /// A `Props` whose channel volumes are an empty array (a node with no channels yet).
+    pub fn no_channels() -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_volume, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, &[]),
+        ]))
+    }
+
+    /// The route's own `props` as the card reports them: the mute, the channel volumes, the
+    /// volume base and step, the channel map, the soft volumes and the latency offset.
+    pub fn route_props(channels: &[f32]) -> Object {
+        props_of(vec![
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, channels),
+            property(spa::sys::SPA_PROP_volumeBase, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_volumeStep, Value::Float(1.5e-5)),
+            channel_map(),
+            floats(spa::sys::SPA_PROP_softVolumes, channels),
+            property(spa::sys::SPA_PROP_latencyOffsetNsec, Value::Long(0)),
+        ])
+    }
+
+    /// A route's `props` that say only the mute.
+    pub fn route_props_mute_only() -> Object {
+        props_of(vec![property(spa::sys::SPA_PROP_mute, Value::Bool(false))])
+    }
+
+    /// A route's `props` that say only the master volume, 1.0.
+    pub fn route_props_master_only() -> Object {
+        props_of(vec![property(spa::sys::SPA_PROP_volume, Value::Float(1.0))])
+    }
+
+    /// The ADI-2's active `Route` ("analog-output", card device 4) with `props` as its `props`
+    /// (`None`: the route reports none).
+    pub fn route(props: Option<Object>) -> PodBuf {
+        let mut properties = vec![
+            property(spa::sys::SPA_PARAM_ROUTE_index, Value::Int(2)),
+            id(spa::sys::SPA_PARAM_ROUTE_direction, spa::sys::SPA_DIRECTION_OUTPUT),
+            property(spa::sys::SPA_PARAM_ROUTE_name, Value::String("analog-output".into())),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_description,
+                Value::String("Analog Output".into()),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_priority, Value::Int(9900)),
+            id(
+                spa::sys::SPA_PARAM_ROUTE_available,
+                spa::sys::SPA_PARAM_AVAILABILITY_unknown,
+            ),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_info,
+                Value::Struct(vec![
+                    Value::Int(4),
+                    Value::String("port.type".into()),
+                    Value::String("analog".into()),
+                    Value::String("route.hw-volume".into()),
+                    Value::String("false".into()),
+                ]),
+            ),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_profiles,
+                Value::ValueArray(ValueArray::Int(vec![3, 1, 2])),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_device, Value::Int(4)),
+        ];
+        if let Some(props) = props {
+            properties.push(property(spa::sys::SPA_PARAM_ROUTE_props, Value::Object(props)));
+        }
+        properties.extend([
+            property(
+                spa::sys::SPA_PARAM_ROUTE_devices,
+                Value::ValueArray(ValueArray::Int(vec![4])),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_profile, Value::Int(3)),
+            property(spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(true)),
+        ]);
+        serialize(Object {
+            type_: SpaTypes::ObjectParamRoute.as_raw(),
+            id: ParamType::Route.as_raw(),
+            properties,
+        })
+    }
+
+    /// A card's profile as `EnumProfile` and `Profile` list it (the `classes` are left out).
+    pub fn profile_param(index: i32, name: &str, description: &str, priority: i32, available: Availability) -> PodBuf {
+        let available = match available {
+            Availability::Yes => spa::sys::SPA_PARAM_AVAILABILITY_yes,
+            Availability::No => spa::sys::SPA_PARAM_AVAILABILITY_no,
+            _ => spa::sys::SPA_PARAM_AVAILABILITY_unknown,
+        };
+        serialize(Object {
+            type_: SpaTypes::ObjectParamProfile.as_raw(),
+            id: ParamType::EnumProfile.as_raw(),
+            properties: vec![
+                property(spa::sys::SPA_PARAM_PROFILE_index, Value::Int(index)),
+                property(spa::sys::SPA_PARAM_PROFILE_name, Value::String(name.into())),
+                property(
+                    spa::sys::SPA_PARAM_PROFILE_description,
+                    Value::String(description.into()),
+                ),
+                property(spa::sys::SPA_PARAM_PROFILE_priority, Value::Int(priority)),
+                id(spa::sys::SPA_PARAM_PROFILE_available, available),
+                property(spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(false)),
+            ],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured pods, aligned as PipeWire hands them over.
+    #[repr(C, align(8))]
+    struct Aligned<const N: usize>([u8; N]);
+
+    impl<const N: usize> Aligned<N> {
+        fn pod(&self) -> &Pod {
+            Pod::from_bytes(&self.0).expect("a whole pod")
+        }
+    }
+
+    // Built by libspa's own `spa_pod_builder` (PipeWire 1.6.9's headers) the way the ALSA card
+    // device builds them (`alsa-acp-device.c`: `build_profile`, `build_route`), the way
+    // audioconvert reports an adapter's `Props`, and the way wireplumber's mixer-api and `wpctl`
+    // write them.
+    static ENUM_PROFILE_ANALOG: Aligned<304> = Aligned([
+        0x28, 0x01, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x3a, 0x61, 0x6e, 0x61, 0x6c, 0x6f, 0x67, 0x2d, 0x73, 0x74,
+        0x65, 0x72, 0x65, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x41, 0x6e, 0x61, 0x6c, 0x6f, 0x67, 0x20, 0x53, 0x74, 0x65, 0x72, 0x65,
+        0x6f, 0x20, 0x4f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x64, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00,
+        0x0e, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x41, 0x75, 0x64, 0x69, 0x6f, 0x2f, 0x53, 0x69, 0x6e, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x63, 0x61, 0x72, 0x64, 0x2e, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2e, 0x64,
+        0x65, 0x76, 0x69, 0x63, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static ENUM_PROFILE_OFF: Aligned<168> = Aligned([
+        0xa0, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x6f, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static PROFILE_ACTIVE: Aligned<328> = Aligned([
+        0x40, 0x01, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x3a, 0x61, 0x6e, 0x61, 0x6c, 0x6f, 0x67, 0x2d, 0x73, 0x74,
+        0x65, 0x72, 0x65, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x41, 0x6e, 0x61, 0x6c, 0x6f, 0x67, 0x20, 0x53, 0x74, 0x65, 0x72, 0x65,
+        0x6f, 0x20, 0x4f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x64, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00,
+        0x0e, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x41, 0x75, 0x64, 0x69, 0x6f, 0x2f, 0x53, 0x69, 0x6e, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x63, 0x61, 0x72, 0x64, 0x2e, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2e, 0x64,
+        0x65, 0x76, 0x69, 0x63, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static ROUTE_HEADPHONES: Aligned<624> = Aligned([
+        0x68, 0x02, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x09, 0x00, 0x04, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x19, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x61, 0x6e, 0x61, 0x6c, 0x6f, 0x67, 0x2d, 0x6f, 0x75, 0x74,
+        0x70, 0x75, 0x74, 0x2d, 0x68, 0x65, 0x61, 0x64, 0x70, 0x68, 0x6f, 0x6e, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x48, 0x65, 0x61, 0x64, 0x70, 0x68, 0x6f, 0x6e, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xac, 0x26,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x70, 0x6f,
+        0x72, 0x74, 0x2e, 0x74, 0x79, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x68, 0x65, 0x61, 0x64, 0x70, 0x68, 0x6f, 0x6e, 0x65, 0x73, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x0f, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3e, 0x09, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00,
+        0x0a, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x37, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x0e, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x0d, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static NODE_PROPS_MUTED: Aligned<352> = Aligned([
+        0x58, 0x01, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f,
+        0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0xcd, 0xcc,
+        0x4c, 0x3f, 0xcd, 0xcc, 0x4c, 0x3f, 0x0b, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0xcd, 0xcc, 0x4c, 0x3f,
+        0xcd, 0xcc, 0x4c, 0x3f, 0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0xcd, 0xcc,
+        0x4c, 0x3f, 0xcd, 0xcc, 0x4c, 0x3f, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00,
+        0x0e, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x6d, 0x6f, 0x6e, 0x69, 0x74, 0x6f,
+        0x72, 0x2e, 0x63, 0x68, 0x61, 0x6e, 0x6e, 0x65, 0x6c, 0x2d, 0x76, 0x6f, 0x6c, 0x75, 0x6d, 0x65, 0x73, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00,
+        0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x63, 0x68, 0x61, 0x6e, 0x6e, 0x65, 0x6c, 0x6d, 0x69, 0x78, 0x2e, 0x6e,
+        0x6f, 0x72, 0x6d, 0x61, 0x6c, 0x69, 0x7a, 0x65, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static SET_PROPS_VOLUMES: Aligned<48> = Aligned([
+        0x28, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x80, 0x3d,
+    ]);
+
+    static SET_PROPS_MUTE: Aligned<40> = Aligned([
+        0x20, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static SET_ROUTE_VOLUMES: Aligned<144> = Aligned([
+        0x88, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x09, 0x00, 0x04, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x28, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x80, 0x3d, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    static SET_PROFILE: Aligned<64> = Aligned([
+        0x38, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    #[test]
+    fn an_adapters_props_give_its_volumes_and_mute() {
+        let volumes = parse_props(NODE_PROPS_MUTED.pod()).expect("a Props object");
+        assert_eq!(volumes.channels, Some(vec![0.8, 0.8]));
+        assert_eq!(volumes.mute, Some(true));
+        assert_eq!(volumes.volume, Some(1.0));
+        assert_eq!(volumes.linear(), vec![0.8, 0.8]);
+    }
+
+    #[test]
+    fn a_route_gives_its_device_direction_and_volumes() {
+        let route = parse_route(ROUTE_HEADPHONES.pod()).expect("a Route object");
+        assert_eq!(route.index, 2);
+        assert_eq!(route.device, Some(4));
+        assert_eq!(route.direction, Some(RouteDirection::Output));
+        assert_eq!(route.name, "analog-output-headphones");
+        assert_eq!(route.description, "Headphones");
+        let volumes = route.volumes.expect("the route's props");
+        assert_eq!(volumes.channels, Some(vec![0.5, 0.25]));
+        assert_eq!(volumes.mute, Some(false));
+    }
+
+    #[test]
+    fn profiles_give_their_index_name_priority_and_availability() {
+        let analog = parse_profile(ENUM_PROFILE_ANALOG.pod()).expect("a profile");
+        assert_eq!(
+            analog,
+            ProfileParam {
+                index: 1,
+                name: "output:analog-stereo".into(),
+                description: "Analog Stereo Output".into(),
+                priority: 6500,
+                available: Availability::Yes,
+            }
+        );
+        let off = parse_profile(ENUM_PROFILE_OFF.pod()).expect("a profile");
+        assert_eq!((off.index, off.name.as_str()), (0, "off"));
+        assert_eq!(off.available, Availability::Unknown);
+        let active = parse_profile(PROFILE_ACTIVE.pod()).expect("the active profile");
+        assert_eq!(active.index, 1);
+    }
+
+    #[test]
+    fn a_pod_of_another_type_is_not_read_as_this_one() {
+        assert_eq!(parse_props(ROUTE_HEADPHONES.pod()), None);
+        assert_eq!(parse_route(NODE_PROPS_MUTED.pod()), None);
+        assert_eq!(parse_profile(ROUTE_HEADPHONES.pod()), None);
+        let not_an_object = Aligned([8, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(parse_props(not_an_object.pod()), None);
+    }
+
+    #[test]
+    fn nonsense_volumes_are_dropped() {
+        let bad = props(Some(&[0.5, f32::NAN]), Some(false));
+        let volumes = parse_props(bad.pod()).unwrap();
+        assert_eq!(volumes.channels, None, "a NaN channel drops the array");
+        assert_eq!(volumes.mute, Some(false));
+        let many = props(Some(&[0.5; MAX_CHANNELS + 1]), None);
+        assert_eq!(parse_props(many.pod()).unwrap().channels, None);
+        let negative = props(Some(&[-1.0, 0.5]), None);
+        assert_eq!(parse_props(negative.pod()).unwrap().channels, None);
+    }
+
+    #[test]
+    fn what_is_written_is_what_wireplumber_writes() {
+        assert_eq!(props(Some(&[0.125, 0.0625]), None).bytes(), &SET_PROPS_VOLUMES.0[..]);
+        assert_eq!(props(None, Some(true)).bytes(), &SET_PROPS_MUTE.0[..]);
+        assert_eq!(
+            route(2, 4, Some(&[0.125, 0.0625]), None).bytes(),
+            &SET_ROUTE_VOLUMES.0[..]
+        );
+        assert_eq!(profile(3).bytes(), &SET_PROFILE.0[..]);
+    }
+
+    /// The Profile a card is asked for is the one `pipewire-pulse` and `wpctl` ask for: the
+    /// profile object with its index (0, Off, included) and the save flag, no name needed.
+    #[test]
+    fn a_profile_request_is_an_index_and_the_save_flag() {
+        for index in [0u32, 1, 7, 30] {
+            let buf = profile(index);
+            let parsed = parse_profile(buf.pod()).expect("a profile object");
+            assert_eq!(parsed.index, index);
+            let object = buf.pod().as_object().unwrap();
+            assert_eq!(object.type_(), SpaTypes::ObjectParamProfile);
+            assert_eq!(object.id().0, ParamType::Profile.as_raw());
+            let keys: Vec<u32> = object.props().map(|prop| prop.key().0).collect();
+            assert_eq!(
+                keys,
+                [spa::sys::SPA_PARAM_PROFILE_index, spa::sys::SPA_PARAM_PROFILE_save]
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_written_reads_back() {
+        let written = route(7, 1, Some(&[0.3, 0.4]), Some(true));
+        let route = parse_route(written.pod()).unwrap();
+        assert_eq!((route.index, route.device), (7, Some(1)));
+        let volumes = route.volumes.unwrap();
+        assert_eq!(volumes.channels, Some(vec![0.3, 0.4]));
+        assert_eq!(volumes.mute, Some(true));
+        assert_eq!(parse_profile(profile(5).pod()).unwrap().index, 5);
+    }
+
+    #[test]
+    fn a_partial_props_event_keeps_what_it_leaves_out() {
+        let mut volumes = parse_props(NODE_PROPS_MUTED.pod()).unwrap();
+        volumes.merge(Volumes {
+            mute: Some(false),
+            ..Volumes::default()
+        });
+        assert_eq!(volumes.channels, Some(vec![0.8, 0.8]));
+        assert_eq!(volumes.mute, Some(false));
+        let mono = Volumes {
+            volume: Some(0.5),
+            ..Volumes::default()
+        };
+        assert_eq!(mono.linear(), vec![0.5]);
+        assert!(Volumes::default().linear().is_empty());
+    }
+}

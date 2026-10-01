@@ -37,6 +37,16 @@ Current state:
   an event stream for bars and scripts.
 * **A screenshot tool** of its own: the screen freezes, you select and annotate, and Skarn renders
   the image itself, with HDR content rolled off to SDR instead of clipped.
+* **A native panel** (opt-in, `[general] panel = true`): a bar along the bottom with a launcher,
+  workspaces, open applications with live previews, a system tray, notifications, a mixer, a control
+  centre and a clock, plus the notification server, a lock screen checked by PAM, the polkit dialog,
+  a clipboard history and the wallpaper with its picker, all drawn by Skarn itself, with two small
+  sandboxed helper programs for D-Bus, PipeWire, the network and untrusted images.
+* **Window, layer and panel effects**: `[[window_rule]]`, `[[layer_rule]]` and the panel's
+  `[panel.effects]` give windows, layer-shell surfaces (rofi, a Quickshell bar) and the native panel an
+  opacity and a blurred background, with `ext-background-effect-v1` and KDE's blur protocol for
+  applications that ask; the blur is computed in linear light and only re-runs when something behind
+  it changes (`docs/EFFECTS.md`).
 * **Screen capture and the portal**: ext-image-copy-capture for grim-style tools, and its own
   xdg-desktop-portal backend (screen sharing, screenshots, global shortcuts and file dialogs, with the
   consent dialogs drawn by the compositor).
@@ -50,9 +60,12 @@ The documents:
 | `docs/IPC.md` | the socket, every method, action and event, the security classes, `skarn msg`, using it from Quickshell and from Rust |
 | `docs/SCREENSHOT.md` | the screenshot tool and its editor, `[screenshot]`, taking screenshots from programs |
 | `docs/PORTAL.md` | the portal backend |
-| `docs/HDR.md` | the colour pipeline, HDR output and the screenshot's tone curve |
+| `docs/PANEL.md` | the native panel: enabling it, every part, every `[panel]` key, the helpers and their sandbox, moving from the Quickshell port, troubleshooting |
+| `docs/UI-KIT.md` | the widget kit and the panel host: for people who change what Skarn draws itself |
+| `docs/EFFECTS.md` | window, layer and panel effects: every key of `[blur]`, the rule tables and `[panel.effects]`, matching, how opacity and blur work, recipes (the bar, kitty, rofi, a Quickshell bar), performance, troubleshooting |
+| `docs/HDR.md` | the colour pipeline, HDR output, blending and blur in PQ, and the screenshot's tone curve |
 | `docs/ARCHITECTURE.md` | the design: how the modules fit together |
-| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check |
+| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md`, `docs/S2-TTY-CHECKLIST.md`, `docs/EFX-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check (S1's shell, S2's panel, the effects) |
 | `docs/design/` | the designs and contracts the code was built from; `docs/apimaps/` the verified Smithay 0.7 API notes |
 
 ## Requirements
@@ -65,10 +78,16 @@ The documents:
 * A seat: systemd-logind or seatd (via libseat), plus libinput, libudev, libgbm, libdrm, libxkbcommon.
 * Rust 1.80+ and `glslc` (shaderc) to compile the GLSL shaders. Prebuilt SPIR-V is committed under
   `shaders/prebuilt/` and used automatically when `glslc` is missing.
+* `mold` and `clang` to link: `.cargo/config.toml` links through clang with `-fuse-ld=mold` (see
+  [Building](#building) to go without).
 * For the portal and its file dialog (the whole workspace): Rust 1.88+, libclang and the
   libpipewire-0.3 headers to build; PipeWire, xdg-desktop-portal and xdg-desktop-portal-gtk (which
   serves every portal Skarn does not) at run time. Developed with PipeWire 1.6 and
   xdg-desktop-portal 1.22.
+* For the native panel (`[general] panel = true`, see [The native panel](#the-native-panel)): a Nerd
+  Font (`JetBrainsMono Nerd Font` by default; Arch: `ttf-jetbrains-mono-nerd`), PipeWire (with
+  WirePlumber), polkit 126+ and PAM 1.4+ (`libpam`); optionally `libqalculate` (`qalc`), `curl`
+  (weather, exchange rates), `xdg-utils` and `xdg-terminal-exec`.
 * Optional at run time: `tesseract` for the screenshot editor's OCR, a notification server for
   screenshot notifications (they go through the portal), and a terminal: the default `Super+Return`
   runs `$TERMINAL`, else `kitty`.
@@ -80,16 +99,18 @@ cargo build --release --workspace
 ```
 
 `--workspace` builds the programs Skarn starts next to it as well: `xdg-desktop-portal-skarn`
-(screen sharing, screenshots, global shortcuts, file dialogs) and `skarn-file-chooser`, besides the
-`skarn-ipc` library and the end-to-end suite's test clients. A plain `cargo build --release` builds
+(screen sharing, screenshots, global shortcuts, file dialogs), `skarn-file-chooser` and the native
+panel's helpers `skarn-panel-helper` and `skarn-auth`, besides the `skarn-ipc` library and the
+end-to-end suite's test clients. A plain `cargo build --release` builds
 Skarn alone (`skarn msg` is part of it): Skarn then starts whatever portal an earlier build left next
 to it (however old), else the installed one, and runs without one only when neither exists. `cargo run`
 needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner set in
 `.cargo/config.toml`), which builds both first with the same profile.
 
 `make` builds the workspace in release mode, and `make install` installs Skarn under
-`$(PREFIX)/bin`, the portal and the chooser under `$(LIBEXECDIR)/skarn/` (a directory baked in at
-build time), the portal's routing files, the session entry `skarn.desktop` and the chooser's
+`$(PREFIX)/bin`, the portal, the chooser and the two panel helpers under `$(LIBEXECDIR)/skarn/` (a
+directory baked in at build time), the lock screen's PAM service `skarn-lock` under `$(PAMDIR)`
+(`/etc/pam.d`, two `pam_unix` lines; it refuses a `skarn-auth` built with test seams), the portal's routing files, the session entry `skarn.desktop` and the chooser's
 hidden desktop entry, `$(DATADIR)/applications/skarn-file-chooser.desktop` (`PREFIX=/usr/local` by
 default; packages use `PREFIX=/usr LIBEXECDIR=/usr/lib` or `LIBEXECDIR=/usr/libexec`). A
 development build needs nothing installed: see [The portal](#the-portal). `make check` runs
@@ -98,8 +119,24 @@ development build needs nothing installed: see [The portal](#the-portal). `make 
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
-delete its `rustflags` line for a generic build, and keep the `runner` below it). Line tables are
-kept for readable backtraces.
+delete the `"-C", "target-cpu=native"` pair from its `rustflags` for a generic build, and keep the
+`runner` below it). Line tables are kept for readable backtraces.
+
+Every profile links with mold through clang (`linker` and `-fuse-ld=mold` in the same
+`[target.x86_64-unknown-linux-gnu]` table of `.cargo/config.toml`). Without mold or clang, delete
+the `linker` line and the `"-C", "link-arg=-fuse-ld=mold"` pair: Rust's default linker then links
+the same binaries, only more slowly.
+
+For trying a change at full speed without the release profile's long fat-LTO link, the
+`release-dev` profile is `release` with thin LTO, 16 codegen units and incremental compilation:
+
+```sh
+cargo run --profile release-dev    # target/release-dev/skarn and its helpers
+cargo build --profile release-dev --workspace
+```
+
+Dev builds (`cargo build`, `cargo test`) keep line tables for Skarn's own crates, so backtraces
+still name file and line, and no debug info for dependencies.
 
 ## Running
 
@@ -225,7 +262,8 @@ it was showing. `docs/WORKSPACES.md` has every rule, the reference syntax (`"+1"
 
 Skarn has a universal default set, made for a floating compositor that needs nothing but Skarn and
 a terminal. It binds no media or volume keys, launcher, lock screen or special workspace: those
-depend on what you run, and are yours to add.
+depend on what you run, and are yours to add. (With the native panel on, a second set adds a
+launcher, the clipboard manager, the lock, the wallpaper picker and the media keys: see below.)
 
 | Chord | Action |
 |-------|--------|
@@ -280,6 +318,14 @@ binding repeat while held, fire while the session is locked, or fire while an ap
 shortcuts. Unknown keys inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors,
 as are the IPC's input actions (`key`, `type`, …).
 
+**With `[general] panel = true`** these are added after the set above and before `[binds]`
+(`--check-config` notes a `[binds]` entry over one): `Super+Space` the launcher, `Super+C` the
+clipboard manager, `Super+L` lock, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,
+`XF86AudioLowerVolume` (repeating), `XF86AudioMute`, `XF86AudioMicMute`, `XF86AudioPlay`,
+`XF86AudioPause`, `XF86AudioNext` and `XF86AudioPrev`, which work while locked. There is no default
+for the control centre or the power grid: `"Super+A" = { panel-toggle = "control-centre" }` is
+yours to add. `docs/PANEL.md` has the table.
+
 The actions are the IPC's: `config.example.toml` lists the common ones, `docs/IPC.md` every one with
 its arguments, and `docs/WORKSPACES.md` the order a key goes through (VT switch, the lock, Skarn's
 dialogs, shortcuts inhibit, the bindings, applications' global shortcuts, the focused client). Global
@@ -314,7 +360,40 @@ it when clicked and keeps it until a click elsewhere; `none` never receives keys
 popup that grabs them (a bar's menu, closed by Esc). When the surface goes away the focus returns
 to the window that had it.
 
+## Window and layer effects
+
+Rules in `config.toml` give a window, a layer-shell surface or Skarn's own panel an opacity and a
+blurred background; applications can ask for blur themselves and the rules decide whether they get it.
+
+```toml
+[[window_rule]]                       # kitty draws a translucent background; Skarn blurs behind it
+app_id = "kitty"
+blur = true
+blur_size = 8.0
+
+[[window_rule]]                       # slightly transparent while it has no focus
+opacity_inactive = 0.92
+
+[[layer_rule]]                        # rofi, matched by its layer-shell namespace
+namespace = "rofi"
+blur = true
+
+[panel.effects.bar]                   # Skarn's own bar (make panel_background translucent in [decorations])
+blur = true
+```
+
+`app_id` and the other match fields are regular expressions over the whole value; `skarn msg windows`
+shows a window's app id and which rules matched it, `skarn msg layers` a layer surface's namespace,
+and `skarn msg set-window-opacity 0.8` / `set-window-blur toggle` override a window at runtime. The
+blur is computed in linear light on a private copy of what is behind the surface, so it is correct on
+HDR (PQ) outputs and costs nothing while nothing behind it changes. `docs/EFFECTS.md` is the guide
+(every key, matching, recipes, troubleshooting); the TTY checklist is `docs/EFX-TTY-CHECKLIST.md`.
+
 ## The session: lock, idle and the screens
+
+With the native panel on, Skarn has a lock screen and idle timers of its own (`Super+L`, `[idle]
+lock_after` and `screen_off_after`, `[lock] pam_service`); see [The native panel](#the-native-panel).
+What follows is how Skarn treats a lock screen or idle daemon of your own.
 
 * **Locking**: a lock screen (Quickshell's `WlSessionLock`, swaylock) takes the session through
   ext-session-lock. Every output then shows only its lock surface, on `[lock] color` until it has
@@ -483,10 +562,36 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
   portal is not in `PATH`: run `/usr/lib/skarn/xdg-desktop-portal-skarn`, or wherever
   `$(LIBEXECDIR)/skarn` is, or `target/release/xdg-desktop-portal-skarn` in a source tree).
 
+## The native panel
+
+```toml
+[general]
+panel = true
+```
+
+Skarn draws a desktop panel itself: one bar along the bottom of each output (46 px) with the launcher,
+workspace pills, the open applications (live previews on hover, per-application volume and media
+controls), the system tray, the notification bell, the volume button, the control centre and the clock;
+above it the popups, and around it the toasts, the lock screen, the polkit password dialog, the
+clipboard manager and the wallpaper and its picker. It is opt-in: with `panel = false` (the default)
+nothing of it exists, no helper runs and no D-Bus name is claimed.
+
+Skarn holds all of its state and draws every pixel; two unprivileged programs it starts next to itself
+do the rest. `skarn-panel-helper` talks to D-Bus, PipeWire and the network and decodes every image
+other programs send, under Landlock; `skarn-auth` does PAM and the polkit agent. They speak to Skarn
+over a socket pair, and nothing in the compositor blocks on them. The colours are `[decorations]`
+keys (`accent` and the `panel_*` keys, Breeze Dark by default); every other setting is a `[panel]`
+table.
+
+`docs/PANEL.md` is the guide: the parts, the keys, every `[panel]` key, the helpers' sandbox and files,
+what it contacts on the network (Open-Meteo and ipinfo.io for the weather, the ECB's rates), moving
+from the Quickshell port, and troubleshooting; `docs/UI-KIT.md` describes the kit it is drawn with, and
+`docs/S2-TTY-CHECKLIST.md` what to check on a real session.
+
 ## A desktop shell: the Quickshell port
 
-Skarn draws no bar, launcher or lock screen itself. The shell it was built for is a port of a
-Quickshell configuration, run with `qs -c skarn` and started by Skarn through
+Without the native panel Skarn draws no bar, launcher or lock screen itself. The shell it was built for
+is a port of a Quickshell configuration, run with `qs -c skarn` and started by Skarn through
 `[general] startup = ["qs -c skarn"]`. It lives in a git repository of its own under
 `~/.config/quickshell/skarn`, which belongs to its user and is not part of this repository. It
 uses only what Skarn offers any client, and shows what a shell can build on it:
@@ -563,17 +668,21 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
+| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`); Skarn's dialogs, the screenshot editor and the file chooser use them too |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`), `accent` and fourteen `panel_*` colours (the panel's; Breeze Dark defaults); Skarn's dialogs, the screenshot editor, the file chooser and the panel use them too |
 | `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator), `indicator_previews` (false: live window previews do not count as sharing) |
 | `[workspaces]` | `on_other_output` (`"swap"`/`"pull"`/`"jump"`), `back_and_forth` (false), `wrap` (true), `hide_special_on_switch` (true), `suspend_hidden` (true), `focus_follows_pointer` (true), `rules` (per workspace: `name`, `output`, `persistent`); see `docs/WORKSPACES.md` |
 | `[ipc]` | `enable` (true), `allow` (every class), `sandboxed_read` (none), `audit` (true); see `docs/IPC.md` |
 | `[screenshot]` | `path`, `save`, `clipboard`, `notify`, `copy_saves`, `freeze`, `cursor`, `tone_mapping`, `tone_mapping_knee`, `tone_mapping_peak`, `png_compression`, `ocr_command`, `ocr_language`, `ocr_save`, `colors`, `widths`, `text_sizes`, `text_font`, `text_bold`, `dim`, `window_snap`; see `docs/SCREENSHOT.md` |
-| `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on) |
-| `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies) |
+| `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on), and with the panel `lock_after` (300 s) and `screen_off_after` (600 s), 0 = never |
+| `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies), and for the panel's lock screen `pam_service` (`"skarn-lock"`), `pam_config_dir`, `lock_on_sleep` (true), `lock_on_logind_request` (true) |
+| `[panel]` | with `[general] panel = true`: `position` (`"bottom"`), `height` (46), `font`, `font_size` (13), `outputs`, `workspace_pills`, `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday`, `polkit_agent`, `sandbox`; the sub-tables `[panel.launcher]`, `[panel.weather]`, `[panel.notifications]`, `[panel.clipboard]`, `[panel.wallpaper]`, `[panel.mixer]`, `[panel.tray]` and `[panel.system_monitor]`; every key is in `docs/PANEL.md` |
+| `[blur]` | the global blur look: `enabled` (true), `size` (12 logical px), `passes` (3), `noise` (0.0117), `brightness` (0.8172), `contrast` (0.8916), `vibrancy` (0.1696), `vibrancy_darkness` (0), `xray` (false), `client_requests` (true: honour `ext-background-effect-v1` and KDE's blur); see `docs/EFFECTS.md` |
+| `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` | rules (at most 256): match fields (`app_id`, `title`, `namespace`, `kind`, ... as whole-value regular expressions, `exclude`) and effect fields (`opacity`, `opacity_inactive`, `opacity_fullscreen`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`, `blur_vibrancy`, `blur_xray`, `blur_radius`, `unset`); see `docs/EFFECTS.md` |
+| `[panel.effects.<kind>]` | opacity and blur per panel surface kind (`bar`, `launcher`, ..., `toast`, `lock`) or group (`popups`, `menus`, `covers`, `all`); see `docs/EFFECTS.md` |
 
 ## Logging
 
@@ -600,10 +709,15 @@ skarn --check-config path/to/config.toml
 ```
 
 Parses the file exactly as the compositor does and prints what it understood (the general,
-keyboard, input, capture, workspace, IPC, screenshot, idle, lock and decoration settings, the
+keyboard, input, capture, workspace, IPC, screenshot, panel, idle, lock and decoration settings, the
 outputs and every binding, key and pointer, with `(default)` or `(config)` after it), or the error
-with its line and column. The `screenshot:` line shows the path the next screenshot would get and
-whether the OCR program is found. Exit status 1 on failure.
+with its line and column. The `panel` lines check the panel's font, wallpaper folder and calculator,
+say where the helpers and the lock's PAM file are, and add notes for what `[general] startup` runs
+beside the panel and for `[binds]` entries over its default keys. The `screenshot:` line shows the path the next screenshot would get and
+whether the OCR program is found. The `blur`, `window_rules`, `layer_rules`, `panel_rules` and
+`panel effects` lines show the effects: each rule with its line, the anchored patterns it matches
+(`app_id=^(?:kitty)$`) and what it sets, followed by notes for rules that do nothing, blur sizes the
+passes cannot reach and panel colours that hide a blur. Exit status 1 on failure.
 
 ### Renderer self test and UI preview (no TTY needed)
 
@@ -678,6 +792,9 @@ what only a real session on the real machine can check.
 | `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` | Development: regular clients may bind the portal protocol too (`xdg-desktop-portal-skarn --dev`); every such bind is logged as an error |
 | `SKARN_PORTAL_NO_XDP_RESTART=1` | Do not restart an xdg-desktop-portal still running with Skarn's environment when Skarn exits (the portal reads it too, see below) |
 | `SKARN_DEBUG_THUMBNAILS=1` | Give every output, window and the all-outputs source a live thumbnail and show them in a strip at the top-left of every output |
+| `SKARN_PANEL_HELPER`, `SKARN_AUTH_HELPER` | The panel helper and skarn-auth binaries to start instead of the ones beside `skarn` or in the helper directory (development) |
+| `SKARN_PANEL_HELPER_LOG`, `SKARN_AUTH_LOG` | The helpers' log filters in `RUST_LOG` syntax (they do not read `RUST_LOG`) |
+| `SKARN_PANEL_OFFLINE=1` | The panel helper makes no network request at all |
 | `SKARN_LIBEXECDIR` (build time) | The directory of the portal and the file chooser baked into Skarn and the portal (default `/usr/lib/skarn`; the Makefile sets `$(LIBEXECDIR)/skarn`) |
 
 Skarn sets `SKARN_SOCKET` and `SKARN_EXE` for the programs it starts; `skarn msg` reads
@@ -722,7 +839,7 @@ src/synthetic/       synthetic input: the IPC's pointer and keys, virtual keyboa
                      the typist
 src/screenshot/      the screenshot tool: stills, composition, annotations, PNG, saving, OCR
 src/layer.rs         layer shell
-src/lock.rs          ext-session-lock
+src/lock.rs          ext-session-lock, and the panel's own lock
 src/idle.rs          ext-idle-notify, idle inhibitors
 src/power.rs         wlr-output-power-management, DPMS, [idle]
 src/activation.rs    xdg-activation and urgency
@@ -746,17 +863,26 @@ src/portal/          the portal's supervisor, session environment, skarn_portal_
                      dialog clients, notifications
 src/ui/              Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers, the
                      screenshot editor), the sharing indicator, the widget kit
+src/panel/           the native panel: config, the link to the helpers, the shell host, the bar and
+                     its components, the lock screen; src/helpers/ supervises the helpers
 src/foreign.rs       xdg-foreign v1 and v2 (parent windows for portal dialogs)
+src/effects/         opacity and blur by rule: config types, the rule engine, the client blur
+                     protocols, the backdrops and their cache (src/render/blur/ is the renderer's half)
 src/hooks.rs         notifications that cross subsystems
 protocols/           skarn-protocols: skarn_portal_v1, the vendored hyprland-toplevel-export, portal-probe
 ipc/                 skarn-ipc: every type of the IPC's wire, the client and `skarn msg`
 portal/              xdg-desktop-portal-skarn, the portal backend
 file-chooser/        skarn-file-chooser, the portal's file dialog (iced)
 e2e/                 skarn-e2e: the headless end-to-end suite and its test clients
-data/                routing files, session entry, the chooser's desktop file
+panel-proto/         skarn-panel-proto: the wire between Skarn and the panel's helpers
+panel-helper/        skarn-panel-helper: D-Bus, PipeWire, the network, image decoding
+auth/                skarn-auth: PAM for the lock screen, the polkit agent
+testkit/             skarn-testkit: private buses, PipeWire and fakes for the helpers' tests
+data/                routing files, session entry, the chooser's desktop file, the lock's PAM service,
+                     the control centre's weather drawings
 tools/cargo-runner.sh builds the portal and the chooser before `cargo run` starts Skarn
-docs/                ARCHITECTURE, WORKSPACES, IPC, SCREENSHOT, PORTAL, HDR, the TTY checklist
-docs/design/         the designs and contracts (portal/, shell/)
+docs/                ARCHITECTURE, WORKSPACES, IPC, SCREENSHOT, PORTAL, PANEL, UI-KIT, HDR, EFFECTS, the TTY checklists
+docs/design/         the designs and contracts (portal/, shell/, panel/, effects/)
 docs/apimaps/        Verified Smithay 0.7 API notes
 ```
 
@@ -776,9 +902,16 @@ ext-idle-notify and idle-inhibit, wlr-output-power-management, xdg-activation, t
 and data-control, keyboard-shortcuts-inhibit, single-pixel-buffer, virtual keyboards and pointers;
 the IPC and `skarn msg`; the screenshot tool; the headless backend and the end-to-end suite; and the
 Quickshell port.
+Milestone S2, the native panel: a bar, launcher, tray, notifications, mixer, control centre,
+clipboard manager, wallpaper, lock screen and polkit dialog drawn by Skarn, with two sandboxed
+helpers (`docs/PANEL.md`).
 
-Remaining: a panel drawn by Skarn itself (S2); window rules (`app_id` → workspace, opacity), pinned
-or sticky and always-on-top windows; wheel bindings (`Super` + wheel through workspaces) and
-touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file next to the SDR
-screenshot; blur and animations; a window switcher; linear-light compositing (blending currently
-happens in the encoded space); multi-GPU.
+Milestone EFX, effects: opacity and blur rules for windows, layer-shell surfaces and the panel, and
+client-requested blur (`docs/EFFECTS.md`).
+
+Remaining: the panel at other edges, a layer-shell arrange that lets a client bar stack above it;
+window rules for more than opacity and blur (`app_id` → workspace, size, position), blur of the popups
+of windows and layer surfaces, pinned or sticky and always-on-top windows; wheel bindings (`Super` +
+wheel through workspaces) and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR
+file next to the SDR screenshot; animations; a window switcher; linear-light compositing (blending
+currently happens in the encoded space; only the blur is computed in linear light); multi-GPU.

@@ -9,8 +9,19 @@
 //!
 //! An output's scene is its own element list ([`output_elements_at`]) at the output's scale
 //! and in its upright orientation, so the buffer holds the output's native resolution as the
-//! screen shows it. The pointer (and a drag icon) come first when the pointer is on the output;
-//! sessions that do not paint cursors draw the list without the pointer.
+//! screen shows it. With the panel on it holds the panel's wallpaper, bar, toast and popup bands
+//! as the display does, painted at the capture's scale, without the pictures of hover previews
+//! (02 §11.3); never the secure band, which is an overlay. The pointer (and a drag icon) come
+//! first when the pointer is on the output; sessions that do not paint cursors draw the list
+//! without the pointer.
+//!
+//! What the screen shows includes the blur: an output's list is built with the backdrops of its
+//! blurred windows and layer surfaces, from a [`BlurContext`] of the capture's own (its scale and
+//! its colour state, SDR, are not the display's). The caller runs the context's two phases around
+//! the scene: [`CaptureScene::track`] before anything probes it, [`CaptureScene::execute`] once
+//! something will be drawn. A window's scene has no backdrops, and neither has a thumbnail's:
+//! those of windows are the client's raw pixels (contract §3.5), those of outputs are drawn from
+//! the mirrors, which hold this scene.
 //!
 //! A window's scene is its client area as the client drew it ([`window_scene`]): the window's
 //! geometry, which leaves out client-side shadows, with its popups, but without Skarn's titlebar
@@ -33,7 +44,7 @@
 //! ([`cursor_scene`]): the compositor's image pixel for pixel, a client's cursor surface tree at
 //! the source's scale.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::renderer::{
@@ -46,6 +57,7 @@ use smithay::{
     desktop::{Space, Window},
     input::pointer::CursorImageStatus,
     output::Output,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
 };
 use tracing::warn;
@@ -58,12 +70,19 @@ use super::{
 };
 use crate::{
     backend::render_elements::{
-        capture_pointer_elements, framed_window_elements, output_elements_at, output_elements_except,
-        surface_tree_elements, ColorManaged, Hidden, OutputContent, SkarnRenderElement, SurfaceDescriptions,
+        capture_pointer_elements, framed_window_elements, output_elements_with, surface_tree_elements, ColorManaged,
+        Hidden, OutputContent, SkarnRenderElement, SurfaceDescriptions,
     },
     color::OutputColorState,
     cursor::Cursor,
     decor::Decorations,
+    effects::{
+        blurred::BlurScene,
+        config::BlurConfig,
+        context::{BlurContext, Executed, ListSpec, RenderGpu, Tracked},
+        view::EffectsMode,
+    },
+    panel::host::scene::ShellScene,
     render::{VulkanRenderer, VulkanTexture},
     state::DndIcon,
 };
@@ -78,6 +97,10 @@ pub(crate) struct CaptureScene {
     elements: Vec<SkarnRenderElement>,
     /// How many of `elements` are the pointer's.
     pointer_len: usize,
+    /// Where the elements below every window begin in `elements` (what an `xray` backdrop blurs);
+    /// `elements.len()` when the scene has no backdrops. Captures are not padded, so the index is
+    /// the one the list builder gave.
+    xray_start: usize,
     /// Views drawn behind the elements: the mirrors of the outputs, for the all-outputs source.
     textures: Vec<TextureRenderElement<VulkanTexture>>,
     /// What shows where no element does.
@@ -107,11 +130,29 @@ impl CaptureScene {
         self.hdr_content
     }
 
+    /// Phase one of the scene's blur (contract §5.7), CPU only: what changed beneath each of its
+    /// backdrops since the last scene `context` tracked. It goes before anything probes the
+    /// scene, so that the probes see the backdrops' damage. The list is the whole one, the
+    /// pointer's elements included: they are in front of everything, so no backdrop has them
+    /// beneath it, and sessions that draw without the pointer share the same backdrops.
+    pub fn track(&self, context: &mut BlurContext, now: Instant) -> Tracked {
+        context.track(&self.elements, self.xray_start, self.clear, now)
+    }
+
+    /// Phase two, GPU: draws the pictures the backdrops of the last [`CaptureScene::track`] need.
+    /// It goes once something of the scene will be drawn, and before it is: an idle scene runs
+    /// no job. The renderer is in the colour state the scene is drawn in.
+    pub fn execute(&self, context: &mut BlurContext, renderer: &mut VulkanRenderer, now: Instant) -> Executed {
+        let color = renderer.output_color();
+        context.execute(&mut RenderGpu { renderer, color }, &self.elements, self.clear, now)
+    }
+
     /// A scene of `elements` (front to back) without the pointer, over `clear`.
     #[cfg(test)]
     pub fn for_test(elements: Vec<SkarnRenderElement>, clear: Color32F) -> Self {
         CaptureScene {
             hdr_content: false,
+            xray_start: elements.len(),
             elements,
             pointer_len: 0,
             textures: Vec::new(),
@@ -134,9 +175,19 @@ pub(crate) struct CapturePointer<'a> {
     pub now: Duration,
 }
 
+/// What an output's scene needs to have the blur: the context that keeps the backdrops' pictures
+/// (one per source, so that a session that draws the scene again finds them) and the global
+/// `[blur]` the surfaces' looks are laid over.
+pub(crate) struct CaptureBlur<'a> {
+    pub context: &'a mut BlurContext,
+    pub config: &'a BlurConfig,
+}
+
 /// The scene of `output`, which sits at `geometry` in the global layout, drawn at `scale`.
 /// `hidden` leaves client surfaces out (the screenshot tool's `hide_pid`, contract A36); captures
-/// pass `None`.
+/// pass `None`. `shell` is the panel's part (`Panel::scene` for a capture), `None` while it has
+/// no surface. `blur` puts the backdrops of the blurred surfaces in the list, as the display has
+/// them; `None` draws them without blur (a device that cannot, `[blur] enabled = false`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn output_scene(
     renderer: &mut VulkanRenderer,
@@ -147,7 +198,12 @@ pub(crate) fn output_scene(
     pointer: &CapturePointer<'_>,
     scale: Scale<f64>,
     hidden: Option<Hidden<'_>>,
+    mut shell: Option<&mut ShellScene<'_>>,
+    blur: Option<CaptureBlur<'_>>,
 ) -> CaptureScene {
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(output, renderer, decorations);
+    }
     let sdr = OutputColorState::SDR;
     let origin = geometry.loc.to_f64();
     let mut front = Vec::new();
@@ -172,12 +228,35 @@ pub(crate) fn output_scene(
             front.extend(surface_tree_elements(renderer, &icon.surface, position, scale, Kind::Unspecified, &sdr));
         }
     }
-    let (elements, clear, content) = match hidden {
-        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden),
-        None => output_elements_at(output, space, decorations, front, renderer, &sdr, scale),
-    };
+    // The list's space is the output's mode before its transform, which is the buffer's size: a
+    // capture is upright.
+    let mode_size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
+    let list_size = output.current_transform().invert().transform_size(mode_size);
+    let mut blur_scene = blur.map(|blur| {
+        let spec = ListSpec {
+            scale,
+            size: list_size,
+            color: sdr,
+        };
+        BlurScene::new(blur.context, blur.config, spec)
+    });
+    let none = |_: &WlSurface| false;
+    let (elements, clear, content) = output_elements_with(
+        output,
+        space,
+        decorations,
+        front,
+        renderer,
+        &sdr,
+        scale,
+        hidden.unwrap_or(&none),
+        shell,
+        None,
+        blur_scene.as_mut(),
+    );
     CaptureScene {
         hdr_content: content.hdr_content,
+        xray_start: content.xray_start.unwrap_or(elements.len()),
         elements,
         pointer_len,
         textures: Vec::new(),
@@ -227,6 +306,7 @@ pub(crate) fn window_scene(
     elements.extend(window_elements(renderer, window, location, scale, &mut hdr_content));
     CaptureScene {
         hdr_content,
+        xray_start: elements.len(),
         elements,
         pointer_len,
         textures: Vec::new(),
@@ -268,6 +348,7 @@ pub(crate) fn all_outputs_scene(
     CaptureScene {
         hdr_content: false,
         pointer_len: elements.len(),
+        xray_start: elements.len(),
         elements,
         textures,
         clear: Color32F::BLACK,
@@ -317,6 +398,7 @@ pub(crate) fn cursor_scene(renderer: &mut VulkanRenderer, pointer: &PointerImage
     };
     CaptureScene {
         hdr_content: false,
+        xray_start: elements.len(),
         elements,
         pointer_len: 0,
         textures: Vec::new(),
@@ -373,9 +455,11 @@ pub(crate) fn framed_window_scene(
         scale,
         &sdr,
         &mut content,
+        EffectsMode::Raw,
     ));
     CaptureScene {
         hdr_content: hdr_content || content.hdr_content,
+        xray_start: elements.len(),
         elements,
         pointer_len,
         textures: Vec::new(),

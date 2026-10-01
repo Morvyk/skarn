@@ -4,7 +4,8 @@
 //! solid rectangles and textured quads, waits on the exported sync_file, reads the pixels
 //! back through `ExportMem` and checks them. Also proves zero-copy rendering by CPU-mapping a
 //! linear buffer, exercises the dma-buf texture path, partial texture updates and content
-//! preservation across frames (buffer age). The HDR section renders into an FP16 PQ/BT.2020
+//! preservation across frames (buffer age), rounded clips and the drop shadow against a CPU model
+//! of its shader. The HDR section renders into an FP16 PQ/BT.2020
 //! target and checks the shader conversion against the CPU reference in
 //! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
 //! target. The offscreen section renders into textures (`Offscreen`/`Bind<VulkanTexture>`),
@@ -16,7 +17,9 @@
 //! shm fourcc, checks that readbacks go to memory the CPU caches and times reading a whole 4K
 //! frame back. The last section renders 32 frames back to back behind a slow one, so
 //! the frame slot ring has to grow instead of stalling the CPU, and checks every frame's
-//! pixels. Exits non-zero on any mismatch.
+//! pixels. The blur section runs the backdrop blur's chain against the CPU reference in
+//! [`super::blur::reference`], its composite against the look, the colour working state round trip
+//! and eight chains behind a slow frame, and times a 4K chain. Exits non-zero on any mismatch.
 
 use std::error::Error;
 use std::fmt::Display;
@@ -40,8 +43,10 @@ use smithay::backend::renderer::{
 };
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
+use super::blur::{self, reference, BlurImages, BlurLook, BlurPlan};
 use super::{
-    CornerClip, PendingReadback, VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS,
+    shadow_coverage, CornerClip, PendingReadback, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget,
+    VulkanTexture, MAX_FRAME_SLOTS,
 };
 use crate::color::{math, HdrToSdr, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
@@ -613,6 +618,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     report.pixel("rounded texture: cut bottom-right at (40,90)", pixel(&rounded, 40, 90), background, 2);
     report.pixel("rounded texture: centre at (26,76)", pixel(&rounded, 26, 76), white, 0);
 
+    // ---- (8c) the drop shadow against the CPU model of its shader ------------------------
+    shadow_checks(&mut renderer, &mut report, &mut scanout, size)?;
+
     // ---- (9) shm-style import formats and copy_texture ----------------------------------
     let shm_formats: Vec<_> = renderer.shm_formats().collect();
     report.check(
@@ -683,6 +691,12 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (13) growable frame-slot ring: 32 frames back to back behind a slow one ---------
     slot_ring_checks(&mut renderer, &mut report, &gbm, &checker_tex, size)?;
 
+    // ---- (14) what a frame costs: the scissored area follows the damage, in SDR and in HDR --
+    cost_checks(&mut renderer, &mut report, &checker_tex)?;
+
+    // ---- (15) the backdrop blur: chain, composite and working state against the CPU reference --
+    blur_checks(&mut renderer, &mut report, &path)?;
+
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
     drop(scanout_tex);
     renderer.cleanup_texture_cache()?;
@@ -691,6 +705,156 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     if report.failed > 0 {
         return Err(format!("{} check(s) failed", report.failed).into());
     }
+    Ok(())
+}
+
+/// What a frame costs (DMG.1): the renderer counts the pixels its scissors cover
+/// ([`VulkanRenderer::take_stats`]), and a frame with one pixel of damage covers about one pixel
+/// per layer drawn over it, not the target, whatever the output's colour state: there is no
+/// full-target pass (no tone map, no encode, no copy) to add to it. A 4K target keeps the figure
+/// honest: a stray full-target draw would show as 8 294 400.
+fn cost_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    checker_tex: &VulkanTexture,
+) -> Result<(), Box<dyn Error>> {
+    const W: i32 = 3840;
+    const H: i32 = 2160;
+    let size: Size<i32, Physical> = Size::from((W, H));
+    for (name, format, state) in [
+        ("SDR", Fourcc::Argb8888, OutputColorState::SDR),
+        (
+            "HDR",
+            Fourcc::Abgr16161616f,
+            OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22),
+        ),
+    ] {
+        if !renderer.offscreen_formats().contains(&format) {
+            report.check(&format!("frame cost, {name}"), true, "skipped: no such offscreen format");
+            continue;
+        }
+        renderer.set_output_color(state);
+        let mut target_texture = renderer.create_buffer(format, Size::from((W, H)))?;
+        // The first frame fills the target, as any first frame does.
+        {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.finish()?.wait()?;
+        }
+        let _ = renderer.take_stats();
+        // One pixel of damage under a solid, a texture and the clear behind them.
+        let sync = {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[rect(1000, 500, 1, 1)])?;
+            frame.draw_solid(rect(900, 400, 300, 300), &[rect(100, 100, 1, 1)], RED)?;
+            frame.render_texture_from_to(
+                checker_tex,
+                buffer_rect(4.0, 4.0),
+                rect(900, 400, 300, 300),
+                &[rect(100, 100, 1, 1)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        sync.wait()?;
+        let stats = renderer.take_stats();
+        let total = stats.total();
+        report.check(
+            &format!("{name}: a frame with one pixel of damage covers one pixel per layer"),
+            stats.frames == 1 && total.draws == 3 && total.area == 3 && stats.clear.area == 1,
+            format!("{stats:?}"),
+        );
+        // Rectangles of damage: exactly their area, whatever the element around them.
+        {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.draw_solid(rect(0, 0, W, H), &[rect(10, 10, 40, 30), rect(200, 200, 8, 8)], RED)?;
+            frame.finish()?.wait()?;
+        }
+        let stats = renderer.take_stats();
+        report.check(
+            &format!("{name}: two damage rectangles cover exactly their area"),
+            stats.solid.draws == 2 && stats.solid.area == 40 * 30 + 64 && stats.total().area == stats.solid.area,
+            format!("{stats:?}"),
+        );
+    }
+    renderer.set_output_color(OutputColorState::SDR);
+    Ok(())
+}
+
+/// The drop shadow (02 §6.2): a white shadow of a rounded box over the clear colour, read back
+/// and compared with [`shadow_coverage`], the CPU model of `shaders/shadow.frag`, along a row and
+/// a column through the box's centre (the Gaussian's centre, its edges and its far tail), at a
+/// corner and past its reach. It is drawn in two damage rectangles with a corner clip left
+/// pending, which must change nothing: the shader reads the clip's slots as its box, so a clip
+/// that reached it would move the whole shadow into the top-left corner.
+fn shadow_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    scanout: &mut Dmabuf,
+    size: Size<i32, Physical>,
+) -> Result<(), Box<dyn Error>> {
+    // An 80 x 40 box centred at (128, 64), corners of 10, blurred by σ = 6.
+    let (bx, by, bw, bh, sigma) = (88, 44, 80, 40, 6.0);
+    let shadow = ShadowParams {
+        rect: rect(bx, by, bw, bh),
+        radii: [10.0; 4],
+        sigma,
+        color: WHITE,
+    };
+    let reach = ShadowParams::reach(sigma);
+    let dst = rect(bx - reach, by - reach, bw + 2 * reach, bh + 2 * reach);
+    let pixels = {
+        let mut target = renderer.bind(scanout)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.set_corner_clip(Some(CornerClip::uniform(rect(0, 0, 8, 8), 4.0)));
+            let (w, h) = (dst.size.w, dst.size.h);
+            frame.draw_shadow(dst, &[rect(0, 0, w, h / 2), rect(0, h / 2, w, h - h / 2)], &shadow);
+            frame.finish()?
+        };
+        report.check("shadow frame sync point wait", sync.wait().is_ok(), "");
+        readback(renderer, &target)?
+    };
+    // White over the clear colour, blended in the target's encoding by the coverage.
+    let model = |x: i32, y: i32| {
+        let box_ = [bx as f32, by as f32, bw as f32, bh as f32];
+        let c = shadow_coverage((x as f32 + 0.5, y as f32 + 0.5), box_, [10.0; 4], sigma);
+        let bg = CLEAR.components();
+        let over = blend_over([c, c, c, c], bg);
+        bgra(over[0], over[1], over[2], over[3])
+    };
+    let white = bgra(1.0, 1.0, 1.0, 1.0);
+    let background = bgra(0.1, 0.2, 0.3, 1.0);
+    report.pixel("shadow: the Gaussian's centre is the colour", pixel(&pixels, 128, 64), white, 1);
+    report.pixel("shadow: the model's centre", pixel(&pixels, 128, 64), model(128, 64), 2);
+    report.pixel("shadow: half covered on the left edge", pixel(&pixels, 88, 64), model(88, 64), 2);
+    report.pixel("shadow: half covered on the top edge", pixel(&pixels, 128, 44), model(128, 44), 2);
+    report.pixel("shadow: the tail 1σ out", pixel(&pixels, 81, 64), model(81, 64), 2);
+    report.pixel("shadow: the corner", pixel(&pixels, 90, 46), model(90, 46), 2);
+    report.pixel("shadow: the far tail 3σ out", pixel(&pixels, 70, 64), background, 1);
+    report.pixel("shadow: nothing past its reach", pixel(&pixels, 60, 64), background, 2);
+    // Every pixel of the row and the column through the centre, across both damage rectangles.
+    let row = (dst.loc.x..dst.loc.x + dst.size.w).map(|x| (x, 64));
+    let column = (dst.loc.y..dst.loc.y + dst.size.h).map(|y| (128, y));
+    let worst = row
+        .chain(column)
+        .map(|(x, y)| {
+            let (got, want) = (pixel(&pixels, x, y), model(x, y));
+            let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max().unwrap_or(0);
+            (off, x, y, got, want)
+        })
+        .max_by_key(|(off, ..)| *off);
+    report.check(
+        "shadow: the row and the column through the centre follow the model",
+        worst.is_some_and(|(off, ..)| off <= 2),
+        format!("worst (difference, x, y, got, model): {worst:?}"),
+    );
     Ok(())
 }
 
@@ -2075,6 +2239,879 @@ fn slot_ring_checks(
         "slot ring: an idle GPU reuses the ring instead of growing it",
         renderer.frame_slots() == grown,
         format!("{} slots after {} more frames", renderer.frame_slots(), MAX_FRAME_SLOTS + 1),
+    );
+    Ok(())
+}
+
+// ---- the backdrop blur (EFX.6) ---------------------------------------------------------------
+
+/// What `S` holds outside the region a chain is told is valid: far from any scene value, so a tap
+/// that read past the clamp would show at once (and a NaN read with weight 0 would too).
+const BLUR_GARBAGE: f32 = 1000.0;
+
+/// How far the GPU chain may be from the reference that stores FP16 as the device does, relative to
+/// the value (contract 10.2 says 2e-3): three units in the last place of an FP16 value near 1 (9.8e-4
+/// each), which covers the order the GPU adds four weighted taps in and the rounding of eleven passes
+/// that differ by one unit now and then.
+const BLUR_TOLERANCE: f32 = 3e-3;
+
+/// The plans a chain is checked against: every level count with offsets from the gentlest to the
+/// largest, and the fractional ones the worked plans of the design use.
+const BLUR_OFFSETS: [f32; 5] = [0.5, 1.0, 1.93, 3.0, 4.0];
+
+/// A small deterministic generator for the test scenes.
+struct Xorshift(u64);
+
+impl Xorshift {
+    /// The next value in `[0, 1)`.
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / 16_777_216.0
+    }
+}
+
+/// The five images of contract 10.2 (an impulse, a split, a gradient, seeded noise and HDR values)
+/// and a constant one, `w` x `h`.
+fn blur_scenes(w: usize, h: usize) -> Vec<(&'static str, reference::Image)> {
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    let (fw, fh) = (w as f32, h as f32);
+    let impulse = reference::Image::from_fn(w, h, |x, y| {
+        [if (x, y) == (w / 2 + 1, h / 2 - 1) { 1.0 } else { 0.0 }; 3]
+    });
+    let split = reference::Image::from_fn(w, h, |x, _| if x < w / 2 { [0.2; 3] } else { [3.0; 3] });
+    let gradient = reference::Image::from_fn(w, h, |x, y| [x as f32 / fw, y as f32 / fh, (x + y) as f32 / (fw + fh)]);
+    let noise = reference::Image::from_fn(w, h, |_, _| [rng.next(), rng.next(), rng.next()]);
+    let hdr = reference::Image::from_fn(w, h, |_, _| {
+        [rng.next(), rng.next(), rng.next()].map(|v| 10f32.powf(v * 3.0 - 1.5))
+    });
+    let constant = reference::Image::filled(w, h, [0.25, 1.0, 5.0]);
+    vec![
+        ("impulse", impulse),
+        ("split", split),
+        ("gradient", gradient),
+        ("noise", noise),
+        ("hdr", hdr),
+        ("constant", constant),
+    ]
+}
+
+/// A plan with the numbers the chain reads.
+fn chain_plan(levels: u32, offset: f32) -> BlurPlan {
+    BlurPlan {
+        levels,
+        offset,
+        reach: super::blur::plan::support_for(levels, offset),
+        target: 0.0,
+    }
+}
+
+/// Reads an FP16 texture back as RGBA floats, `w` x `h` from its corner.
+fn read_fp16(
+    renderer: &mut VulkanRenderer,
+    texture: &VulkanTexture,
+    w: i32,
+    h: i32,
+) -> Result<Vec<[f32; 4]>, Box<dyn Error>> {
+    let mapping = renderer.copy_texture(texture, Rectangle::from_size((w, h).into()), Fourcc::Abgr16161616f)?;
+    let data = renderer.map_texture(&mapping)?;
+    Ok(data
+        .chunks_exact(8)
+        .map(|p| [0, 1, 2, 3].map(|i| f16_to_f32(u16::from_le_bytes([p[2 * i], p[2 * i + 1]]))))
+        .collect())
+}
+
+/// Draws `scene` into `S` of `images` exactly (an opaque copy, in the default colour state, which
+/// passes FP16 through), and [`BLUR_GARBAGE`] over the rest of the allocation.
+fn fill_scene(
+    renderer: &mut VulkanRenderer,
+    images: &mut BlurImages,
+    scene: &reference::Image,
+) -> Result<(), Box<dyn Error>> {
+    let size = images.size();
+    let (w, h) = (size.w as usize, size.h as usize);
+    let mut pixels = vec![[BLUR_GARBAGE, BLUR_GARBAGE, BLUR_GARBAGE, 1.0]; w * h];
+    for y in 0..scene.h {
+        for x in 0..scene.w {
+            let c = scene.at(x, y);
+            pixels[y * w + x] = [c[0], c[1], c[2], 1.0];
+        }
+    }
+    let (bytes, _) = encode_f16(&pixels);
+    let source = renderer.import_memory(&bytes, Fourcc::Abgr16161616f, Size::from((w as i32, h as i32)), false)?;
+    renderer.set_output_color(OutputColorState::SDR);
+    let mut target = renderer.bind(images.scene_mut())?;
+    let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+    frame.render_texture_from_to(
+        &source,
+        buffer_rect(w as f64, h as f64),
+        full_rect(size),
+        &[full_rect(size)],
+        &[full_rect(size)],
+        Transform::Normal,
+        1.0,
+    )?;
+    let _ = frame.finish()?;
+    Ok(())
+}
+
+/// The largest error of `got` (the RGBA of a level 1 of `w` x `h`) against the reference `want`,
+/// relative to the reference's value (absolute below 1e-3), and where it is.
+fn worst_error(got: &[[f32; 4]], want: &reference::Image) -> (f32, String) {
+    let mut worst = (0.0f32, String::new());
+    for y in 0..want.h {
+        for x in 0..want.w {
+            let (g, w) = (got[y * want.w + x], want.at(x, y));
+            for k in 0..3 {
+                let err = (g[k] - w[k]).abs() / w[k].abs().max(1e-3);
+                if err > worst.0 || err.is_nan() {
+                    worst = (
+                        if err.is_nan() { f32::INFINITY } else { err },
+                        format!("({x},{y}).{k}: {} vs {}", g[k], w[k]),
+                    );
+                }
+            }
+            if (g[3] - 1.0).abs() > 1e-3 {
+                worst = (f32::INFINITY, format!("({x},{y}) alpha {}", g[3]));
+            }
+        }
+    }
+    worst
+}
+
+/// How a GPU stores a float into an FP16 target: to nearest, or toward zero (the ROP of the GPU this
+/// was written on truncates: the chain then loses up to one unit in the last place of a value per
+/// pass, about 5e-4 of it on average, and over the eleven passes of six levels a few per mille,
+/// always downwards). Invisible in a blur, but more than a bound of 2e-3 against an FP32
+/// reference can take, so the test measures the device and runs the reference through the same
+/// rounding after every pass ([`reference_on_device`]).
+#[derive(Clone, Copy, Debug)]
+struct Fp16Store {
+    /// A float written to an FP16 target loses its low bits rather than being rounded.
+    toward_zero: bool,
+}
+
+impl Fp16Store {
+    /// `v` as an FP16 target holds it.
+    fn store(self, v: f32) -> f32 {
+        let bits = f32_to_f16(v);
+        let nearest = f16_to_f32(bits);
+        if self.toward_zero && nearest.abs() > v.abs() {
+            f16_to_f32(bits - 1)
+        } else {
+            nearest
+        }
+    }
+
+    /// `image` as an FP16 target holds it.
+    fn stored(self, mut image: reference::Image) -> reference::Image {
+        for texel in &mut image.px {
+            *texel = texel.map(|v| self.store(v));
+        }
+        image
+    }
+}
+
+/// The reference chain as this device runs it: `reference.rs`'s passes with the device's FP16
+/// storage after every one. (`reference::blur` in FP32 is the ground truth; this is the ground
+/// truth of the hardware, so what is left between the GPU and it is a real error.)
+fn reference_on_device(scene: &reference::Image, plan: &BlurPlan, store: Fp16Store) -> reference::Image {
+    let mut sizes = vec![(scene.w, scene.h)];
+    let mut levels = vec![store.stored(scene.clone())];
+    for _ in 0..plan.levels {
+        let next = store.stored(reference::down_pass(levels.last().expect("level 0"), plan.offset));
+        sizes.push((next.w, next.h));
+        levels.push(next);
+    }
+    let mut image = levels.pop().expect("the deepest level");
+    for level in (1..plan.levels as usize).rev() {
+        image = store.stored(reference::up_pass(&image, plan.offset, sizes[level].0, sizes[level].1));
+    }
+    image
+}
+
+/// Measures the device: what it stores for a float between two FP16 values (`1 + 0.75 * 2^-10` is
+/// `1` truncated and `1 + 2^-10` rounded).
+fn measure_fp16_store(renderer: &mut VulkanRenderer) -> Result<Fp16Store, Box<dyn Error>> {
+    renderer.set_output_color(OutputColorState::SDR);
+    let size: Size<i32, Physical> = Size::from((4, 4));
+    let mut texture = renderer.create_buffer(Fourcc::Abgr16161616f, Size::from((4, 4)))?;
+    {
+        let mut target = renderer.bind(&mut texture)?;
+        let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+        let probe = 1.0 + 0.75 * 2f32.powi(-10);
+        frame.draw_solid(
+            full_rect(size),
+            &[full_rect(size)],
+            Color32F::new(probe, probe, probe, 1.0),
+        )?;
+        let _ = frame.finish()?;
+    }
+    let stored = read_fp16(renderer, &texture, 4, 4)?[0][0];
+    Ok(Fp16Store {
+        toward_zero: stored == 1.0,
+    })
+}
+
+/// The blur's GPU tests (contract 10.2 and 4.8): the chain against the CPU reference, the
+/// composite against the look, the working state, and the no-stall promise.
+fn blur_checks(renderer: &mut VulkanRenderer, report: &mut Report, path: &Path) -> Result<(), Box<dyn Error>> {
+    report.check(
+        "the device can run the blur (FP16 offscreen targets)",
+        renderer.blur_supported(),
+        "",
+    );
+    if !renderer.blur_supported() {
+        return Ok(());
+    }
+    let store = measure_fp16_store(renderer)?;
+    println!(
+        "blur: this device stores a float into an FP16 target {}",
+        if store.toward_zero { "toward zero" } else { "to nearest" }
+    );
+    blur_chain_checks(renderer, report, store)?;
+    backdrop_checks(renderer, report)?;
+    working_state_checks(renderer, report)?;
+    // The stall checks need a ring that has not grown yet: a renderer of their own.
+    let mut fresh = create_renderer(path)?;
+    blur_stall_checks(&mut fresh, report, store)?;
+    blur_timing(renderer, report)?;
+    Ok(())
+}
+
+/// The chain against `reference.rs`: six images, every level count with five offsets, on images
+/// that fill their allocation and on ones that leave a margin full of garbage.
+fn blur_chain_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    store: Fp16Store,
+) -> Result<(), Box<dyn Error>> {
+    let plans: Vec<BlurPlan> = (1..=6)
+        .flat_map(|levels| BLUR_OFFSETS.map(|offset| chain_plan(levels, offset)))
+        .collect();
+    for (w, h) in [(64usize, 64usize), (61, 45)] {
+        let scenes = blur_scenes(w, h);
+        let mut images = (1..=6)
+            .map(|levels| renderer.blur_images(Size::from((w as i32, h as i32)), levels))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut worst = vec![(0.0f32, String::new()); scenes.len()];
+        let mut worst_device = vec![(0.0f32, String::new()); scenes.len()];
+        for plan in &plans {
+            let images = &mut images[plan.levels as usize - 1];
+            for (k, (_, scene)) in scenes.iter().enumerate() {
+                fill_scene(renderer, images, scene)?;
+                renderer.blur_chain(images, plan, Size::from((w as i32, h as i32)))?;
+                let (w1, h1) = BlurPlan::level_size((w as u32, h as u32), 1);
+                let got = read_fp16(renderer, images.backdrop(), w1 as i32, h1 as i32)?;
+                let (err, at) = worst_error(&got, &reference::blur(scene, plan));
+                if err > worst[k].0 {
+                    worst[k] = (err, format!("P{} o{} at {at}", plan.levels, plan.offset));
+                }
+                let (err, at) = worst_error(&got, &reference_on_device(scene, plan, store));
+                if err > worst_device[k].0 {
+                    worst_device[k] = (err, format!("P{} o{} at {at}", plan.levels, plan.offset));
+                }
+            }
+        }
+        for (((name, _), (err, at)), (err_device, at_device)) in scenes.iter().zip(&worst).zip(&worst_device) {
+            report.check(
+                &format!("GPU blur equals the reference: {name} {w}x{h}, {} plans", plans.len()),
+                *err_device <= BLUR_TOLERANCE,
+                format!(
+                    "worst error {err_device:.2e} against the reference with this device's FP16 stores \
+                     (tolerance {BLUR_TOLERANCE:.0e}) at {at_device}; against the FP32 reference {err:.2e} at {at}"
+                ),
+            );
+        }
+    }
+
+    // What the chain refuses.
+    let mut images = renderer.blur_images(Size::from((64, 64)), 2)?;
+    let undrawn = renderer.blur_chain(&images, &chain_plan(2, 1.0), Size::from((64, 64)));
+    report.check(
+        "a chain over a scene nobody drew is refused",
+        undrawn.is_err(),
+        format!("{undrawn:?}"),
+    );
+    fill_scene(renderer, &mut images, &reference::Image::filled(64, 64, [0.5; 3]))?;
+    let deep = renderer.blur_chain(&images, &chain_plan(3, 1.0), Size::from((64, 64)));
+    let big = renderer.blur_chain(&images, &chain_plan(2, 1.0), Size::from((65, 64)));
+    let empty = renderer.blur_chain(&images, &chain_plan(2, 1.0), Size::from((0, 64)));
+    report.check(
+        "a plan deeper than the images, or a region larger or empty, is refused",
+        deep.is_err() && big.is_err() && empty.is_err(),
+        format!("{deep:?}; {big:?}; {empty:?}"),
+    );
+    let none = renderer.blur_images(Size::from((0, 8)), 2);
+    let many = renderer.blur_images(Size::from((8, 8)), 7);
+    report.check(
+        "images of no size or seven levels are refused",
+        none.is_err() && many.is_err(),
+        "",
+    );
+    report.check(
+        "images of 100x37 at three levels are rounded up and counted",
+        {
+            let i = renderer.blur_images(Size::from((100, 37)), 3)?;
+            i.size() == Size::from((104, 40))
+                && i.levels() == 3
+                && i.bytes() == 8 * (104 * 40 + 52 * 20 + 26 * 10 + 13 * 5)
+        },
+        "",
+    );
+    Ok(())
+}
+
+/// A scene with highlights, the one the composite checks blur.
+fn backdrop_scene() -> reference::Image {
+    reference::Image::from_fn(64, 64, |x, y| {
+        [
+            1.6 * x as f32 / 64.0,
+            0.8 * y as f32 / 64.0,
+            0.3 + 0.5 * x as f32 / 64.0,
+        ]
+    })
+}
+
+/// The composite: `draw_backdrop` against `look_reference` over the reference chain, into the
+/// working state, an 8-bit SDR target and an FP16 PQ one; with damage, alpha and a rounded clip.
+fn backdrop_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let scene = backdrop_scene();
+    let plan = chain_plan(2, 1.93);
+    let b_ref = reference::blur(&scene, &plan);
+    let composite = reference::composite(&b_ref, 64, 64);
+    let mut images = renderer.blur_images(Size::from((64, 64)), 2)?;
+    fill_scene(renderer, &mut images, &scene)?;
+    renderer.blur_chain(&images, &plan, Size::from((64, 64)))?;
+
+    let hyprland = BlurLook {
+        noise: 0.0117,
+        brightness: 0.8172,
+        contrast: 0.8916,
+        vibrancy: 0.1696,
+        vibrancy_darkness: 0.0,
+    };
+    let hdr_state = OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22);
+    let target_size: Size<i32, Physical> = Size::from((96, 80));
+    let (at_x, at_y) = (8, 4);
+    let region = rect(at_x, at_y, 64, 64);
+    let src = Rectangle::<f64, BufferCoord>::new((0.0, 0.0).into(), (32.0, 32.0).into());
+    // What the look makes of the reference's composite at a target pixel.
+    let looked = |i: usize, j: usize, look: &BlurLook| {
+        blur::look_reference(
+            composite.at(i, j),
+            look,
+            ((at_x as usize + i) as u32, (at_y as usize + j) as u32),
+        )
+    };
+    let [clear_r, clear_g, clear_b, _] = CLEAR.components();
+    let clear_rgb = [clear_r, clear_g, clear_b];
+
+    // (a) Into the working state itself (FP16, linear, 1.0 = SDR white), damage everywhere.
+    for (name, look) in [
+        ("neutral look", BlurLook::NEUTRAL),
+        ("the default look with grain", hyprland),
+    ] {
+        let output = OutputColorState::SDR;
+        let working = blur::working_state(&output);
+        renderer.set_output_color(working);
+        let mut target_tex = renderer.create_buffer(Fourcc::Abgr16161616f, Size::from((96, 80)))?;
+        {
+            let mut target = renderer.bind(&mut target_tex)?;
+            let mut frame = renderer.render(&mut target, target_size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(target_size)])?;
+            frame.set_source_color(working.description);
+            frame.draw_backdrop(images.backdrop(), src, region, &[rect(0, 0, 64, 64)], &look, 1.0)?;
+            let _ = frame.finish()?;
+        }
+        let got = read_fp16(renderer, &target_tex, 96, 80)?;
+        let mut worst = (0.0f32, (0, 0));
+        for j in 0..64 {
+            for i in 0..64 {
+                let want = looked(i, j, &look);
+                let g = got[(at_y as usize + j) * 96 + at_x as usize + i];
+                for k in 0..3 {
+                    let err = (g[k] - want[k]).abs() / want[k].abs().max(1e-3);
+                    if err > worst.0 {
+                        worst = (err, (i, j));
+                    }
+                }
+            }
+        }
+        report.check(
+            &format!("backdrop composite into the working state equals look_reference: {name}"),
+            worst.0 <= 3e-3,
+            format!("worst error {:.2e} at {:?} (tolerance 3e-3)", worst.0, worst.1),
+        );
+        let clear_linear = blur::to_working(&output, &ImageDescription::SDR_SRGB, clear_rgb);
+        report.pixel_f32(
+            &format!("backdrop composite leaves what it does not cover alone: {name}"),
+            got[0],
+            [clear_linear[0], clear_linear[1], clear_linear[2], 1.0],
+            2e-3,
+        );
+    }
+
+    // (b) Onto the real encodings: 8-bit SDR (gamma 2.2 and sRGB curves) and FP16 PQ.
+    let outputs = [
+        ("SDR gamma 2.2", OutputColorState::SDR, Fourcc::Argb8888),
+        (
+            "SDR sRGB",
+            OutputColorState {
+                sdr_transfer: SdrTransfer::Srgb,
+                ..OutputColorState::SDR
+            },
+            Fourcc::Argb8888,
+        ),
+        ("HDR PQ", hdr_state, Fourcc::Abgr16161616f),
+    ];
+    for (name, output, format) in outputs {
+        let working = blur::working_state(&output);
+        renderer.set_output_color(output);
+        let mut target_tex = renderer.create_buffer(format, Size::from((96, 80)))?;
+        {
+            let mut target = renderer.bind(&mut target_tex)?;
+            let mut frame = renderer.render(&mut target, target_size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(target_size)])?;
+            frame.set_source_color(working.description);
+            frame.draw_backdrop(images.backdrop(), src, region, &[rect(0, 0, 64, 64)], &hyprland, 1.0)?;
+            let _ = frame.finish()?;
+        }
+        let mut worst = (0.0f32, (0, 0));
+        let read: Vec<[f32; 4]> = if format == Fourcc::Argb8888 {
+            let mapping =
+                renderer.copy_texture(&target_tex, Rectangle::from_size((96, 80).into()), Fourcc::Argb8888)?;
+            let data = renderer.map_texture(&mapping)?;
+            data.chunks_exact(4)
+                .map(|p| [p[2], p[1], p[0], p[3]].map(|v| f32::from(v) / 255.0))
+                .collect()
+        } else {
+            read_fp16(renderer, &target_tex, 96, 80)?
+        };
+        let tolerance = if format == Fourcc::Argb8888 { 2.5 / 255.0 } else { 2e-3 };
+        for j in 0..64 {
+            for i in 0..64 {
+                let want = blur::from_working(&output, looked(i, j, &hyprland));
+                let g = read[(at_y as usize + j) * 96 + at_x as usize + i];
+                for k in 0..3 {
+                    let err = (g[k] - want[k].clamp(0.0, 1.0)).abs();
+                    if err > worst.0 {
+                        worst = (err, (i, j));
+                    }
+                }
+            }
+        }
+        report.check(
+            &format!("backdrop composite on {name} equals the CPU model (look, then the output's encoding)"),
+            worst.0 <= tolerance,
+            format!(
+                "worst error {:.2e} at {:?} (tolerance {tolerance:.2e})",
+                worst.0, worst.1
+            ),
+        );
+    }
+
+    // (c) Damage, alpha and a rounded clip, on the HDR output: only the damaged rectangles are
+    // drawn, at half alpha over the clear colour, the clip cuts the corner, and the renderer
+    // counts exactly the scissored area.
+    renderer.set_output_color(hdr_state);
+    let working = blur::working_state(&hdr_state);
+    let mut target_tex = renderer.create_buffer(Fourcc::Abgr16161616f, Size::from((96, 80)))?;
+    let damage = [rect(0, 0, 40, 20), rect(30, 40, 20, 24)];
+    let _ = renderer.take_stats();
+    {
+        let mut target = renderer.bind(&mut target_tex)?;
+        let mut frame = renderer.render(&mut target, target_size, Transform::Normal)?;
+        frame.clear(CLEAR, &[full_rect(target_size)])?;
+        frame.set_source_color(working.description);
+        frame.set_corner_clip(Some(CornerClip::uniform(region, 12.0)));
+        frame.draw_backdrop(images.backdrop(), src, region, &damage, &hyprland, 0.5)?;
+        let _ = frame.finish()?;
+    }
+    let stats = renderer.take_stats();
+    report.check(
+        "backdrop draws are scissored to the damage rectangles",
+        stats.backdrop.draws == 2 && stats.backdrop.area == 40 * 20 + 20 * 24,
+        format!("{:?}", stats.backdrop),
+    );
+    let got = read_fp16(renderer, &target_tex, 96, 80)?;
+    let clear_px = math::convert_pixel(
+        &math::conversion(&ImageDescription::SDR_SRGB, &hdr_state),
+        CLEAR.components(),
+    );
+    let at = |x: i32, y: i32| got[(y * 96 + x) as usize];
+    let half = |i: usize, j: usize| {
+        let c = blur::from_working(&hdr_state, looked(i, j, &hyprland));
+        [0, 1, 2].map(|k| 0.5 * c[k] + 0.5 * clear_px[k])
+    };
+    let inside = half(20, 10);
+    report.pixel_f32(
+        "a half-transparent backdrop blends over what is there (inside the damage)",
+        at(at_x + 20, at_y + 10),
+        [inside[0], inside[1], inside[2], 1.0],
+        4e-3,
+    );
+    report.pixel_f32(
+        "nothing is drawn outside the damage",
+        at(at_x + 50, at_y + 10),
+        clear_px,
+        2e-3,
+    );
+    report.pixel_f32(
+        "the rounded clip cuts the backdrop's corner",
+        at(at_x, at_y),
+        clear_px,
+        2e-3,
+    );
+    let second = half(40, 50);
+    report.pixel_f32(
+        "the second damage rectangle is drawn (and the first one's neighbour is not)",
+        at(at_x + 40, at_y + 50),
+        [second[0], second[1], second[2], 1.0],
+        4e-3,
+    );
+    report.pixel_f32(
+        "...between the two damage rectangles",
+        at(at_x + 10, at_y + 30),
+        clear_px,
+        2e-3,
+    );
+    Ok(())
+}
+
+/// The scene enters the working state and leaves it again: sRGB, gamma 2.2, PQ and HLG sources on
+/// SDR and PQ outputs, on the GPU, against `to_working`, `from_working` and the direct conversion.
+fn working_state_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let mut gamma = ImageDescription::SDR_SRGB;
+    gamma.transfer = TransferFunction::Gamma22;
+    let mut hlg = ImageDescription::HDR_PQ_BT2020;
+    hlg.transfer = TransferFunction::Hlg;
+    hlg.luminance = Luminance::HLG;
+    let sources = [
+        ("sRGB", ImageDescription::SDR_SRGB),
+        ("gamma 2.2", gamma),
+        ("PQ", ImageDescription::HDR_PQ_BT2020),
+        ("HLG", hlg),
+    ];
+    let outputs = [
+        ("SDR gamma 2.2", OutputColorState::SDR, Fourcc::Argb8888),
+        (
+            "SDR sRGB",
+            OutputColorState {
+                sdr_transfer: SdrTransfer::Srgb,
+                ..OutputColorState::SDR
+            },
+            Fourcc::Argb8888,
+        ),
+        (
+            "HDR PQ",
+            OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22),
+            Fourcc::Abgr16161616f,
+        ),
+    ];
+    let colours = [
+        [0.2, 0.4, 0.6],
+        [0.5, 0.5, 0.5],
+        [0.05, 0.6, 0.3],
+        [0.9, 0.9, 0.9],
+        [0.0, 0.0, 0.0],
+        [0.7, 0.1, 0.2],
+    ];
+    let size: Size<i32, Physical> = Size::from((4 * colours.len() as i32, 4));
+    let mut worst_in = 0.0f32;
+    // The worst error leaving the working state, onto 8-bit SDR and onto FP16 PQ targets.
+    let (mut worst_8bit, mut worst_pq) = (0.0f32, 0.0f32);
+    for (_, output, format) in &outputs {
+        let working = blur::working_state(output);
+        for (_, source) in &sources {
+            // Into the working state: each colour as a solid tagged with the source.
+            renderer.set_output_color(working);
+            let mut scene_tex = renderer.create_buffer(Fourcc::Abgr16161616f, Size::from((size.w, size.h)))?;
+            {
+                let mut target = renderer.bind(&mut scene_tex)?;
+                let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+                for (n, rgb) in colours.iter().enumerate() {
+                    frame.set_source_color(*source);
+                    frame.draw_solid(
+                        rect(4 * n as i32, 0, 4, 4),
+                        &[rect(0, 0, 4, 4)],
+                        Color32F::new(rgb[0], rgb[1], rgb[2], 1.0),
+                    )?;
+                }
+                let _ = frame.finish()?;
+            }
+            let lin = read_fp16(renderer, &scene_tex, size.w, size.h)?;
+            for (n, rgb) in colours.iter().enumerate() {
+                let want = blur::to_working(output, source, *rgb);
+                let g = lin[size.w as usize + 4 * n + 1];
+                for k in 0..3 {
+                    worst_in = worst_in.max((g[k] - want[k]).abs() / want[k].abs().max(1e-2));
+                }
+            }
+            // Out of it: the working texture drawn onto the output, tagged with its description.
+            renderer.set_output_color(*output);
+            let mut out_tex = renderer.create_buffer(*format, Size::from((size.w, size.h)))?;
+            {
+                let mut target = renderer.bind(&mut out_tex)?;
+                let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+                frame.set_source_color(working.description);
+                frame.render_texture_from_to(
+                    &scene_tex,
+                    buffer_rect(f64::from(size.w), f64::from(size.h)),
+                    full_rect(size),
+                    &[full_rect(size)],
+                    &[full_rect(size)],
+                    Transform::Normal,
+                    1.0,
+                )?;
+                let _ = frame.finish()?;
+            }
+            let read: Vec<[f32; 4]> = if *format == Fourcc::Argb8888 {
+                let mapping = renderer.copy_texture(
+                    &out_tex,
+                    Rectangle::from_size((size.w, size.h).into()),
+                    Fourcc::Argb8888,
+                )?;
+                let data = renderer.map_texture(&mapping)?;
+                data.chunks_exact(4)
+                    .map(|p| [p[2], p[1], p[0], p[3]].map(|v| f32::from(v) / 255.0))
+                    .collect()
+            } else {
+                read_fp16(renderer, &out_tex, size.w, size.h)?
+            };
+            for (n, rgb) in colours.iter().enumerate() {
+                let direct = math::convert_pixel(&math::conversion(source, output), [rgb[0], rgb[1], rgb[2], 1.0]);
+                let g = read[size.w as usize + 4 * n + 1];
+                for k in 0..3 {
+                    let err = (g[k] - direct[k].clamp(0.0, 1.0)).abs();
+                    if *format == Fourcc::Argb8888 {
+                        worst_8bit = worst_8bit.max(err);
+                    } else {
+                        worst_pq = worst_pq.max(err);
+                    }
+                }
+            }
+        }
+    }
+    report.check(
+        "the scene enters the working state on the GPU as to_working says (sRGB, gamma 2.2, PQ, HLG; SDR, PQ)",
+        worst_in <= 1.5e-3,
+        format!("worst relative error {worst_in:.2e} (FP16 storage, tolerance 1.5e-3)"),
+    );
+    report.check(
+        "...and leaves it as the direct conversion does (8-bit within 1.5/255, FP16 PQ within 1e-3)",
+        worst_8bit <= 1.5 / 255.0 && worst_pq <= 1e-3,
+        format!("worst absolute error {worst_8bit:.2e} on 8-bit SDR targets, {worst_pq:.2e} on FP16 PQ ones"),
+    );
+    Ok(())
+}
+
+/// Jobs behind a slow frame: the GPU has not caught up, so the ring must grow and the CPU must
+/// not wait (the renderer counts the times it had to).
+fn blur_stall_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    store: Fp16Store,
+) -> Result<(), Box<dyn Error>> {
+    renderer.set_output_color(OutputColorState::SDR);
+    let slow_size: Size<i32, Physical> = Size::from((SLOW_SIZE, SLOW_SIZE));
+    let mut slow_tex = renderer.create_buffer(Fourcc::Argb8888, Size::from((SLOW_SIZE, SLOW_SIZE)))?;
+    let mut slow_target = renderer.bind(&mut slow_tex)?;
+    let (layers, _) = slow_frame_layers(renderer, &mut slow_target, slow_size)?;
+
+    // Eight chains: what a turn at the budget of six jobs plus a little more asks of the ring.
+    let plan = BlurPlan::new(24.0, 3, 1.5);
+    let scene = blur_scenes(256, 256).remove(3).1;
+    let valid: Size<i32, Physical> = Size::from((256, 256));
+    let mut images = (0..8)
+        .map(|_| renderer.blur_images(valid, plan.levels))
+        .collect::<Result<Vec<_>, _>>()?;
+    for image in &mut images {
+        fill_scene(renderer, image, &scene)?;
+    }
+    renderer.wait_timeline(renderer.last_submitted)?;
+    let (blocked, slots) = (renderer.blocked_waits(), renderer.frame_slots());
+    let slow = slow_frame(renderer, &mut slow_target, slow_size, layers)?;
+    let started = Instant::now();
+    for image in &images {
+        renderer.blur_chain(image, &plan, valid)?;
+    }
+    let recorded = started.elapsed();
+    let in_flight = !sync_is_signaled(&slow);
+    report.check(
+        "eight blur chains behind a slow frame record without a CPU wait",
+        renderer.blocked_waits() == blocked && in_flight && renderer.frame_slots() >= 9,
+        format!(
+            "{} waits, slow frame still running: {in_flight}, ring {slots} -> {} slots (the slow frame and eight chains are nine \
+             in flight), recorded in {recorded:.2?}",
+            renderer.blocked_waits() - blocked,
+            renderer.frame_slots()
+        ),
+    );
+    slow.wait()?;
+    let want = reference_on_device(&scene, &plan, store);
+    let (w1, h1) = BlurPlan::level_size((256, 256), 1);
+    let mut worst = 0.0f32;
+    for image in &images {
+        let got = read_fp16(renderer, image.backdrop(), w1 as i32, h1 as i32)?;
+        worst = worst.max(worst_error(&got, &want).0);
+    }
+    report.check(
+        "...and every one of the eight is right",
+        worst <= BLUR_TOLERANCE,
+        format!("worst error {worst:.2e}"),
+    );
+
+    // A turn of the design: six jobs (the scene drawn into S, then the chain) and the display
+    // frame that composites the first, all behind the slow frame.
+    let hdr_state = OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22);
+    let working = blur::working_state(&hdr_state);
+    let (left, right) = ([0.05, 0.3, 0.8], [0.9, 0.6, 0.1]);
+    let (lin_l, lin_r) = (
+        blur::to_working(&hdr_state, &ImageDescription::SDR_SRGB, left),
+        blur::to_working(&hdr_state, &ImageDescription::SDR_SRGB, right),
+    );
+    let split = reference::Image::from_fn(256, 256, |x, _| if x < 128 { lin_l } else { lin_r });
+    let want = reference::blur(&split, &plan);
+    let blocked = renderer.blocked_waits();
+    let slots = renderer.frame_slots();
+    let slow = slow_frame(renderer, &mut slow_target, slow_size, layers)?;
+    let started = Instant::now();
+    renderer.set_output_color(working);
+    for image in images.iter_mut().take(6) {
+        {
+            let mut target = renderer.bind(image.scene_mut())?;
+            let mut frame = renderer.render(&mut target, valid, Transform::Normal)?;
+            let l = Color32F::new(left[0], left[1], left[2], 1.0);
+            let r = Color32F::new(right[0], right[1], right[2], 1.0);
+            frame.draw_solid(rect(0, 0, 128, 256), &[rect(0, 0, 128, 256)], l)?;
+            frame.draw_solid(rect(128, 0, 128, 256), &[rect(0, 0, 128, 256)], r)?;
+            let _ = frame.finish()?;
+        }
+        renderer.blur_chain(image, &plan, valid)?;
+    }
+    renderer.set_output_color(hdr_state);
+    let mut display = renderer.create_buffer(Fourcc::Abgr16161616f, Size::from((256, 256)))?;
+    {
+        let mut target = renderer.bind(&mut display)?;
+        let mut frame = renderer.render(&mut target, valid, Transform::Normal)?;
+        frame.set_source_color(working.description);
+        let src = Rectangle::<f64, BufferCoord>::from_size((128.0, 128.0).into());
+        frame.draw_backdrop(
+            images[0].backdrop(),
+            src,
+            full_rect(valid),
+            &[full_rect(valid)],
+            &BlurLook::NEUTRAL,
+            1.0,
+        )?;
+        let _ = frame.finish()?;
+    }
+    let recorded = started.elapsed();
+    report.check(
+        "a turn of six jobs (scene into S, then the chain) and the display frame records without a CPU wait",
+        renderer.blocked_waits() == blocked,
+        format!(
+            "{} waits, slots {slots} -> {}, recorded in {recorded:.2?}",
+            renderer.blocked_waits() - blocked,
+            renderer.frame_slots()
+        ),
+    );
+    slow.wait()?;
+    let got = read_fp16(renderer, &display, 256, 256)?;
+    let composite = reference::composite(&want, 256, 256);
+    let mut worst = 0.0f32;
+    for (x, y) in [
+        (10usize, 10usize),
+        (127, 100),
+        (128, 100),
+        (200, 250),
+        (0, 255),
+        (255, 0),
+    ] {
+        let want = blur::from_working(&hdr_state, composite.at(x, y));
+        let g = got[y * 256 + x];
+        for k in 0..3 {
+            worst = worst.max((g[k] - want[k].clamp(0.0, 1.0)).abs());
+        }
+    }
+    report.check(
+        "...and the frame shows the blur of the scene the job drew (HDR PQ, FP16)",
+        worst <= 2e-3,
+        format!("worst absolute error {worst:.2e} at six pixels"),
+    );
+    Ok(())
+}
+
+/// What a chain and a full-screen composite cost on this GPU at 3840x2160, for the record (no
+/// threshold: the budgets of the design are checked on the real machine).
+fn blur_timing(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    const RUNS: u32 = 100;
+    let size: Size<i32, Physical> = Size::from((3840, 2160));
+    renderer.set_output_color(OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22));
+    let mut timings = Vec::new();
+    for levels in 1..=6 {
+        let mut images = renderer.blur_images(size, levels)?;
+        {
+            let mut target = renderer.bind(images.scene_mut())?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.draw_solid(rect(900, 500, 1200, 900), &[rect(0, 0, 1200, 900)], WHITE)?;
+            let _ = frame.finish()?;
+        }
+        let plan = chain_plan(levels, 1.5);
+        renderer.blur_chain(&images, &plan, size)?;
+        renderer.wait_timeline(renderer.last_submitted)?;
+        let started = Instant::now();
+        for _ in 0..RUNS {
+            renderer.blur_chain(&images, &plan, size)?;
+        }
+        renderer.wait_timeline(renderer.last_submitted)?;
+        timings.push(started.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS));
+        if levels == 3 {
+            // The composite of a fully damaged full-screen backdrop, 8-bit target.
+            renderer.set_output_color(OutputColorState::SDR);
+            let working = blur::working_state(&OutputColorState::SDR);
+            let mut tex = renderer.create_buffer(Fourcc::Argb8888, Size::from((3840, 2160)))?;
+            let mut target = renderer.bind(&mut tex)?;
+            let src = Rectangle::<f64, BufferCoord>::from_size((1920.0, 1080.0).into());
+            let look = BlurLook {
+                noise: 0.0117,
+                brightness: 0.8172,
+                contrast: 0.8916,
+                vibrancy: 0.1696,
+                vibrancy_darkness: 0.0,
+            };
+            let mut sync = SyncPoint::signaled();
+            let started = Instant::now();
+            for _ in 0..RUNS {
+                let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+                frame.set_source_color(working.description);
+                frame.draw_backdrop(images.backdrop(), src, full_rect(size), &[full_rect(size)], &look, 1.0)?;
+                sync = frame.finish()?;
+            }
+            sync.wait()?;
+            let composite = started.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS);
+            report.check(
+                "timing: a full-screen backdrop composite (3840x2160, default look)",
+                true,
+                format!("{composite:.3} ms per frame, wall clock over {RUNS} frames"),
+            );
+            renderer.set_output_color(OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22));
+        }
+    }
+    report.check(
+        "timing: the blur chain over 3840x2160 (levels 1 to 6)",
+        true,
+        format!(
+            "{} ms per chain, wall clock over {RUNS} back-to-back chains",
+            timings
+                .iter()
+                .map(|t| format!("{t:.3}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ),
     );
     Ok(())
 }

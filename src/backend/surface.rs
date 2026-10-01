@@ -90,16 +90,25 @@ use smithay::{
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
+    damage::{DamageStats, ElementWatch, FrameNote, Scissored, Wake},
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
+    padding::Padding,
     overlay::{overlay_elements, OverlayContext},
-    render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
+    render_elements::{
+        output_elements, padded_index, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement,
+    },
     sink::{OutputSink, SinkFrame},
 };
 use crate::{
     color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
-    render::VulkanRenderer,
+    effects::{
+        blurred::BlurScene,
+        config::BlurConfig,
+        context::{BlurContext, ListSpec, RenderGpu},
+    },
+    render::{RenderStats, VulkanRenderer},
     power::PowerState,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
 };
@@ -269,6 +278,22 @@ pub struct SurfaceData {
     pub color: OutputColor,
     cursor_cache: CursorCache,
     client_cursor_cache: Option<ClientCursorCache>,
+    /// What every render of this output cost and why it ran (`damage-stats`, the `skarn::damage`
+    /// log target).
+    pub damage: DamageStats,
+    /// Which elements changed since the last frame, kept at `skarn::damage=trace` only.
+    watch: ElementWatch,
+    /// The backdrops of the blurred windows and layer surfaces of this output: their pictures, what
+    /// keeps them current, and the images they use ([`crate::effects::context`]).
+    pub blur: BlurContext,
+    /// The sizes of the groups of elements the display keeps padded ([`crate::backend::padding`]),
+    /// and the output size and scale they were made for.
+    padding: Padding,
+    padded_for: Option<(smithay::utils::Size<i32, smithay::utils::Physical>, u64)>,
+    /// The pointer image size and scale a warning about the cursor plane was written for.
+    cursor_size_warned: Option<(u32, u64)>,
+    /// The primary plane's damage bag as of the last frame the accounting read.
+    primary_commit: Option<CommitCounter>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
     repaint_timer: Option<RegistrationToken>,
@@ -278,6 +303,9 @@ pub struct SurfaceData {
     repaint_scheduled: bool,
     /// Something changed while a frame was in flight.
     needs_repaint: bool,
+    /// The frame in flight was rendered while something time-based (an animation, a deadline)
+    /// wanted a repaint soon: its flip is followed by a render even if nothing else asks.
+    followup: bool,
     consecutive_errors: u32,
     last_scanout_stats: Option<ScanoutStats>,
     /// Variable refresh rate mode and state.
@@ -307,6 +335,7 @@ impl SurfaceData {
         color: OutputColor,
         vrr: crate::backend::vrr::VrrState,
     ) -> Self {
+        let blur = BlurContext::named(output.name());
         SurfaceData {
             output,
             connector,
@@ -320,12 +349,20 @@ impl SurfaceData {
             vrr,
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
+            damage: DamageStats::default(),
+            watch: ElementWatch::default(),
+            blur,
+            padding: Padding::default(),
+            padded_for: None,
+            cursor_size_warned: None,
+            primary_commit: None,
             last_presentation_time: None,
             vblank_throttle_timer: None,
             repaint_timer: None,
             pending_frame: false,
             repaint_scheduled: false,
             needs_repaint: false,
+            followup: false,
             consecutive_errors: 0,
             last_scanout_stats: None,
             power: PowerState::default(),
@@ -455,6 +492,7 @@ impl SurfaceData {
         self.pending_frame = false;
         self.repaint_scheduled = false;
         self.needs_repaint = true;
+        self.followup = false;
         self.consecutive_errors = 0;
     }
 
@@ -559,6 +597,9 @@ struct RenderOutcome {
     content: OutputContent,
     /// Surfaces whose primary scanout output changed with this frame.
     output_changed_surfaces: Vec<WlSurface>,
+    /// Blur jobs waited for the next turn (the per-turn budget): the frame after this one owes them a
+    /// repaint, or their backdrops stay a frame stale until something else draws.
+    blur_deferred: bool,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -573,6 +614,12 @@ struct RenderContext<'a> {
     // the capture state mutably.
     ui: &'a mut crate::ui::Ui,
     capture: &'a crate::capture::CaptureState,
+    /// The panel, whose bands go into the list (02 §11.1).
+    panel: &'a mut crate::panel::Panel,
+    /// `[blur]`: whether backdrops are built and the look they get.
+    blur: &'a BlurConfig,
+    /// The monotonic time of the render.
+    now: Duration,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -612,6 +659,7 @@ fn render_frame(
     surface: &mut SurfaceData,
     renderer: &mut VulkanRenderer,
     context: RenderContext<'_>,
+    wake: Wake,
 ) -> Result<RenderOutcome, RenderFailure> {
     let output = surface.output.clone();
     let Some(output_geometry) = context.space.output_geometry(&output) else {
@@ -629,13 +677,14 @@ fn render_frame(
     let mut custom: Vec<SkarnRenderElement> = Vec::new();
     let pointer_location = context.pointer_location;
     let mut client_cursor: Option<MemoryRenderBuffer> = None;
+    let mut pointer_shown = false;
     if output_geometry.to_f64().contains(pointer_location) {
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
         let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
         if let CursorImageStatus::Surface(cursor_surface) = context.cursor_status {
             client_cursor = surface.client_cursor_buffer(cursor_surface);
         }
-        custom.extend(pointer_elements(
+        let pointer = pointer_elements(
             renderer,
             context.cursor_status,
             context.cursor_frame,
@@ -644,7 +693,24 @@ fn render_frame(
             cursor_position,
             scale,
             &color_state,
-        ));
+        );
+        pointer_shown = !pointer.is_empty();
+        // An image the plane cannot take is composited: say so once, since it costs the pointer its
+        // plane (`docs/ARCHITECTURE.md`, "Damage and frame accounting").
+        if matches!(context.cursor_status, CursorImageStatus::Named(_)) && pointer_shown {
+            let key = (context.cursor_frame.width, scale.x.to_bits());
+            if surface.cursor_size_warned != Some(key) && !crate::backend::render_elements::fits_cursor_plane(key.0, scale.x)
+            {
+                surface.cursor_size_warned = Some(key);
+                warn!(
+                    output = output.name(),
+                    pixels = key.0,
+                    scale = scale.x,
+                    "the pointer image is not drawn at its pixel size at this scale, so it cannot go on the cursor plane"
+                );
+            }
+        }
+        custom.extend(pointer);
         if let Some(icon) = context.dnd_icon.filter(|icon| icon.surface.alive()) {
             let icon_position = (cursor_position + icon.offset.to_f64())
                 .to_physical(scale)
@@ -659,6 +725,15 @@ fn render_frame(
             ));
         }
     }
+    // The panel's bands, while it has surfaces: the secure band with the overlays, the others in
+    // the scene.
+    let mut shell = context
+        .panel
+        .scene(context.now, false)
+        .map(|scene| scene.with_thumbnails(context.capture));
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, renderer, context.decorations);
+    }
     // Skarn's own overlays: behind the pointer, in front of every client. Captures build their
     // own lists and never see them.
     let mut overlay = OverlayContext {
@@ -666,14 +741,102 @@ fn render_frame(
         capture: context.capture,
         decorations: &mut *context.decorations,
     };
-    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state));
+    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state, shell.as_mut()));
 
-    let (elements, clear_color, content) =
-        output_elements(&output, context.space, context.decorations, custom, renderer, &color_state);
+    let mode_size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
+    let list_size = output.current_transform().invert().transform_size(mode_size);
+    // The blurred surfaces' backdrops: none when `[blur] enabled = false` or the device cannot draw
+    // FP16 (what they held is given back at once).
+    let blurring = context.blur.enabled && renderer.blur_supported();
+    if !blurring {
+        surface.blur.release_all();
+    }
+    let mut marks = Vec::new();
+    let (elements, clear_color, content) = {
+        let mut blur_scene = blurring.then(|| {
+            BlurScene::new(
+                &mut surface.blur,
+                context.blur,
+                ListSpec {
+                    scale,
+                    size: list_size,
+                    color: color_state,
+                },
+            )
+        });
+        output_elements(
+            &output,
+            context.space,
+            context.decorations,
+            custom,
+            renderer,
+            &color_state,
+            shell.as_mut(),
+            &mut marks,
+            blur_scene.as_mut(),
+        )
+    };
+    // Groups that keep their size, so what appears in front of the windows does not redraw them.
+    if surface.padded_for != Some((list_size, scale.x.to_bits())) {
+        surface.padding.reset();
+        surface.padded_for = Some((list_size, scale.x.to_bits()));
+    }
+    let elements = surface.padding.apply(elements, &marks, scale, list_size);
+    if let Some(shell) = shell.as_mut() {
+        shell.end(&output, renderer, context.decorations);
+    }
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
-    let SinkFrame { rendered, states } = surface.sink.render_frame(renderer, &elements, clear_color, flags)?;
+    // The blur's two phases (contract §5.2): what changed behind each backdrop, on the CPU, before
+    // anything looks at the list's damage; then the GPU work, before the frame that samples it.
+    let mut blur_deferred = false;
+    // What the jobs' chains drew (`damage-stats`' `blur` pass): not the frame's own draws, which are
+    // counted from the next `take_stats` on.
+    let mut chains = RenderStats::default();
+    if blurring {
+        let _ = renderer.take_stats();
+        let xray_start = content.xray_start.map_or(elements.len(), |start| padded_index(&elements, start));
+        let now = std::time::Instant::now();
+        surface.blur.track(&elements, xray_start, clear_color, now);
+        let mut gpu = RenderGpu {
+            renderer: &mut *renderer,
+            color: color_state,
+        };
+        let executed = surface.blur.execute(&mut gpu, &elements, clear_color, now);
+        blur_deferred = executed.deferred > 0;
+        chains = renderer.take_stats();
+    }
+
+    let changed = if tracing::enabled!(target: "skarn::damage", tracing::Level::TRACE) {
+        surface.watch.changed(&elements, scale)
+    } else {
+        Vec::new()
+    };
+    // Only this render's draws are counted: whatever the renderer did before was not this frame's.
+    let _ = renderer.take_stats();
+    let SinkFrame {
+        rendered,
+        states,
+        planes,
+    } = surface
+        .sink
+        .render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?;
+    let scissored = Scissored::from_render(&renderer.take_stats()).with_chains(&chains);
+    let output_px = output
+        .current_mode()
+        .map(|mode| u64::try_from(mode.size.w).unwrap_or(0) * u64::try_from(mode.size.h).unwrap_or(0))
+        .unwrap_or(0);
+    surface.damage.render(&FrameNote {
+        output: &output.name(),
+        output_px,
+        wake,
+        rendered,
+        planes: &planes,
+        scissored,
+        pointer: pointer_shown,
+        changed: &changed,
+    });
     // The sink's result is gone: `elements` may be moved into the frame user data now.
 
     // A converted client cursor is drawn from a memory buffer with its own element id: mirror
@@ -712,6 +875,7 @@ fn render_frame(
             elements,
         })?;
         surface.pending_frame = true;
+        surface.damage.submitted();
         // Whether the frame shows the lock, for `locked` once it is on screen.
         surface.lock_queued = content.lock;
     }
@@ -721,6 +885,7 @@ fn render_frame(
         states,
         content,
         output_changed_surfaces,
+        blur_deferred,
     })
 }
 
@@ -822,6 +987,9 @@ impl Skarn {
             .iter_mut()
             .map(|(crtc, surface)| {
                 timers.extend(surface.take_timers());
+                // The device was not ours for a while: its images may be gone (contract §5.4, the
+                // renderer's generation).
+                surface.blur.invalidate();
                 surface.reset_scheduling();
                 surface.repaint_scheduled = true;
                 *crtc
@@ -838,7 +1006,7 @@ impl Skarn {
     pub(crate) fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         self.handle.insert_idle(move |state| {
             let now = state.clock.now();
-            state.render_surface(node, crtc, now);
+            state.render_surface(node, crtc, now, Wake::Repaint);
         });
         // Idle callbacks only run once the loop wakes up, and a pending one does not wake it.
         // On KMS some device always has something to say soon enough; a headless Skarn with no
@@ -849,7 +1017,14 @@ impl Skarn {
     }
 
     /// Schedules a render of `crtc` after `delay`, targeting `frame_target`.
-    fn schedule_render_after(&mut self, node: DrmNode, crtc: crtc::Handle, delay: Duration, frame_target: Time<Monotonic>) {
+    fn schedule_render_after(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        delay: Duration,
+        frame_target: Time<Monotonic>,
+        wake: Wake,
+    ) {
         let Some(surface) = self
             .backend
             .devices
@@ -864,7 +1039,7 @@ impl Skarn {
         surface.repaint_scheduled = true;
         let timer = Timer::from_duration(delay);
         match self.handle.insert_source(timer, move |_, _, state| {
-            state.render_surface(node, crtc, frame_target);
+            state.render_surface(node, crtc, frame_target, wake);
             TimeoutAction::Drop
         }) {
             Ok(token) => {
@@ -892,7 +1067,7 @@ impl Skarn {
     }
 
     /// Renders one frame for the CRTC and queues it for scanout.
-    pub fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Time<Monotonic>) {
+    pub fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Time<Monotonic>, wake: Wake) {
         let Some(output) = self
             .backend
             .devices
@@ -945,6 +1120,7 @@ impl Skarn {
         if surface.pending_frame {
             // A page flip is still in flight; the vblank handler schedules the next render.
             surface.needs_repaint = true;
+            surface.damage.wakeups.deferred += 1;
             return;
         }
 
@@ -958,8 +1134,11 @@ impl Skarn {
             decorations: &mut self.decorations,
             ui: &mut self.ui,
             capture: &self.capture,
+            panel: &mut self.panel,
+            blur: self.effects.blur(),
+            now: now.into(),
         };
-        let result = render_frame(surface, &mut device.renderer, context);
+        let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);
 
         match result {
@@ -969,6 +1148,10 @@ impl Skarn {
                 surface.color.hdr_content = outcome.content.hdr_content;
                 surface.color.set_fullscreen_content(outcome.content.fullscreen);
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
+                // The panel's damage and frame count (A30), and what its surfaces want now that
+                // they were drawn: the wall clock's resolution (A15), the repaints they asked for.
+                self.panel.frame_done(&output.name(), outcome.rendered);
+                self.panel_host_flush();
                 for surface in &outcome.output_changed_surfaces {
                     crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
                 }
@@ -977,16 +1160,8 @@ impl Skarn {
                 self.capture_after_output_render(node, crtc, frame_target.into());
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
-                if outcome.rendered {
-                    // A headless output has no vblank: a timer stands in for it.
-                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
-                    // The vblank handler schedules the next render (and applies a colour
-                    // state the content may request now).
-                    self.update_auto_hdr(node, crtc);
-                    return;
-                }
-
-                // Nothing changed: stay idle unless something time-based needs a repaint.
+                // Whether something time-based needs a repaint, rendered or not: an animated
+                // cursor, a commit-timing deadline, a panel surface that animates.
                 let pointer_on_output = self
                     .space
                     .output_geometry(&output)
@@ -997,16 +1172,53 @@ impl Skarn {
                 });
                 let commit_deadline =
                     next_commit_deadline.map(|deadline| Time::elapsed(&now, deadline).max(Duration::from_millis(1)));
-                let delay = match (animation, commit_deadline) {
+                let mut delay = match (animation, commit_deadline) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
+                // Blur jobs the budget left for this turn: one more frame finishes them.
+                if outcome.blur_deferred {
+                    delay = Some(delay.map_or(frame_duration, |delay| delay.min(frame_duration)));
+                }
+                // A panel surface that animates, or changes at a later instant (02 §10.2): within
+                // a frame this render loop draws it, further away the panel's own timer wakes for
+                // it, so an idle output renders nothing in between.
+                let now_mono: Duration = now.into();
+                if let Some(at) = self.panel.host.wish(&output.name()) {
+                    let wait = at.saturating_sub(now_mono);
+                    if wait <= frame_duration {
+                        delay = Some(delay.map_or(wait, |delay| delay.min(wait)));
+                    } else {
+                        self.panel_wake_at(at);
+                    }
+                }
+                if outcome.rendered {
+                    // A frame is on its way: what wants a repaint soon is drawn by the render
+                    // after its flip, which only runs when something asks for it (a request
+                    // that came while the flip was in flight, or this).
+                    if let Some(surface) = self
+                        .backend
+                        .devices
+                        .get_mut(&node)
+                        .and_then(|device| device.surfaces.get_mut(&crtc))
+                    {
+                        surface.followup = delay.is_some();
+                    }
+                    // A headless output has no vblank: a timer stands in for it.
+                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
+                    // The vblank handler schedules the next render (and applies a colour
+                    // state the content may request now).
+                    self.update_auto_hdr(node, crtc);
+                    return;
+                }
+
+                // Nothing changed: stay idle unless something time-based needs a repaint.
                 if let Some(delay) = delay {
                     // Bounded by one frame: while this timer is armed the surface counts as
                     // busy, so input-driven repaints wait for it instead of rendering at once.
                     let delay = delay.clamp(frame_duration / 4, frame_duration);
-                    self.schedule_render_after(node, crtc, delay, now + delay);
+                    self.schedule_render_after(node, crtc, delay, now + delay, Wake::Animation);
                 }
                 // After the scheduling above: a colour state change applied right away
                 // requests its own repaint only if none is scheduled yet.
@@ -1130,7 +1342,7 @@ impl Skarn {
         let factor = 1u32 << errors.min(6);
         let delay = (frame_duration * factor).min(Duration::from_secs(1));
         let now = self.clock.now();
-        self.schedule_render_after(node, crtc, delay, now + delay);
+        self.schedule_render_after(node, crtc, delay, now + delay, Wake::Retry);
     }
 
     /// Handles the page-flip completion of `crtc`.
@@ -1215,8 +1427,16 @@ impl Skarn {
         // A colour state change requested while the flip was in flight (or a connector
         // property check after a reset) is applied now that no frame is pending.
         let mut color_change: Option<(OutputColorState, ColorChangeReason)> = None;
+        // Whether a render must follow the flip. A failed flip is retried by one; after a good
+        // one the output goes idle unless something changed while it was in flight or something
+        // time-based wants a repaint soon: a render that finds nothing to draw costs the loop's
+        // time (the element list, the damage) and, at every flip, doubled the loop's wakeups.
+        let mut render_next = true;
         let schedule = match surface.sink.frame_submitted() {
             Ok(user_data) => {
+                surface.damage.flipped();
+                let followup = std::mem::take(&mut surface.followup);
+                render_next = surface.needs_repaint || followup;
                 // Dropping `user_data` releases the previous frame's elements and buffers.
                 if let Some(FrameUserData {
                     presentation_feedback: Some(mut feedback),
@@ -1272,10 +1492,14 @@ impl Skarn {
 
         // Render the next frame a bit before the next vblank so clients that react to the
         // frame callback / presentation feedback we just sent can still make it.
+        if !render_next {
+            trace!(?crtc, "flip done, nothing to draw: idle");
+            return;
+        }
         let next_frame_target = presented_at + frame_duration;
         let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6);
         trace!(?crtc, ?repaint_delay, "scheduling repaint after vblank");
-        self.schedule_render_after(node, crtc, repaint_delay, next_frame_target);
+        self.schedule_render_after(node, crtc, repaint_delay, next_frame_target, Wake::AfterFlip);
     }
 }
 

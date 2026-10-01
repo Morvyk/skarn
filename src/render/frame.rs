@@ -15,14 +15,15 @@
 use std::sync::atomic::Ordering;
 
 use ash::vk;
-use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture};
-use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
+use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture, TextureFilter};
+use smithay::utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform};
 
 use super::math::{self, Mat3};
 use super::pipeline::{Pipelines, PushConstants};
 use super::texture::{TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
 use super::{VulkanError, VulkanRenderer};
 use crate::color::math::Conversion;
+use super::blur::BlurLook;
 use crate::color::ImageDescription;
 
 /// The colour subresource range used for every image.
@@ -33,6 +34,75 @@ pub(super) const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRa
     base_array_layer: 0,
     layer_count: 1,
 };
+
+/// What a draw is for, to tell the work of a frame apart in [`RenderStats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// The background clear of the damaged regions.
+    Clear,
+    /// A solid colour quad.
+    Solid,
+    /// A textured quad (client surfaces, images, thumbnails).
+    Texture,
+    /// A drop shadow.
+    Shadow,
+    /// The composite of a blurred backdrop.
+    Backdrop,
+    /// A pass of a blur chain (`VulkanRenderer::blur_chain`): not part of any frame, counted with
+    /// the frames so that the GPU work a turn asked for is in one place.
+    Blur,
+}
+
+/// The draws of one kind and the pixels their scissors covered (a pixel drawn twice counts
+/// twice: the figure is the fragment work the frame asked for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassStats {
+    pub draws: u64,
+    pub area: u64,
+}
+
+/// What the frames drew, per pass: kept by the renderer, read with `take_stats`. Counting is a few
+/// integer additions per draw in every build, so the figures are those of the binary that ships.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Frames begun.
+    pub frames: u64,
+    pub clear: PassStats,
+    pub solid: PassStats,
+    pub texture: PassStats,
+    pub shadow: PassStats,
+    pub backdrop: PassStats,
+    pub blur: PassStats,
+}
+
+impl RenderStats {
+    /// Every pass together.
+    pub fn total(&self) -> PassStats {
+        let passes = [
+            self.clear,
+            self.solid,
+            self.texture,
+            self.shadow,
+            self.backdrop,
+            self.blur,
+        ];
+        PassStats {
+            draws: passes.iter().map(|pass| pass.draws).sum(),
+            area: passes.iter().map(|pass| pass.area).sum(),
+        }
+    }
+
+    pub(super) fn pass_mut(&mut self, pass: Pass) -> &mut PassStats {
+        match pass {
+            Pass::Clear => &mut self.clear,
+            Pass::Solid => &mut self.solid,
+            Pass::Texture => &mut self.texture,
+            Pass::Shadow => &mut self.shadow,
+            Pass::Backdrop => &mut self.backdrop,
+            Pass::Blur => &mut self.blur,
+        }
+    }
+}
 
 /// Builds a synchronization2 image barrier.
 #[allow(clippy::too_many_arguments)]
@@ -247,6 +317,80 @@ impl CornerClip {
     }
 }
 
+/// The drop shadow of a rounded box (02 §6.2): the box's coverage blurred by a Gaussian of
+/// standard deviation `sigma`, in `color`. Drawn by [`VulkanFrame::draw_shadow`] with
+/// `shaders/shadow.frag`, whose coverage [`shadow_coverage`] mirrors on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowParams {
+    /// The box casting the shadow (already grown by its spread and moved by its offset), in the
+    /// frame's physical space, like [`CornerClip::rect`].
+    pub rect: Rectangle<i32, Physical>,
+    /// Its corner radii in physical pixels: top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
+    /// The blur's standard deviation in physical pixels (below half a pixel it is half a pixel).
+    pub sigma: f32,
+    /// The shadow's premultiplied colour where the box covers fully.
+    pub color: Color32F,
+}
+
+impl ShadowParams {
+    /// How far the shadow reaches past its box: 3σ, past which it is below 0.2 % of its colour.
+    pub fn reach(sigma: f32) -> i32 {
+        (3.0 * sigma.max(SHADOW_MIN_SIGMA)).ceil() as i32
+    }
+
+    /// The same shadow with its box moved by `by`.
+    pub fn moved(mut self, by: Point<i32, Physical>) -> ShadowParams {
+        self.rect.loc += by;
+        self
+    }
+}
+
+/// The smallest blur the shadow shader draws (a sharper one would divide by almost zero).
+const SHADOW_MIN_SIGMA: f32 = 0.5;
+
+/// The coverage of the rounded box `rect` (`[x, y, w, h]`, radii as [`ShadowParams::radii`])
+/// blurred by `sigma`, at the point `p` of the same space: `shaders/shadow.frag` function by
+/// function, so the self test and the previews can model its pixels.
+pub fn shadow_coverage(p: (f32, f32), rect: [f32; 4], radii: [f32; 4], sigma: f32) -> f32 {
+    let sigma = sigma.max(SHADOW_MIN_SIGMA);
+    let gaussian = |x: f32| (-(x * x) / (2.0 * sigma * sigma)).exp() / ((2.0 * std::f32::consts::PI).sqrt() * sigma);
+    // Abramowitz and Stegun 7.1.27, as the shader's `erf2`.
+    let erf = |x: f32| {
+        let a = x.abs();
+        let d = 1.0 + (0.278_393 + (0.230_389 + 0.078_108 * (a * a)) * a) * a;
+        let d = d * d;
+        x.signum() * (1.0 - 1.0 / (d * d))
+    };
+    let half = ((rect[2] * 0.5).max(0.0), (rect[3] * 0.5).max(0.0));
+    let q = (p.0 - (rect[0] + half.0), p.1 - (rect[1] + half.1));
+    let corner_at = |x: f32, y: f32| {
+        let top = if x < 0.0 { radii[0] } else { radii[1] };
+        let bottom = if x < 0.0 { radii[3] } else { radii[2] };
+        (if y < 0.0 { top } else { bottom }).clamp(0.0, half.0.min(half.1))
+    };
+    let row_coverage = |x: f32, y: f32, corner: f32| {
+        let delta = (half.1 - corner - y.abs()).min(0.0);
+        let curved = half.0 - corner + (corner * corner - delta * delta).max(0.0).sqrt();
+        let k = 0.5f32.sqrt() / sigma;
+        let low = 0.5 + 0.5 * erf((x - curved) * k);
+        let high = 0.5 + 0.5 * erf((x + curved) * k);
+        high - low
+    };
+    let (low, high) = (q.1 - half.1, q.1 + half.1);
+    let start = (-3.0 * sigma).clamp(low, high);
+    let end = (3.0 * sigma).clamp(low, high);
+    let step = (end - start) / 4.0;
+    let mut y = start + step * 0.5;
+    let mut value = 0.0;
+    for _ in 0..4 {
+        let row = q.1 - y;
+        value += row_coverage(q.0, row, corner_at(q.0, row)) * gaussian(y) * step;
+        y += step;
+    }
+    value.clamp(0.0, 1.0)
+}
+
 impl std::fmt::Debug for VulkanFrame<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VulkanFrame")
@@ -273,6 +417,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         let slot = renderer.acquire_slot()?;
         renderer.prepare_slot(slot)?;
+        renderer.stats.frames += 1;
         let pipelines = renderer.pipelines.get(&renderer.device.device, target.vk_format())?;
 
         let device = &renderer.device;
@@ -437,13 +582,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     }
 
     /// Draws the unit quad mapped to `rect` (absolute output-space pixels) with `pc`.
-    fn draw_quad(&mut self, rect: Rectangle<i32, Physical>, pc: &mut PushConstants) {
+    fn draw_quad(&mut self, pass: Pass, rect: Rectangle<i32, Physical>, pc: &mut PushConstants) {
         if rect.size.w <= 0 || rect.size.h <= 0 {
             return;
         }
         let Some(scissor) = self.scissor_for(rect) else {
             return;
         };
+        let counted = self.renderer.stats.pass_mut(pass);
+        counted.draws += 1;
+        counted.area += u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
         pc.quad_rect = [
             rect.loc.x as f32,
             rect.loc.y as f32,
@@ -473,6 +621,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
     /// Draws `color` (converted with `conversion`) over the clamped damage rectangles of
     /// `dest`.
+    #[allow(clippy::too_many_arguments)]
     fn draw_solid_internal(
         &mut self,
         dest: Rectangle<i32, Physical>,
@@ -481,6 +630,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         blend: bool,
         conversion: &Conversion,
         clip: Option<CornerClip>,
+        pass: Pass,
     ) {
         if damage.is_empty() {
             return;
@@ -500,7 +650,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
-            self.draw_quad(abs, &mut pc);
+            self.draw_quad(pass, abs, &mut pc);
         }
     }
 
@@ -572,8 +722,100 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             pc.uv_mat = [uv.0[0][0], uv.0[0][1], uv.0[1][0], uv.0[1][1]];
             pc.uv_off = [uv.0[2][0], uv.0[2][1], alpha, tint];
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
-            self.draw_quad(abs, &mut pc);
+            self.draw_quad(Pass::Texture, abs, &mut pc);
         }
+    }
+
+    /// Draws the pixels of a blurred backdrop, `b` (level 1 of a blur chain: [`BlurImages::backdrop`]),
+    /// over the clamped damage rectangles of `dst`, like [`Frame::render_texture_from_to`]: `src`
+    /// is the part of `b`, in its texels, that `dst` shows, so a pixel `(X, Y)` of the region the
+    /// chain blurred (measured from its origin) is at `((X + 0.5) / 2, (Y + 0.5) / 2)` in `b`. The
+    /// texture is sampled bilinearly whatever the renderer's filters are.
+    ///
+    /// `b` holds the working state (`blur::working_state`): tag it with its description first
+    /// ([`VulkanFrame::set_source_color`], which the draw consumes like any source) and the
+    /// conversion turns linear light into the output's encoding. The look (brightness, contrast,
+    /// vibrancy, noise) is applied on the way; `alpha` fades the whole thing (blending on); a
+    /// pending corner clip rounds it. Every rectangle honours the damage handed in: nothing is
+    /// drawn outside it, and nothing depends on what the target held before.
+    ///
+    /// [`BlurImages::backdrop`]: super::blur::BlurImages::backdrop
+    pub fn draw_backdrop(
+        &mut self,
+        b: &VulkanTexture,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        look: &BlurLook,
+        alpha: f32,
+    ) -> Result<(), VulkanError> {
+        let conversion = self.take_conversion();
+        let clip = self.take_clip();
+        let tex_size = b.size();
+        if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() || alpha <= 0.0 {
+            return Ok(());
+        }
+        if !std::sync::Arc::ptr_eq(&b.0.device, &self.renderer.device) {
+            return Err(VulkanError::Other("texture belongs to a different Vulkan device".into()));
+        }
+        if self.target.texture().is_some_and(|target| target.same_image(b)) {
+            return Err(VulkanError::Other("cannot sample the texture the frame renders into".into()));
+        }
+        if b.0.kind != TextureKind::Offscreen || !b.is_initialized() {
+            // No chain has run into it: nothing to show, and it may still be in `UNDEFINED`.
+            return Ok(());
+        }
+        let tex_mat = math::build_texture_mat(src, dst, tex_size, Transform::Normal);
+        let sampler = self.renderer.samplers.get(TextureFilter::Linear, TextureFilter::Linear);
+        let set_layout = self.renderer.pipelines.set_layout;
+        let descriptor = self.renderer.slots[self.slot].descriptors.alloc(
+            &self.renderer.device.device,
+            set_layout,
+            b.0.view,
+            sampler,
+            b.sample_layout(),
+        )?;
+        self.used_textures.push(b.clone());
+
+        // An opaque square backdrop needs no blending (and so no read of what it covers); a
+        // fading or rounded one does (a clip cuts away pixels as transparent).
+        let pipeline = if alpha == 1.0 && clip.is_none() {
+            self.pipelines.backdrop_opaque
+        } else {
+            self.pipelines.backdrop_blend
+        };
+        self.bind_pipeline(pipeline);
+        let cb = self.cb_render();
+        let layout = self.renderer.pipelines.layout;
+        // SAFETY: `cb` is recording with a compatible pipeline bound.
+        unsafe {
+            self.renderer.device.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[descriptor],
+                &[],
+            );
+        }
+        let mut pc = PushConstants::new();
+        pc.set_conversion(&conversion);
+        CornerClip::push(clip, &mut pc);
+        pc.color = [look.brightness, look.contrast, look.vibrancy, look.vibrancy_darkness];
+        for rect in damage {
+            let rect = clamp_damage(*rect, dst.size);
+            if rect.size.w <= 0 || rect.size.h <= 0 {
+                continue;
+            }
+            let uv = tex_mat
+                * Mat3::translation(rect.loc.x as f32, rect.loc.y as f32)
+                * Mat3::scale(rect.size.w as f32, rect.size.h as f32);
+            pc.uv_mat = [uv.0[0][0], uv.0[0][1], uv.0[1][0], uv.0[1][1]];
+            pc.uv_off = [uv.0[2][0], uv.0[2][1], alpha, look.noise];
+            let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
+            self.draw_quad(Pass::Backdrop, abs, &mut pc);
+        }
+        Ok(())
     }
 
     /// Ends the frame and submits it; idempotent (used by `finish` and `Drop`).
@@ -662,6 +904,40 @@ impl VulkanFrame<'_, '_> {
     pub fn source_color(&self) -> ImageDescription {
         self.source_color
     }
+
+    /// Draws `shadow` over the clamped damage rectangles of `dst` (see [`ShadowParams`]), one
+    /// quad per rectangle like [`Frame::draw_solid`]. The colour is converted from the pending
+    /// source description, as a solid's is. A pending corner clip is dropped: the shader reads
+    /// the clip's slots as the shadow's box, and a shadow is cut by where it is drawn instead.
+    pub fn draw_shadow(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        shadow: &ShadowParams,
+    ) {
+        let conversion = self.take_conversion();
+        let _ = self.take_clip();
+        if damage.is_empty() || shadow.color.a() <= 0.0 {
+            return;
+        }
+        self.bind_pipeline(self.pipelines.shadow_blend);
+        let mut pc = PushConstants::new();
+        pc.color = shadow.color.components();
+        pc.set_conversion(&conversion);
+        pc.corner_rect = [
+            shadow.rect.loc.x as f32,
+            shadow.rect.loc.y as f32,
+            shadow.rect.size.w as f32,
+            shadow.rect.size.h as f32,
+        ];
+        pc.corner_radii = shadow.radii;
+        pc.uv_off = [shadow.sigma, 0.0, 1.0, 0.0];
+        for rect in damage {
+            let rect = clamp_damage(*rect, dst.size);
+            let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
+            self.draw_quad(Pass::Shadow, abs, &mut pc);
+        }
+    }
 }
 
 impl Frame for VulkanFrame<'_, '_> {
@@ -680,7 +956,7 @@ impl Frame for VulkanFrame<'_, '_> {
             return Ok(());
         }
         let dest = Rectangle::from_size(self.output_size);
-        self.draw_solid_internal(dest, at, color, false, &conversion, None);
+        self.draw_solid_internal(dest, at, color, false, &conversion, None, Pass::Clear);
         Ok(())
     }
 
@@ -692,7 +968,7 @@ impl Frame for VulkanFrame<'_, '_> {
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
         let clip = self.take_clip();
-        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip);
+        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip, Pass::Solid);
         Ok(())
     }
 
@@ -830,6 +1106,29 @@ impl Drop for VulkanFrame<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shadow_model_is_full_inside_half_on_an_edge_and_gone_past_three_sigma() {
+        // A 200 x 100 box with corners of 8, blurred by 12.
+        let rect = [100.0, 100.0, 200.0, 100.0];
+        let radii = [8.0; 4];
+        let at = |x: f32, y: f32| shadow_coverage((x, y), rect, radii, 12.0);
+        assert!(at(200.0, 150.0) > 0.99, "centre {}", at(200.0, 150.0));
+        // Halfway along an edge, on it: half covered (the erf's error is below 5e-4).
+        assert!((at(100.0, 150.0) - 0.5).abs() < 0.01, "edge {}", at(100.0, 150.0));
+        assert!((at(200.0, 200.0) - 0.5).abs() < 0.01, "edge {}", at(200.0, 200.0));
+        // 3σ out the tail is below 0.2 %; and it falls all the way.
+        assert!(at(64.0, 150.0) < 0.002, "3σ out {}", at(64.0, 150.0));
+        assert!(at(64.0, 150.0) < at(88.0, 150.0) && at(88.0, 150.0) < at(100.0, 150.0));
+        // A corner is rounder than a square box's: less covered on its diagonal.
+        let square = shadow_coverage((100.0, 100.0), rect, [0.0; 4], 12.0);
+        assert!(at(100.0, 100.0) < square, "{} vs {square}", at(100.0, 100.0));
+        // No blur at all is the box's coverage, floored at half a pixel.
+        let sharp = |x: f32| shadow_coverage((x, 150.0), rect, [0.0; 4], 0.0);
+        assert!(sharp(101.5) > 0.99 && sharp(98.5) < 0.01);
+        assert_eq!(ShadowParams::reach(12.0), 36);
+        assert_eq!(ShadowParams::reach(0.0), 2);
+    }
 
     #[test]
     fn offscreen_barriers_leave_the_texture_where_the_next_use_expects_it() {

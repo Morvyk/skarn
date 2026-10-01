@@ -1,0 +1,21 @@
+# skarn-e2e: an entry with two desktop actions, with the ids of the preview's model
+# (src/panel/fixtures.rs). No browser runs: its windows are the harness's solid window.
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Comment=Browse the World Wide Web
+Keywords=Internet;WWW;Browser;Web;
+Icon=firefox
+Exec=e2e-solid-window --app-id firefox --colour e06020
+StartupWMClass=firefox
+Categories=Network;WebBrowser;
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=e2e-solid-window --app-id firefox --colour e06020
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=e2e-solid-window --app-id firefox --colour 602080 --title Private

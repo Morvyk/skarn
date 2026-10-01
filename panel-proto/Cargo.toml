@@ -1,0 +1,51 @@
+[package]
+name = "skarn-panel-proto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "The private protocol between Skarn and its panel helpers (skarn-panel-helper, skarn-auth)"
+
+# The crate depends on nothing of Skarn (no Smithay, no calloop): Skarn, both helpers and the
+# fakes of the tests link the same compiled crate, and its build script hashes the crate's own
+# sources into `BUILD_ID`, so the two ends of a link either come from the same tree or refuse each
+# other (docs/design/panel/01-architecture-helpers.md §3.4).
+
+[features]
+default = []
+# The panel link's messages (skarn-panel-helper and Skarn).
+panel = []
+# The auth link's messages (skarn-auth and Skarn): skarn-auth enables only this one.
+auth = []
+# `AsyncLink`: the helpers' end of a link on a tokio runtime (01 §4.4).
+tokio = ["dep:tokio"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+# The wire encoding (01 §4.1): compact, and variant order is the format.
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Every buffer a secret may pass through is zeroed when it is dropped (01 §6.5, contract A27).
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+bitflags = { version = "2", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# SOCK_SEQPACKET with SCM_RIGHTS, sealed memfds, and the locked page of `SecretPage`. The version
+# Skarn uses.
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs", "mm", "param", "event"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["net", "rt", "sync"] }
+
+[build-dependencies]
+# `BUILD_ID`: SHA-256 over the crate's version and sources. The version the lock already has.
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+# The crate itself with `tokio`, `panel` and `auth`, so that `cargo test --workspace` runs the tests
+# of AsyncLink and of both links' catalogues although nothing in the workspace enables those
+# features yet.
+skarn-panel-proto = { path = ".", default-features = false, features = ["tokio", "panel", "auth"] }
+# The build script's hash is unit-tested on a temporary tree (build/build_id.rs).
+sha2 = { version = "0.10", default-features = false }
+tempfile = { version = "3", default-features = false }
+# RLIMIT_MEMLOCK, to know whether a secret's page must have been locked.
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "macros", "time"] }

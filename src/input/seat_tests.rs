@@ -60,6 +60,8 @@ use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::XdgPositioner,
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::XdgToplevel,
     xdg_wm_base::{self, XdgWmBase},
@@ -185,6 +187,18 @@ impl Harness {
     /// Maps an output `name` of `size` at `location` in the space and announces it
     /// (`on_output_added`: the workspaces give it one to show), as a backend does.
     pub(crate) fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
+        self.add_output_scaled(name, size, location, 1.0)
+    }
+
+    /// [`Harness::add_output`] at `scale`: `size` is the mode's (physical pixels), `location`
+    /// logical, as a backend maps them.
+    pub(crate) fn add_output_scaled(
+        &mut self,
+        name: &str,
+        size: (i32, i32),
+        location: (i32, i32),
+        scale: f64,
+    ) -> Output {
         let properties = PhysicalProperties {
             size: (600, 340).into(),
             subpixel: Subpixel::Unknown,
@@ -199,7 +213,11 @@ impl Harness {
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
-            Some(smithay::output::Scale::Integer(1)),
+            Some(if scale == 1.0 {
+                smithay::output::Scale::Integer(1)
+            } else {
+                smithay::output::Scale::Fractional(scale)
+            }),
             Some(location.into()),
         );
         output.set_preferred(mode);
@@ -286,6 +304,8 @@ struct Seen {
     globals: Vec<(u32, String, u32)>,
     syncs: usize,
     events: Vec<String>,
+    /// The serial of the last button event, for a menu's grab.
+    serial: u32,
 }
 
 impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
@@ -340,13 +360,21 @@ impl wayland_client::Dispatch<WlPointer, ()> for Seen {
                 "pointer.enter {} {surface_x} {surface_y}",
                 surface.id().protocol_id()
             )),
-            wl_pointer::Event::Button { button, state, .. } => {
+            wl_pointer::Event::Button {
+                button, state, serial, ..
+            } => {
                 let state = match state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => "pressed",
                     _ => "released",
                 };
+                seen.serial = serial;
                 seen.events.push(format!("pointer.button {button} {state}"));
             }
+            wl_pointer::Event::Leave { surface, .. } => {
+                seen.events
+                    .push(format!("pointer.leave {}", surface.id().protocol_id()));
+            }
+            wl_pointer::Event::Axis { axis, .. } => seen.events.push(format!("pointer.axis {axis:?}")),
             _ => {}
         }
     }
@@ -369,6 +397,9 @@ impl wayland_client::Dispatch<WlKeyboard, ()> for Seen {
             wl_keyboard::Event::Leave { surface, .. } => {
                 seen.events
                     .push(format!("keyboard.leave {}", surface.id().protocol_id()));
+            }
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                seen.events.push(format!("keyboard.modifiers {mods_depressed}"));
             }
             // As evdev codes, the protocol's: xkb's minus 8.
             wl_keyboard::Event::Key { key, state, .. } => {
@@ -420,12 +451,29 @@ delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: WlShmPool);
 delegate_noop!(Seen: ignore WlBuffer);
 delegate_noop!(Seen: ignore XdgToplevel);
+delegate_noop!(Seen: XdgPositioner);
+
+impl wayland_client::Dispatch<XdgPopup, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _popup: &XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            seen.events.push("popup.done".into());
+        }
+    }
+}
 
 /// What the client made of the globals.
 struct Globals {
     compositor: WlCompositor,
     wm_base: XdgWmBase,
     shm: WlShm,
+    seat: WlSeat,
     _pointer: WlPointer,
     _keyboard: WlKeyboard,
 }
@@ -433,8 +481,27 @@ struct Globals {
 /// A toplevel window of the client.
 pub(crate) struct Toplevel {
     pub(crate) surface: WlSurface,
-    _xdg_surface: XdgSurface,
+    xdg_surface: XdgSurface,
     _toplevel: XdgToplevel,
+}
+
+impl Toplevel {
+    /// Asks for another title; takes effect at the next [`App::sync`].
+    pub(crate) fn set_title(&self, title: &str) {
+        self._toplevel.set_title(title.into());
+    }
+
+    /// Sets the application id; takes effect at the next [`App::sync`].
+    pub(crate) fn set_app_id(&self, app_id: &str) {
+        self._toplevel.set_app_id(app_id.into());
+    }
+}
+
+/// A menu of a toplevel (an `xdg_popup`), which may hold a grab.
+pub(crate) struct Menu {
+    pub(crate) surface: WlSurface,
+    _xdg_surface: XdgSurface,
+    _popup: XdgPopup,
 }
 
 /// The client: its connection and what it received.
@@ -496,6 +563,7 @@ impl App {
             shm: registry.bind(name("wl_shm"), 1, qh, ()),
             _pointer: seat.get_pointer(qh, ()),
             _keyboard: seat.get_keyboard(qh, ()),
+            seat,
         });
     }
 
@@ -537,9 +605,50 @@ impl App {
         self.sync(harness);
         Toplevel {
             surface,
-            _xdg_surface: xdg_surface,
+            xdg_surface,
             _toplevel: toplevel,
         }
+    }
+
+    /// A 100 × 60 menu of `parent` at its top-left corner that asks for a grab (`xdg_popup.grab`
+    /// with the serial of the last button event the client got), configured but not drawn: the
+    /// grab gives it the keyboard all the same.
+    pub(crate) fn menu(&mut self, harness: &mut Harness, parent: &Toplevel) -> Menu {
+        let globals = self.globals();
+        let surface = globals.compositor.create_surface(&self.qh, ());
+        let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let positioner = globals.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(100, 60);
+        positioner.set_anchor_rect(0, 0, 1, 1);
+        let popup = xdg_surface.get_popup(Some(&parent.xdg_surface), &positioner, &self.qh, ());
+        popup.grab(&self.globals().seat, self.seen.serial);
+        positioner.destroy();
+        surface.commit();
+        self.sync(harness);
+        Menu {
+            surface,
+            _xdg_surface: xdg_surface,
+            _popup: popup,
+        }
+    }
+
+    /// Draws `menu` (as [`App::menu`] made it: 100 × 60) with every pixel `pixel` (ARGB8888 in
+    /// memory: B, G, R, A), so that the compositor has something of it to show.
+    pub(crate) fn draw_menu(&mut self, harness: &mut Harness, menu: &Menu, pixel: [u8; 4]) {
+        let (width, height) = (100, 60);
+        let fd = rustix::fs::memfd_create("skarn-test-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let size = width * height * 4;
+        rustix::fs::ftruncate(&fd, size as u64).unwrap();
+        let pixels: Vec<u8> = pixel.iter().copied().cycle().take(size as usize).collect();
+        rustix::io::pwrite(&fd, &pixels, 0).unwrap();
+        let pool = self.globals().shm.create_pool(fd.as_fd(), size, &self.qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &self.qh, ());
+        pool.destroy();
+        menu.surface.attach(Some(&buffer), 0, 0);
+        menu.surface.damage_buffer(0, 0, width, height);
+        menu.surface.commit();
+        self.sync(harness);
+        self.sync(harness);
     }
 
     /// The events received since the last call.

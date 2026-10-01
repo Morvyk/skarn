@@ -21,64 +21,67 @@ path = "src/main.rs"
 # The Wayland side: skarn_portal_v1's client bindings and the standard protocols the capture
 # client speaks. The same minors as Skarn's and skarn-protocols', so the workspace resolves one
 # crate instance of each.
-skarn-protocols = { path = "../protocols", features = ["client"] }
-wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+skarn-protocols = { path = "../protocols", default-features = false, features = ["client"] }
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
 # Logging, as Skarn does it: journald, a daily file next to Skarn's, and stderr when watched.
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-journald = "0.3"
-tracing-appender = "0.2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Colour on a terminal (`ansi`), and `tracing-log`, through which dependencies that log with `log`
+# reach the subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "tracing-log", "env-filter"] }
+tracing-journald = { version = "0.3", default-features = false }
+tracing-appender = { version = "0.2", default-features = false }
 # The D-Bus side: zbus on a tokio current-thread runtime, with cancellation tokens for the
 # requests and sessions it serves.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "process", "io-util"] }
-tokio-util = "0.7"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "signal", "process", "io-util"] }
+# CancellationToken, in the crate's core.
+tokio-util = { version = "0.7", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # The media thread runs a calloop loop; the D-Bus side sends it commands on a calloop channel.
 # The version Skarn uses.
-calloop = "0.14"
-bitflags = "2"
+calloop = { version = "0.14", default-features = false }
+bitflags = { version = "2", default-features = false }
 # The media thread's Wayland connection as a source of its calloop loop.
-calloop-wayland-source = "0.4"
+calloop-wayland-source = { version = "0.4", default-features = false }
 # PipeWire, whose loop runs inside the media thread's. `DONT_FIXATE` (dma-buf modifier
 # negotiation) needs 0.3.33's API; 0.3.49 is what the design verified.
-pipewire = { version = "0.10.1", features = ["v0_3_49"] }
+pipewire = { version = "0.10.1", default-features = false, features = ["v0_3_49"] }
 # The capture engine's shm buffers (memfds), CLOCK_MONOTONIC for frame timestamps, the poll
 # of the debug tools' loop, the signals that end a file chooser's process group, and
 # CLOCK_BOOTTIME with the clock tick of /proc's process start times (the stale-frontend check).
 # The version Skarn uses.
-rustix = { version = "1", features = ["event", "fs", "time", "process", "param"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "time", "process", "param"] }
 # The dma-bufs of PipeWire buffers, allocated on the capture's render node. Without the default
 # features, which would pull in wayland-server for buffer imports the portal never makes.
 gbm = { version = "0.18", default-features = false }
 # The global shortcut assignments, global-shortcuts.toml in Skarn's config directory. The
 # version Skarn uses.
-toml = "1"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 # The file chooser's JSON IPC (`skarn_file_chooser::ipc`) and its file:// URIs: the chooser's
 # library alone, on serde, without the dialog (iced) behind its default feature.
 skarn-file-chooser = { path = "../file-chooser", default-features = false }
 # What the file chooser's process runs between fork and exec: its death signal, and
 # close_range, which rustix does not wrap.
-libc = "0.2"
+libc = { version = "0.2", default-features = false }
 # Screenshots: written as PNG files (the version Skarn uses), named after the local time (the
 # system's time zone database, as the file chooser has it), in the user's pictures directory
 # (user-dirs.dirs, as the file chooser reads it).
-png = "0.18"
+png = { version = "0.18", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-dirs = "6"
+dirs = { version = "6", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { version = "3", default-features = false }
 # The fake Skarn of the tests: the server half of the protocols the media thread speaks, served
 # in-process over a socket pair as Skarn serves the portal.
-skarn-protocols = { path = "../protocols", features = ["client", "server"] }
-wayland-server = "0.31.14"
-wayland-protocols = { version = "0.32.13", features = ["client", "server", "staging", "unstable"] }
+skarn-protocols = { path = "../protocols", default-features = false, features = ["client", "server"] }
+wayland-server = { version = "0.31.14", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "server", "staging", "unstable"] }
 # The stream tests' private PipeWire daemon dies with the test that started it, even when the
 # test process crashes, and `debug stream` gets its Ctrl-C.
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 # examples/screencast.rs, examples/shortcuts.rs, examples/file_chooser.rs and
 # examples/screenshot.rs: an application's side of ScreenCast, GlobalShortcuts, FileChooser and
 # Screenshot, through xdg-desktop-portal.
-ashpd = { version = "0.13", features = ["screencast", "global_shortcuts", "file_chooser", "screenshot"] }
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast", "global_shortcuts", "file_chooser", "screenshot"] }

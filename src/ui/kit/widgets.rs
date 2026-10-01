@@ -22,13 +22,26 @@
 //! would damage everything drawn between the widget it left and the one it reached; this way a
 //! hover or focus change only changes two colours.
 
+pub mod dropdown;
+pub mod menu;
+pub mod tooltip;
+pub mod calendar;
+pub mod entry;
+pub mod grid;
+pub mod list;
+
 use smithay::input::pointer::CursorIcon;
 
 use super::{
-    centred, faded, grow, inset, rect, widget_id, Align, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey, WidgetId,
-    WidgetState,
+    centred, faded, grow, inset, rect, widget_id, Align, Axis, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey,
+    WidgetId, WidgetState,
 };
 use crate::decor::{buttons::Glyph, IconSource, Rgba};
+
+pub mod progress;
+pub mod row;
+pub mod slider;
+pub mod tabs;
 
 /// The outer ring: keyboard focus.
 const PART_FOCUS: u8 = 0;
@@ -551,6 +564,8 @@ pub fn scroll_view(
         viewport,
         content_height,
         offset: 0,
+        axis: Axis::Vertical,
+        content_width: viewport.size.w,
     };
     area.offset = ctx.state.scroll_offset(id).clamp(0, area.max_offset());
     let (offset, max) = (area.offset, area.max_offset());

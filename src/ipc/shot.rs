@@ -209,7 +209,7 @@ impl Skarn {
 
     /// The `pick-window` method (02 §15.6): the window picker, for the peer.
     pub(crate) fn ipc_pick_window(&mut self, conn: ConnId, peer: &Peer) -> Handled {
-        let accent = self.decorations.config().active_border.with_alpha(255);
+        let accent = self.decorations.config().accent.with_alpha(255);
         let dialog = PickWindow::new(peer.program.clone(), accent);
         self.ipc_open_pick(conn, Modal::new(dialog), IpcPick::Window)
     }

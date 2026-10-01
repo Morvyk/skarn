@@ -14,34 +14,40 @@ description = "Skarn's headless end-to-end harness: the real binary, real client
 
 [dependencies]
 # The IPC client (contract A25) and the types of what it answers.
-skarn-ipc = { path = "../ipc", features = ["client"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+skarn-ipc = { path = "../ipc", default-features = false, features = ["client"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # The Skarn config the harness writes, merged from its defaults and each test's snippets.
-toml = "1"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }
 # Readbacks, stills and captures are PNGs; the probes and clients write and read them. The
 # version Skarn uses.
-png = "0.18"
-# Each session's private directories.
-tempfile = "3"
+png = { version = "0.18", default-features = false }
+# Each session's private directories. Without `getrandom` (here and in the other crates): the names
+# come from fastrand, which std's RandomState seeds.
+tempfile = { version = "3", default-features = false }
 # Signals for the processes a session starts, memfds for shm buffers, the uid for the
 # isolation checks. The version Skarn uses.
-rustix = { version = "1", features = ["fs", "process", "pipe", "shm", "mm", "event"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "pipe", "shm", "mm", "event"] }
 # The test clients and probes. The minors Smithay's and skarn-protocols' are, so the workspace
 # keeps one crate instance of each.
-wayland-client = "0.31.15"
-wayland-backend = "0.3.17"
-wayland-scanner = "0.31.11"
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-backend = { version = "0.3.17", default-features = false }
+wayland-scanner = { version = "0.31.11", default-features = false }
 # The generated code of the vendored protocol uses it for its bitfield enums.
-bitflags = "2"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
-wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+bitflags = { version = "2", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
+# org_kde_kwin_blur, the client side of the KDE blur request (the version already in Cargo.lock).
+wayland-protocols-plasma = { version = "0.3.12", default-features = false, features = ["client"] }
 # e2e-x11-window, an X11 client of Skarn's Xwayland (the version already in Cargo.lock).
-x11rb = "0.13"
+x11rb = { version = "0.13", default-features = false }
 # The fake notification daemon and MPRIS player on the private bus (the portal's zbus, on a
 # tokio runtime of their own).
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+# The panel sessions' private system bus, PipeWire and fakes (logind, polkit, its agent helper),
+# shared with the helpers' crate tests (S2 contract A12).
+skarn-testkit = { path = "../testkit", default-features = false }
 
 # The test clients: tests find them through `env!("CARGO_BIN_EXE_<name>")`.
 [[bin]]

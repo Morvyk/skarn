@@ -56,6 +56,33 @@
 //! both, each drawing its part of the ring and only the picker's output the card; over the
 //! desktop the ring goes and a click picks nothing, and a click on a window picks it at once.
 //!
+//! The kit's paragraphs and secrets (02 §4.2, §4.5) are drawn on a card of their own in the panel
+//! font: a notification body with a bold run, an italic one and a link, cut to three lines, the
+//! same body in one centred line, and a password field's dots, written to
+//! `<out-dir>/paragraphs-<scale>x-<sdr|hdr>.png`. The card is checked against the model around the
+//! text, the link is looked for in its colour inside the box layout gave it, one more character
+//! of the secret damages nothing but its dots, and an idle render damages nothing.
+//!
+//! The kit's shapes (02 §6.1) are drawn on a card of their own: a 240° speed dial with round caps,
+//! its needle and hub, a ring at three quarters, a rounded outline and a gradient, written to
+//! `<out-dir>/shapes-<scale>x-<sdr|hdr>.png`. Points on each stroke, in the dial's opening, past
+//! the value's round cap, on the needle, inside the ring and the outline, and at both ends and the
+//! middle of the gradient are checked against the colours the shapes were given; the card around
+//! them against the model. An idle render and an easing step too small to see (under 1/64°)
+//! damage nothing; a visible step damages the dial and nothing else.
+//!
+//! The panel's widgets (02 §12.1–§12.4) are drawn on a card of their own in the panel's
+//! translucent theme: a strip of the bar with three buttons (one of them open), a segmented
+//! control, a slider, a progress line, two list rows (one selected) and a count badge, written to
+//! `<out-dir>/widgets-<scale>x-<sdr|hdr>.png`. The card is checked against the model over the
+//! stand-in desktop; an idle render damages nothing, and hovering a bar button, moving the
+//! slider, stepping the line a pixel and choosing the other tab each damage only that widget.
+//!
+//! The panel's host (02 §7, §17.3) is rendered for the same outputs by its own scenes
+//! (`src/panel/host/preview.rs`): the bar, its damage, a popup with its shadow, a stack of toasts
+//! and a fullscreen window, painted by the display's scene code from a stand-in source, written to
+//! `<out-dir>/host-<scene>-<scale>x-<sdr|hdr>.png`.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -67,6 +94,7 @@ use std::{
     io::BufWriter,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -98,9 +126,23 @@ use super::{
     color_picker::{self, ColorPicker},
     indicator::{self, Indicator},
     kit::{
-        grow, nav,
+        grow,
+        image::{ImageLimit, ImageSource},
+        inset,
+        measure::{MeasureCache, TextMeasure},
+        nav,
         paint::{Painter, ThumbImage, ThumbSource},
-        rect, widget_id, Frame, Prim, Rect, Theme, ThumbKey, WidgetId, WidgetState,
+        rect,
+        shape::ShapeKey,
+        text::ParagraphMetrics,
+        widget_id,
+        widgets::{
+            dropdown,
+            menu::{self, MenuItem, MenuKind, MenuModel},
+            tooltip, Ctx,
+        },
+        Align, Caps, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Paint, Prim, Rect, RichText,
+        RoundClip, Shape, SmallStops, Span, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
     pick_window::{self, PickWindow},
@@ -118,6 +160,7 @@ use crate::{
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
     config::{self, parse_keybind, Action},
     decor::{physical_rect, Decorations, IconSource, Rgba},
+    panel::host::place::SUBMENU_OVERLAP,
     ipc::{ConnId, JobId},
     portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
@@ -196,6 +239,40 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
             preview_pick_window(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
         }
     }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_images(&mut renderer, &decorations, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_panel_images(&mut renderer, &decorations, &output, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_paragraphs(&mut renderer, &decorations, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_shapes(&mut renderer, &mut deco, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_widgets(&mut renderer, &decorations, &output, &dir, &mut report)?;
+            preview_menus(&mut renderer, &decorations, &output, &dir, &mut report)?;
+            crate::panel::host::preview::run(&mut renderer, &decorations, &output, &dir, &mut report)?;
+        }
+    }
+    // The panel's scenes (CMP.1 and each component after it): a 1280 × 720 output.
+    crate::panel::preview::run(&mut renderer, &decorations, &dir, &mut report)?;
     for shot in Shot::ALL {
         for (size, scale) in OUTPUTS {
             for hdr in [false, true] {
@@ -214,13 +291,13 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
 
 /// Collects PASS/FAIL results.
 #[derive(Default)]
-struct Report {
+pub(crate) struct Report {
     passed: usize,
     failed: usize,
 }
 
 impl Report {
-    fn check(&mut self, name: &str, ok: bool, detail: impl Display) {
+    pub(crate) fn check(&mut self, name: &str, ok: bool, detail: impl Display) {
         if ok {
             self.passed += 1;
             println!("PASS  {name}: {detail}");
@@ -232,14 +309,14 @@ impl Report {
 }
 
 /// An output a dialog is rendered for.
-struct PreviewOutput {
-    size: Size<i32, Physical>,
-    scale: f64,
-    color: OutputColorState,
+pub(crate) struct PreviewOutput {
+    pub(crate) size: Size<i32, Physical>,
+    pub(crate) scale: f64,
+    pub(crate) color: OutputColorState,
 }
 
 impl PreviewOutput {
-    fn new(size: Size<i32, Physical>, scale: f64, hdr: bool) -> PreviewOutput {
+    pub(crate) fn new(size: Size<i32, Physical>, scale: f64, hdr: bool) -> PreviewOutput {
         let color = if hdr {
             OutputColorState::hdr(
                 None,
@@ -255,13 +332,13 @@ impl PreviewOutput {
     }
 
     /// The output's size in logical pixels, as the space lays it out.
-    fn logical(&self) -> Size<i32, Logical> {
+    pub(crate) fn logical(&self) -> Size<i32, Logical> {
         self.size.to_f64().to_logical(self.scale).to_i32_ceil()
     }
 
     /// The output as the compositor would have it, named `name`, at `location` in the global
     /// space.
-    fn output(&self, name: &str, location: Point<i32, Logical>) -> Output {
+    pub(crate) fn output(&self, name: &str, location: Point<i32, Logical>) -> Output {
         let properties = PhysicalProperties {
             size: (0, 0).into(),
             subpixel: Subpixel::Unknown,
@@ -282,7 +359,7 @@ impl PreviewOutput {
         output
     }
 
-    fn fourcc(&self) -> Fourcc {
+    pub(crate) fn fourcc(&self) -> Fourcc {
         if self.color.is_hdr() {
             Fourcc::Abgr16161616f
         } else {
@@ -291,7 +368,7 @@ impl PreviewOutput {
     }
 
     /// The name of the render of `what` (a sample dialog, the indicator) for this output.
-    fn name(&self, what: &str) -> String {
+    pub(crate) fn name(&self, what: &str) -> String {
         let mode = if self.color.is_hdr() { "hdr" } else { "sdr" };
         format!("{what}-{}x-{mode}", self.scale)
     }
@@ -899,7 +976,7 @@ fn point_at(frame: &Frame, state: &mut WidgetState, id: WidgetId) {
 }
 
 /// The stand-in desktop under the dialog: a background and two windows.
-fn backdrop(host: Size<i32, Logical>) -> Frame {
+pub(crate) fn backdrop(host: Size<i32, Logical>) -> Frame {
     let mut frame = Frame::new(host);
     let id = widget_id("backdrop");
     let (w, h) = (host.w, host.h);
@@ -1029,11 +1106,16 @@ struct Picture {
 }
 
 /// The stand-in pictures of a dialog, by key.
-struct Pictures(HashMap<ThumbKey, Picture>);
+pub(crate) struct Pictures(HashMap<ThumbKey, Picture>);
 
 impl Pictures {
+    /// No pictures: for scenes without thumbnails (the panel's).
+    pub(crate) fn none() -> Pictures {
+        Pictures(HashMap::new())
+    }
+
     /// Renders one texture per picture, in sRGB like the capture subsystem's thumbnails.
-    fn new(
+    pub(crate) fn new(
         renderer: &mut VulkanRenderer,
         pictures: &[(ThumbKey, Size<i32, Physical>, Rgba)],
     ) -> Result<Pictures, Box<dyn Error>> {
@@ -1867,11 +1949,11 @@ fn check_crosshair(
 }
 
 /// What a render damaged.
-type Damage = Vec<Rectangle<i32, Physical>>;
+pub(crate) type Damage = Vec<Rectangle<i32, Physical>>;
 
 /// Renders `elements` into `texture` with `tracker` for a texture holding the frame from
 /// `age` renders ago (0: unknown). Returns the damage, `None` when nothing was drawn.
-fn render(
+pub(crate) fn render(
     renderer: &mut VulkanRenderer,
     tracker: &mut OutputDamageTracker,
     texture: &mut VulkanTexture,
@@ -1893,9 +1975,1364 @@ fn render(
 }
 
 /// The whole texture's pixels in `fourcc`, rows top to bottom.
-fn read(renderer: &mut VulkanRenderer, texture: &VulkanTexture, fourcc: Fourcc) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(crate) fn read(
+    renderer: &mut VulkanRenderer,
+    texture: &VulkanTexture,
+    fourcc: Fourcc,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mapping = renderer.copy_texture(texture, Rectangle::from_size(texture.size()), fourcc)?;
     Ok(renderer.map_texture(&mapping)?.to_vec())
+}
+
+// ---- the image store ----------------------------------------------------------------------
+
+/// The pictures of the image scene (02 §5, §17.3): two helper pictures defined from sealed
+/// memfds as the panel helper sends them, a checkerboard drawn far below its size, a "blurred"
+/// cover scaled up under a scrim and cut to a card, a bundled SVG and a wallpaper large enough to
+/// be uploaded in bands.
+const HALVES: ImageKey = ImageKey(0x4b49_5433_0001);
+const COVER: ImageKey = ImageKey(0x4b49_5433_0002);
+const CHECKER: ImageKey = ImageKey(0x4b49_5433_0003);
+const WALLPAPER: ImageKey = ImageKey(0x4b49_5433_0004);
+const NEXT_WALLPAPER: ImageKey = ImageKey(0x4b49_5433_0005);
+const PREVIEW_SVG: &str = "preview/yellow";
+static YELLOW_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#f0c020"/></svg>"##;
+
+const RED: Rgba = Rgba::rgb(0xe0, 0x30, 0x30);
+const BLUE: Rgba = Rgba::rgb(0x30, 0x60, 0xe0);
+const GREEN: Rgba = Rgba::rgb(0x40, 0xb0, 0x60);
+const YELLOW: Rgba = Rgba::rgb(0xf0, 0xc0, 0x20);
+const PURPLE: Rgba = Rgba::rgb(0x70, 0x40, 0x90);
+const MAGENTA: Rgba = Rgba::rgb(0xff, 0x00, 0xff);
+const CARD: Rgba = Rgba::rgb(0x31, 0x36, 0x3b);
+/// The album card's scrim: black at 45 %.
+const SCRIM: Rgba = Rgba::rgba(0, 0, 0, 0x73);
+/// Where the card is on the output.
+const CARD_AT: (i32, i32) = (40, 40);
+
+/// A sealed memfd of `w` x `h` premultiplied pixels (rows of exactly `w` pixels) coloured by
+/// `pixel`, as the panel helper makes them (01 §5.6).
+pub(crate) fn sealed_image(
+    w: u32,
+    h: u32,
+    pixel: impl Fn(u32, u32) -> Rgba,
+) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
+    use std::io::Write;
+
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+
+    let fd = memfd_create("skarn-preview-image", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+    let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            bytes.extend_from_slice(&pixel(x, y).premultiplied_bytes());
+        }
+    }
+    let mut file = fs::File::from(fd);
+    file.write_all(&bytes)?;
+    let fd = std::os::fd::OwnedFd::from(file);
+    fcntl_add_seals(
+        &fd,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
+    Ok(fd)
+}
+
+/// The card of the image scene.
+fn image_card() -> Frame {
+    let mut frame = Frame::new((760, 320).into());
+    let id = widget_id("images");
+    let style = ImageStyle::default();
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    frame.image(
+        (id, 1),
+        rect(20, 20, 200, 200),
+        HALVES,
+        ImageStyle {
+            fit: Fit::Cover,
+            radii: [12.0; 4],
+            ..style
+        },
+    );
+    frame.image(
+        (id, 2),
+        rect(240, 20, 200, 200),
+        HALVES,
+        ImageStyle {
+            fit: Fit::Contain,
+            ..style
+        },
+    );
+    frame.image(
+        (id, 3),
+        rect(460, 20, 120, 60),
+        ImageKey::bundled(PREVIEW_SVG),
+        ImageStyle {
+            fit: Fit::Contain,
+            ..style
+        },
+    );
+    frame.image(
+        (id, 4),
+        rect(600, 20, 140, 60),
+        CHECKER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            ..style
+        },
+    );
+    // The album card's recipe: a small blurred cover scaled up, cut to the card, under a scrim.
+    let card = rect(480, 100, 240, 180);
+    frame.image(
+        (id, 5),
+        rect(460, 90, 280, 210),
+        COVER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            round: Some(RoundClip {
+                rect: card,
+                radii: [16.0; 4],
+            }),
+            ..style
+        },
+    );
+    frame.fill((id, 6), card, SCRIM, [16.0; 4]);
+    frame.image(
+        (id, 7),
+        rect(20, 240, 420, 60),
+        WALLPAPER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            radii: [8.0; 4],
+            placeholder: Some(MAGENTA),
+            ..style
+        },
+    );
+    frame
+}
+
+/// The image scene: the kit's image store and `Prim::Image` on the real renderer, with the raster
+/// thread doing the SVG and the downscale as in Skarn. Checks that the wallpaper is uploaded in
+/// bands over several frames with its placeholder drawn meanwhile, the colours each fit puts
+/// where (cover crops the middle, contain letterboxes, the round clip cuts the cover to its
+/// card, the scrim darkens it), that a checkerboard drawn at a seventh of its size shows its
+/// box-filtered mean rather than aliasing, and that an idle render damages nothing. Written to
+/// `<out-dir>/images-<scale>x-<sdr|hdr>.png`.
+fn preview_images(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::mpsc;
+
+    let name = output.name("images");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    // A theme is named, so nothing asks gsettings for one; the raster thread answers into a
+    // channel this scene drains between frames, as Skarn's loop would.
+    let mut deco = Decorations::new(&crate::decor::DecorationsConfig {
+        icon_theme: "hicolor".into(),
+        ..decorations.clone()
+    });
+    let (sender, answers) = mpsc::channel();
+    deco.enable_raster(Box::new(move |done| {
+        let _ = sender.send(done);
+    }));
+
+    let halves = sealed_image(256, 128, |x, _| if x < 128 { RED } else { BLUE })?;
+    let checker = sealed_image(1024, 1024, |x, y| {
+        if (x + y) % 2 == 0 {
+            Rgba::rgb(0, 0, 0)
+        } else {
+            Rgba::rgb(255, 255, 255)
+        }
+    })?;
+    let wallpaper = sealed_image(2048, 2048, |_, _| PURPLE)?;
+    let images = deco.images_mut();
+    let defined = [
+        images.define(HALVES, halves, 256, 128, 256 * 4, ImageLimit::Picture),
+        images.define(CHECKER, checker, 1024, 1024, 1024 * 4, ImageLimit::Picture),
+        images.define(WALLPAPER, wallpaper, 2048, 2048, 2048 * 4, ImageLimit::Wallpaper),
+    ];
+    let mut cover = crate::decor::Image::new(64, 64);
+    for pixel in cover.pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&GREEN.premultiplied_bytes());
+    }
+    images.register(COVER, ImageSource::Memory(std::sync::Arc::new(cover)));
+    images.register(
+        ImageKey(0),
+        ImageSource::BundledSvg {
+            name: PREVIEW_SVG,
+            bytes: YELLOW_SVG,
+        },
+    );
+    report.check(
+        &format!("{name}: defined"),
+        defined.iter().all(Result::is_ok),
+        format!("{defined:?}"),
+    );
+
+    let behind = backdrop(host);
+    let card = image_card();
+    let origin = Point::from(CARD_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter| {
+        let mut elements = painter.elements(&card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        elements
+    };
+    let at = |x: i32, y: i32| Point::from((f64::from(CARD_AT.0 + x) + 0.5, f64::from(CARD_AT.1 + y) + 0.5));
+
+    // The first frame: the wallpaper is 16 MiB, four times a frame's budget, so it shows its
+    // placeholder.
+    let elements = paint(renderer, &mut deco, &mut painter);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let placeholder = matches(output, &pixels, at(230, 270), &[MAGENTA]);
+    report.check(
+        &format!("{name}: placeholder while uploading"),
+        painter.pending() && placeholder.is_ok(),
+        format!("pending {}, {placeholder:?}", painter.pending()),
+    );
+
+    // The next wallpaper, uploaded before it is drawn (as for a cross-fade), in the same frames'
+    // budget.
+    let next = sealed_image(2048, 2048, |_, _| GREEN)?;
+    deco.images_mut()
+        .define(NEXT_WALLPAPER, next, 2048, 2048, 2048 * 4, ImageLimit::Wallpaper)?;
+    deco.images_mut().prefetch(NEXT_WALLPAPER);
+
+    // Frames until nothing is on its way: the answers of the raster thread arrive between them.
+    let mut frames = 1;
+    let mut prefetching = true;
+    while (painter.pending() || prefetching) && frames < 64 {
+        if let Ok(done) = answers.recv_timeout(Duration::from_millis(20)) {
+            deco.on_raster_done(done);
+        }
+        while let Ok(done) = answers.try_recv() {
+            deco.on_raster_done(done);
+        }
+        // As the host does for each frame: a frame without damage submitted nothing.
+        deco.images_mut().begin_frame(renderer);
+        // What is drawn uploads first; the prefetch takes what is left of the frame's budget.
+        let elements = paint(renderer, &mut deco, &mut painter);
+        prefetching = deco.images_mut().upload_wanted(renderer);
+        render(renderer, &mut tracker, &mut target, 1, &elements)?;
+        frames += 1;
+    }
+    let uploaded = |key| deco.images().get(key).is_some_and(|info| info.uploaded);
+    report.check(
+        &format!("{name}: uploaded in bands"),
+        !painter.pending() && frames >= 8 && uploaded(WALLPAPER) && uploaded(NEXT_WALLPAPER),
+        format!("{frames} frames, {:?}", deco.images().stats()),
+    );
+    // Forgotten by its owner, it is gone without a release (the owner tells the helper).
+    deco.images_mut().forget(NEXT_WALLPAPER);
+    let releases = deco.images_mut().take_releases();
+    report.check(
+        &format!("{name}: forgotten"),
+        deco.images().get(NEXT_WALLPAPER).is_none() && releases.is_empty(),
+        format!("releases {releases:?}"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 10] = [
+        ("cover, left of the middle", at(70, 120), vec![RED]),
+        ("cover, right of the middle", at(170, 120), vec![BLUE]),
+        ("contain, left", at(290, 120), vec![RED]),
+        ("contain, right", at(390, 120), vec![BLUE]),
+        ("contain, above the picture", at(340, 40), vec![CARD]),
+        ("SVG", at(520, 50), vec![YELLOW]),
+        ("cover under the scrim", at(600, 200), vec![GREEN, SCRIM]),
+        ("cover cut to its card", at(470, 200), vec![CARD]),
+        ("cover cut above its card", at(600, 95), vec![CARD]),
+        ("wallpaper", at(230, 270), vec![PURPLE]),
+    ];
+    for (what, p, layers) in checks {
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    // The checkerboard at a seventh of its size: its mean grey, not aliased black and white.
+    let (x, y) = pixel_at(output, at(670, 50));
+    let grey = near(
+        output,
+        &pixels,
+        x,
+        y,
+        expected(output, &[Rgba::rgb(128, 128, 128)]),
+        0.03,
+    );
+    report.check(&format!("{name}: downscaled"), grey.is_ok(), format!("{grey:?}"));
+    // The rest of the card and the desktop, where the model knows them.
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let elements = paint(renderer, &mut deco, &mut painter);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    Ok(())
+}
+
+/// The panel core's image glue (CORE.3, 01 §13.5): a picture defined from a sealed memfd as the
+/// helper sends it in `ToSkarn::Image` (its use's limit, its id as the store's key), drawn on the
+/// real renderer; an unsealed memfd is refused. Checks only (no PNG): the image scene shows the
+/// pictures themselves.
+fn preview_panel_images(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use skarn_panel_proto::panel::{ImageDef, ImageId, ImageUse};
+
+    use crate::panel::core::images;
+
+    let name = output.name("panel-images");
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    let def = ImageDef {
+        id: ImageId([0x5c; 16]),
+        usage: ImageUse::Art,
+        width: 128,
+        height: 64,
+        stride: 128 * 4,
+    };
+    let fd = sealed_image(128, 64, |x, _| if x < 64 { RED } else { BLUE })?;
+    let key = images::define(deco.images_mut(), &def, fd);
+    report.check(
+        &format!("{name}: defined"),
+        key == Ok(images::key(def.id)),
+        format!("{key:?}"),
+    );
+    let unsealed = rustix::fs::memfd_create("skarn-preview-image", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&unsealed, 128 * 64 * 4)?;
+    let other = ImageDef {
+        id: ImageId([0x5d; 16]),
+        ..def.clone()
+    };
+    let refused = images::define(deco.images_mut(), &other, unsealed);
+    report.check(
+        &format!("{name}: unsealed refused"),
+        refused == Err(crate::ui::kit::image::ImageError::NotSealed),
+        format!("{refused:?}"),
+    );
+
+    let mut card = Frame::new((300, 180).into());
+    let id = widget_id("panel-images");
+    card.fill((id, 0), card.bounds(), CARD, [12.0; 4]);
+    card.image(
+        (id, 1),
+        rect(20, 20, 256, 128),
+        images::key(def.id),
+        ImageStyle {
+            fit: Fit::Stretch,
+            placeholder: Some(MAGENTA),
+            ..ImageStyle::default()
+        },
+    );
+    let origin = Point::from(CARD_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut frames = 0;
+    loop {
+        deco.images_mut().begin_frame(renderer);
+        let elements = painter.elements(&card, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+        render(renderer, &mut tracker, &mut target, usize::from(frames > 0), &elements)?;
+        frames += 1;
+        if !painter.pending() || frames >= 16 {
+            break;
+        }
+    }
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let at = |x: i32, y: i32| Point::from((f64::from(CARD_AT.0 + x) + 0.5, f64::from(CARD_AT.1 + y) + 0.5));
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 3] = [
+        ("left half", at(60, 80), vec![RED]),
+        ("right half", at(220, 80), vec![BLUE]),
+        ("card", at(150, 165), vec![CARD]),
+    ];
+    for (what, p, layers) in checks {
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    let elements = painter.elements(&card, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    Ok(())
+}
+
+// ---- paragraphs and secrets ---------------------------------------------------------------
+
+/// The paragraph scene's text colour and link colour.
+const BODY_TEXT: Rgba = Rgba::rgb(0xfc, 0xfc, 0xfc);
+const LINK: Rgba = Rgba::rgb(0x3d, 0xae, 0xe9);
+/// Where the paragraph card is on the output, and its width.
+const PARAGRAPH_AT: (i32, i32) = (60, 60);
+const PARAGRAPH_CARD_W: i32 = 420;
+
+/// A notification body as the helper would send it (contract A9): a bold run, an italic one, a
+/// link, and more than three lines of it at the card's width.
+fn notification_body() -> RichText {
+    let span = |text: &str| Span {
+        text: text.into(),
+        ..Span::default()
+    };
+    RichText {
+        spans: vec![
+            Span {
+                bold: true,
+                ..span("Backup finished. ")
+            },
+            span("412 files were copied to the external disk; "),
+            Span {
+                italic: true,
+                ..span("three were skipped")
+            },
+            span(" because they changed while being read. "),
+            Span {
+                link: Some(0),
+                ..span("Open the report")
+            },
+            span(" to see which ones, or run the backup again later tonight when nothing is open."),
+        ],
+    }
+}
+
+/// The paragraph card laid out with `measure`: a notification body of at most three lines, the
+/// same text centred in one line, and a password field showing `secret_len` dots. Returns the
+/// frame, the body's metrics and the body's and the field's rectangles.
+fn paragraph_card(
+    measure: &mut TextMeasure<'_>,
+    font: Font,
+    body: &Arc<RichText>,
+    secret_len: usize,
+) -> (Frame, ParagraphMetrics, Rect, Rect) {
+    let id = widget_id("paragraphs");
+    let width = PARAGRAPH_CARD_W - 40;
+    let metrics = measure.paragraph(body, font, width, 3);
+    let body_rect = rect(20, 20, width, metrics.height);
+    let line = measure.paragraph(body, font, width, 1);
+    let line_rect = rect(20, body_rect.loc.y + body_rect.size.h + 16, width, line.height);
+    let field = rect(20, line_rect.loc.y + line_rect.size.h + 16, width, 32);
+    let mut frame = Frame::new((PARAGRAPH_CARD_W, field.loc.y + field.size.h + 20).into());
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    frame.paragraph((id, 1), body_rect, body, font, BODY_TEXT, LINK, 3, Align::Start);
+    frame.paragraph((id, 2), line_rect, body, font, BODY_TEXT, LINK, 1, Align::Centre);
+    frame.fill((id, 3), field, Rgba::rgb(0x20, 0x24, 0x28), [4.0; 4]);
+    let dots = inset(field, 8);
+    frame.dots((id, 4), dots, secret_len, font, BODY_TEXT, Align::Start);
+    (frame, metrics, body_rect, dots)
+}
+
+/// The paragraph scene (02 §4.2, §4.5, §17.3): a wrapped notification body with a bold run, an
+/// italic one and a link, cut to three lines and ellipsised, the same body in one centred line,
+/// and a secret drawn as dots, all in the panel font on the real renderer. Checks that the body
+/// needs more than three lines and is drawn in three, that the link is drawn in the link colour
+/// inside the box layout reported, that nothing but the card is drawn outside the text (the
+/// model), that the secret's dots are one element, that one more character damages nothing but
+/// them, and that an idle render damages nothing. Written to
+/// `<out-dir>/paragraphs-<scale>x-<sdr|hdr>.png`.
+fn preview_paragraphs(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("paragraphs");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(&crate::decor::DecorationsConfig {
+        icon_theme: "hicolor".into(),
+        ..decorations.clone()
+    });
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let font = Font {
+        size: 13.0,
+        bold: false,
+        family: FontFamily::Panel,
+    };
+    let body = Arc::new(notification_body());
+    let started = std::time::Instant::now();
+    let mut cache = MeasureCache::new();
+    let secret = "correct horse";
+    let (card, metrics, body_rect, dots_rect) = {
+        let mut measure = TextMeasure::new(&mut deco, &mut cache);
+        let laid_out = paragraph_card(&mut measure, font, &body, secret.chars().count());
+        let ready = measure.ready() && !measure.provisional();
+        report.check(&format!("{name}: fonts"), ready, format!("{measure:?}"));
+        laid_out
+    };
+    let layout_time = started.elapsed();
+    report.check(
+        &format!("{name}: three lines of more"),
+        metrics.lines == 3 && metrics.truncated,
+        format!("{metrics:?}"),
+    );
+
+    let behind = backdrop(host);
+    let origin = Point::from(PARAGRAPH_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    // The card, its field, two paragraphs and the row of dots.
+    let expected_elements = 2 + 2 + 1;
+    report.check(
+        &format!("{name}: elements"),
+        own == expected_elements && !painter.provisional(),
+        format!("{own} elements, {expected_elements} expected"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // The link, in the link colour (its underline is solid), inside the box layout gave.
+    let want = expected(output, &[LINK]);
+    let link_boxes: Vec<Rect> = metrics.links.iter().map(|hit| hit.rect).collect();
+    let found = link_boxes.iter().any(|link| {
+        let r = physical_rect(origin + body_rect.loc, *link, scale);
+        (r.loc.y..r.loc.y + r.size.h).any(|y| {
+            (r.loc.x..r.loc.x + r.size.w).any(|x| {
+                let got = output.pixel(&pixels, x, y);
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() <= output.tolerance())
+            })
+        })
+    });
+    report.check(
+        &format!("{name}: the link in its colour"),
+        !link_boxes.is_empty() && found,
+        format!("boxes {link_boxes:?}"),
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // One more character: only the row of dots is damaged, not the rest of the card.
+    let (card, ..) = {
+        let mut measure = TextMeasure::new(&mut deco, &mut cache);
+        paragraph_card(&mut measure, font, &body, secret.chars().count() + 1)
+    };
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    // The row is a line tall, centred on the dots' rectangle: inside the field around it.
+    let field = physical_rect(origin, grow(dots_rect, 8), scale);
+    report.check(
+        &format!("{name}: a character damages the dots only"),
+        !damage.is_empty() && damage.iter().all(|r| field.contains_rect(*r)),
+        format!("damage {damage:?} within {field:?}"),
+    );
+    Ok(())
+}
+
+// ---- the panel's widgets ------------------------------------------------------------------
+
+/// Where the widget card is on the output, and its size.
+const WIDGETS_AT: (i32, i32) = (60, 60);
+const WIDGETS_CARD: (i32, i32) = (440, 290);
+
+/// What the widget card shows: the slider's value, the progress line's fraction, the current
+/// tab and the widget under the pointer.
+#[derive(Clone, Copy)]
+struct WidgetSample {
+    slider: f32,
+    line: f32,
+    tab: usize,
+    hover: Option<WidgetId>,
+}
+
+/// The rectangles of the widget card's parts: the bell button, the tabs, the slider and the line.
+struct WidgetRects {
+    bell: Rect,
+    tabs: Rect,
+    slider: Rect,
+    line: Rect,
+}
+
+/// The widget card (02 §12.1–§12.4) in the panel's theme: a strip of the bar with three buttons
+/// (a glyph, a glyph with a count, the clock with its popup open), a segmented control, a slider,
+/// a progress line, a row with a subtitle and a percentage, a selected row and a count badge.
+fn widget_card(panel: &crate::panel::theme::PanelTheme, sample: WidgetSample) -> (Frame, WidgetRects) {
+    use super::kit::widgets::{
+        progress::progress,
+        row::{
+            badge_count, badge_count_size, list_row, panel_button, ButtonContent, Label, PanelButton, RowContent,
+            RowIcon,
+        },
+        slider::{slider, SliderSpec},
+        tabs::{tabs, TAB_HEIGHT},
+        Ctx,
+    };
+    use crate::panel::theme::PanelText;
+
+    let theme = panel.kit();
+    let state = WidgetState {
+        hover: sample.hover,
+        ..WidgetState::default()
+    };
+    let ctx = Ctx {
+        theme: &theme,
+        state: &state,
+    };
+    let id = widget_id("widgets");
+    let (w, h) = WIDGETS_CARD;
+    let bar_h = panel.bar_height;
+    let mut frame = Frame::new((w, h).into());
+    frame.fill((id, 0), rect(0, 0, w, bar_h), panel.bar, [6.0, 6.0, 0.0, 0.0]);
+    frame.fill((id, 1), rect(0, bar_h, w, h - bar_h), panel.popup, [0.0, 0.0, 6.0, 6.0]);
+
+    let glyph = panel.font(PanelText::Glyph);
+    let plain = PanelButton::default();
+    let launcher = rect(4, 0, bar_h, bar_h);
+    let content = ButtonContent::Glyph(Label::new("\u{f303}", glyph));
+    panel_button(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/launcher"),
+        launcher,
+        &content,
+        &plain,
+    );
+    let bell = rect(58, 0, 12 + 16 + 4 + 10 + 12, bar_h);
+    let content = ButtonContent::GlyphCaption {
+        glyph: Label::new("\u{f0f3}", glyph),
+        caption: Label::new("3", panel.font(PanelText::Caption)),
+    };
+    panel_button(&mut frame, &ctx, widget_id("widgets/bell"), bell, &content, &plain);
+    let clock = rect(120, 0, 70, bar_h);
+    let content = ButtonContent::Text(Label::new("12:34", panel.font(PanelText::Strong)));
+    let open = PanelButton { open: true, ..plain };
+    panel_button(&mut frame, &ctx, widget_id("widgets/clock"), clock, &content, &open);
+
+    let tabs_rect = rect(16, bar_h + 16, w - 32, TAB_HEIGHT);
+    let labels = ["Mixer", "Devices"];
+    tabs(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/tabs"),
+        tabs_rect,
+        &labels,
+        sample.tab,
+    );
+    let slider_rect = rect(16, tabs_rect.loc.y + TAB_HEIGHT + 16, w - 32, 20);
+    let spec = SliderSpec::new(sample.slider);
+    slider(&mut frame, &ctx, widget_id("widgets/slider"), slider_rect, &spec);
+    let line = rect(16, slider_rect.loc.y + 20 + 16, w - 32, 2);
+    progress(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/line"),
+        line,
+        sample.line,
+        theme.accent,
+    );
+
+    let row = rect(16, line.loc.y + 2 + 14, w - 32, 44);
+    let content = RowContent {
+        icon: Some(RowIcon::Glyph(Label::new(
+            "\u{f028}",
+            panel.font(PanelText::GlyphSmall),
+        ))),
+        icon_size: 28,
+        title: "Firefox",
+        subtitle: Some("Speakers"),
+        trailing: Some("45%"),
+        trailing_width: 36,
+        ..RowContent::default()
+    };
+    list_row(&mut frame, &ctx, widget_id("widgets/row"), row, &content);
+    let selected = rect(16, row.loc.y + 44 + 4, w - 32, 30);
+    let content = RowContent {
+        title: "Headphones",
+        selected: true,
+        ..RowContent::default()
+    };
+    list_row(&mut frame, &ctx, widget_id("widgets/selected"), selected, &content);
+    let (bw, bh) = badge_count_size(&theme, 3);
+    let badge = rect(16, selected.loc.y + 30 + 10, bw, bh);
+    badge_count(&mut frame, &ctx, widget_id("widgets/badge"), badge, 3, theme.accent);
+    let rects = WidgetRects {
+        bell,
+        tabs: tabs_rect,
+        slider: slider_rect,
+        line,
+    };
+    (frame, rects)
+}
+
+/// The widget scene (02 §12.1–§12.4, §17.3): the panel's buttons, tabs, slider, progress line,
+/// rows and badge on the real renderer in the panel's translucent theme. Checks the card against
+/// the model (the translucent fills blended over the stand-in desktop), that every primitive is
+/// one element, that an idle render damages nothing, and that hovering a bar button, moving the
+/// slider, stepping the line a pixel and choosing the other tab each damage only that widget.
+/// Written to `<out-dir>/widgets-<scale>x-<sdr|hdr>.png`.
+fn preview_widgets(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("widgets");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let panel = crate::panel::theme::PanelTheme::from_config(decorations, &Default::default(), 1);
+    let sample = WidgetSample {
+        slider: 0.4,
+        line: 0.5,
+        tab: 0,
+        hover: None,
+    };
+    let started = std::time::Instant::now();
+    let (card, rects) = widget_card(&panel, sample);
+    let layout_time = started.elapsed();
+
+    let behind = backdrop(host);
+    let origin = Point::from(WIDGETS_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        own == card.prims.len() && !painter.provisional(),
+        format!("{own} elements for {} primitives", card.prims.len()),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // One change at a time, each on top of the ones before, each damaging its widget only.
+    let hovered = WidgetSample {
+        hover: Some(widget_id("widgets/bell")),
+        ..sample
+    };
+    let moved = WidgetSample { slider: 0.6, ..hovered };
+    let stepped = WidgetSample {
+        line: 0.5 + 1.0 / rects.line.size.w as f32,
+        ..moved
+    };
+    let other_tab = WidgetSample { tab: 1, ..stepped };
+    let changes = [
+        ("hovering a bar button", hovered, rects.bell),
+        ("moving the slider", moved, rects.slider),
+        ("stepping the line a pixel", stepped, rects.line),
+        ("choosing the other tab", other_tab, rects.tabs),
+    ];
+    for (what, sample, within) in changes {
+        let (card, _) = widget_card(&panel, sample);
+        let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+        let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+        // No focus ring shows, so nothing reaches outside the widget; a pixel for the rounding.
+        let within = physical_rect(origin, grow(within, 1), scale);
+        report.check(
+            &format!("{name}: {what} damages it only"),
+            !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
+            format!("damage {damage:?} within {within:?}"),
+        );
+    }
+    Ok(())
+}
+
+// ---- shapes -------------------------------------------------------------------------------
+
+/// The shape scene's colours: a dial's and a ring's track, their value, the needle and hub, and
+/// the outline.
+const TRACK: Rgba = Rgba::rgb(0x55, 0x5a, 0x60);
+const ACCENT: Rgba = Rgba::rgb(0x3d, 0xae, 0xe9);
+const NEEDLE: Rgba = Rgba::rgb(0xfc, 0xfc, 0xfc);
+const OUTLINE: Rgba = Rgba::rgb(0xf6, 0x74, 0x00);
+/// Where the shape card is on the output.
+const SHAPES_AT: (i32, i32) = (60, 60);
+/// The dial's and the ring's squares on the card (136 px, as the control centre's), their
+/// strokes, and how far the needle reaches from the dial's middle.
+const DIAL: (i32, i32) = (20, 20);
+const RING: (i32, i32) = (176, 20);
+const DIAL_SIDE: i32 = 136;
+const DIAL_STROKE: f32 = 8.0;
+const RING_STROKE: f32 = 12.0;
+const NEEDLE_LENGTH: f32 = 46.0;
+
+/// The shape card with the dial showing `value` (degrees of its 240°): the dial's track and value
+/// (round caps) with its needle and hub, a ring at three quarters (butt caps), an outline and a
+/// red-to-blue gradient.
+fn shape_card(value: f32) -> Frame {
+    let id = widget_id("shapes");
+    let mut frame = Frame::new((520, 176).into());
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    let dial = rect(DIAL.0, DIAL.1, DIAL_SIDE, DIAL_SIDE);
+    let arc = |start: f32, sweep: f32, width: f32, caps: Caps, colour: Rgba| Shape::Arc {
+        start,
+        sweep,
+        width,
+        caps,
+        paint: Paint::Solid(colour),
+    };
+    frame.shape((id, 1), dial, arc(240.0, 240.0, DIAL_STROKE, Caps::Round, TRACK));
+    frame.shape((id, 2), dial, arc(240.0, value, DIAL_STROKE, Caps::Round, ACCENT));
+    let middle = DIAL_SIDE as f32 / 2.0;
+    let (sin, cos) = (240.0 + value).to_radians().sin_cos();
+    frame.shape(
+        (id, 3),
+        dial,
+        Shape::Line {
+            a: (middle, middle),
+            b: (middle + NEEDLE_LENGTH * sin, middle - NEEDLE_LENGTH * cos),
+            width: 4.0,
+            paint: Paint::Solid(NEEDLE),
+        },
+    );
+    let hub = super::kit::centred(dial, (10, 10).into());
+    frame.shape(
+        (id, 4),
+        hub,
+        Shape::Disc {
+            paint: Paint::Solid(NEEDLE),
+        },
+    );
+    let ring = rect(RING.0, RING.1, DIAL_SIDE, DIAL_SIDE);
+    frame.shape((id, 5), ring, arc(0.0, 360.0, RING_STROKE, Caps::Butt, TRACK));
+    frame.shape((id, 6), ring, arc(0.0, 270.0, RING_STROKE, Caps::Butt, ACCENT));
+    frame.shape(
+        (id, 7),
+        rect(332, 20, 168, 60),
+        Shape::Stroke {
+            radii: [8.0; 4],
+            width: 2.0,
+            paint: Paint::Solid(OUTLINE),
+        },
+    );
+    frame.shape(
+        (id, 8),
+        rect(332, 96, 168, 60),
+        Shape::Gradient {
+            radii: [8.0; 4],
+            paint: Paint::Linear {
+                from: (20.0, 0.0),
+                to: (148.0, 0.0),
+                stops: SmallStops::new(&[(0.0, RED), (1.0, BLUE)]),
+            },
+        },
+    );
+    frame
+}
+
+/// The shape scene (02 §6.1, §17.3): the kit's shapes rasterised by tiny-skia at each scale and
+/// drawn on the real renderer. Checks the colours on each stroke, in the dial's opening, past the
+/// value's round cap, on the needle and its hub, inside the ring and the outline, and along the
+/// gradient; the card around them against the model; that each shape is one element; that an
+/// idle render and a step under 1/64° damage nothing; and that a visible step of the dial damages
+/// only the dial. Written to `<out-dir>/shapes-<scale>x-<sdr|hdr>.png`.
+fn preview_shapes(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("shapes");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let value = 150.0;
+    let card = shape_card(value);
+    let behind = backdrop(host);
+    let origin = Point::from(SHAPES_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: paint with rasterisation {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        own == card.prims.len(),
+        format!("{own} elements for {} primitives", card.prims.len()),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Card-local logical points.
+    let at = |x: f32, y: f32| {
+        Point::from((
+            f64::from(SHAPES_AT.0) + f64::from(x),
+            f64::from(SHAPES_AT.1) + f64::from(y),
+        ))
+    };
+    // On the circle of `radius` in the dial's or the ring's square, `degrees` clockwise from 12
+    // o'clock.
+    let on = |square: (i32, i32), radius: f32, degrees: f32| {
+        let middle = DIAL_SIDE as f32 / 2.0;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        at(
+            square.0 as f32 + middle + radius * sin,
+            square.1 as f32 + middle - radius * cos,
+        )
+    };
+    let dial_r = (DIAL_SIDE as f32 - DIAL_STROKE) / 2.0;
+    let ring_r = (DIAL_SIDE as f32 - RING_STROKE) / 2.0;
+    // Two logical pixels past the value's end along the circle: inside its round cap only.
+    let past = (2.0 / dial_r).to_degrees();
+    let end = 240.0 + value;
+    let beyond = end + 4.0 * past;
+    let lit = vec![CARD, TRACK, ACCENT];
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 16] = [
+        ("dial value at 12 o'clock", on(DIAL, dial_r, 0.0), lit.clone()),
+        ("dial value past its start", on(DIAL, dial_r, 250.0), lit.clone()),
+        ("dial track past the value", on(DIAL, dial_r, 90.0), vec![CARD, TRACK]),
+        ("dial open at the bottom", on(DIAL, dial_r, 180.0), vec![CARD]),
+        ("dial value's round cap", on(DIAL, dial_r, end + past), lit.clone()),
+        ("dial track after it", on(DIAL, dial_r, beyond), vec![CARD, TRACK]),
+        ("needle", on(DIAL, NEEDLE_LENGTH / 2.0, end), vec![CARD, NEEDLE]),
+        ("hub", on(DIAL, 0.0, 0.0), vec![CARD, NEEDLE]),
+        ("ring value at 3/4", on(RING, ring_r, 225.0), vec![CARD, TRACK, ACCENT]),
+        ("ring track after 3/4", on(RING, ring_r, 315.0), vec![CARD, TRACK]),
+        ("inside the ring", on(RING, 0.0, 0.0), vec![CARD]),
+        ("outline", at(416.0, 20.5), vec![CARD, OUTLINE]),
+        ("inside the outline", at(416.0, 50.0), vec![CARD]),
+        ("gradient before its start", at(340.0, 126.0), vec![CARD, RED]),
+        ("gradient after its end", at(492.0, 126.0), vec![CARD, BLUE]),
+        ("gradient's rounded corner", at(332.5, 96.5), vec![]),
+    ];
+    for (what, p, layers) in checks {
+        if layers.is_empty() {
+            // Only that it is not the gradient's end colour: the corner blends with the card.
+            let result = matches(output, &pixels, p, &[CARD, RED]);
+            report.check(&format!("{name}: {what}"), result.is_err(), format!("{result:?}"));
+            continue;
+        }
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    // Halfway along the gradient: halfway between its colours, as encoded.
+    let p = at(416.0, 126.0);
+    let (x, y) = pixel_at(output, p);
+    let t = ((f64::from(x) + 0.5) / output.scale - f64::from(SHAPES_AT.0) - 352.0) / 128.0;
+    let lerp = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t.clamp(0.0, 1.0)).round() as u8;
+    let middle = Rgba::rgb(lerp(RED.r, BLUE.r), lerp(RED.g, BLUE.g), lerp(RED.b, BLUE.b));
+    let halfway = near(output, &pixels, x, y, expected(output, &[middle]), 0.03);
+    report.check(
+        &format!("{name}: gradient halfway"),
+        halfway.is_ok(),
+        format!("{halfway:?}"),
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    // An easing step under 1/64° (one that moves no quantised number of the arc or of the needle's
+    // end, which the step's trigonometry may push across a rounding boundary): the same textures,
+    // nothing damaged.
+    let keys = |card: &Frame| -> Vec<ShapeKey> {
+        card.prims
+            .iter()
+            .filter_map(|prim| match prim {
+                Prim::Shape { rect, shape, .. } => {
+                    let px = (
+                        (f64::from(rect.size.w) * output.scale).round() as i32,
+                        (f64::from(rect.size.h) * output.scale).round() as i32,
+                    );
+                    Some(ShapeKey::new(shape, rect.size, px.into()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let unchanged = keys(&card);
+    let step = [0.005, 0.003, 0.002, 0.001, 0.0005]
+        .into_iter()
+        .find(|step| keys(&shape_card(value + step)) == unchanged)
+        .unwrap_or(0.0);
+    let (elements, _) = paint(renderer, deco, &mut painter, &shape_card(value + step));
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: a step too small to see"),
+        step > 0.0 && damage.is_none(),
+        format!("a step of {step}°, damage {damage:?}"),
+    );
+    // A visible step: the dial's value and needle, inside the dial's square only.
+    let (elements, _) = paint(renderer, deco, &mut painter, &shape_card(value + 20.0));
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let dial = physical_rect(origin, grow(rect(DIAL.0, DIAL.1, DIAL_SIDE, DIAL_SIDE), 1), scale);
+    report.check(
+        &format!("{name}: a visible step damages the dial only"),
+        !damage.is_empty() && damage.iter().all(|r| dial.contains_rect(*r)),
+        format!("damage {damage:?} within {dial:?}"),
+    );
+    Ok(())
+}
+
+// ---- menus --------------------------------------------------------------------------------
+
+/// Where the menu scene's root menu is on the output.
+const MENU_AT: (i32, i32) = (60, 60);
+
+/// The menu scene's menu: a shortcut, a submenu (a plain row, a ticked check, a chosen radio
+/// item), a separator, a dangerous action and a disabled row.
+fn menu_scene_model() -> MenuModel {
+    let more = MenuModel::new(
+        vec![
+            MenuItem::new(21, "Alpha"),
+            MenuItem {
+                kind: MenuKind::Check(true),
+                ..MenuItem::new(22, "Show hidden")
+            },
+            MenuItem {
+                kind: MenuKind::Radio(true),
+                ..MenuItem::new(23, "Speakers")
+            },
+            MenuItem {
+                kind: MenuKind::Radio(false),
+                ..MenuItem::new(24, "Headphones")
+            },
+        ],
+        0,
+    );
+    MenuModel::new(
+        vec![
+            MenuItem {
+                shortcut: Some("Ctrl+N".into()),
+                ..MenuItem::new(1, "New window")
+            },
+            MenuItem::submenu(2, "More", Some(more)),
+            MenuItem::separator(3),
+            MenuItem {
+                danger: true,
+                ..MenuItem::new(4, "Close")
+            },
+            MenuItem {
+                enabled: false,
+                ..MenuItem::new(5, "Unpin")
+            },
+        ],
+        240,
+    )
+}
+
+/// The menu scene's cards and where they are: the menu with its submenu open and the pointer on
+/// row `hover`, the submenu beside it with the keyboard on its second row, a tooltip under the
+/// menu and a dropdown on a card right of the submenu.
+fn menu_scene(theme: &Theme, measure: &mut TextMeasure<'_>, hover: u32) -> Vec<(Frame, Point<i32, Logical>)> {
+    let model = menu_scene_model();
+    let root_state = WidgetState {
+        hover: Some(menu::row_id(hover)),
+        ..WidgetState::default()
+    };
+    let mut root = Frame::new(menu::menu_size(&model, theme, measure));
+    let ctx = Ctx {
+        theme,
+        state: &root_state,
+    };
+    menu::menu(&mut root, &ctx, measure, &model, Some(2));
+    let more = model.at(&[2]).expect("the submenu");
+    let sub_state = WidgetState {
+        focused: Some(menu::row_id(22)),
+        focus_visible: true,
+        ..WidgetState::default()
+    };
+    let mut sub = Frame::new(menu::menu_size(more, theme, measure));
+    let ctx = Ctx {
+        theme,
+        state: &sub_state,
+    };
+    menu::menu(&mut sub, &ctx, measure, more, None);
+    // Beside "More" (the second row), overlapping the menu, its first row level with it.
+    let sub_at = Point::from((
+        MENU_AT.0 + root.size.w - SUBMENU_OVERLAP,
+        MENU_AT.1 + menu::ROW_HEIGHT,
+    ));
+    let text = Arc::new(RichText::plain("Volume 40 % on Speakers"));
+    let mut tip = Frame::new(tooltip::tooltip_size(&text, theme, measure, 0));
+    let idle = WidgetState::default();
+    tooltip::tooltip(&mut tip, &Ctx { theme, state: &idle }, &text);
+    let tip_at = Point::from((MENU_AT.0, MENU_AT.1 + root.size.h + 40));
+    let mut choice = Frame::new((240, 52).into());
+    choice.fill((widget_id("dropdown-card"), 0), choice.bounds(), CARD, [8.0; 4]);
+    let id = widget_id("dropdown");
+    let button = rect(10, 10, 220, dropdown::DROPDOWN_HEIGHT);
+    dropdown::dropdown(&mut choice, &Ctx { theme, state: &idle }, id, button, "Speakers", false, true);
+    let choice_at = Point::from((sub_at.x + sub.size.w + 40, MENU_AT.1));
+    vec![
+        (root, Point::from(MENU_AT)),
+        (sub, sub_at),
+        (tip, tip_at),
+        (choice, choice_at),
+    ]
+}
+
+/// The menu scene (02 §7.5, §7.6, §12.5–§12.7, §17.3): a menu with a shortcut, a submenu, a
+/// separator, a dangerous and a disabled row, its submenu open beside it with checks and radio
+/// items and the keyboard's ring, a tooltip and a dropdown, in the panel's palette and font on
+/// the real renderer. Checks that each card's primitives are its elements, the fills against the
+/// model (the translucent popup colour over the desktop), that an idle render damages nothing, and
+/// that the pointer moving from one row to another damages those rows only. Written to
+/// `<out-dir>/menus-<scale>x-<sdr|hdr>.png`.
+fn preview_menus(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("menus");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let panel = crate::panel::theme::PanelTheme::from_config(
+        decorations,
+        &crate::panel::config::PanelConfig::default(),
+        1,
+    );
+    let theme = Theme::panel(&panel, deco.generation());
+    let mut cache = MeasureCache::new();
+    let started = std::time::Instant::now();
+    let cards = menu_scene(&theme, &mut TextMeasure::new(&mut deco, &mut cache), 1);
+    let layout_time = started.elapsed();
+
+    let behind = backdrop(host);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painters: Vec<Painter> = cards.iter().map(|_| Painter::new()).collect();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    // Front to back: the dropdown, the tooltip, the submenu over the menu, the desktop.
+    let mut paint = |renderer: &mut VulkanRenderer,
+                     deco: &mut Decorations,
+                     painters: &mut [Painter],
+                     cards: &[(Frame, Point<i32, Logical>)]| {
+        let mut elements = Vec::new();
+        let mut own = Vec::new();
+        for (painter, (card, origin)) in painters.iter_mut().zip(cards).rev() {
+            let before = elements.len();
+            elements.extend(painter.elements(card, *origin, scale, renderer, deco, &no_pictures, &output.color));
+            own.push(elements.len() - before);
+        }
+        own.reverse();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painters, &cards);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let prims: Vec<usize> = cards.iter().map(|(card, _)| card.prims.len()).collect();
+    report.check(
+        &format!("{name}: elements"),
+        own == prims,
+        format!("{own:?} elements for {prims:?} primitives"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let mut layers: Vec<(&Frame, Point<i32, Logical>)> = vec![(&behind, (0, 0).into())];
+    layers.extend(cards.iter().map(|(card, origin)| (card, *origin)));
+    check_pixels(&name, output, &pixels, &layers, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painters, &cards);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer moves from the first row to "Close": those two rows change, nothing else.
+    let moved = menu_scene(&theme, &mut TextMeasure::new(&mut deco, &mut cache), 4);
+    let (elements, _) = paint(renderer, &mut deco, &mut painters, &moved);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let rows = |frame: &Frame, id: u32| frame.stop_of(menu::row_id(id)).map(|stop| stop.rect);
+    let (root, origin) = &cards[0];
+    let lit = [rows(root, 1), rows(root, 4)];
+    let allowed: Vec<Rectangle<i32, Physical>> = lit
+        .iter()
+        .flatten()
+        .map(|row| physical_rect(*origin, grow(*row, 1), scale))
+        .collect();
+    let span = allowed
+        .iter()
+        .copied()
+        .reduce(|a, b| a.merge(b))
+        .unwrap_or_default();
+    let separator = physical_rect(*origin, rect(8, menu::MENU_PADDING + 2 * menu::ROW_HEIGHT + 4, 8, 1), scale);
+    report.check(
+        &format!("{name}: a hover damages two rows only"),
+        !damage.is_empty()
+            && damage.iter().all(|r| span.contains_rect(*r))
+            && damage.iter().any(|r| r.overlaps(allowed[0]))
+            && damage.iter().any(|r| r.overlaps(allowed[1]))
+            && !damage.iter().any(|r| r.overlaps(separator)),
+        format!("damage {damage:?} within {allowed:?}"),
+    );
+    Ok(())
 }
 
 // ---- the screenshot editor ----------------------------------------------------------------
@@ -2829,7 +4266,7 @@ fn side(r: Rectangle<f64, Logical>, radii: [f32; 4], p: Point<f64, Logical>, mar
 
 /// The colours `frame`, drawn with its card at `origin`, puts at `point` (output-local),
 /// appended back to front to `layers`; `None` where the model cannot tell (see [`EDGE`]).
-fn model(
+pub(crate) fn model(
     frame: &Frame,
     origin: Point<i32, Logical>,
     point: Point<f64, Logical>,
@@ -2854,8 +4291,26 @@ fn model(
                 Side::Outside => {}
                 Side::Edge => return None,
             },
-            Prim::Text { .. } | Prim::Icon { .. } | Prim::Glyph { .. } => {
+            // Pictures are checked by the scenes that draw them (`preview_images`).
+            Prim::Text { .. }
+            | Prim::Icon { .. }
+            | Prim::Glyph { .. }
+            | Prim::Image { .. }
+            | Prim::Paragraph { .. }
+            | Prim::Dots { .. }
+            | Prim::Shape { .. } => {
                 if side(r, [0.0; 4], p, 3.0) != Side::Outside {
+                    return None;
+                }
+            }
+            // A shadow darkens up to 3σ past its box, wherever that is moved to.
+            Prim::Shadow {
+                blur, spread, offset, ..
+            } => {
+                let reach = 3.0 * f64::from(blur.max(0.0))
+                    + f64::from((*spread).max(0))
+                    + f64::from(offset.0.abs().max(offset.1.abs()));
+                if side(r, [0.0; 4], p, reach + EDGE) != Side::Outside {
                     return None;
                 }
             }
@@ -2908,8 +4363,23 @@ fn pixel_at(output: &PreviewOutput, p: Point<f64, Logical>) -> (i32, i32) {
 }
 
 /// Whether the rendered pixel at `p` matches the model for `layers`; the difference if not.
-fn matches(output: &PreviewOutput, pixels: &[u8], p: Point<f64, Logical>, layers: &[Rgba]) -> Result<(), String> {
-    let (x, y) = pixel_at(output, p);
+pub(crate) fn matches(
+    output: &PreviewOutput,
+    pixels: &[u8],
+    p: Point<f64, Logical>,
+    layers: &[Rgba],
+) -> Result<(), String> {
+    matches_pixel(output, pixels, pixel_at(output, p), layers)
+}
+
+/// Whether the rendered physical pixel (`x`, `y`) matches the model for `layers`; the difference
+/// if not.
+pub(crate) fn matches_pixel(
+    output: &PreviewOutput,
+    pixels: &[u8],
+    (x, y): (i32, i32),
+    layers: &[Rgba],
+) -> Result<(), String> {
     let got = output.pixel(pixels, x, y);
     let want = expected(output, layers);
     let ok = got.iter().zip(want).all(|(g, w)| (g - w).abs() <= output.tolerance());
@@ -2923,7 +4393,7 @@ fn matches(output: &PreviewOutput, pixels: &[u8], p: Point<f64, Logical>, layers
 }
 
 /// Compares the render with the model on a grid over the whole output.
-fn check_pixels(
+pub(crate) fn check_pixels(
     name: &str,
     output: &PreviewOutput,
     pixels: &[u8],
@@ -3046,7 +4516,7 @@ fn check_cuts(
 // ---- PNG ----------------------------------------------------------------------------------
 
 /// Writes a readback as a PNG: 8-bit sRGB, or 16-bit PQ/BT.2020 tagged with `cICP`.
-fn write_png(path: &Path, output: &PreviewOutput, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn write_png(path: &Path, output: &PreviewOutput, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
     let file = fs::File::create(path).map_err(|err| format!("cannot create {}: {err}", path.display()))?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), output.size.w as u32, output.size.h as u32);
     encoder.set_color(png::ColorType::Rgba);
@@ -3251,10 +4721,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         result.expect("the preview passes");
         // Every dialog, the indicator, the colour picker and the screenshot editor's samples (the
-        // two-output one for both outputs), at every scale, SDR and HDR.
-        assert_eq!(
-            written,
-            (Sample::ALL.len() + 2 + Shot::ALL.len() + 1) * OUTPUTS.len() * 2
+        // two-output one for both outputs), at every scale, SDR and HDR. The run writes the panel's
+        // and the effects' scenes into the same directory too, so these are the least it holds.
+        assert!(
+            written >= (Sample::ALL.len() + 2 + Shot::ALL.len() + 1) * OUTPUTS.len() * 2,
+            "only {written} PNGs"
         );
     }
 }

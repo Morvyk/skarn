@@ -1,0 +1,721 @@
+# The native panel
+
+Skarn can draw its own desktop panel: a bar along the bottom of each output with the launcher,
+workspaces, open applications, system tray, notifications, volume, control centre and clock, and
+around it the popups, the notification server, the lock screen, the polkit password dialog, the
+clipboard history, the wallpaper and the wallpaper picker. It is the S2 milestone; the Quickshell
+port ([README](../README.md#a-desktop-shell-the-quickshell-port)) is what it replaces, and still
+works beside it or instead of it.
+
+It is **off by default**. `[general] panel = false` is exactly S1: no helper is started, no D-Bus
+name is claimed, no space is reserved, no key is bound. Everything below applies with
+`[general] panel = true`.
+
+Skarn draws every pixel and holds all of the panel's state, on its own renderer, with its own
+widget kit ([docs/UI-KIT.md](UI-KIT.md) describes the kit, the panel host and the surface bands).
+Two small programs it starts itself do what should not happen inside a compositor: talk to D-Bus,
+PipeWire and the network, decode images from other programs, and check passwords. They are described
+under [The helpers](#the-helpers-and-their-sandbox).
+
+Contents: [Requirements](#requirements-and-installing) · [Enabling it](#enabling-it) ·
+[The bar](#the-bar) · [The parts](#the-parts) · [Actions and keys](#actions-and-default-keys) ·
+[Configuration](#configuration) · [Colours](#colours) · [The helpers](#the-helpers-and-their-sandbox) ·
+[Files](#files-the-panel-keeps) · [Security and privacy](#security-and-privacy) ·
+[Test hooks](#the-ipc-the-test-socket-and-the-test-seams) ·
+[Coexistence](#coexistence-with-other-programs) ·
+[Moving from the Quickshell port](#moving-from-the-quickshell-port) ·
+[Troubleshooting](#troubleshooting)
+
+## Requirements and installing
+
+* **A Nerd Font.** The panel's icons are Nerd Font glyphs and its font is `JetBrainsMono Nerd Font`
+  by default (Arch: `ttf-jetbrains-mono-nerd`). Without one the icons show as boxes; a family that is
+  not installed is not an error, the panel falls back to the monospace font and `skarn --check-config`
+  says so.
+* **PipeWire** (with WirePlumber for policy) for the volume and the mixer; `polkit` 126 or newer,
+  whose socket-activated agent helper skarn-auth talks to (older polkits use the setuid helper, which
+  is the fallback); `pam` 1.4 or newer (`pam_start_confdir`). Optional: `libqalculate` (`qalc`) for
+  the launcher's calculator (a built-in engine answers without it), `xdg-utils` (`xdg-open`) for web
+  searches and links, `curl` for the weather and the exchange rates, NVIDIA's NVML (in the driver) for
+  the GPU dials, `xdg-terminal-exec` for applications that need a terminal.
+* **The helpers**, `skarn-panel-helper` and `skarn-auth`, found like the portal: the path in
+  `SKARN_PANEL_HELPER` / `SKARN_AUTH_HELPER`, else next to Skarn's own executable (`target/<profile>/`
+  in a source tree: `cargo run` builds them, `cargo build --release` alone does not, use
+  `--workspace`), else `$(LIBEXECDIR)/skarn`.
+* **`make install`** puts both helpers under `$(LIBEXECDIR)/skarn/` and the lock screen's PAM service
+  at `$(PAMDIR)/skarn-lock` (`/etc/pam.d/skarn-lock`; packages may set `PAMDIR=/usr/lib/pam.d`). The
+  service is two lines, `auth required pam_unix.so` and `account required pam_unix.so`: the password is
+  checked against the account and nothing else, and typing it wrong never locks the account (no
+  faillock). It refuses to install a `skarn-auth` built with test seams. Both helpers are ordinary
+  unprivileged programs: never setuid, no capabilities.
+* **Without an install** the lock still works from a source tree: when `skarn-auth` itself runs from a
+  cargo target directory (`<tree>/target/<profile>/skarn-auth` with `<tree>/Cargo.toml`) and no
+  `/etc/pam.d/skarn-lock` or `/usr/lib/pam.d/skarn-lock` exists, it reads the tree's
+  `data/pam/skarn-lock` and logs one line naming the file. An installed `skarn-auth` never falls
+  back. `skarn --check-config` prints which PAM file will be used.
+
+## Enabling it
+
+```toml
+[general]
+panel = true
+```
+
+Then reload (`Super+Shift+R`) or restart. `panel` switches live in both directions: on starts both
+helpers and builds the bar; off removes the bar (windows grow back), stops the helpers and drops the
+panel's keys. If the session is locked with the panel's lock screen when it is switched off, the
+switch waits for the unlock.
+
+`skarn --check-config` checks the `[panel]` tables whether the panel is on or off, prints where it
+found the helpers and the PAM file, and adds a note (never an error) for each thing it sees that will
+run beside the panel: a `qs` or `quickshell`, another bar, another notification daemon, another polkit
+agent, a clipboard history, an idle daemon or a wallpaper setter in `[general] startup`, a `[binds]`
+entry over one of the panel's default keys, and a `[lock] recovery` (which only concerns lock screens
+of your own).
+
+The settings are the `[panel]` tables below; the colours are `[decorations]` keys. Most apply on
+reload at once; `sandbox` and `polkit_agent` apply when the helpers next start.
+
+## The bar
+
+One bar, full width, on the **bottom** edge of every output (`[panel] outputs` limits which), 46
+logical pixels tall (`height`, 32 to 96; 69 physical pixels at scale 1.5). Maximised windows and new
+windows fit above it, and a fullscreen window covers it. Left to right:
+
+1. the **launcher** button, then the **workspace pills** (`workspace_pills`), a divider and the
+   **open applications**;
+2. on the right, the **tray** and its divider (both absent without tray items), the **notification
+   bell**, the **volume** button, the **control centre** button and the **clock** at the far right.
+
+The bar has one strip and one exclusive zone: a layer-shell bar of your own anchored to the bottom is
+drawn over the native one, and windows keep clear of both. The bar, toasts and popups are part of
+what screenshots and screencasts see; the lock screen never is.
+
+## The parts
+
+Every popup opens **above** its button, closes on a click outside it, on a second click of its button
+and on Esc, and stays on screen. Opening one from a key opens it on the focused output. Input to
+the lock screen, the power grid and the polkit dialog is **physical only**: `skarn msg key`, `type`,
+the virtual devices and the typist never reach them.
+
+### Launcher
+
+`Super+Space` or the button. A card above the button (8 px from the output's left edge) with a
+search field, a left pane (Favourites, All Apps and the XDG categories that have applications) and a
+grid of applications. Favourites is selected on every open.
+
+* **Search** ranks by name prefix, word prefix, substring, generic name, keywords and comment, as you
+  type. Typing always edits the field; the arrows move through the grid, `Ctrl+Tab` through the
+  panes, `Enter` starts the selection, `Esc` closes the menu, then clears the query, then closes.
+* **Calculator.** What looks like arithmetic, a unit or a currency conversion (`1 + 5`, `10 eur to
+  sek`) is asked of `qalc` (or the built-in engine) and shown as `= 6` above the grid; `Enter`
+  copies the answer to the clipboard. Currency rates are the European Central Bank's, fetched once a
+  day (`currency_rates`).
+* **Web search.** The last row searches `search_url` for the query, through `xdg-open`.
+* **Right click** an application (or press the menu key) for its desktop actions and
+  "Add to Favourites" / "Remove from Favourites". Favourites are kept in `favourites_file`.
+* Applications start through Skarn with a fresh activation token, so their window comes forward.
+  `Terminal=true` entries run in `terminal` (default `xdg-terminal-exec`).
+
+### Workspace pills
+
+One pill per (non-special) workspace of the output, the active one wider; left click switches, the
+wheel over the pills moves to the previous or next one without wrapping; an urgent workspace is red.
+
+### Open applications
+
+One cell per application (its windows grouped), in the order they appeared, with an accent bar
+under the focused one and a dot per extra window. Left click focuses the application (again: the
+next window); middle click closes; right click opens a menu of its desktop actions, "New window",
+"Close window" (or "Close all windows") and "Force kill". More cells than fit end in a `…` cell whose
+popup holds the rest.
+
+**Hovering** a cell for 300 ms shows a live preview of each window, minimised ones and ones on other
+workspaces included, at up to 30 frames a second (the screenshot and screen-share pickers keep 15).
+Below them: a mute button and volume slider for each audio stream of the application that is playing,
+and MPRIS controls (back, play/pause, forward, a progress line) for its media players. Streams and
+players are matched to windows through the process tree, then app ids, then names, so a Firefox stream
+from `pipewire-pulse` is still Firefox's. Screen captures show the previews' placeholder ("No
+preview"), not the previews.
+
+### System tray
+
+StatusNotifierItem icons, one 32 px cell each. Left click activates (the window comes forward),
+middle click is the secondary action, right click shows the item's D-Bus menu (submenus cascade,
+with check marks and radio dots), the wheel scrolls it, hovering shows its tooltip. While the helper
+is restarting the icons dim and do nothing.
+
+### Notifications
+
+Skarn's helper is the session's `org.freedesktop.Notifications` server; Skarn draws what it receives.
+
+* **Toasts** appear on the focused output, bottom right above the bar, newest nearest the bar. A toast
+  stays for a reading time from its words (clamped to `toast_min_seconds` .. `toast_max_seconds`, 4 to
+  20 s), shown as a shrinking line, and pauses while hovered. A sender's own timeout is ignored unless
+  `honour_app_timeout`, and then only lengthens it. **Critical** notifications never time out and
+  toast in Do Not Disturb (`critical_in_dnd`). Nothing toasts while the session is locked, while a
+  fullscreen window is shown on the focused output or while the history is open; everything is in the
+  history all the same. Clicking a toast's action runs it; a single unlabelled action, or the
+  `default` one, is the whole card.
+* **The bell** shows the history's size. Left click opens the **history** (newest first, ages `5s`,
+  `3m`, `2h`, `1d`, each notification with the icon of the application's window); right or middle
+  click toggles **Do Not Disturb**, which is kept across restarts. Notifications marked transient
+  toast but never enter the history.
+* The history is kept on disk (`history_size` entries for `history_days` days).
+
+### Volume and the mixer
+
+The volume button shows the default output's level: the wheel changes it by `step`, middle click
+mutes, left click opens the mixer. The **Mixer** tab has the output and input devices (a dropdown
+picks the default) and one slider per application stream, with its output's name; the **Devices** tab
+switches a card's profile, "Off" included (which hides that card's devices from the Mixer tab).
+Sliders go to `max_volume` (100 to 150 percent). Changing a volume unmutes.
+
+### Clock and calendar
+
+The clock shows `clock_format` (`%H:%M`); hovering for half a second shows `clock_tooltip_format`
+(`%H:%M:%S`, ticking each second). Clicking opens the calendar popup, which shows, top to bottom:
+the time as `HH:MM:SS` in large bold type (ticking each second while the popup is open), the full date
+("Sunday 27 September 2026"), how far through the year it is ("Day 270 of 365", the percentage to one
+decimal and a progress bar), and the month grid. Months change by the arrows, the wheel or Page
+Up/Down; a click on the month's title, or Home, returns to today. ISO 8601 week numbers sit in an
+accent-coloured column of their own and today is filled with the accent. The grid is
+**Monday-first with English headings**: `first_weekday` is accepted and checked but not honoured yet.
+
+The wall clock wakes the panel once a minute, and once a second only while something visible shows
+seconds; an idle desktop has no timer wake-ups at all.
+
+### Control centre
+
+The button opens a 560-px card:
+
+* a **clock card**: a ring that fills with the seconds, `HH:MM` and `date_format` in the hole, and the
+  date in words ("27th September 2026") beside it; its power button opens the power grid;
+* the **weather** for your place (Open-Meteo): temperature, condition on one of ten bundled
+  drawings, high, low, humidity and the next 24 hours; "Set the weather place in the config" when
+  there is none and IP lookup is off;
+* the **media** card: one tab per MPRIS player (playing ones first), the cover art blurred behind,
+  a seek slider, shuffle, back, play/pause, forward and loop;
+* the **system monitor**: four dials, CPU and RAM on the left, GPU and VRAM on the right (NVIDIA
+  through NVML, AMD through sysfs; "No GPU" otherwise). It samples only while it is open.
+
+While the card is open its ring moves in half-pixel steps, so the output renders about 20 frames a
+second, each painting the ring's 126x126 pixels and nothing else; closed, nothing runs. Opening or
+closing a popup, a tooltip or a toast paints that surface, its shadow and (once per session, when the
+padding grows) the bar, never the windows behind them (`docs/ARCHITECTURE.md`, "Damage and frame
+accounting").
+
+When another program already is the session's polkit agent, the card shows the line "Handled by
+another program" (the bell's history and the tray say the same when another program owns the
+notification or tray name).
+
+### Power grid
+
+Lock, Log out, Sleep (and Hibernate when logind says it can), Reboot and Shut down as tiles over the
+whole output, chosen with the arrows, `Enter` or the mouse, closed with `Esc` or a click outside.
+**Log out** (which ends Skarn) and **Reboot** and **Shut down** need two presses within three
+seconds; the second press does it, and the tile turns red in between. **Sleep** and **Hibernate** lock
+first and then suspend, so the machine wakes locked. A tile whose action logind would ask for a
+password for shows "Needs authentication" and is disabled. The grid is a popup: it appears in captures
+of the output it is shown on.
+
+### Clipboard manager
+
+`Super+C` opens the history at the pointer. Every clipboard selection (not the primary selection) is
+recorded: text, images (PNG, JPEG, WebP, BMP), files and folders (with their icons), colours and links.
+Type to filter, `Up`/`Down` to choose, `Enter` or a click to put the entry back on the clipboard (it
+moves to the top), `Delete` (with an empty field) or a right click to remove it, the bin button (press
+twice) to wipe the history. Offers that carry `x-kde-passwordManagerHint` are never recorded, nor are
+applications in `ignore_apps` (KeePassXC by default); a copy from a Flatpak application is recorded
+unless `record_sandboxed` is false. The history is kept on disk, **unencrypted**, unless `persist` is
+false (see [Files](#files-the-panel-keeps)).
+
+### Wallpaper and its picker
+
+With `[panel.wallpaper] enable` Skarn draws the wallpaper itself, below the background layer: a
+wallpaper program of your own (swaybg) still covers it. `Super+W` opens the picker, a popup over the
+whole output with a grid of thumbnails of `folder` and its subfolders, filtered by typing, chosen with
+the arrows and `Enter` or a click; the picture cross-fades in over `transition_ms` and is kept across
+restarts. `fill` decides what a picture of another shape does: `cover`, `contain` or `stretch`. The
+lock screen shows the same picture, blurred. The picker is captured like any popup.
+
+### The lock screen
+
+`Super+L`, the `lock` action, the power grid, `[idle] lock_after`, `loginctl lock-session` and the
+machine going to sleep (`[lock] lock_on_sleep`) lock the session. Every output shows the blurred
+wallpaper, the time and date, and one password field; type the password and press `Enter`. It is
+checked by PAM, in skarn-auth, against the `skarn-lock` service. A wrong password says "Wrong
+password" and clears the field; nothing locks you out. `Esc` clears the field.
+
+* **Never captured.** Screenshots and screencasts of a locked output show only the `[lock] color`.
+* **Keys.** Only physical keys reach it. VT switching (`Ctrl+Alt+F1..F12`) and binds marked
+  `when-locked` (the volume and media keys) keep working.
+* **Idle.** With the panel on, `[idle] lock_after` seconds without a key or the pointer lock the
+  session, and `screen_off_after` turn the outputs off (a key turns them on, still locked); both are
+  held off by idle inhibitors (a playing video). With the panel off, they do nothing.
+* **Sleep.** Before the machine suspends, the lock is drawn first (Skarn holds logind's delay
+  inhibitor for at most four seconds) and it wakes to the lock screen, with the current time.
+* **Fails closed.** A lock that is held stays held whatever happens to skarn-auth: while it restarts
+  the field waits, and if it cannot come back the field says so and points at a text console
+  (`Ctrl+Alt+F2`); `[lock] recovery` runs once. **Starting** a lock is refused, with a notification
+  "Locking is unavailable", when skarn-auth cannot check passwords at all (its binary is missing,
+  it gave up restarting, or `/etc/pam.d/skarn-lock` is missing): a lock nothing could open is worse
+  than none. Restarting is not "cannot": then the lock proceeds and the field waits.
+* There is no `unlock` action, and no IPC call, bind, client locker or logind message can end this
+  lock: only a PAM success. A client lock screen cannot take an internal lock over unless skarn-auth
+  has failed.
+
+### The polkit dialog
+
+skarn-auth registers as the session's polkit agent (`polkit_agent`). When a program asks for
+administrator rights (`pkexec`, a settings tool), a dialog appears on the focused output: the
+request's message, "Authenticating as <user>" (a dropdown with several identities), a password field
+and Cancel / Authenticate. A wrong password keeps the dialog for another try (three in all); `Esc`
+or Cancel ends the request with an error. While the session is locked the dialog waits for the
+unlock. It is one of Skarn's own modal dialogs, so it is over fullscreen windows and never in captures.
+When another program already is the polkit agent, the panel shows no dialog and the control centre says
+"Handled by another program".
+
+## Actions and default keys
+
+The panel adds five [IPC actions](IPC.md#the-native-panel), all bindable in `[binds]` and usable
+from `skarn msg`. With the panel off they answer `unsupported` with `data.feature = "panel"`.
+
+| Action | Does |
+|--------|------|
+| `{ panel-toggle = "launcher" }` | opens or closes a popup on the focused output: `launcher`, `calendar`, `notifications`, `mixer`, `control-centre`, `clipboard`, `wallpaper`, `power` (`skarn msg panel-toggle launcher`) |
+| `"lock"` | locks with the panel's lock screen |
+| `{ volume = "+5" }` | the default output's volume: `"+5"`, `"-5"` or `"40"` (percent); `{ volume = { change = "+5", target = "input" } }` for the microphone |
+| `"toggle-mute"` | mutes or unmutes the default output; `{ toggle-mute = "input" }` the microphone |
+| `{ media = "play-pause" }` | `play-pause`, `next`, `previous`, `stop` on the media player: the first one that is playing, else the first listed; nothing happens with no player |
+
+**The panel's default binds**, added after Skarn's own defaults and before `[binds]` (so an entry in
+`[binds]` replaces one chord by chord, and `"Super+Space" = "none"` removes it), only with the panel on
+and `[general] default_binds = true`:
+
+| Chord | Action | Flags |
+|-------|--------|-------|
+| `Super+Space` | `{ panel-toggle = "launcher" }` | |
+| `Super+C` | `{ panel-toggle = "clipboard" }` | |
+| `Super+L` | `"lock"` | |
+| `Super+W` | `{ panel-toggle = "wallpaper" }` | |
+| `XF86AudioRaiseVolume`, `XF86AudioLowerVolume` | `{ volume = "+5" }`, `{ volume = "-5" }` | `repeat`, `when-locked` |
+| `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` |
+| `XF86AudioMicMute` | `{ toggle-mute = "input" }` | `when-locked` |
+| `XF86AudioPlay`, `XF86AudioPause` | `{ media = "play-pause" }` | `when-locked` |
+| `XF86AudioNext`, `XF86AudioPrev` | `{ media = "next" }`, `{ media = "previous" }` | `when-locked` |
+
+There is no default for the control centre or the power grid: add
+`"Super+A" = { panel-toggle = "control-centre" }` yourself if you want one. If your `[binds]` already
+uses `Super+Space` (for rofi, say), it keeps the chord until you delete it; `--check-config` says so.
+See [WORKSPACES.md](WORKSPACES.md#key-bindings) for the order a key goes through.
+
+## Configuration
+
+Every key, its default and what changing it does. Every table refuses unknown keys, so a typo is an
+error with its line and column; a value that parses but cannot be used (a font that is not installed, a
+wallpaper folder that does not exist) is applied as far as it goes and reported by the log, the
+component and `--check-config`. `config.example.toml` has each key with its default. Paths may start
+with `~/`, `$HOME`, `$XDG_PICTURES_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME` or `$XDG_CACHE_HOME`, and
+must come out absolute.
+
+### `[general]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `panel` | `false` | draws the panel and starts its helpers; `false` is exactly S1 |
+
+### `[panel]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `position` | `"bottom"` | the bar's edge; only `"bottom"` is accepted |
+| `height` | `46` | the bar's height in logical pixels, 32 to 96 (an error outside); windows follow |
+| `font` | `"JetBrainsMono Nerd Font"` | the panel's font family as `fc-list` shows it; `""` is the monospace font |
+| `font_size` | `13.0` | in logical pixels, 8 to 32 (13 is 10 pt) |
+| `outputs` | `"all"` | `"all"` or a list of output names (1 to 16) that get a bar |
+| `workspace_pills` | `true` | the pills next to the launcher |
+| `clock_format` | `"%H:%M"` | the bar clock, strftime, at most 64 bytes, one line |
+| `clock_tooltip_format` | `"%H:%M:%S"` | the clock's tooltip |
+| `date_format` | `"%d/%m/%Y"` | the date in the control centre's clock |
+| `first_weekday` | `"monday"` | `"monday"` to `"sunday"`; accepted but not honoured: the calendar is Monday-first |
+| `polkit_agent` | `true` | skarn-auth registers as the polkit agent; `false` leaves it to another. Applies at the helper's next start |
+| `sandbox` | `true` | Landlock for skarn-panel-helper. Applies at the helper's next start |
+
+### `[panel.launcher]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `search_url` | `"https://duckduckgo.com/?q=%s"` | the web row: `http(s)://` with `%s` once, where the query goes, percent-encoded |
+| `favourites_file` | `""` | `""` is `$XDG_STATE_HOME/skarn/panel/favourites.json` |
+| `terminal` | `""` | shell words that run `Terminal=true` applications (`"kitty"`, `"foot -e"`); `""` is `xdg-terminal-exec` |
+| `calculator` | `"auto"` | `"auto"` (`qalc`, else the built-in), `"qalc"`, `"builtin"` or `"off"` |
+| `currency_rates` | `true` | fetch the ECB's exchange rates once a day for conversions |
+
+### `[panel.weather]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | `false` fetches nothing and the card says so |
+| `place` | `""` | a place name, at most 128 bytes, looked up once |
+| `latitude` | unset | -90 to 90; with `longitude` or not at all; coordinates win over `place` |
+| `longitude` | unset | -180 to 180 |
+| `units` | `"celsius"` | or `"fahrenheit"` |
+| `refresh_minutes` | `15` | 5 to 180 |
+| `ip_location` | `true` | with no place and no coordinates, find one from your IP address (ipinfo.io), once |
+
+### `[panel.notifications]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | be the session's notification server; `false` leaves the name to another |
+| `history_size` | `200` | 0 to 1000 (0 keeps none) |
+| `history_days` | `7` | 0 to 365 (0: until the count pushes them out) |
+| `toast_min_seconds` | `4.0` | 1 to 60 |
+| `toast_max_seconds` | `20.0` | `toast_min_seconds` to 300 |
+| `honour_app_timeout` | `false` | a sender's timeout can lengthen a toast (never shorten it) |
+| `critical_in_dnd` | `true` | critical notifications toast in Do Not Disturb |
+
+### `[panel.clipboard]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | record the clipboard; `false` records nothing (the history on disk stays) |
+| `persist` | `true` | keep the history on disk, unencrypted; `false` keeps it in memory |
+| `history_size` | `500` | 1 to 1000 |
+| `max_item_mib` | `32` | the largest copy recorded, 1 to 256 MiB |
+| `ignore_apps` | `["org.keepassxc.KeePassXC"]` | app ids whose copies are never recorded |
+| `record_sandboxed` | `true` | record what Flatpak applications copy |
+
+### `[panel.wallpaper]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | draw the wallpaper; `false` leaves `panel_desktop` |
+| `folder` | `"$XDG_PICTURES_DIR/Wallpapers"` | what the picker shows, with its subfolders |
+| `fill` | `"cover"` | `"cover"`, `"contain"` or `"stretch"` |
+| `transition_ms` | `400` | the cross-fade, 0 to 2000 |
+
+### `[panel.mixer]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `max_volume` | `100` | the sliders' top, 100 to 150 percent |
+| `step` | `5` | a wheel notch or volume key, 1 to 25 points |
+
+### `[panel.tray]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | be the session's tray (`org.kde.StatusNotifierWatcher`) and show it |
+
+### `[panel.system_monitor]`
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `gpu` | `"auto"` | the GPU dials' source: `"auto"` (NVML, then amdgpu), `"nvidia"`, `"amd"`, `"none"` |
+
+### `[idle]`
+
+The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act only with the panel on.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `lock_after` | `300` | seconds of inactivity before the panel locks the session; 0 to 86400, 0 = never |
+| `screen_off_after` | `600` | seconds before every output is turned off; 0 = never |
+
+### `[lock]`
+
+`color` and `recovery` are S1's and concern lock screens of your own.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `pam_service` | `"skarn-lock"` | the PAM service that checks the password: 1 to 64 of `A-Z a-z 0-9 . _ -` |
+| `pam_config_dir` | unset | a PAM directory of your own for it; it and the file must belong to root or you and be writable by nobody else, or they are refused. Unset: `/etc/pam.d` |
+| `lock_on_sleep` | `true` | lock before the machine suspends or hibernates |
+| `lock_on_logind_request` | `true` | lock when logind asks (`loginctl lock-session`) |
+
+### `[decorations]`
+
+`accent` and the fourteen `panel_*` colours; see [Colours](#colours).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `accent` | `#3daee9` | the accent of the panel and of Skarn's dialogs |
+| `panel_background` | `#202326f0` | the bar |
+| `panel_popup_background` | `#202326f5` | popups and menus (kept at 90 percent opacity or more; 40 percent or more while a `[panel.effects]` table blurs popups) |
+| `panel_card` | `#ffffff0d` | a card or button |
+| `panel_card_hover` | `#ffffff1a` | hovered |
+| `panel_card_active` | `#3daee940` | selected or pressed |
+| `panel_border` | `#ffffff14` | 1 px borders |
+| `panel_divider` | `#ffffff1a` | dividers |
+| `panel_text` | `#fcfcfc` | text |
+| `panel_subtext` | `#a1a9b1` | secondary text |
+| `panel_on_accent` | `#1b1e20` | text on the accent |
+| `panel_negative` | `#da4453` | errors, urgent, destructive |
+| `panel_neutral` | `#f67400` | warnings, stale data |
+| `panel_positive` | `#27ae60` | success |
+| `panel_desktop` | `#1b1e20` | behind the wallpaper, and the lock screen without one (always opaque) |
+
+### `[panel.effects]`
+
+Opacity and blur of the panel's own surfaces, by kind. `docs/EFFECTS.md` is the guide (the rule
+language, how blur works and what it costs, recipes); this is what is specific to the panel.
+
+Every surface of the panel has a **kind**: `bar`, `launcher`, `calendar`, `notifications`, `mixer`,
+`control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`,
+`task_menu`, `tray_menu`, `tooltip`, `toast` or `lock`. The groups `popups` (the first eight popups
+of the list, and any popup nothing names), `menus` (the two menus), `covers` (the wallpaper picker
+and the power grid) and `all` stand for several. A table `[panel.effects.<kind or group>]` takes
+`opacity`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`,
+`blur_vibrancy`, `blur_xray` and `unset` (no `"client"`, no inactive or fullscreen opacity, no
+`blur_radius`: a surface takes its card's corner radius, 8 px for popups and toasts and none for the
+bar and the covers). `[[panel_rule]]` blocks (`kind`, `output`, `exclude` and the same effect fields)
+match on top of them. The wallpaper and Skarn's modal dialogs (polkit, the pickers) have no kind and
+take no effects.
+
+| Table | Default | Meaning |
+|-------|---------|---------|
+| `[panel.effects.bar]` | nothing set (the bar blurs only what is below the windows: `blur_xray = true` is built in) | `blur = true` blurs the wallpaper under the bar, and costs nothing while windows move |
+| `[panel.effects.popups]` and the named popups | nothing set | `blur = true` blurs what is behind a popup, windows included |
+| `[panel.effects.menus]`, `tooltip`, `toast` | nothing set | the same for menus, tooltips and notification toasts |
+| `[panel.effects.lock]` | nothing set | `opacity` only: `blur = true` is an error ("nothing is drawn behind the lock screen") |
+
+A surface takes, weakest first: the built-in defaults, `[panel.effects.all]`, its group, its kind,
+every matching `[[panel_rule]]` in file order; a later layer's field replaces an earlier one's.
+
+* **The panel is drawn over its blur**, so a blur is seen only through translucent colours: lower the
+  alpha of `panel_background` (the bar; `#202326b8` is a good start) and `panel_popup_background`. The
+  defaults are 94 % and 96 % opaque, which barely show a blur; `--check-config` notes a blurred table
+  or rule that an at-least-94 %-opaque colour hides.
+* **The popup clamp lifts.** `panel_popup_background` is held at 90 % opaque or more (the HDR reason
+  in `docs/HDR.md`, "Translucent panels"). While a table of `[panel.effects]` other than `bar` and
+  `lock` has `blur = true`, it is held at 40 % or more. A `[[panel_rule]]` does not lift it (it lives
+  outside `[panel]`); `--check-config` says so.
+* **Opacity** multiplies the whole surface (card, shadow and text) with the open transition's fade; a
+  blur fades with the transition only. The backdrop sits behind the card's shadow, so the shadow is
+  not part of what is blurred, and a hover in a blurred bar repaints the button and not the blur.
+* **Covers are full-screen.** Blurring `wallpaper_picker` or `power_grid` is a full-output backdrop.
+* **The lock screen** is never blurred (nothing is drawn behind a locked session), and a captured
+  locked output shows only the lock colour.
+
+```toml
+[decorations]
+panel_background = "#202326b8"
+panel_popup_background = "#202326c0"
+
+[panel.effects.bar]
+blur = true
+blur_size = 30.0
+[panel.effects.popups]
+blur = true
+[panel.effects.toast]
+blur = true
+opacity = 0.95
+```
+
+## Colours
+
+The panel's colours are `[decorations]` keys with Breeze Dark defaults (from `BreezeDark.colors`), so
+one table styles the titlebars, Skarn's dialogs and the panel, and each keeps its alpha. `accent` is
+what selections, focus rings and primary buttons use everywhere in Skarn; `active_border` is only a
+border now. The titlebar defaults are Breeze Dark's too (`active_background = "#272c31"`,
+`inactive_background = "#202428"`, `close_hover = "#da4453"`, `active_border = "#3daee9"`): a config
+that sets the eight titlebar colours explicitly keeps them, delete those lines for the new look.
+Translucent panels over HDR are discussed in [HDR.md](HDR.md); blurring what is behind them is
+[`[panel.effects]`](#paneleffects) and [EFFECTS.md](EFFECTS.md).
+
+## The helpers and their sandbox
+
+Nothing in Skarn blocks on the network, D-Bus, PipeWire, the disk or an image decoder: Skarn holds the
+panel's state and draws it, and two unprivileged processes it starts (at the start, and again after a
+crash) do the rest. Each talks to Skarn over one `SOCK_SEQPACKET` socket pair, inherited as an
+open descriptor, carrying `postcard` messages and file descriptors. There is no socket path to connect
+to: holding the descriptor is the privilege. Their environment has no `WAYLAND_DISPLAY`, `DISPLAY` or
+`SKARN_SOCKET`.
+
+**`skarn-panel-helper`** parses everything untrusted the panel meets:
+
+* the session bus: the notification server (markup turned into plain styled spans), the tray watcher
+  and host with the D-Bus menus, MPRIS players and their cover art, the desktop-application
+  activation; the system bus: logind (power, the sleep inhibitor, lock requests);
+* PipeWire (nodes, devices, profiles, defaults) on its own thread;
+* the applications catalogue and the favourites, the calculator (`qalc` or a built-in engine),
+  `/proc` and NVML and sysfs for the dials, the weather and the exchange rates (one `curl` process each);
+* clipboard storage, wallpaper scanning and thumbnails, and **every image**: it decodes icons, covers
+  and wallpapers and hands Skarn finished pixels in a sealed memory file. Skarn parses no foreign
+  image, markup or network data, and checks every bound of what arrives; a violation restarts the
+  helper.
+
+It runs under **Landlock and `no_new_privs`** (`sandbox = true`), applied on its first thread before
+any other thread exists: it may write only under `$XDG_STATE_HOME/skarn`, `$XDG_CACHE_HOME/skarn`,
+`$XDG_CACHE_HOME/thumbnails`, `$XDG_DATA_HOME/qalculate`, the directory of `favourites_file`,
+`/dev/null` and `/dev/nvidia*`, and execute only from the system directories (`/usr/bin`, `/usr/lib`,
+`/bin`, …), which is what `qalc` and `curl` need. Reads are not restricted, and neither are
+connections to Unix sockets by path or to the network. A kernel without Landlock, or an old one, gives
+less protection, never a failure (the log says which). `sandbox = false` keeps `no_new_privs` only.
+
+**`skarn-auth`** does PAM for the lock screen and the polkit agent, and nothing else: no images, no
+network, no session bus. It is not sandboxed (`unix_chkpwd` is setuid), but it is non-dumpable, has no
+core dumps, a reduced environment, and keeps every password in a locked page that is zeroed after
+use. Skarn never puts a password anywhere but into that page and the link to skarn-auth: no log line
+at any level holds one.
+
+**Supervision.** A helper that ends is restarted after 1 s, then 2, 4, … up to 30 s; five restarts
+within a minute make Skarn give up and the panel shows its "unavailable" states. While one restarts,
+Skarn keeps what it last knew: the tray dims, controls are disabled and the notification history is
+kept; the state is fresh again about a second after the restart. A helper that does not answer, or
+sends something invalid, is terminated and restarted the same way. A helper **built from a
+different tree** than Skarn (its build id differs) is refused: rebuild both. A missing binary is
+logged once, with where it looked. Startup does not wait for a helper except to let it claim its
+D-Bus names first, at most two seconds (so `[general] startup` programs that wait for the
+notification name find it).
+
+**D-Bus names** are asked for without queueing and never taken from another owner: the helper claims
+`org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher` (the latter's host name too),
+skarn-auth the polkit agent registration. A name someone else holds is reported as taken (the panel
+shows "Handled by another program"), and claimed when it is freed. The tray is the exception: next to
+another program's `org.kde.StatusNotifierWatcher` the helper is a host of that watcher and the panel shows its
+items itself, so there is nothing to say. No D-Bus activation file is installed
+for any of them.
+
+## Files the panel keeps
+
+Written by the helper, directories 0700 and files 0600, each atomically, and never by the config:
+
+| Path | Content |
+|------|---------|
+| `$XDG_STATE_HOME/skarn/panel/notifications.json` | the notification history |
+| `$XDG_STATE_HOME/skarn/panel/favourites.json` | the launcher's favourites (or `favourites_file`) |
+| `$XDG_STATE_HOME/skarn/panel/prefs.json` | Do Not Disturb, the chosen wallpaper, the port-import marker |
+| `$XDG_STATE_HOME/skarn/panel/weather-place.json`, `weather.json`, `rates.xml` | the located place, the last forecast, the exchange rates |
+| `$XDG_STATE_HOME/skarn/panel/clipboard/` | the clipboard history: **unencrypted** contents |
+| `$XDG_CACHE_HOME/skarn/panel/` | notification images and cover art |
+| `$XDG_CACHE_HOME/thumbnails/` | wallpaper thumbnails (freedesktop thumbnail cache) |
+| `$XDG_STATE_HOME/skarn/panel-helper.<date>.log` | the panel helper's log (also `journalctl --user -t skarn-panel-helper`); skarn-auth logs to stderr, which is Skarn's own log. `SKARN_PANEL_HELPER_LOG` and `SKARN_AUTH_LOG` set their filters (not `RUST_LOG`) |
+
+A corrupt file is renamed `*.corrupt-<time>` and the service starts empty. Deleting the directory
+resets the panel's own state.
+
+## Security and privacy
+
+* **What runs untrusted data** is the panel helper, sandboxed; Skarn only draws (see above). Same-user
+  processes are trusted as far as the kernel makes them: they can already read the helpers' files.
+* **Launching** is Skarn's own: from the catalogue and your click, logged at `info` like any spawn, with
+  an activation token only for a click or key on the panel. Links open only as `http`, `https` or
+  `mailto` through `xdg-open`, as an argument, never a shell.
+* **The network.** With the panel on, the helper contacts: Open-Meteo (forecast and place lookup) when
+  the weather is on; **ipinfo.io** to find your place when `ip_location` is on and you set no place
+  or coordinates (the answer is cached in `weather-place.json`; set `place` or turn it off to avoid
+  the request); the ECB's daily rates when `currency_rates` is on; and the cover art an MPRIS player
+  names when it is an `https` address. `SKARN_PANEL_OFFLINE=1` in Skarn's environment (see
+  [the test seams](#the-ipc-the-test-socket-and-the-test-seams)) stops all of it.
+* **The clipboard history** holds whatever you copy, unencrypted, until it is deleted or pushed out
+  (`persist = false` keeps it in memory; `enable = false` records nothing; password-manager offers
+  are never recorded, the primary selection never is).
+* **Logs** never hold notification text, clipboard contents, menu labels, the weather place or a
+  password at `info` and above.
+* **Captures.** The bar, toasts, popups (the power grid, the clipboard manager and the wallpaper
+  picker included) and the wallpaper are in screenshots and screencasts; task previews show a
+  placeholder; the polkit dialog and the lock screen never are, and a locked output captures as the
+  lock colour.
+* **Locking** needs skarn-auth to check passwords, and a held lock never needs it to stay held
+  ([The lock screen](#the-lock-screen)).
+
+## The IPC, the test socket and the test seams
+
+**IPC.** The five actions above are the panel's whole IPC surface (`skarn msg lock`,
+`skarn msg panel-toggle clipboard`, `skarn msg volume +5`, `skarn msg toggle-mute`,
+`skarn msg media next`), described in [IPC.md](IPC.md#the-native-panel). `panel-toggle` while the
+session is locked answers `input-blocked`; for an output without a bar `no-such-output`.
+
+**The test socket** (`skarn --headless --test-socket PATH`, tests only) has three panel verbs:
+
+| Verb | Does |
+|------|------|
+| `set-wall-clock` | `unix_ms` or `offset_ms` (neither: the system clock again), `utc_offset_s`, `frozen`: sets the panel's clock, so no test depends on the time of day |
+| `panel-layout {output}` | the bar's rectangle, every anchor (`key`, `rect`, `label`, `state`), the open popups and toasts and the lock's phase, as the next paint shows them; `no-panel` with the panel off |
+| `panel-stats` | counters (frames, layouts, timer wake-ups, last damage, images, the link's packets) and both helpers' state, pid, restarts and per-service states; `no-panel` with the panel off |
+| `damage-stats` | (not the panel's: every output's) frames rendered, submitted and empty, the area painted and scissored, and why each render ran; `{"reset": true}` zeroes them after reading |
+| `dialog` | the polkit dialog's state, for the scenarios that read it |
+
+**The test seams**, read once at start; none grants anything a same-user process could not do
+already.
+
+| Variable | Read by | Effect |
+|----------|---------|--------|
+| `SKARN_PANEL_HELPER`, `SKARN_AUTH_HELPER` | Skarn | the helper binaries, relative to Skarn's start directory, never `PATH` |
+| `SKARN_PANEL_OFFLINE=1` | panel helper | no network request of any kind (`file://` fixtures only) |
+| `SKARN_PANEL_WEATHER_URL`, `SKARN_PANEL_GEO_URL`, `SKARN_PANEL_GEOCODE_URL`, `SKARN_PANEL_RATES_URL` | panel helper | fixture URLs, which may be `file://` or `http://127.0.0.1` |
+| `SKARN_PANEL_GPU_STATS=<command>` | panel helper | a command printing `util,used_mib,total_mib` per sample |
+| `SKARN_PANEL_PROC=<dir>` | panel helper | `stat` and `meminfo` from this directory instead of `/proc` |
+| `SKARN_PANEL_QALC=<path or none>` | panel helper | the `qalc` binary, or none |
+| `SKARN_PANEL_HELPER_LOG`, `SKARN_AUTH_LOG` | the helpers | their log filters |
+| `SKARN_AUTH_POLKIT_SOCKET`, `SKARN_AUTH_POLKIT_HELPER` | skarn-auth built with `--features test-seams` | a fake polkit agent-helper socket or binary; ignored otherwise, and `make install` refuses such a build |
+
+`skarn-auth --build-info` and `skarn-panel-helper --build-info` print
+`<name> <version> build=<hex> test-seams=<yes|no>`. The end-to-end suite runs the whole panel in a
+private session with private buses (`make e2e`; [e2e/README.md](../e2e/README.md)); `skarn --ui-preview
+DIR` draws its scenes from a fixture, checks them against `tests/golden/panel/` and writes PNGs. What
+only the real machine shows is [S2-TTY-CHECKLIST.md](S2-TTY-CHECKLIST.md).
+
+## Coexistence with other programs
+
+| Situation | What happens |
+|-----------|--------------|
+| `panel = false` | S1, untouched: the port, waybar, mako and the rest work as before |
+| `panel = true` with `qs -c skarn` still in `startup` | the helpers claim the notification, tray and polkit names first, so the port's notification server and polkit agent fail to register, and its tray is a second host; both draw a bar at the bottom (the port's over the native one, windows avoid both); both locks are `ext-session-lock`, whichever locks first holds |
+| another notification daemon or polkit agent | whoever owns the name first keeps it; the panel says "Handled by another program" |
+| an idle daemon (`swayidle`, `hypridle`) | both run; `[idle] lock_after` and `screen_off_after` already do the job, so drop the daemon |
+| a wallpaper setter (`swaybg`, `hyprpaper`) | it covers Skarn's wallpaper, which is drawn below the background layer |
+| a clipboard history (`cliphist`) | it keeps its own; the panel's is separate |
+| `panel` switched off while a program runs | the helpers release their names; a program that lost a name to the panel does not retry until it restarts |
+
+## Moving from the Quickshell port
+
+1. **Config.** Set `[general] panel = true`. Remove `"qs -c skarn"`, the `wl-paste --watch cliphist
+   store` watchers and any polkit agent from `startup`. Keep lines such as `gdbus wait --session
+   --timeout 30 org.freedesktop.Notifications && arch-update --tray` (the helper claims the name they
+   wait for). Remove `[lock] recovery = "qs -c skarn"`.
+2. **Binds.** Delete the rofi `"Super+Space"` bind (or the port's `qs -c skarn ipc call launcher
+   toggle`): the panel's defaults are `Super+Space`, `Super+C`, `Super+L` and `Super+W` and the media
+   keys. Add `"Super+A" = { panel-toggle = "control-centre" }` if you want it. `Print` stays S1's.
+3. **Settings.** The port's weather place and search URL become `[panel.weather] place` (or
+   `latitude` and `longitude`), `units` and `[panel.launcher] search_url`; its wallpaper folder
+   becomes `[panel.wallpaper] folder`.
+4. **State.** At the first start, when Skarn has no state of its own, the panel helper copies the
+   port's favourites, Do Not Disturb, wallpaper and weather place from
+   `$XDG_STATE_HOME/quickshell/by-shell/*/`, but only when exactly one such directory holds any of
+   them, once (`prefs.json` records it), and it never writes the Quickshell directory. With two, it
+   imports nothing and logs which; copy by hand.
+5. **The clipboard history** is not imported; it starts empty.
+6. **Titlebars.** To get the Breeze Dark titlebars, delete the explicit colour lines in
+   `[decorations]`.
+7. **Going back.** `panel = false` and the old `startup` lines: nothing of the port was changed.
+
+## Troubleshooting
+
+Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's log
+(`RUST_LOG=skarn=debug`, `journalctl --user -t skarn`, `~/.local/state/skarn/`).
+
+| Symptom | Cause and fix |
+|---------|---------------|
+| The screen seems to redraw completely on hover, tooltips or popups | run `RUST_LOG=skarn::damage=trace skarn` and read the `damage_percent` and `changed` of the frames; `SKARN_DISABLE_PADDING=1` shows what the padding of the element list saves (`docs/ARCHITECTURE.md`, "Damage and frame accounting") |
+| Icons are boxes | no Nerd Font: install one, or set `[panel] font` to one that is installed |
+| "Panel helper not installed", the launcher stays empty, no tray, no toasts | `--check-config` shows `NOT FOUND`: run `cargo build --workspace` (or `cargo run`), or `make install`, or set `SKARN_PANEL_HELPER` |
+| "Panel helper outdated" | the helper was built from another tree than Skarn: rebuild both (`cargo build --workspace`) |
+| The panel keeps losing its tray and toasts for seconds | the helper crashes and restarts: read `panel-helper.<date>.log`; after five restarts in a minute Skarn gives up until the next reload |
+| No notifications, "Handled by another program" | another daemon (mako, dunst, Plasma's) owns `org.freedesktop.Notifications`: stop it, or `[panel.notifications] enable = false`; the panel claims it when it is freed |
+| A `plasma_waitforname` runs and notifications fail after a crash | between a helper crash and its restart the name is free and D-Bus activates Plasma's waiter; it exits once the restarted helper owns the name |
+| `Super+L` does nothing, "Locking is unavailable" | skarn-auth cannot check passwords: `/etc/pam.d/skarn-lock` is missing (`sudo make install`, or `pam_config_dir`), skarn-auth is missing, or it failed; the log says which |
+| "Unlocking is not configured" on the lock screen | the PAM service file is missing or `pam_config_dir` is unsafe (not owned by root or you, or group/world-writable) |
+| The right password is refused | the service checks the account with `pam_unix`: try `su` with the same password; a custom `pam_service` or `pam_config_dir` is checked as it is written |
+| Authentication service restarting | skarn-auth was killed; it returns in a second or two and the field resumes; the lock never opens by itself |
+| No polkit dialog | another agent is registered (the control centre says so), you are not in a logind session, or `polkit_agent = false` |
+| No volume, "Audio unavailable" | no PipeWire on the session, or the helper cannot reach it; `volume` and `toggle-mute` answer `unsupported` (`audio`) |
+| The weather says to set a place, or is stale | no place, coordinates or IP lookup; or no `curl`, no network, or `SKARN_PANEL_OFFLINE` set |
+| The calendar starts on Monday whatever I set | `first_weekday` is not honoured yet |
+| The wallpaper does not show | `[panel.wallpaper] enable = false`, the folder does not exist (the picker says so), or a wallpaper program covers it |
+| `[panel.effects]` blur is not visible | the panel is drawn over the blur: lower the alpha of `panel_background` or `panel_popup_background` (`--check-config` notes an opaque one); `[blur] enabled = false` switches blur off everywhere; see `docs/EFFECTS.md`, "Troubleshooting" |
+| A second bar is over or under the panel | a layer-shell bar of your own overlaps the native one; remove it or use `[panel] outputs` to exclude an output |
+| Media keys or `Super+L` do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |

@@ -131,7 +131,9 @@ fn wake_rules_follow_the_idle_table() {
         both,
         IdleConfig {
             wake_on_key: true,
-            wake_on_pointer: true
+            wake_on_pointer: true,
+            lock_after: 300,
+            screen_off_after: 600,
         }
     );
     // A key going down on an idle keyboard wakes; a release (the key is down until it) or a
@@ -144,6 +146,7 @@ fn wake_rules_follow_the_idle_table() {
     let keys_only = IdleConfig {
         wake_on_key: true,
         wake_on_pointer: false,
+        ..both
     };
     assert!(wake_due(ActivityKind::Key, &keys_only, false));
     assert!(!wake_due(ActivityKind::Pointer, &keys_only, false));
@@ -151,6 +154,7 @@ fn wake_rules_follow_the_idle_table() {
     let pointer_only = IdleConfig {
         wake_on_key: false,
         wake_on_pointer: true,
+        ..both
     };
     assert!(!wake_due(ActivityKind::Key, &pointer_only, false));
     assert!(wake_due(ActivityKind::Pointer, &pointer_only, false));
@@ -168,15 +172,57 @@ fn the_idle_table_parses_with_positions() {
     assert_eq!(
         config.idle,
         IdleConfig {
-            wake_on_key: true,
-            wake_on_pointer: false
+            wake_on_pointer: false,
+            ..IdleConfig::default()
         }
     );
-    assert_eq!(config.idle.describe(), "wake_on_key=true wake_on_pointer=false");
+    assert_eq!(
+        config.idle.describe(),
+        "wake_on_key=true wake_on_pointer=false lock_after=300 screen_off_after=600"
+    );
     assert_eq!(crate::config::Config::default().idle, IdleConfig::default());
     let err = toml::from_str::<crate::config::Config>("[idle]\nwake_on_mouse = true\n").unwrap_err();
     assert!(err.to_string().contains("wake_on_mouse"), "{err}");
     assert!(err.span().is_some(), "the error has a position");
+}
+
+#[test]
+fn the_idle_timers_take_zero_to_a_day() {
+    let idle = |text: &str| toml::from_str::<crate::config::Config>(text).map(|config| config.idle);
+    let set = idle("[idle]\nlock_after = 120\nscreen_off_after = 0\n").unwrap();
+    assert_eq!((set.lock_after, set.screen_off_after), (120, 0));
+    assert_eq!(set.lock_timeout(), Some(Duration::from_secs(120)));
+    assert_eq!(set.screen_off_timeout(), None, "0 = never");
+    let defaults = IdleConfig::default();
+    assert_eq!(defaults.lock_timeout(), Some(Duration::from_secs(300)));
+    assert_eq!(defaults.screen_off_timeout(), Some(Duration::from_secs(600)));
+
+    for key in ["lock_after", "screen_off_after"] {
+        for good in [0, 1, 86_400] {
+            let config = idle(&format!("[idle]\n{key} = {good}\n")).unwrap_or_else(|err| panic!("{key} {good}: {err}"));
+            let value = if key == "lock_after" {
+                config.lock_after
+            } else {
+                config.screen_off_after
+            };
+            assert_eq!(value, good);
+        }
+        for bad in ["86401", "-1", "4294967296", "1.5", "\"300\""] {
+            let text = format!("[idle]\n{key} = {bad}\n");
+            let err = idle(&text).unwrap_err();
+            // The value's own line and column: line 2, just after "key = ".
+            let span = err
+                .span()
+                .unwrap_or_else(|| panic!("{key} = {bad}: no position in {err}"));
+            assert_eq!(&text[span], bad, "{key} = {bad}: {err}");
+            if !bad.contains(['.', '"']) {
+                assert!(
+                    err.to_string().contains(&format!("{key} {bad} is outside 0 ..= 86400")),
+                    "{err}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

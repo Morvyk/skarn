@@ -59,14 +59,47 @@ use crate::{
 
 #[test]
 fn a_lock_request_starts_takes_over_or_is_refused() {
-    assert_eq!(lock_request(PhaseKind::Unlocked), LockRequest::Start);
-    assert_eq!(
-        lock_request(PhaseKind::Abandoned),
-        LockRequest::TakeOver,
-        "a new locker takes over from one that died"
+    for auth_failed in [false, true] {
+        assert_eq!(lock_request(PhaseKind::Unlocked, auth_failed), LockRequest::Start);
+        assert_eq!(
+            lock_request(PhaseKind::Abandoned, auth_failed),
+            LockRequest::TakeOver,
+            "a new locker takes over from one that died"
+        );
+        assert_eq!(lock_request(PhaseKind::Locking, auth_failed), LockRequest::Refuse);
+        assert_eq!(lock_request(PhaseKind::Locked, auth_failed), LockRequest::Refuse);
+    }
+}
+
+/// The native lock (S2 CMP.14, 03 §6.11.1): a client locker is refused while skarn-auth can open
+/// the lock screen.
+#[test]
+fn client_lock_refused_while_internal() {
+    assert_eq!(lock_request(PhaseKind::Internal, false), LockRequest::Refuse);
+}
+
+/// ... and takes over, as from a locker that died, once skarn-auth cannot (missing, given up
+/// on, PAM unavailable): the session is never left without a way to unlock.
+#[test]
+fn client_takes_over_when_auth_failed() {
+    assert_eq!(lock_request(PhaseKind::Internal, true), LockRequest::TakeOver);
+}
+
+/// A frame of the native lock counts for `locked` (and the sleep lock) once it held the lock
+/// screen (`with_surface`, from `ShellHost::secure_drawn`), or any locked frame of its
+/// generation once the wait passed; a frame of an earlier lock never.
+#[test]
+fn ready_counts_internal_ui_frames() {
+    assert!(
+        !lock_ready(3, true, false, [presented(3, false)]),
+        "the lock colour only"
     );
-    assert_eq!(lock_request(PhaseKind::Locking), LockRequest::Refuse);
-    assert_eq!(lock_request(PhaseKind::Locked), LockRequest::Refuse);
+    assert!(lock_ready(3, true, false, [presented(3, true)]), "the lock screen");
+    assert!(lock_ready(3, true, true, [presented(3, false)]), "after the wait");
+    assert!(
+        !lock_ready(3, true, true, [presented(2, true)]),
+        "an earlier lock's frame"
+    );
 }
 
 #[test]
@@ -141,15 +174,24 @@ fn the_lock_table_parses_with_positions() {
         LockConfig {
             color: Rgba::rgb(0x10, 0x20, 0x30),
             recovery: Some(Command::Argv(vec!["swaylock".into(), "-f".into()])),
+            ..LockConfig::default()
         }
     );
-    assert_eq!(config.lock.describe(), "color=#102030 recovery=\"swaylock -f\"");
+    assert_eq!(
+        config.lock.describe(),
+        "color=#102030 recovery=\"swaylock -f\" pam_service=skarn-lock pam_config_dir=unset lock_on_sleep=true \
+         lock_on_logind_request=true"
+    );
     let shell: crate::config::Config = toml::from_str("[lock]\nrecovery = \"qs -c skarn\"\n").unwrap();
     assert_eq!(shell.lock.recovery, Some(Command::Shell("qs -c skarn".into())));
     assert_eq!(shell.lock.color, Rgba::rgb(0, 0, 0));
 
     assert_eq!(crate::config::Config::default().lock, LockConfig::default());
-    assert_eq!(LockConfig::default().describe(), "color=#000000 recovery=unset");
+    assert_eq!(
+        LockConfig::default().describe(),
+        "color=#000000 recovery=unset pam_service=skarn-lock pam_config_dir=unset lock_on_sleep=true \
+         lock_on_logind_request=true"
+    );
 
     let err = toml::from_str::<crate::config::Config>("[lock]\ncolour = \"#000000\"\n").unwrap_err();
     assert!(err.to_string().contains("colour"), "{err}");
@@ -163,6 +205,193 @@ fn the_example_config_has_the_lock_defaults() {
     let example = include_str!("../../config.example.toml");
     let config: crate::config::Config = toml::from_str(example).unwrap();
     assert_eq!(config.lock, LockConfig::default());
+}
+
+#[test]
+fn the_native_locks_keys_parse_with_their_defaults() {
+    let defaults = LockConfig::default();
+    assert_eq!(defaults.pam_service.as_str(), "skarn-lock");
+    assert_eq!(defaults.pam_config_dir, None);
+    assert!(defaults.lock_on_sleep);
+    assert!(defaults.lock_on_logind_request);
+
+    let config: crate::config::Config = toml::from_str(
+        "[lock]\npam_service = \"my.lock_2-test\"\npam_config_dir = \"~/pam\"\nlock_on_sleep = false\n\
+         lock_on_logind_request = false\n",
+    )
+    .unwrap();
+    assert_eq!(config.lock.pam_service.as_str(), "my.lock_2-test");
+    assert_eq!(
+        config.lock.pam_config_dir.as_ref().map(ConfigPath::as_str),
+        Some("~/pam")
+    );
+    assert!(!config.lock.lock_on_sleep && !config.lock.lock_on_logind_request);
+    assert_eq!(
+        config.lock.describe(),
+        "color=#000000 recovery=unset pam_service=my.lock_2-test pam_config_dir=~/pam lock_on_sleep=false \
+         lock_on_logind_request=false"
+    );
+    // `config-get`'s JSON reads back as the same table.
+    let json = serde_json::to_value(&config.lock).unwrap();
+    assert_eq!(json["pam_service"], "my.lock_2-test");
+    assert_eq!(json["pam_config_dir"], "~/pam");
+    assert_eq!(serde_json::from_value::<LockConfig>(json).unwrap(), config.lock);
+    let unset = serde_json::to_value(LockConfig::default()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<LockConfig>(unset).unwrap(),
+        LockConfig::default()
+    );
+
+    for bad in [
+        "\"pam/../x\"",
+        "\"\"",
+        "\"..\"",
+        "\"skarn lock\"",
+        "\"sk\u{e4}rn\"",
+        "true",
+    ] {
+        let text = format!("[lock]\npam_service = {bad}\n");
+        let err = toml::from_str::<crate::config::Config>(&text).unwrap_err();
+        let span = err.span().unwrap_or_else(|| panic!("{bad}: no position in {err}"));
+        assert_eq!(&text[span], bad, "{err}");
+    }
+    let long = format!("[lock]\npam_service = \"{}\"\n", "a".repeat(65));
+    let err = toml::from_str::<crate::config::Config>(&long).unwrap_err();
+    assert!(err.to_string().contains("1 ... 64"), "{err}");
+    let longest = format!("[lock]\npam_service = \"{}\"\n", "a".repeat(64));
+    toml::from_str::<crate::config::Config>(&longest).unwrap();
+
+    for bad in ["\"relative/pam\"", "\"\"", "\"$FOO/pam\""] {
+        let text = format!("[lock]\npam_config_dir = {bad}\n");
+        let err = toml::from_str::<crate::config::Config>(&text).unwrap_err();
+        assert!(err.span().is_some(), "{bad}: {err}");
+    }
+    let err = toml::from_str::<crate::config::Config>("[lock]\npam_dir = \"/x\"\n").unwrap_err();
+    assert!(err.to_string().contains("pam_dir"), "{err}");
+}
+
+#[test]
+fn pam_service_names_only_a_file() {
+    for good in ["skarn-lock", "login", "a", "x.y_z-0", "..."] {
+        assert!(PamService::try_from(good.to_string()).is_ok(), "{good}");
+    }
+    for bad in ["", ".", "..", "a/b", "/etc/shadow", "a b", "a\nb", "\u{e5}"] {
+        assert!(PamService::try_from(bad.to_string()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_pam_directory_must_be_roots_or_the_users_and_writable_by_nobody_else() {
+    const USER: u32 = 1000;
+    let meta = |uid, mode| PamPathMeta { uid, mode };
+    // Directories (S_IFDIR) and files (S_IFREG) alike: only the owner and the write bits count.
+    for kind in [0o040_000, 0o100_000] {
+        assert_eq!(pam_dir_safe(meta(0, kind | 0o755), USER), Ok(()));
+        assert_eq!(pam_dir_safe(meta(USER, kind | 0o700), USER), Ok(()));
+        assert_eq!(pam_dir_safe(meta(USER, kind | 0o644), USER), Ok(()));
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o1755), USER),
+            Ok(()),
+            "the sticky bit is no write bit"
+        );
+        // Another owner, whatever the mode.
+        assert_eq!(
+            pam_dir_safe(meta(1001, kind | 0o700), USER),
+            Err(PamPathUnsafe::Owner(1001))
+        );
+        assert_eq!(
+            pam_dir_safe(meta(65534, kind | 0o755), USER),
+            Err(PamPathUnsafe::Owner(65534))
+        );
+        // Group- or world-writable, even when root's.
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o775), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o720), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o757), USER),
+            Err(PamPathUnsafe::WorldWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o1777), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o702), USER),
+            Err(PamPathUnsafe::WorldWritable)
+        );
+    }
+    // Root checks as root.
+    assert_eq!(pam_dir_safe(meta(0, 0o700), 0), Ok(()));
+    assert_eq!(pam_dir_safe(meta(1000, 0o700), 0), Err(PamPathUnsafe::Owner(1000)));
+}
+
+#[test]
+fn check_config_refuses_an_unsafe_pam_directory_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let user = rustix::process::getuid().as_raw();
+    let dir = Dir::new("pam-dir-safe");
+    let pam = dir.0.join("pam.d");
+    std::fs::DirBuilder::new().mode(0o755).create(&pam).unwrap();
+    let service = PamService::default();
+    assert_eq!(
+        check_pam_config_dir(&pam, &service, user),
+        Ok(()),
+        "no service file yet is fine"
+    );
+    let file = pam.join("skarn-lock");
+    std::fs::write(&file, "auth required pam_unix.so\naccount required pam_unix.so\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(check_pam_config_dir(&pam, &service, user), Ok(()));
+
+    // A group-writable directory, then a world-writable service file.
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let err = check_pam_config_dir(&pam, &service, user).unwrap_err();
+    assert!(err.contains("group may write"), "{err}");
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o646)).unwrap();
+    let err = check_pam_config_dir(&pam, &service, user).unwrap_err();
+    assert!(
+        err.contains("skarn-lock") && err.contains("everyone may write"),
+        "{err}"
+    );
+    // Another service is not looked at.
+    let other = PamService::try_from("other".to_string()).unwrap();
+    assert_eq!(check_pam_config_dir(&pam, &other, user), Ok(()));
+
+    // Not there, or not a directory.
+    assert!(check_pam_config_dir(&dir.0.join("missing"), &service, user)
+        .unwrap_err()
+        .contains("cannot be read"));
+    assert!(check_pam_config_dir(&file, &service, user)
+        .unwrap_err()
+        .contains("not a directory"));
+    // Another owner (the tests run as the user, so a directory of theirs belongs to another user
+    // when checked on behalf of some other uid; skipped as root, whose files every check allows).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if user != 0 {
+        let err = check_pam_config_dir(&pam, &service, user + 1).unwrap_err();
+        assert!(err.contains(&format!("owned by uid {user}")), "{err}");
+    }
+
+    // Through the config, as --check-config asks.
+    let config = LockConfig {
+        pam_config_dir: Some(ConfigPath::try_from(pam.display().to_string()).unwrap()),
+        ..LockConfig::default()
+    };
+    assert_eq!(config.pam_config_dir_problem(), None);
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(config.pam_config_dir_problem().is_some());
+    assert_eq!(
+        LockConfig::default().pam_config_dir_problem(),
+        None,
+        "unset: the system's directory"
+    );
 }
 
 #[test]
@@ -750,6 +979,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
     assert_eq!(
@@ -783,6 +1013,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
     assert_eq!(ids, [pointer_id, Id::from_wayland_resource(&lock_surface)]);
@@ -800,6 +1031,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     assert!(content.lock.is_none());
     assert!(elements
@@ -1056,4 +1288,282 @@ fn dialogs_are_suspended_while_locked_and_come_back_at_unlock() {
     harness.state.ui_apply();
     assert!(!harness.state.ui.is_modal());
     assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
+
+/// The native panel's sleep lock with an S1 client locker (S2 CORE.5, contract A11): asked for
+/// while the session is locking, `SleepLockReady` goes to the panel helper only once every
+/// output presented a locked frame (the phase `Locked`), never before.
+#[test]
+fn a_sleep_lock_is_answered_only_once_every_output_shows_the_lock() {
+    use skarn_panel_proto::{
+        panel::{Event, HelperHello, ToHelper, ToSkarn},
+        testing::Peer,
+        BUILD_ID,
+    };
+
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    // A peer in the panel helper's place, past its handshake, says the machine is about to sleep.
+    // The lock screen does not hear it: this is the core's sleep lock with a client locker alone
+    // (S2 CORE.5, contract A11), the test playing the UI.
+    harness.state.config.general.panel = true;
+    harness.state.panel.ui.lock.deaf = true;
+    let (mut peer, fd) = Peer::pair().unwrap();
+    harness.state.attach_for_test(fd, None);
+    assert!(matches!(peer.recv::<ToHelper>().unwrap().0, ToHelper::Hello(_)));
+    let hello = HelperHello {
+        build: BUILD_ID,
+        pid: 4242,
+        version: "0.1.0 (test)".into(),
+        services: Vec::new(),
+    };
+    peer.send(&ToSkarn::Hello(hello), Vec::new()).unwrap();
+    peer.send(&ToSkarn::Event(Event::SleepImminent { cookie: 5 }), Vec::new())
+        .unwrap();
+    peer.send(&ToSkarn::Done { seq: 1 }, Vec::new()).unwrap();
+    pump_until(&mut harness, "the sleep notice", |state| {
+        state.panel_refresh();
+        state
+            .panel_take_heard()
+            .1
+            .contains(&crate::panel::core::PanelEvent::SleepImminent { cookie: 5 })
+    });
+
+    // A locker that has not drawn: locking, then `locked` after the wait and a presented frame.
+    let mut locker = Locker::regular(&mut harness, None);
+    locker.lock(&mut harness);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Locking);
+    harness.state.panel_sleep_lock_ready(5);
+    let mut answered = false;
+    pump_until(&mut harness, "the sleep lock's answer", |state| {
+        state.panel_refresh();
+        let locked = state.lock.phase() == PhaseKind::Locked;
+        while let Some((message, _)) = peer.try_recv::<ToHelper>().unwrap() {
+            if message == (ToHelper::SleepLockReady { cookie: 5 }) {
+                assert!(locked, "answered before every output showed the lock");
+                answered = true;
+            }
+        }
+        answered
+    });
+    locker.wait_locked(&mut harness);
+    assert!(locker.seen.locked);
+}
+
+#[test]
+fn a_locked_output_shows_the_panels_secure_band_and_its_capture_only_the_lock() {
+    use crate::panel::{
+        host::{
+            tests::{Shared, TestSource, TestSurface},
+            Band, Place, SurfaceSpec,
+        },
+        StandIn,
+    };
+
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-secure-band");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    // The panel on, with a lock card standing in for the native lock screen (CMP.14).
+    let source = std::rc::Rc::new(TestSource::default());
+    harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    let mut locker = Locker::regular(&mut harness, Some(GREEN));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    let now: Duration = harness.state.clock.now().into();
+    let card = harness
+        .state
+        .panel
+        .host
+        .open(SurfaceSpec::new(Band::Secure, "HEADLESS-1", Place::Cover), now);
+    source.set(card, TestSurface::Lock);
+    pump_until(&mut harness, "the lock card on screen", |state| {
+        state.panel.host.secure_drawn("HEADLESS-1")
+    });
+
+    // The display shows the card over everything (an overlay).
+    let shown = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&shown, [0x20, 0x40, 0xa0]) > 0.9, "the lock card shows");
+
+    // A capture's list is the lock's alone: the panel adds nothing to it, no secure band (L3).
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let mut shell = state.panel.scene(now, true);
+    assert!(shell.is_some(), "the panel has surfaces");
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, &mut device.renderer, &mut state.decorations);
+    }
+    let (with_panel, clear, _) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+        shell.as_mut(),
+    );
+    let lock_surface = lock_view(&output).and_then(|view| view.surface).unwrap();
+    let ids: Vec<Id> = with_panel.iter().map(|element| element.id().clone()).collect();
+    assert_eq!(ids, [Id::from_wayland_resource(&lock_surface)]);
+    assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
+}
+
+/// The panel's keyboard (S2 KIT.8, 02 §9.7): a lock closes the panel's popups before it takes
+/// the keyboard, and at the unlock the keyboard goes back to the window the popup took it from,
+/// not to the popup.
+#[test]
+fn a_lock_closes_the_panels_popups_and_the_unlock_gives_the_keyboard_to_their_window() {
+    use crate::panel::{
+        host::{
+            tests::{Shared, TestSource, TestSurface},
+            Band, KeyboardMode, Place, SurfaceSpec,
+        },
+        StandIn,
+    };
+
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let (_app, window) = red_window(&mut harness);
+    let source = std::rc::Rc::new(TestSource::default());
+    harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    let now: Duration = harness.state.clock.now().into();
+    let spec = SurfaceSpec {
+        keyboard: KeyboardMode::OnOpen,
+        ..SurfaceSpec::new(Band::Popup, "HEADLESS-1", Place::Fixed((8, 8).into()))
+    };
+    let popup = harness.state.panel.host.open(spec, now);
+    source.set(popup, TestSurface::Popup);
+    pump_until(
+        &mut harness,
+        "the popup to take the keyboard",
+        |state| matches!(state.keyboard_focus(), Some(KeyboardFocusTarget::Shell(focus)) if focus.id == popup),
+    );
+    harness.state.panel.host.dismissed();
+
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    assert_eq!(harness.state.panel.host.dismissed(), [popup]);
+    pump_until(&mut harness, "the lock surface to take the keyboard", |state| {
+        matches!(
+            state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+            Some(KeyboardFocusTarget::Lock(_))
+        )
+    });
+
+    assert!(locker.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
+
+/// The native lock (S2 CMP.14, contract A10): its lock screen is drawn on the display, a frame
+/// counts as locked once it held the lock screen, and a capture of the output holds only the lock
+/// colour, never the secure band.
+#[test]
+fn the_lock_screen_is_on_the_display_and_in_no_capture() {
+    use skarn_panel_proto::auth::{Service as AuthService, ServiceState};
+
+    use crate::panel::{
+        host::Band,
+        testkit::{FakeAuth, FakeHelper},
+    };
+
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-screen");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.config = on.clone();
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    // Both helpers faked, skarn-auth's PAM ready: locking is allowed.
+    let (mut helper, helper_fd) = FakeHelper::pair();
+    let (mut auth, auth_fd) = FakeAuth::pair();
+    harness.state.attach_for_test(helper_fd, Some(auth_fd));
+    auth.expect_hello();
+    auth.hello(&[AuthService::Pam, AuthService::Polkit]);
+    auth.ready();
+    helper.expect_hello();
+    helper.hello(&[]);
+    pump_until(&mut harness, "skarn-auth's PAM", |state| {
+        state.panel_refresh();
+        state.panel.core.auth.services.get(&AuthService::Pam) == Some(&ServiceState::Ready)
+    });
+
+    assert_eq!(harness.state.lock_internal(LockReason::User), LockStart::Locked);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Internal);
+    assert!(!harness.state.lock_ready_now(), "no locked frame yet");
+    assert!(harness.state.keyboard_focus().is_none());
+    pump_until(&mut harness, "the lock screen on screen", |state| {
+        state.panel_refresh();
+        state.lock_ready_now()
+    });
+    assert!(
+        harness.state.panel.host.secure_drawn("HEADLESS-1"),
+        "the frame that counted held the lock screen"
+    );
+    assert!(harness.state.lock_is_shown(), "the sleep lock may answer");
+
+    // The display shows the lock screen: `panel_desktop` without a wallpaper.
+    let shown = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&shown, [0x1b, 0x1e, 0x20]) > 0.8, "the lock screen shows");
+
+    // A capture's list is the lock colour's alone: no secure band (L3), no password field.
+    let now: Duration = harness.state.clock.now().into();
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let mut shell = state.panel.scene(now, true);
+    assert!(shell.is_some(), "the panel has surfaces");
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, &mut device.renderer, &mut state.decorations);
+    }
+    let (captured, clear, _) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+        shell.as_mut(),
+    );
+    assert!(captured.is_empty(), "{} elements in a capture", captured.len());
+    assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
+    // The display's secure band (an overlay the display adds, `overlay.rs`) has them.
+    let mut display = state.panel.scene(now, false).expect("the panel has surfaces");
+    display.begin(&output, &mut device.renderer, &mut state.decorations);
+    let secure = display.band(
+        Band::Secure,
+        &output,
+        &mut device.renderer,
+        &mut state.decorations,
+        scale,
+        &sdr,
+        None,
+    );
+    assert!(secure.len() > 3, "the display's secure band: {} elements", secure.len());
+
+    let generation = harness.state.lock.generation();
+    assert!(harness.state.unlock_internal(generation));
+    pump_until(&mut harness, "the lock screen gone", |state| {
+        state.panel_refresh();
+        !state.panel.host.is_open(Band::Secure, None)
+    });
 }

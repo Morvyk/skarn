@@ -329,6 +329,7 @@ mod tests {
         let env = PathEnv {
             home: "/home/morvyk".into(),
             pictures: "/home/morvyk/Bilder".into(),
+            ..PathEnv::sample()
         };
         let time = Local.with_ymd_and_hms(2026, 9, 25, 14, 15, 3).unwrap();
         assert_eq!(

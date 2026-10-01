@@ -24,10 +24,13 @@ use std::{fmt, path::Path};
 
 use serde_json::{json, Value};
 use skarn_ipc::{
-    action::{Command, Dimension, Direction, LayoutRef, Signal, Toggle},
+    action::{
+        BlurState, Command, Dimension, Direction, LayoutRef, MediaCommand, OpacityArg, PanelPopupName, Signal, Toggle,
+    },
     model::Peer,
     Action, ActionReply, ClassSet, ErrorBody, ErrorCode, Event, OutputRef,
 };
+use skarn_panel_proto::panel::MprisCmd;
 use smithay::{
     desktop::{Window, WindowSurface},
     input::keyboard::Layout,
@@ -39,7 +42,9 @@ use tracing::{debug, error, info, trace};
 use super::{window_data::IpcWindowData, ConnId, JobId};
 use crate::{
     client::ClientState,
+    effects::window::BlurRequest,
     hooks::WindowChange,
+    panel::apply::PanelToggle,
     state::{KeyboardFocusTarget, Skarn},
     window as win,
     workspace::{actions::workspace_error, reference::WorkspaceTarget, ActivationSource},
@@ -141,11 +146,28 @@ fn pointer_binds_only(action: &Action) -> IpcError {
 
 /// The answer of an action whose package has not landed yet (contract A22).
 fn unsupported(feature: &str) -> ActionStart {
-    ActionStart::Done(Err(IpcError::new(
+    ActionStart::Done(Err(unsupported_error(feature)))
+}
+
+/// [`unsupported`]'s error.
+fn unsupported_error(feature: &str) -> IpcError {
+    IpcError::new(
         ErrorCode::Unsupported,
         format!("{feature} is not supported by this build of Skarn yet"),
     )
-    .with_data(json!({ "feature": feature }))))
+    .with_data(json!({ "feature": feature }))
+}
+
+/// What the `media` action asks a player (S2 A5 → 01's `MprisCmd`). MPRIS's `Stop` is not
+/// offered to the panel (a stopped player drops its track, which the media card would lose), so
+/// `stop` pauses.
+pub(crate) fn mpris_command(command: MediaCommand) -> MprisCmd {
+    match command {
+        MediaCommand::PlayPause => MprisCmd::PlayPause,
+        MediaCommand::Next => MprisCmd::Next,
+        MediaCommand::Previous => MprisCmd::Previous,
+        MediaCommand::Stop => MprisCmd::Pause,
+    }
 }
 
 fn done() -> ActionStart {
@@ -352,6 +374,12 @@ impl Skarn {
             Action::TagWindow { tag, state, id } => {
                 ActionStart::Done(self.tag_window_action(tag, *state, id.as_deref()))
             }
+            Action::SetWindowOpacity { opacity, id } => {
+                ActionStart::Done(self.set_window_opacity_action(*opacity, id.as_deref()))
+            }
+            Action::SetWindowBlur { state, id } => {
+                ActionStart::Done(self.set_window_blur_action(*state, id.as_deref()))
+            }
 
             // Workspaces and the focused output (01 §4.1, `crate::workspace::actions`).
             Action::MoveWindowToWorkspace { .. }
@@ -457,6 +485,70 @@ impl Skarn {
             Action::MoveWindowInteractive {} | Action::ResizeWindowInteractive {} => {
                 ActionStart::Done(Err(pointer_binds_only(action)))
             }
+
+            // The native panel (S2 contract A5): nothing to act on with the panel off.
+            Action::Lock {}
+            | Action::PanelToggle { .. }
+            | Action::Volume { .. }
+            | Action::ToggleMute { .. }
+            | Action::Media { .. }
+                if !self.panel.enabled =>
+            {
+                unsupported("panel")
+            }
+            Action::PanelToggle { popup, output } => ActionStart::Done(self.panel_toggle_arm(*popup, output, origin)),
+            // The lock screen's (S2 CMP.14): a session locked already (by anyone) is fine; a lock
+            // skarn-auth could not open is refused (contract A11).
+            Action::Lock {} => match self.lock_internal(crate::lock::LockReason::User) {
+                crate::lock::LockStart::Locked | crate::lock::LockStart::Already => {
+                    ActionStart::Done(Ok(ActionReply::default()))
+                }
+                crate::lock::LockStart::Refused => unsupported("auth"),
+            },
+            // The mixer's (S2 CMP.10): the default sink's or source's, through the latest-wins
+            // controls; without the helper's audio (no PipeWire, no default) `unsupported`.
+            Action::Volume { change, target } => match self.panel_volume_action(*change, *target) {
+                Ok(()) => done(),
+                Err(_) => unsupported("audio"),
+            },
+            Action::ToggleMute { target } => match self.panel_mute_action(*target) {
+                Ok(()) => done(),
+                Err(_) => unsupported("audio"),
+            },
+            // The control centre's media card (S2 CMP.11): the preferred player, through the
+            // helper ([`mpris_command`]); no player: nothing happens, without the helper it is
+            // `unsupported`.
+            Action::Media { command } => match self.panel_media_action(*command) {
+                Ok(()) => done(),
+                Err(_) => unsupported("media"),
+            },
+        }
+    }
+
+    /// `panel-toggle` with the panel on: refused while the session is locked (the lock screen
+    /// holds the outputs), else the popup opens or closes on the output `output` names.
+    fn panel_toggle_arm(&mut self, popup: PanelPopupName, output: &OutputRef, origin: &ActionOrigin) -> ActionResult {
+        if self.is_locked() {
+            return Err(
+                IpcError::new(ErrorCode::InputBlocked, "panel-toggle: the session is locked")
+                    .with_data(json!({ "reason": "locked" })),
+            );
+        }
+        let name = self.resolve_output_ref(output)?;
+        match self.panel_toggle_action(popup, &name) {
+            PanelToggle::Toggled => {
+                debug!(popup = popup.as_str(), output = name, "panel popup toggled by {origin}");
+                Ok(ActionReply {
+                    output: Some(name),
+                    ..ActionReply::default()
+                })
+            }
+            PanelToggle::NoBar => Err(IpcError::new(
+                ErrorCode::NoSuchOutput,
+                format!("panel-toggle: {name} has no panel"),
+            )
+            .with_data(json!({ "output": name }))),
+            PanelToggle::NotYet => Err(unsupported_error(&format!("panel-{popup}"))),
         }
     }
 
@@ -474,8 +566,8 @@ impl Skarn {
                 trace!("close-window ignored: a popup has the focus");
                 no_focused_window("close-window")
             }
-            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) => {
-                trace!("close-window ignored: a layer surface has the focus");
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_)) => {
+                trace!("close-window ignored: a layer surface or the panel has the focus");
                 no_focused_window("close-window")
             }
             None => no_focused_window("close-window"),
@@ -830,7 +922,36 @@ impl Skarn {
         if data.set_tag(tag, on) {
             // Tags are the IPC's own: no flag of the hook's names them, but the window changed.
             self.on_window_changed(&window, WindowChange::empty());
+            // A rule may match on the tag.
+            self.effects_tags_changed(&window);
         }
+        Ok(self.reply_window(&window))
+    }
+
+    /// `set-window-opacity`: overrides (or, `reset`, stops overriding) the opacity of a window over
+    /// its rules (EFX contract §8.1). The effects' own function checks the range; the IPC reports
+    /// it as `invalid-params` like any argument.
+    fn set_window_opacity_action(&mut self, opacity: OpacityArg, id: Option<&str>) -> ActionResult {
+        let window = self.target_window(id, "set-window-opacity")?;
+        let opacity = match opacity {
+            OpacityArg::Set(opacity) => Some(opacity as f32),
+            OpacityArg::Reset => None,
+        };
+        self.set_window_opacity(&window, opacity).map_err(invalid_params)?;
+        Ok(self.reply_window(&window))
+    }
+
+    /// `set-window-blur`: overrides the blur setting of a window over its rules (EFX contract §8.1).
+    fn set_window_blur_action(&mut self, state: BlurState, id: Option<&str>) -> ActionResult {
+        let window = self.target_window(id, "set-window-blur")?;
+        let request = match state {
+            BlurState::On => BlurRequest::On,
+            BlurState::Off => BlurRequest::Off,
+            BlurState::Client => BlurRequest::Client,
+            BlurState::Toggle => BlurRequest::Toggle,
+            BlurState::Reset => BlurRequest::Reset,
+        };
+        self.set_window_blur(&window, request);
         Ok(self.reply_window(&window))
     }
 
@@ -1249,6 +1370,8 @@ mod tests {
             ("lower-window", Class::Window),
             ("set-window-urgent", Class::Window),
             (r#"{"tag-window":"work"}"#, Class::Window),
+            (r#"{"set-window-opacity":0.8}"#, Class::Window),
+            (r#"{"set-window-blur":"toggle"}"#, Class::Window),
             (r#"{"switch-keyboard-layout":"next"}"#, Class::Window),
             (r#"{"stop-capture":3}"#, Class::Capture),
         ] {
@@ -1258,6 +1381,33 @@ mod tests {
             assert_eq!(err.code, ErrorCode::PermissionDenied, "{action}");
             assert_eq!(precheck(&action, &ipc(&[class])), Ok(()), "{action}");
         }
+    }
+
+    #[test]
+    fn the_panels_actions_need_their_classes() {
+        // S2's 00 §1.4 rows.
+        for (action, class) in [
+            ("lock", Class::Session),
+            (r#"{"panel-toggle":"launcher"}"#, Class::Window),
+            (r#"{"volume":"+5"}"#, Class::Window),
+            ("toggle-mute", Class::Window),
+            (r#"{"media":"next"}"#, Class::Window),
+        ] {
+            let action: Action = action.parse().unwrap();
+            assert_eq!(action.class(), class, "{action}");
+            assert!(action.bindable() && !action.pointer_only(), "{action}");
+            let err = precheck(&action, &ipc(&[Class::Read])).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{action}");
+            assert_eq!(precheck(&action, &ipc(&[class])), Ok(()), "{action}");
+        }
+    }
+
+    #[test]
+    fn media_stop_pauses() {
+        assert_eq!(mpris_command(MediaCommand::PlayPause), MprisCmd::PlayPause);
+        assert_eq!(mpris_command(MediaCommand::Next), MprisCmd::Next);
+        assert_eq!(mpris_command(MediaCommand::Previous), MprisCmd::Previous);
+        assert_eq!(mpris_command(MediaCommand::Stop), MprisCmd::Pause);
     }
 
     fn at(x: f64, y: f64) -> Point<f64, Logical> {
@@ -1459,6 +1609,7 @@ mod tests {
 /// machine without a DRM render node the tests print why and pass.
 #[cfg(test)]
 mod seat_tests {
+    use skarn_ipc::model::BlurSource;
     use smithay::{reexports::wayland_server::Resource, wayland::seat::WaylandFocus};
 
     use super::*;
@@ -1700,6 +1851,95 @@ mod seat_tests {
     }
 
     #[test]
+    fn tag_window_reevaluates_the_rules_that_match_on_tags() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\ntag = \"work\"\nopacity = 0.75\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let window = open(&mut harness, &mut app);
+        assert_eq!(crate::effects::window::resolved(&window).opacity, None);
+        assert!(run(&mut harness, r#"{"tag-window":"work"}"#).is_ok());
+        assert_eq!(crate::effects::window::resolved(&window).opacity, Some(0.75));
+        assert!(run(&mut harness, r#"{"tag-window":"work"}"#).is_ok());
+        assert_eq!(crate::effects::window::resolved(&window).opacity, None);
+    }
+
+    #[test]
+    fn opacity_and_blur_overrides_show_in_the_window_object() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\napp_id = \".*\"\nopacity = 0.9\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let first = open(&mut harness, &mut app);
+        let second = open(&mut harness, &mut app);
+        let effects = |harness: &Harness, window: &Window| harness.state.ipc_window(window).unwrap().effects;
+        let before = effects(&harness, &second);
+        assert_eq!(
+            (before.opacity, before.blur, before.rules),
+            (0.9, BlurSource::Off, vec![1])
+        );
+
+        // The focused window by default, another one by id.
+        let reply = run(&mut harness, r#"{"set-window-opacity":0.8}"#).unwrap();
+        assert_eq!(reply.window.as_deref(), Some(id(&harness, &second).as_str()));
+        assert_eq!(effects(&harness, &second).opacity, 0.8);
+        let first_id = id(&harness, &first);
+        let by_id = format!(r#"{{"set-window-opacity":{{"opacity":0.5,"id":"{first_id}"}}}}"#);
+        assert!(run(&mut harness, &by_id).is_ok());
+        assert_eq!(effects(&harness, &first).opacity, 0.5);
+        assert_eq!(effects(&harness, &first).rules, [1], "the rules still match");
+
+        // Outside the range the action does not even parse, so nothing changes.
+        let err = Action::from_value(json!({"set-window-opacity": 2.0})).unwrap_err();
+        assert!(err.contains("outside 0.1 ..= 1.0"), "{err}");
+        assert_eq!(effects(&harness, &second).opacity, 0.8);
+
+        assert!(run(&mut harness, r#"{"set-window-opacity":"reset"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).opacity, 0.9, "back to the rule's");
+
+        // Blur: toggle turns it on (`ipc`), again off; `reset` returns to the rules.
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Ipc);
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Off);
+        assert!(run(&mut harness, r#"{"set-window-blur":"on"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Ipc);
+        assert!(run(&mut harness, r#"{"set-window-blur":"reset"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Off);
+        assert_eq!(
+            effects(&harness, &first).blur,
+            BlurSource::Off,
+            "the other window is untouched"
+        );
+
+        assert_eq!(
+            run(&mut harness, r#"{"set-window-blur":{"state":"on","id":"nope"}}"#).unwrap_err(),
+            "no-such-window"
+        );
+    }
+
+    #[test]
+    fn a_blur_rule_shows_as_the_rule_until_the_ipc_overrides_it() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\napp_id = \".*\"\nblur = \"on\"\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let window = open(&mut harness, &mut app);
+        let blur = |harness: &Harness| harness.state.ipc_window(&window).unwrap().effects.blur;
+        assert_eq!(blur(&harness), BlurSource::Rule);
+        assert!(run(&mut harness, r#"{"set-window-blur":"off"}"#).is_ok());
+        assert_eq!(blur(&harness), BlurSource::Off, "off wins over the rule");
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(blur(&harness), BlurSource::Ipc);
+    }
+
+    #[test]
     fn minimize_urgency_and_tags_act_on_the_focused_window() {
         let Some(mut harness) = one_output() else {
             return;
@@ -1850,5 +2090,34 @@ mod seat_tests {
             "x".repeat(MAX_EVENT_DATA)
         );
         assert_eq!(run(&mut harness, &big).unwrap_err(), "too-large");
+    }
+
+    #[test]
+    fn the_panels_actions_are_unsupported_with_the_panel_off() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        assert!(!harness.state.panel.enabled);
+        for action in [
+            r#""lock""#,
+            r#"{"panel-toggle":"launcher"}"#,
+            r#"{"panel-toggle":{"popup":"power","output":"A"}}"#,
+            r#"{"volume":"-5"}"#,
+            r#""toggle-mute""#,
+            r#"{"media":"play-pause"}"#,
+        ] {
+            let parsed: Action = action.parse().unwrap();
+            let ActionStart::Done(Err(err)) = harness.state.run_action(&parsed, &ActionContext::bind()) else {
+                panic!("{action} is refused at once");
+            };
+            assert_eq!(err.code, ErrorCode::Unsupported, "{action}");
+            assert_eq!(err.data, Some(json!({ "feature": "panel" })), "{action}");
+        }
+        // Locked or not: the panel being off comes first.
+        harness.state.lock_abandoned_for_test();
+        assert_eq!(
+            run(&mut harness, r#"{"panel-toggle":"launcher"}"#).unwrap_err(),
+            "unsupported"
+        );
     }
 }

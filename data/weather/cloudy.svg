@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 536 240" width="536" height="240">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5d6b7c"/>
+      <stop offset="1" stop-color="#9aa5b1"/>
+    </linearGradient>
+  </defs>
+  <rect width="536" height="240" fill="url(#sky)"/>
+  <g transform="translate(20 30) scale(1.6)" fill="#c9d0d8" fill-opacity="0.9">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+  <g transform="translate(300 20) scale(1.8)" fill="#d7dce2" fill-opacity="0.9">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+  <g transform="translate(150 100) scale(1.4)" fill="#bcc4cd" fill-opacity="0.9">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+  <g transform="translate(380 120) scale(1.2)" fill="#c5ccd5" fill-opacity="0.85">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+</svg>

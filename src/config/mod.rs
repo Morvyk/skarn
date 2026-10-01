@@ -18,6 +18,7 @@
 //! See `config.example.toml` and `docs/HDR.md`.
 
 pub mod keyboard;
+pub mod lint;
 pub mod watch;
 
 use std::{
@@ -70,6 +71,16 @@ pub struct Config {
     pub idle: crate::power::IdleConfig,
     /// The session lock's colour and recovery command.
     pub lock: crate::lock::LockConfig,
+    /// Skarn's own panel, which `[general] panel` switches on (see [`crate::panel::config`]).
+    pub panel: crate::panel::config::PanelConfig,
+    /// The global blur look (see [`crate::effects`]).
+    pub blur: crate::effects::config::BlurConfig,
+    /// Rules for windows: opacity and blur by app id, title, class, state... in file order.
+    pub window_rule: Vec<crate::effects::config::WindowRule>,
+    /// Rules for layer-shell surfaces, matched by namespace and layer.
+    pub layer_rule: Vec<crate::effects::config::LayerRule>,
+    /// Rules for the native panel's surfaces, matched by kind.
+    pub panel_rule: Vec<crate::effects::config::PanelRule>,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
@@ -230,6 +241,9 @@ pub struct GeneralConfig {
     pub xwayland: bool,
     /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
     pub portal: bool,
+    /// Draw Skarn's own panel and run its helpers (skarn-panel-helper, skarn-auth), with
+    /// `[panel]`'s settings. false: nothing of the panel exists, as in S1 (see [`crate::panel`]).
+    pub panel: bool,
     /// Export the session environment to D-Bus activation and the systemd user manager, which
     /// every graphical session of the user shares (see [`crate::portal`]). Skarn puts back what
     /// it found there when it exits ([`crate::portal::shared_env`]).
@@ -264,6 +278,7 @@ impl Default for GeneralConfig {
             startup: Vec::new(),
             xwayland: true,
             portal: true,
+            panel: false,
             export_environment: true,
             chromium_prefer_qt6: true,
             env: BTreeMap::new(),
@@ -759,8 +774,38 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 .collect(),
             _ => Vec::new(),
         };
+    // Where each rule of the effect tables is, for `--check-config` and the checks across rules.
+    let rule_spans = |key: &str| -> Vec<std::ops::Range<usize>> {
+        match document.get_ref().get(key).map(|rules| rules.get_ref()) {
+            Some(toml::de::DeValue::Array(rules)) => rules.iter().map(|rule| rule.span()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let (window_spans, layer_spans, panel_spans) =
+        (rule_spans("window_rule"), rule_spans("layer_rule"), rule_spans("panel_rule"));
     // The document keeps its spans, so errors still point into `text`.
-    let config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    let mut config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    let rules = (&config.window_rule, &config.layer_rule, &config.panel_rule);
+    if let Err(problem) = crate::effects::config::check_rules(rules.0, rules.1, rules.2) {
+        let spans = match problem.table {
+            "window_rule" => &window_spans,
+            "layer_rule" => &layer_spans,
+            _ => &panel_spans,
+        };
+        let offset = spans.get(problem.index).map_or(0, |span| span.start);
+        let (line, column) = line_column(text, offset);
+        return Err(format!("line {line}, column {column}: {}: {}", problem.table, problem.message));
+    }
+    let line_of = |span: &std::ops::Range<usize>| crate::effects::config::SourceLine(line_column(text, span.start).0 as u32);
+    for (span, rule) in window_spans.iter().zip(&mut config.window_rule) {
+        rule.line = line_of(span);
+    }
+    for (span, rule) in layer_spans.iter().zip(&mut config.layer_rule) {
+        rule.line = line_of(span);
+    }
+    for (span, rule) in panel_spans.iter().zip(&mut config.panel_rule) {
+        rule.line = line_of(span);
+    }
     for (chord, chord_span, value_span) in &bind_spans {
         let Some(value) = config.binds.get(chord) else {
             continue;
@@ -859,6 +904,27 @@ const DEFAULT_BINDS: &str = r#"
 "Super+MouseRight" = "resize-window-interactive"
 "#;
 
+/// The native panel's default key bindings (S2 contract A5, L2), in the same syntax: a second
+/// layer [`compile_binds`] merges after [`DEFAULT_BINDS`] and before `[binds]`, only with
+/// `[general] panel = true` (and `default_binds`). None of S1's defaults is on these chords. The
+/// media keys fire while the session is locked, the volume keys also repeat. `--check-config`
+/// notes a `[binds]` entry on one of these chords ([`panel_default_bind_table`]).
+const PANEL_DEFAULT_BINDS: &str = r#"
+[binds]
+"Super+Space" = { panel-toggle = "launcher" }
+"Super+C" = { panel-toggle = "clipboard" }
+"Super+L" = "lock"
+"Super+W" = { panel-toggle = "wallpaper" }
+"XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
+"XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
+"XF86AudioMute" = { toggle-mute = "output", when-locked = true }
+"XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
+"XF86AudioPlay" = { media = "play-pause", when-locked = true }
+"XF86AudioPause" = { media = "play-pause", when-locked = true }
+"XF86AudioNext" = { media = "next", when-locked = true }
+"XF86AudioPrev" = { media = "previous", when-locked = true }
+"#;
+
 /// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
 const EXIT_CHORD: &str = "Super+Shift+E";
 
@@ -875,26 +941,48 @@ pub(crate) fn default_bind_table() -> &'static BTreeMap<String, BindValue> {
 /// them.
 pub fn default_binds() -> Vec<Keybind> {
     static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| default_keybinds(default_bind_table())).clone()
+}
+
+/// The table [`PANEL_DEFAULT_BINDS`] holds, parsed once as [`default_bind_table`] is.
+pub(crate) fn panel_default_bind_table() -> &'static BTreeMap<String, BindValue> {
+    static TABLE: OnceLock<BTreeMap<String, BindValue>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        parse(PANEL_DEFAULT_BINDS)
+            .expect("the panel's default binds parse")
+            .binds
+    })
+}
+
+/// The native panel's default key bindings ([`PANEL_DEFAULT_BINDS`]), as [`default_binds`] gives
+/// Skarn's: [`BindOrigin::Default`], in the sorted order of their chord strings.
+pub fn panel_default_binds() -> Vec<Keybind> {
+    static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
     DEFAULTS
-        .get_or_init(|| {
-            default_bind_table()
-                .iter()
-                .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
-                .map(|(chord, value)| {
-                    let BindValue::Bind { action, flags } = value else {
-                        unreachable!("no default bind is \"none\"");
-                    };
-                    let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
-                    bind.origin = BindOrigin::Default;
-                    bind
-                })
-                .collect()
-        })
+        .get_or_init(|| default_keybinds(panel_default_bind_table()))
         .clone()
 }
 
+/// The key chords of a default table as [`Keybind`]s with [`BindOrigin::Default`].
+fn default_keybinds(table: &BTreeMap<String, BindValue>) -> Vec<Keybind> {
+    table
+        .iter()
+        .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
+        .map(|(chord, value)| {
+            let BindValue::Bind { action, flags } = value else {
+                unreachable!("no default bind is \"none\"");
+            };
+            let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
+            bind.origin = BindOrigin::Default;
+            bind
+        })
+        .collect()
+}
+
 /// Bindings compiled from a config: Skarn's defaults ([`default_binds`], unless `[general]
-/// default_binds = false`) with `[binds]` merged over them chord by chord (contract A33). Two
+/// default_binds = false`), then with `[general] panel = true` the panel's
+/// ([`panel_default_binds`], S2 A5) merged over them the same way, with `[binds]` merged over
+/// both chord by chord (contract A33). Two
 /// spellings of one chord (`super+shift+e`, `Super+Shift+E`) are one chord
 /// ([`Chord::canonical`]): an entry replaces the default of its chord and `"none"` removes it.
 /// Chords the defaults do not have follow them in the sorted order of the table's keys (as
@@ -909,14 +997,21 @@ pub fn default_binds() -> Vec<Keybind> {
 /// (replacing whatever that chord did) and an error is logged, so the compositor can always be
 /// left from the keyboard.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
-    let mut binds: Vec<(String, Keybind)> = if config.general.default_binds {
-        default_binds()
-            .into_iter()
-            .map(|bind| (bind.chord().canonical(), bind))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut binds: Vec<(String, Keybind)> = Vec::new();
+    if config.general.default_binds {
+        let panel = if config.general.panel {
+            panel_default_binds()
+        } else {
+            Vec::new()
+        };
+        for bind in default_binds().into_iter().chain(panel) {
+            let canonical = bind.chord().canonical();
+            match binds.iter().position(|(bound, _)| *bound == canonical) {
+                Some(index) => binds[index].1 = bind,
+                None => binds.push((canonical, bind)),
+            }
+        }
+    }
     // The chords the table has bound so far, to point out one chord spelt twice.
     let mut configured = BTreeSet::new();
     for (chord, value) in &config.binds {
@@ -1580,13 +1675,14 @@ impl Skarn {
         let path = config_path();
         let result = match load(&path) {
             Ok(config) => {
-                self.config = config.clone();
+                let old = std::mem::replace(&mut self.config, config.clone());
                 // A reload goes back to the file: `configure-output` overrides are forgotten
                 // (02 I31). A file that fails to load keeps them, as it keeps everything else.
                 self.backend.output_overrides.clear();
                 // Before the environment is applied, which carries `SKARN_SOCKET`.
                 self.ipc_apply_config(&config.ipc);
                 self.apply_config(&config);
+                self.apply_panel_config(&old, &config);
                 self.apply_input_config(&config);
                 // `[capture] indicator` shows or hides it at once.
                 self.ui_sharing_changed();
@@ -2132,6 +2228,9 @@ mod tests {
         assert_eq!(config.input, InputConfig::default());
         // The file chooser copies these defaults and checks them against the example.
         assert_eq!(config.decorations, crate::decor::DecorationsConfig::default());
+        // The panel's tables write out their defaults too, with the panel off.
+        assert_eq!(config.panel, crate::panel::config::PanelConfig::default());
+        assert!(!config.general.panel);
     }
 
     #[test]
@@ -2836,6 +2935,98 @@ button_hover = "#ffffff40"
         assert!(parse("").unwrap().general.default_binds);
     }
 
+    /// A5's table (L2): chord, action, `repeat`, `when-locked`.
+    fn panel_layer() -> Vec<(&'static str, Action, bool, bool)> {
+        use skarn_ipc::action::{AudioTarget, MediaCommand, PanelPopupName, VolumeChange};
+        let toggle = |popup| Action::PanelToggle {
+            popup,
+            output: OutputRef::Focused,
+        };
+        let volume = |change| Action::Volume {
+            change,
+            target: AudioTarget::Output,
+        };
+        let media = |command| Action::Media { command };
+        vec![
+            ("Super+Space", toggle(PanelPopupName::Launcher), false, false),
+            ("Super+C", toggle(PanelPopupName::Clipboard), false, false),
+            ("Super+L", Action::Lock {}, false, false),
+            ("Super+W", toggle(PanelPopupName::Wallpaper), false, false),
+            ("XF86AudioRaiseVolume", volume(VolumeChange::Raise(5)), true, true),
+            ("XF86AudioLowerVolume", volume(VolumeChange::Lower(5)), true, true),
+            (
+                "XF86AudioMute",
+                Action::ToggleMute {
+                    target: AudioTarget::Output,
+                },
+                false,
+                true,
+            ),
+            (
+                "XF86AudioMicMute",
+                Action::ToggleMute {
+                    target: AudioTarget::Input,
+                },
+                false,
+                true,
+            ),
+            ("XF86AudioPlay", media(MediaCommand::PlayPause), false, true),
+            ("XF86AudioPause", media(MediaCommand::PlayPause), false, true),
+            ("XF86AudioNext", media(MediaCommand::Next), false, true),
+            ("XF86AudioPrev", media(MediaCommand::Previous), false, true),
+        ]
+    }
+
+    #[test]
+    fn the_panel_adds_exactly_its_default_layer() {
+        let on = parse("[general]\npanel = true\n").unwrap();
+        let binds = compile_binds(&on);
+        let layer = panel_layer();
+        assert_eq!(binds.len(), default_binds().len() + layer.len());
+        assert_eq!(panel_default_binds().len(), layer.len());
+        for (chord, action, repeat, locked) in &layer {
+            let bind = bound(&binds, chord).unwrap_or_else(|| panic!("{chord} is bound"));
+            assert_eq!(bind.action, *action, "{chord}");
+            assert_eq!((bind.repeat, bind.locked, bind.inhibited), (*repeat, *locked, false), "{chord}");
+            assert_eq!(bind.origin, BindOrigin::Default, "{chord}");
+            assert!(bind.action.bindable() && !bind.action.pointer_only(), "{chord}");
+            // None is one of S1's defaults, which the layer leaves as they are.
+            assert!(bound(&default_binds(), chord).is_none(), "{chord} is not an S1 default");
+        }
+        for bind in default_binds() {
+            assert_eq!(bound(&binds, &bind.chord().describe()), Some(&bind));
+        }
+        // The panel off (the default): S1's set, unchanged.
+        assert_eq!(compile_binds(&parse("[general]\npanel = false\n").unwrap()), default_binds());
+        assert_eq!(compile_binds(&Config::default()), default_binds());
+        // No default layers at all: neither set.
+        let bare = parse("[general]\npanel = true\ndefault_binds = false\n").unwrap();
+        let binds = compile_binds(&bare);
+        assert_eq!(binds.len(), 1, "only the exit bind put back");
+        assert!(bound(&binds, "Super+Space").is_none());
+    }
+
+    #[test]
+    fn binds_override_the_panel_layer_chord_by_chord() {
+        let config = parse(
+            "[general]\npanel = true\n\n[binds]\n\"Super+Space\" = { spawn = \"rofi -show drun\" }\n\
+             \"super+l\" = \"none\"\n\"XF86AudioMute\" = { spawn = \"wpctl\" }\n",
+        )
+        .unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), default_binds().len() + panel_layer().len() - 1);
+        let space = bound(&binds, "Super+Space").unwrap();
+        assert_eq!(space.action, Action::spawn(Command::Shell("rofi -show drun".into())));
+        assert_eq!(space.origin, BindOrigin::Config);
+        assert!(bound(&binds, "Super+L").is_none(), "\"none\" removes a panel default");
+        // The entry's own flags: none.
+        let mute = bound(&binds, "XF86AudioMute").unwrap();
+        assert!(!mute.locked && mute.origin == BindOrigin::Config);
+        // The rest of the layer stays.
+        assert_eq!(bound(&binds, "Super+C").unwrap().origin, BindOrigin::Default);
+        assert!(bound(&binds, "XF86AudioRaiseVolume").unwrap().repeat);
+    }
+
     #[test]
     fn super_shift_2_matches_on_a_swedish_keyboard() {
         // Shift+2 types `"` on a Swedish layout, so the pressed key's modified keysym is
@@ -3021,12 +3212,30 @@ wake_on_pointer = false
 [lock]
 color = "#102030"
 recovery = "swaylock"
+
+[panel]
+outputs = ["DP-1"]
+clock_format = "%T"
+
+[panel.launcher]
+favourites_file = "$XDG_STATE_HOME/favs.json"
+
+[panel.weather]
+latitude = 59.33
+longitude = 18.07
 "##;
         let config = parse(text).unwrap();
         assert_eq!(through_json(&config), config);
 
         let json = serde_json::to_value(&config).unwrap();
         let at = |key: &str| value_at(&json, key).cloned().unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("panel.outputs"), serde_json::json!(["DP-1"]));
+        assert_eq!(at("panel.clock_format"), "%T");
+        assert_eq!(at("panel.launcher.favourites_file"), "$XDG_STATE_HOME/favs.json");
+        assert_eq!(at("panel.weather.longitude"), 18.07);
+        assert_eq!(at("panel.wallpaper.folder"), "$XDG_PICTURES_DIR/Wallpapers");
+        assert_eq!(at("general.panel"), false);
+        assert_eq!(at("decorations.accent"), "#3daee9ff");
         assert_eq!(at("general.repeat_rate"), 30);
         assert_eq!(at("general.env.QT_QPA_PLATFORMTHEME"), "qt6ct");
         assert_eq!(at("outputs.DP-1.hdr"), "auto");
@@ -3041,7 +3250,7 @@ recovery = "swaylock"
             serde_json::json!({ "spawn": { "command": "kitty" }, "repeat": true })
         );
         assert_eq!(at("decorations.active_border"), "#4c5a7880");
-        assert_eq!(at("decorations.active_text"), "#ececeeff", "defaults are written out too");
+        assert_eq!(at("decorations.active_text"), "#fcfcfcff", "defaults are written out too");
         assert_eq!(at("input.accel_profile"), "flat");
         assert_eq!(at("capture.clients"), "portal");
         assert_eq!(at("workspaces.on_other_output"), "jump");
@@ -3077,5 +3286,91 @@ recovery = "swaylock"
         assert_eq!(value_at(&root, "general.bogus"), None);
         assert_eq!(value_at(&root, "bogus"), None);
         assert_eq!(value_at(&root, ""), None);
+    }
+
+    #[test]
+    fn the_effect_tables_round_trip_through_json() {
+        let config = parse(
+            "[blur]\nsize = 20\nxray = true\n\
+             [[window_rule]]\napp_id = [\"a\", \"b.*\"]\nexclude = { title = \"t\", focused = true }\nopacity = 0.92\n\
+             blur = \"client\"\nunset = [\"opacity_inactive\"]\n\
+             [[layer_rule]]\nnamespace = \"rofi\"\nlayer = [\"top\", \"overlay\"]\nblur = true\nblur_radius = 8\n\
+             [[panel_rule]]\nkind = [\"toast\", \"popups\"]\noutput = \"DP-1\"\nblur = false\nblur_xray = true\n",
+        )
+        .unwrap();
+        assert_eq!(config.blur.size, 20.0);
+        assert_eq!((config.window_rule.len(), config.layer_rule.len(), config.panel_rule.len()), (1, 1, 1));
+        assert_eq!(through_json(&config), config);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["window_rule"][0],
+            serde_json::json!({
+                "app_id": ["a", "b.*"], "exclude": { "title": "t", "focused": true },
+                "opacity": 0.92, "blur": "client", "unset": ["opacity_inactive"]
+            })
+        );
+        assert_eq!(json["layer_rule"][0]["layer"], serde_json::json!(["top", "overlay"]));
+        assert_eq!(json["panel_rule"][0]["blur"], serde_json::json!(false));
+        assert_eq!(json["blur"]["brightness"], serde_json::json!(0.8172));
+        assert_eq!(through_json(&Config::default()).blur, crate::effects::config::BlurConfig::default());
+    }
+
+    #[test]
+    fn rule_errors_name_the_line_and_column() {
+        let err = |text: &str| parse(text).unwrap_err();
+        // A misspelt key: serde lists the keys the table accepts.
+        let error = err("[general]\n\n[[window_rule]]\napp_id = \"a\"\nopacty = 0.5\n");
+        assert!(error.starts_with("line 5, column 1: unknown field `opacty`, expected one of `app_id`"), "{error}");
+        // A key of another kind of rule.
+        let error = err("[[layer_rule]]\nnamespace = \"a\"\nopacity_inactive = 0.5\n");
+        assert!(error.starts_with("line 3, column 1: unknown field `opacity_inactive`"), "{error}");
+        let error = err("[[panel_rule]]\nblur = \"client\"\n");
+        assert!(error.starts_with("line 2, column 8:") && error.contains("does not apply to panel surfaces"), "{error}");
+        // A value outside its range, at the value.
+        let error = err("[[window_rule]]\nopacity = 0.09\n");
+        assert_eq!(error, "line 2, column 11: opacity 0.09 is outside 0.1 ..= 1");
+        let error = err("[blur]\nsize = 129\n");
+        assert_eq!(error, "line 2, column 8: size 129 is outside 1 ..= 128");
+        assert!(err("[blur]\npasses = 0\n").starts_with("line 2, column 10: passes 0 is outside 1 ..= 6"));
+        assert!(err("[blur]\npasses = 7\n").starts_with("line 2, column 10: passes 7 is outside"));
+        // A regular expression that does not compile points at the value.
+        let error = err("[[window_rule]]\napp_id = \"(\"\n");
+        assert_eq!(error, "line 2, column 10: invalid pattern \"(\": unclosed group");
+        let error = err("[[window_rule]]\napp_id = [\"a\", \"[\"]\n");
+        assert!(error.starts_with("line 2, column 10: invalid pattern \"[\""), "{error}");
+        let error = err(&format!("[[window_rule]]\ntitle = \"{}\"\n", "a".repeat(513)));
+        assert!(error.starts_with("line 2, column 9: pattern of 513 bytes"), "{error}");
+        // Unknown names.
+        assert!(err("[[window_rule]]\nunset = [\"opacty\"]\n").contains("unknown variant `opacty`"));
+        assert!(err("[[layer_rule]]\nlayer = \"middle\"\n").contains("unknown variant `middle`"));
+        assert!(err("[[panel_rule]]\nkind = \"popup\"\n").contains("unknown panel kind `popup`"));
+        // Blur on for the lock screen: at the rule.
+        let error = err("[[panel_rule]]\nopacity = 0.9\n\n[[panel_rule]]\nkind = \"lock\"\nblur = true\n");
+        assert!(error.starts_with("line 4, column 1: panel_rule: nothing is drawn behind the lock screen"), "{error}");
+        assert!(parse("[[panel_rule]]\nkind = \"lock\"\nopacity = 0.9\n").is_ok());
+    }
+
+    #[test]
+    fn at_most_256_rules_in_all() {
+        let rules = |windows: usize, layers: usize| {
+            let mut text = "[[window_rule]]\nopacity = 0.9\n".repeat(windows);
+            text.push_str(&"[[layer_rule]]\nopacity = 0.9\n".repeat(layers));
+            text
+        };
+        assert!(parse(&rules(256, 0)).is_ok());
+        assert!(parse(&rules(200, 56)).is_ok());
+        let error = parse(&rules(257, 0)).unwrap_err();
+        assert!(error.starts_with("line 513, column 1: window_rule: more than 256 rules"), "{error}");
+        let error = parse(&rules(200, 57)).unwrap_err();
+        assert!(error.starts_with("line 513, column 1: layer_rule: more than 256 rules"), "{error}");
+    }
+
+    #[test]
+    fn a_rule_remembers_its_line() {
+        let config = parse("\n[[window_rule]]\nopacity = 0.9\n\n[[window_rule]]\nopacity = 0.8\n[[panel_rule]]\nopacity = 0.7\n").unwrap();
+        assert_eq!(
+            (config.window_rule[0].line.0, config.window_rule[1].line.0, config.panel_rule[0].line.0),
+            (2, 5, 7)
+        );
     }
 }

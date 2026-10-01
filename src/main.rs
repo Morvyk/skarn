@@ -6,7 +6,8 @@
 //!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
-//!                                 (no KMS needed)
+//!                                 (no KMS needed); `--bless` rewrites the panel's goldens,
+//!                                 `--golden-dir <dir>` reads and writes them elsewhere
 //!   skarn --headless [options]    run the compositor on offscreen outputs, for tests (no KMS, no
 //!                                 seat; see `backend::headless`)
 //!   skarn msg [options] <command> talk to a running Skarn over its IPC socket (see skarn msg --help)
@@ -22,13 +23,16 @@ mod config;
 mod cursor;
 mod dead_roles;
 mod decor;
+mod effects;
 mod foreign;
+mod helpers;
 mod hooks;
 mod idle;
 mod input;
 mod ipc;
 mod layer;
 mod lock;
+mod panel;
 mod pointer_binds;
 mod portal;
 mod power;
@@ -71,6 +75,27 @@ fn log_filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
 
 /// Sends panics through `tracing` before the default hook prints them.
 ///
+/// The arguments after `--ui-preview`: the output directory, and the panel goldens' `--bless` and
+/// `--golden-dir <dir>` (04 §2.5), which are handed to the preview here.
+fn preview_args(args: &[String]) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let (mut out_dir, mut bless, mut golden_dir) = (None, false, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bless" => bless = true,
+            "--golden-dir" => {
+                let dir = args.next().ok_or("--golden-dir needs a directory")?;
+                golden_dir = Some(PathBuf::from(dir));
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}").into()),
+            dir if out_dir.is_none() => out_dir = Some(dir.to_owned()),
+            extra => return Err(format!("unexpected argument {extra}").into()),
+        }
+    }
+    panel::preview::configure_goldens(bless, golden_dir);
+    Ok(out_dir)
+}
+
 /// A panic message otherwise only reaches the terminal Skarn was started from, which is the
 /// one place a compositor crash makes unreadable; with this it lands in journald and the log
 /// file (`journalctl --user -t skarn`) together with a backtrace.
@@ -283,7 +308,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("--ui-preview") => match ui::preview::run(args.get(1).map(String::as_str)) {
+        Some("--ui-preview") => match preview_args(&args[1..]).and_then(|dir| ui::preview::run(dir.as_deref())) {
             Ok(dir) => {
                 eprintln!("ui preview: PASS (PNGs in {})", dir.display());
                 ExitCode::SUCCESS
@@ -304,84 +329,12 @@ fn main() -> ExitCode {
                 .unwrap_or_else(config::config_path);
             match config::load(&path) {
                 Ok(cfg) => {
-                    let binds = config::compile_binds(&cfg);
-                    eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
-                    let env: Vec<String> = cfg
-                        .general
-                        .env
-                        .iter()
-                        .map(|(name, value)| format!("{}={value:?}", name.as_str()))
-                        .collect();
-                    eprintln!(
-                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={} env=[{}]",
-                        cfg.general.xwayland,
-                        cfg.general.portal,
-                        cfg.general.export_environment,
-                        cfg.general.chromium_prefer_qt6,
-                        env.join(", ")
-                    );
-                    eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
-                    eprintln!(
-                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
-                        cfg.input.accel_profile.as_str(),
-                        cfg.input.speed(),
-                        cfg.input.virtual_devices,
-                        cfg.input.shortcuts_inhibit,
-                        cfg.input.focus_follows_mouse
-                    );
-                    eprintln!(
-                        "  capture: clients={} indicator={} indicator_previews={}",
-                        cfg.capture.clients.as_str(),
-                        cfg.capture.indicator,
-                        cfg.capture.indicator_previews
-                    );
-                    eprintln!("  workspaces: {}", cfg.workspaces.describe());
-                    eprintln!("  ipc: {}", cfg.ipc.describe());
-                    eprintln!("  screenshot: {}", cfg.screenshot.describe());
-                    eprintln!("  idle: {}", cfg.idle.describe());
-                    eprintln!("  lock: {}", cfg.lock.describe());
-                    let deco = &cfg.decorations;
-                    eprintln!(
-                        "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
-                        deco.titlebar_height,
-                        deco.border_width,
-                        deco.resize_handle_width,
-                        deco.corner_radius,
-                        deco.font,
-                        deco.font_size,
-                        deco.bold,
-                        deco.icon_theme
-                    );
-                    for (name, output) in &cfg.outputs {
-                        eprintln!(
-                            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} vrr={}",
-                            output.enabled,
-                            output.mode,
-                            output.position,
-                            output.scale,
-                            output.transform,
-                            output.hdr,
-                            output.sdr_white,
-                            output.sdr_transfer,
-                            output.vrr
-                        );
-                    }
-                    eprintln!("  binds: default_binds={}", cfg.general.default_binds);
-                    for bind in &binds {
-                        let flags = [
-                            (bind.repeat, " repeat"),
-                            (bind.locked, " when-locked"),
-                            (bind.inhibited, " when-inhibited"),
-                        ]
-                        .iter()
-                        .filter_map(|(on, name)| on.then_some(*name))
-                        .collect::<String>();
-                        let (chord, origin) = (bind.chord().describe(), bind.origin.as_str());
-                        eprintln!("  bind {chord} -> {}{flags} ({origin})", bind.action);
-                    }
-                    for bind in pointer_binds::compile_pointer_binds(&cfg) {
-                        let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
-                        eprintln!("  bind {chord} -> {} ({origin})", bind.action.name());
+                    // What the system has of what the config names (the font, the helpers, the
+                    // PAM file) blocks on the file system; the CLI may.
+                    let path_env = screenshot::config::PathEnv::current();
+                    let facts = config::lint::Facts::gather(&cfg, &path_env);
+                    for line in config::lint::report(&path, &cfg, &path_env, &facts) {
+                        eprintln!("{line}");
                     }
                     ExitCode::SUCCESS
                 }
@@ -393,7 +346,7 @@ fn main() -> ExitCode {
         }
         Some("--help") | Some("-h") => {
             eprintln!(
-                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
             );
             eprintln!("       {}", backend::headless::USAGE);
             eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");

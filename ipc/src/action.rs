@@ -130,6 +130,86 @@ keyword_enum! {
     pub enum ScrollSource { Wheel = "wheel", Finger = "finger", Continuous = "continuous" }
 }
 
+keyword_enum! {
+    /// What `set-window-blur` asks for (EFX contract §8.1): a setting that wins over the rules until
+    /// `reset`, or until the window closes.
+    pub enum BlurState {
+        On = "on",
+        Off = "off",
+        /// Only where the client asks for blur, whatever `[blur] client_requests` says.
+        Client = "client",
+        /// Off when the window is blurred now, on otherwise.
+        Toggle = "toggle",
+        /// Back to the rules.
+        Reset = "reset",
+    }
+}
+
+/// The opacity `set-window-opacity` sets: a number from 0.1 to 1.0, or the word `reset` (the
+/// rules' opacity again). A window's three opacity variants (focused, inactive, fullscreen) all
+/// take it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpacityArg {
+    Set(f64),
+    Reset,
+}
+
+impl OpacityArg {
+    /// The smallest opacity a window may be given, as the config's `opacity` fields.
+    pub const MIN: f64 = 0.1;
+}
+
+impl Serialize for OpacityArg {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            OpacityArg::Set(opacity) => serializer.serialize_f64(*opacity),
+            OpacityArg::Reset => serializer.serialize_str("reset"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OpacityArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<OpacityArg, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(word) if word == "reset" => Ok(OpacityArg::Reset),
+            Value::Number(number) => number
+                .as_f64()
+                .map(OpacityArg::Set)
+                .ok_or_else(|| de::Error::custom("the opacity is not a number")),
+            other => Err(de::Error::custom(format!(
+                "expected an opacity from 0.1 to 1.0 or \"reset\", found {other}"
+            ))),
+        }
+    }
+}
+
+keyword_enum! {
+    /// What `panel-toggle` opens on the native panel (S2 contract A5): the bar's popups, and the
+    /// clipboard manager, the wallpaper picker and the power grid.
+    pub enum PanelPopupName {
+        Launcher = "launcher",
+        Calendar = "calendar",
+        Notifications = "notifications",
+        Mixer = "mixer",
+        ControlCentre = "control-centre",
+        Clipboard = "clipboard",
+        Wallpaper = "wallpaper",
+        Power = "power",
+    }
+}
+
+keyword_enum! {
+    /// Which default device `volume` and `toggle-mute` act on: the sink (`output`, the default)
+    /// or the source (`input`).
+    #[derive(Default)]
+    pub enum AudioTarget { #[default] Output = "output", Input = "input" }
+}
+
+keyword_enum! {
+    /// What `media` asks the preferred player to do.
+    pub enum MediaCommand { PlayPause = "play-pause", Next = "next", Previous = "previous", Stop = "stop" }
+}
+
 /// Which workspaces a relative workspace reference counts (01 §3.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RelScope {
@@ -411,6 +491,44 @@ impl FromStr for Dimension {
             Ok(Dimension::Relative(n))
         } else {
             Ok(Dimension::Absolute(n))
+        }
+    }
+}
+
+/// A change of volume for `volume`, in percent points: `"+5"` and `"-5"` move it by 1…100, `"40"`
+/// sets it (0…100). Always a string, so a bare `5` cannot be mistaken for a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VolumeChange {
+    Raise(u8),
+    Lower(u8),
+    Set(u8),
+}
+
+impl fmt::Display for VolumeChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VolumeChange::Raise(n) => write!(f, "+{n}"),
+            VolumeChange::Lower(n) => write!(f, "-{n}"),
+            VolumeChange::Set(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for VolumeChange {
+    type Err = String;
+    fn from_str(s: &str) -> Result<VolumeChange, String> {
+        let bad = || format!("bad volume change `{s}`: expected \"+N\" or \"-N\" (1…100) or \"N\" (0…100)");
+        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let n: u8 = digits.parse().map_err(|_| bad())?;
+        match s.as_bytes()[0] {
+            b'+' if (1..=100).contains(&n) => Ok(VolumeChange::Raise(n)),
+            b'-' if (1..=100).contains(&n) => Ok(VolumeChange::Lower(n)),
+            b'+' | b'-' => Err(bad()),
+            _ if n <= 100 => Ok(VolumeChange::Set(n)),
+            _ => Err(bad()),
         }
     }
 }
@@ -699,6 +817,14 @@ impl Serialize for OutputRef {
     }
 }
 
+string_serde!(VolumeChange, "a volume change: \"+N\", \"-N\" or \"N\"");
+
+impl Serialize for VolumeChange {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// A visitor for types written as a string or an integer: `Int` builds from an integer, strings
 /// go through `FromStr`.
 struct StrOrInt<T> {
@@ -825,6 +951,10 @@ fn toggle_on() -> Toggle {
 
 fn all_outputs() -> OutputRef {
     OutputRef::All
+}
+
+fn focused_output() -> OutputRef {
+    OutputRef::Focused
 }
 
 fn default_special() -> String {
@@ -983,6 +1113,20 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<WindowId>,
     },
+    /// Set the opacity of a window over its rules' (all three variants), or `"reset"` it. It lasts
+    /// until reset or until the window closes, and survives a config reload.
+    SetWindowOpacity {
+        opacity: OpacityArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
+    /// Set the blur behind a window over its rules', or `"reset"` it. Same lifetime as
+    /// `set-window-opacity`.
+    SetWindowBlur {
+        state: BlurState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
     /// Move a window to a workspace; with `follow` (the default) the workspace and the window are
     /// focused too.
     MoveWindowToWorkspace {
@@ -1133,6 +1277,31 @@ pub enum Action {
     MoveWindowInteractive {},
     /// Resize the window under the pointer from the edges of its quarter under the pointer.
     ResizeWindowInteractive {},
+
+    // The native panel (S2 contract A5): with the panel off they answer `unsupported`.
+    /// Lock the session with the panel's lock screen.
+    Lock {},
+    /// Open a popup of the panel on `output`, or close it if it is the one open there.
+    PanelToggle {
+        popup: PanelPopupName,
+        #[serde(default = "focused_output")]
+        output: OutputRef,
+    },
+    /// Change the default sink's (or source's) volume.
+    Volume {
+        change: VolumeChange,
+        #[serde(default)]
+        target: AudioTarget,
+    },
+    /// Mute or unmute the default sink (or source).
+    ToggleMute {
+        #[serde(default)]
+        target: AudioTarget,
+    },
+    /// Ask the preferred media player to play, pause or skip.
+    Media {
+        command: MediaCommand,
+    },
 }
 
 fn kill() -> Signal {
@@ -1182,6 +1351,8 @@ impl Action {
         "lower-window",
         "set-window-urgent",
         "tag-window",
+        "set-window-opacity",
+        "set-window-blur",
         "move-window-to-workspace",
         "move-window-to-output",
         "focus-workspace",
@@ -1208,6 +1379,11 @@ impl Action {
         "stop-capture",
         "move-window-interactive",
         "resize-window-interactive",
+        "lock",
+        "panel-toggle",
+        "volume",
+        "toggle-mute",
+        "media",
     ];
 
     /// The only alias: the American spelling of `centre-window`.
@@ -1260,6 +1436,8 @@ impl Action {
             Action::LowerWindow { .. } => "lower-window",
             Action::SetWindowUrgent { .. } => "set-window-urgent",
             Action::TagWindow { .. } => "tag-window",
+            Action::SetWindowOpacity { .. } => "set-window-opacity",
+            Action::SetWindowBlur { .. } => "set-window-blur",
             Action::MoveWindowToWorkspace { .. } => "move-window-to-workspace",
             Action::MoveWindowToOutput { .. } => "move-window-to-output",
             Action::FocusWorkspace { .. } => "focus-workspace",
@@ -1286,6 +1464,11 @@ impl Action {
             Action::StopCapture { .. } => "stop-capture",
             Action::MoveWindowInteractive {} => "move-window-interactive",
             Action::ResizeWindowInteractive {} => "resize-window-interactive",
+            Action::Lock {} => "lock",
+            Action::PanelToggle { .. } => "panel-toggle",
+            Action::Volume { .. } => "volume",
+            Action::ToggleMute { .. } => "toggle-mute",
+            Action::Media { .. } => "media",
         }
     }
 
@@ -1311,6 +1494,8 @@ impl Action {
             "maximize-window" | "fullscreen-window" | "minimize-window" | "set-window-urgent" | "set-output-power"
             | "inhibit-idle" => "state",
             "tag-window" => "tag",
+            "set-window-opacity" => "opacity",
+            "set-window-blur" => "state",
             "move-window-to-workspace" | "focus-workspace" => "workspace",
             "move-window-to-output" | "move-workspace-to-output" | "focus-output" | "toggle-hdr" => "output",
             "toggle-special-workspace" | "rename-workspace" => "name",
@@ -1321,6 +1506,10 @@ impl Action {
             "type" => "text",
             "screenshot" => "target",
             "stop-capture" => "session",
+            "panel-toggle" => "popup",
+            "volume" => "change",
+            "toggle-mute" => "target",
+            "media" => "command",
             _ => return None,
         })
     }
@@ -1329,7 +1518,7 @@ impl Action {
     /// class.
     pub fn class(&self) -> Class {
         match self {
-            Action::Exit {} | Action::Vt { .. } => Class::Session,
+            Action::Exit {} | Action::Vt { .. } | Action::Lock {} => Class::Session,
             Action::ReloadConfig {} | Action::Spawn { .. } => Class::Exec,
             Action::EmitEvent { .. }
             | Action::FocusWindow { .. }
@@ -1352,6 +1541,8 @@ impl Action {
             | Action::LowerWindow { .. }
             | Action::SetWindowUrgent { .. }
             | Action::TagWindow { .. }
+            | Action::SetWindowOpacity { .. }
+            | Action::SetWindowBlur { .. }
             | Action::MoveWindowToWorkspace { .. }
             | Action::MoveWindowToOutput { .. }
             | Action::FocusWorkspace { .. }
@@ -1361,7 +1552,11 @@ impl Action {
             | Action::SwitchKeyboardLayout { .. }
             | Action::ToggleShortcutsInhibit {}
             | Action::MoveWindowInteractive {}
-            | Action::ResizeWindowInteractive {} => Class::Window,
+            | Action::ResizeWindowInteractive {}
+            | Action::PanelToggle { .. }
+            | Action::Volume { .. }
+            | Action::ToggleMute { .. }
+            | Action::Media { .. } => Class::Window,
             Action::FocusOutput { .. }
             | Action::SetOutputPower { .. }
             | Action::ConfigureOutput(_)
@@ -1426,6 +1621,12 @@ impl Action {
                 ..
             } => {
                 return Err("focus-window needs `id`, `app_id` or `title`".into());
+            }
+            Action::SetWindowOpacity {
+                opacity: OpacityArg::Set(opacity),
+                ..
+            } if !(OpacityArg::MIN..=1.0).contains(opacity) => {
+                return Err(format!("opacity {opacity} is outside 0.1 ..= 1.0"));
             }
             Action::Key { key, code, .. } if key.is_some() == code.is_some() => {
                 return Err("key needs exactly one of `key` and `code`".into());
@@ -1714,6 +1915,37 @@ mod tests {
         for bad in ["region", "output", "window", "all"] {
             assert!(bad.parse::<ShotTarget>().is_err(), "03's `{bad}` is not a target (A1)");
         }
+    }
+
+    #[test]
+    fn the_panels_argument_types_parse() {
+        for (text, change) in [
+            ("+5", VolumeChange::Raise(5)),
+            ("-100", VolumeChange::Lower(100)),
+            ("0", VolumeChange::Set(0)),
+            ("100", VolumeChange::Set(100)),
+        ] {
+            assert_eq!(text.parse::<VolumeChange>().unwrap(), change, "{text}");
+            assert_eq!(change.to_string(), text);
+            assert_eq!(serde_json::to_string(&change).unwrap(), format!("\"{text}\""));
+        }
+        for bad in [
+            "", "+", "-", "+0", "-0", "+101", "101", "256", "5%", "+-5", " 5", "five",
+        ] {
+            assert!(bad.parse::<VolumeChange>().is_err(), "{bad}");
+        }
+        // Always a string: a bare number could be read as either a step or a level.
+        assert!(serde_json::from_str::<VolumeChange>("5").is_err());
+
+        assert_eq!(PanelPopupName::ALL.len(), 8);
+        assert_eq!(
+            "control-centre".parse::<PanelPopupName>().unwrap(),
+            PanelPopupName::ControlCentre
+        );
+        assert!("control-center".parse::<PanelPopupName>().is_err());
+        assert_eq!(AudioTarget::default(), AudioTarget::Output);
+        assert_eq!("play-pause".parse::<MediaCommand>().unwrap(), MediaCommand::PlayPause);
+        assert!("pause".parse::<MediaCommand>().is_err());
     }
 
     #[test]

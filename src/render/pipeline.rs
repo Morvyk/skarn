@@ -17,14 +17,19 @@ use crate::color::math::Conversion;
 const QUAD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const TEXTURE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/texture.frag.spv"));
 const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.spv"));
+const SHADOW_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.frag.spv"));
+const BLUR_DOWN_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur_down.frag.spv"));
+const BLUR_UP_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur_up.frag.spv"));
+const BACKDROP_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/backdrop.frag.spv"));
 
 /// Push constants shared by all shaders (see `shaders/push_constants.glsl`).
 ///
 /// Layout (240 bytes, std430-compatible, all `f32`):
 /// * `mvp`: column-major `mat4` mapping the unit quad to clip space;
 /// * `uv_mat`: column-major 2x2 matrix `(m00, m10, m01, m11)` applied to the unit quad;
-/// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint;
-/// * `color`: premultiplied solid colour (solid pipelines only);
+/// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint; the
+///   shadow pipeline reads `x` as the blur's sigma instead (`y` reserved, 0);
+/// * `color`: premultiplied solid colour (solid and shadow pipelines only);
 /// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
 ///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
 /// * `color_params2`: `(src_power, identity flag, clamp flag, roll-off flag)`; with the
@@ -35,6 +40,13 @@ const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.s
 ///   the rows' `w` carry the roll-off's parameters, `(lref, knee, s_peak)` of
 ///   [`crate::color::math::Rolloff`] (0 without one). Those four slots were spare; the block
 ///   stays 240 bytes, inside the 256 the target device offers, so nothing else may use them.
+///
+/// Some pipelines read the block differently (it stays 240 bytes; none needs a second push
+/// range): the shadow pipeline as above; the backdrop composite (`shaders/backdrop.frag`) takes
+/// `color` = (brightness, contrast, vibrancy, vibrancy darkness) and `uv_off.w` = the grain
+/// amplitude instead of the debug tint; the blur passes (`shaders/blur_down.frag`, `blur_up.frag`)
+/// take `color.x` = the offset and `color.zw` = the source level's valid size, with no colour
+/// conversion.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {
@@ -48,7 +60,8 @@ pub struct PushConstants {
     /// Origin and size of the quad being drawn, in the frame's physical space (the vertex
     /// shader turns it into the fragment position the rounded-corner clip needs).
     pub quad_rect: [f32; 4],
-    /// Origin and size of the rounded rectangle to clip the draw to.
+    /// Origin and size of the rounded rectangle to clip the draw to (the shadow pipeline: the
+    /// box that casts the shadow).
     pub corner_rect: [f32; 4],
     /// Corner radii in pixels: top-left, top-right, bottom-right, bottom-left. All zero
     /// means no clipping.
@@ -198,9 +211,43 @@ mod tests {
             [0.0; 3]
         );
     }
+
+    /// `build.rs` watches every `shaders/*.glsl`, but a mistyped `#include` would only fail when
+    /// `glslc` runs, and a build that falls back to the prebuilt SPIR-V never runs it. So every
+    /// `#include "x"` in `shaders/` must name an existing `.glsl` file there (a `.glsl` so the
+    /// build script's glob watches it).
+    #[test]
+    fn every_shader_include_names_an_existing_glsl_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let mut includes = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in source.lines().enumerate() {
+                let Some(rest) = line.trim_start().strip_prefix("#include") else {
+                    continue;
+                };
+                let at = format!("{}:{}", path.display(), n + 1);
+                let name = rest
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|r| r.split_once('"'))
+                    .map(|(name, _)| name)
+                    .unwrap_or_else(|| panic!("{at}: expected #include \"file\", got {line:?}"));
+                assert!(name.ends_with(".glsl"), "{at}: {name:?} is not a .glsl file, so build.rs does not watch it");
+                assert!(dir.join(name).is_file(), "{at}: {name:?} does not exist in shaders/");
+                includes += 1;
+            }
+        }
+        // The shaders do include files; finding none means the scan itself is broken.
+        assert!(includes > 0, "found no #include in {}", dir.display());
+    }
 }
 
-/// The four pipelines for one colour attachment format.
+/// The pipelines for one colour attachment format.
 #[derive(Debug, Clone, Copy)]
 pub struct Pipelines {
     /// Textured quad with premultiplied blending.
@@ -211,7 +258,27 @@ pub struct Pipelines {
     pub solid_blend: vk::Pipeline,
     /// Solid colour, blending disabled (clear / opaque fills).
     pub solid_opaque: vk::Pipeline,
+    /// The drop shadow of a rounded box (`shaders/shadow.frag`), always blended: it is never
+    /// opaque.
+    pub shadow_blend: vk::Pipeline,
+    /// The composite of a blurred backdrop (`shaders/backdrop.frag`) with premultiplied blending
+    /// (a fading or rounded backdrop).
+    pub backdrop_blend: vk::Pipeline,
+    /// The same composite, blending disabled (an opaque, square one).
+    pub backdrop_opaque: vk::Pipeline,
 }
+
+/// The passes of the blur chain, for the one format they render into ([`BLUR_FORMAT`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BlurPipelines {
+    /// `shaders/blur_down.frag`, blending disabled.
+    pub down: vk::Pipeline,
+    /// `shaders/blur_up.frag`, blending disabled.
+    pub up: vk::Pipeline,
+}
+
+/// The format of every level of the blur chain (`blur::WORKING_FORMAT`, `Abgr16161616f`).
+pub const BLUR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// Owns the pipeline layout, shader modules and the per-format pipelines.
 pub struct PipelineCache {
@@ -222,7 +289,13 @@ pub struct PipelineCache {
     vert: vk::ShaderModule,
     texture_frag: vk::ShaderModule,
     solid_frag: vk::ShaderModule,
+    shadow_frag: vk::ShaderModule,
+    blur_down_frag: vk::ShaderModule,
+    blur_up_frag: vk::ShaderModule,
+    backdrop_frag: vk::ShaderModule,
     pipelines: HashMap<vk::Format, Pipelines>,
+    /// Created on the first blur: no other pipeline renders into FP16 without blending.
+    blur: Option<BlurPipelines>,
 }
 
 fn shader_module(device: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule, VulkanError> {
@@ -264,7 +337,15 @@ impl PipelineCache {
         };
 
         let mut modules = Vec::new();
-        for spv in [QUAD_VERT, TEXTURE_FRAG, SOLID_FRAG] {
+        for spv in [
+            QUAD_VERT,
+            TEXTURE_FRAG,
+            SOLID_FRAG,
+            SHADOW_FRAG,
+            BLUR_DOWN_FRAG,
+            BLUR_UP_FRAG,
+            BACKDROP_FRAG,
+        ] {
             match shader_module(device, spv) {
                 Ok(m) => modules.push(m),
                 Err(err) => {
@@ -287,7 +368,12 @@ impl PipelineCache {
             vert: modules[0],
             texture_frag: modules[1],
             solid_frag: modules[2],
+            shadow_frag: modules[3],
+            blur_down_frag: modules[4],
+            blur_up_frag: modules[5],
+            backdrop_frag: modules[6],
             pipelines: HashMap::new(),
+            blur: None,
         })
     }
 
@@ -301,6 +387,25 @@ impl PipelineCache {
         Ok(created)
     }
 
+    /// Returns (creating on first use) the blur chain's pipelines.
+    pub fn get_blur(&mut self, device: &ash::Device) -> Result<BlurPipelines, VulkanError> {
+        if let Some(blur) = self.blur {
+            return Ok(blur);
+        }
+        let down = self.create_one(device, BLUR_FORMAT, self.blur_down_frag, false)?;
+        let up = match self.create_one(device, BLUR_FORMAT, self.blur_up_frag, false) {
+            Ok(up) => up,
+            Err(err) => {
+                // SAFETY: freshly created and unused.
+                unsafe { device.destroy_pipeline(down, None) };
+                return Err(err);
+            }
+        };
+        let blur = BlurPipelines { down, up };
+        self.blur = Some(blur);
+        Ok(blur)
+    }
+
     fn create_all(&self, device: &ash::Device, format: vk::Format) -> Result<Pipelines, VulkanError> {
         let mut made: Vec<vk::Pipeline> = Vec::new();
         for (frag, blend) in [
@@ -308,6 +413,9 @@ impl PipelineCache {
             (self.texture_frag, false),
             (self.solid_frag, true),
             (self.solid_frag, false),
+            (self.shadow_frag, true),
+            (self.backdrop_frag, true),
+            (self.backdrop_frag, false),
         ] {
             match self.create_one(device, format, frag, blend) {
                 Ok(p) => made.push(p),
@@ -327,6 +435,9 @@ impl PipelineCache {
             texture_opaque: made[1],
             solid_blend: made[2],
             solid_opaque: made[3],
+            shadow_blend: made[4],
+            backdrop_blend: made[5],
+            backdrop_opaque: made[6],
         })
     }
 
@@ -410,10 +521,21 @@ impl PipelineCache {
             device.destroy_pipeline(p.texture_opaque, None);
             device.destroy_pipeline(p.solid_blend, None);
             device.destroy_pipeline(p.solid_opaque, None);
+            device.destroy_pipeline(p.shadow_blend, None);
+            device.destroy_pipeline(p.backdrop_blend, None);
+            device.destroy_pipeline(p.backdrop_opaque, None);
+        }
+        if let Some(blur) = self.blur.take() {
+            device.destroy_pipeline(blur.down, None);
+            device.destroy_pipeline(blur.up, None);
         }
         device.destroy_shader_module(self.vert, None);
         device.destroy_shader_module(self.texture_frag, None);
         device.destroy_shader_module(self.solid_frag, None);
+        device.destroy_shader_module(self.shadow_frag, None);
+        device.destroy_shader_module(self.blur_down_frag, None);
+        device.destroy_shader_module(self.blur_up_frag, None);
+        device.destroy_shader_module(self.backdrop_frag, None);
         device.destroy_pipeline_layout(self.layout, None);
         device.destroy_descriptor_set_layout(self.set_layout, None);
     }

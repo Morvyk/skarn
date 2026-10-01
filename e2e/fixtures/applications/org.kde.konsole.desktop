@@ -1,0 +1,17 @@
+# skarn-e2e: an entry in two main categories (System and Utility), with the preview model's id and
+# action (src/panel/fixtures.rs). No terminal runs: its windows are the harness's solid window.
+[Desktop Entry]
+Type=Application
+Name=Konsole
+GenericName=Terminal
+Comment=Command line access
+Keywords=terminal;console;shell;
+Icon=utilities-terminal
+Exec=e2e-solid-window --app-id org.kde.konsole --colour 202020
+StartupWMClass=konsole
+Categories=Qt;KDE;System;Utility;TerminalEmulator;
+Actions=NewTab;
+
+[Desktop Action NewTab]
+Name=New Tab
+Exec=e2e-solid-window --app-id org.kde.konsole --colour 404040

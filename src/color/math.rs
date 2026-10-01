@@ -395,6 +395,11 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
     let (dst_tf, dst_scale) = match output.description.transfer {
         TransferFunction::Pq => (TfId::Pq, 1.0 / PQ_PEAK),
         TransferFunction::Hlg => (TfId::Hlg, 1.0 / sane_hlg_peak(output.description.luminance.max)),
+        // The blur's working state: linear light with 1.0 at SDR white, whatever the source. The
+        // source's own reference white (what `sdr_peak` is for PQ and HLG) is how an SDR *display*
+        // clips; a working space has to be undone exactly, so every source scales by the output's
+        // SDR white alone.
+        TransferFunction::ExtLinear => (TfId::Linear, 1.0 / sdr_white),
         TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0 / sdr_peak),
         other => (TfId::from_transfer(other).0, 1.0 / sdr_peak),
     };
@@ -402,7 +407,7 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
     // source converts exactly as with the clip, and HDR targets have the room to show it all.
     let sdr_target = !matches!(
         output.description.transfer,
-        TransferFunction::Pq | TransferFunction::Hlg
+        TransferFunction::Pq | TransferFunction::Hlg | TransferFunction::ExtLinear
     );
     let tone = match output.hdr_to_sdr {
         HdrToSdr::Rolloff { knee, peak_cap } if sdr_target && source.is_hdr() => {
@@ -1291,6 +1296,68 @@ mod tests {
         assert!(!conv.is_identity());
         assert_eq!(conv.src_tf, TfId::Gamma22);
         assert_eq!(conv.dst_tf, TfId::Pq);
+    }
+
+    /// The blur's working state (`render::blur::working_state`, extended linear in the output's
+    /// primaries, 1.0 = SDR white) undoes exactly: converting a source into it and then it into
+    /// the output equals converting the source into the output, for every source the renderer
+    /// draws, on SDR and PQ outputs. Two lines make it so: `is_passthrough` is false on an
+    /// extended-linear output (an sRGB or gamma-2.2 source is not already "linear"), and its
+    /// `dst_scale` is `1 / sdr_white` for every source, not the source's own `sdr_peak`.
+    #[test]
+    fn working_state_round_trip_equals_the_direct_conversion() {
+        use crate::render::blur::working_state;
+
+        let gamma22 = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            ..ImageDescription::SDR_SRGB
+        };
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance::HLG;
+        let mut ext = ImageDescription::SDR_SRGB;
+        ext.transfer = TransferFunction::ExtSrgb;
+        let sources = [ImageDescription::SDR_SRGB, gamma22, ImageDescription::HDR_PQ_BT2020, hlg, ext];
+        let outputs = [
+            OutputColorState::SDR,
+            OutputColorState {
+                sdr_transfer: SdrTransfer::Srgb,
+                ..OutputColorState::SDR
+            },
+            hdr_output(),
+            OutputColorState::hdr(None, None, None, 300.0, SdrTransfer::Srgb),
+        ];
+        for output in &outputs {
+            let working = working_state(output);
+            for source in &sources {
+                // Not an identity, whatever the source: the working state is never a framebuffer.
+                let into = conversion(source, &working);
+                assert!(!into.is_identity(), "{source} into the working state of {}", output.description);
+                assert!(!working.is_passthrough(source));
+                assert!(close(into.dst_scale, 1.0 / output.sdr_white, 1e-9), "{source}");
+                let out_of = conversion(&working.description, output);
+                for rgb in [[0.2, 0.4, 0.6], [0.5, 0.5, 0.5], [0.05, 0.6, 0.3], [0.9, 0.9, 0.9], [0.0, 0.0, 0.0]] {
+                    let lin = convert_pixel(&into, [rgb[0], rgb[1], rgb[2], 1.0]);
+                    let through = convert_pixel(&out_of, [lin[0], lin[1], lin[2], 1.0]);
+                    let direct = convert_pixel(&conversion(source, output), [rgb[0], rgb[1], rgb[2], 1.0]);
+                    for k in 0..3 {
+                        // The direct conversion clips to the framebuffer; the working state does not.
+                        assert!(
+                            (through[k].clamp(0.0, 1.0) - direct[k].clamp(0.0, 1.0)).abs() < 1e-4,
+                            "{source} on {} (hdr {}): {through:?} vs {direct:?} for {rgb:?}",
+                            output.description,
+                            output.is_hdr()
+                        );
+                    }
+                }
+            }
+        }
+        // SDR white of an sRGB source is exactly 1.0 in the working state, on either output.
+        for output in &outputs {
+            let c = conversion(&ImageDescription::SDR_SRGB, &working_state(output));
+            let white = convert_pixel(&c, [1.0, 1.0, 1.0, 1.0]);
+            assert!(white[..3].iter().all(|v| (v - 1.0).abs() < 1e-4), "{white:?}");
+        }
     }
 
     #[test]

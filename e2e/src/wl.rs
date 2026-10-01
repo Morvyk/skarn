@@ -14,8 +14,20 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Duration;
 
-use wayland_client::protocol::{wl_buffer::WlBuffer, wl_shm, wl_shm_pool::WlShmPool};
+use serde_json::{Value, json};
+use wayland_client::globals::GlobalList;
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_region::WlRegion, wl_shm, wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
+};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols_plasma::blur::client::{
+    org_kde_kwin_blur::OrgKdeKwinBlur, org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+};
 
 /// The client side of hyprland-toplevel-export-v1 (version 2: frames of wlr-foreign-toplevel
 /// handles).
@@ -109,6 +121,251 @@ pub fn solid(format: wl_shm::Format, width: u32, height: u32, rgb: [u16; 3]) -> 
         other => panic!("the test clients do not paint {other:?}"),
     };
     pixel.to_le_bytes().repeat(width as usize * height as usize)
+}
+
+/// A uniform alpha as the byte a buffer holds: `0.5` is 128 (the nearest of 255 steps, halves up),
+/// so a test's expected blend is `128 / 255`, not exactly one half.
+pub fn alpha_byte(alpha: f32) -> u8 {
+    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Parses an alpha, `0` to `1`, as the byte of [`alpha_byte`].
+pub fn parse_alpha(text: &str) -> Result<u8, String> {
+    let bad = || format!("bad alpha {text:?} (0 to 1)");
+    let alpha: f32 = text.parse().map_err(|_| bad())?;
+    if !(0.0..=1.0).contains(&alpha) {
+        return Err(bad());
+    }
+    Ok(alpha_byte(alpha))
+}
+
+/// One Argb8888 pixel (little endian bytes) of `rgb` at `alpha`, **premultiplied** as wl_shm
+/// wants it: each channel is scaled by the alpha and rounded. Alpha 255 is [`solid`]'s pixel.
+pub fn argb_pixel(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+    let scale = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
+    [scale(rgb[2]), scale(rgb[1]), scale(rgb[0]), alpha]
+}
+
+/// The shm format of [`tinted`]'s bytes: Argb8888 with an alpha, else Xrgb8888 (the buffer the
+/// opaque probes have always made).
+pub fn tinted_format(alpha: Option<u8>) -> wl_shm::Format {
+    if alpha.is_some() {
+        wl_shm::Format::Argb8888
+    } else {
+        wl_shm::Format::Xrgb8888
+    }
+}
+
+/// `width` × `height` pixels of `left`, or, with `right`, of `left` for the columns `x < width / 2`
+/// and of `right` from there on (the "wallpaper" of the effect scenarios: an edge in the middle
+/// that blur softens), all at the uniform premultiplied `alpha` (`None`: opaque). The format is
+/// [`tinted_format`]`(alpha)`.
+pub fn tinted(width: u32, height: u32, left: [u8; 3], right: Option<[u8; 3]>, alpha: Option<u8>) -> Vec<u8> {
+    let alpha = alpha.unwrap_or(0xff);
+    let half = width / 2;
+    let (l, r) = (argb_pixel(left, alpha), argb_pixel(right.unwrap_or(left), alpha));
+    let mut row = Vec::with_capacity(width as usize * 4);
+    for x in 0..width {
+        row.extend(if x < half { l } else { r });
+    }
+    row.repeat(height as usize)
+}
+
+/// A rectangle `(x, y, width, height)` in surface-local coordinates.
+pub type Rect = (i32, i32, i32, i32);
+
+/// Parses `X,Y,W,H[;X,Y,W,H…]`: the regions of `--bg-effect` and `--kde-blur`. The origin may be
+/// negative (a region is clipped to the surface), the size must be positive.
+pub fn parse_rects(text: &str) -> Result<Vec<Rect>, String> {
+    let bad = || format!("bad region {text:?} (X,Y,W,H[;X,Y,W,H…])");
+    let mut rects = Vec::new();
+    for part in text.split(';') {
+        let numbers: Vec<i32> = part
+            .split(',')
+            .map(|n| n.trim().parse().map_err(|_| bad()))
+            .collect::<Result<_, _>>()?;
+        let [x, y, w, h] = numbers[..] else {
+            return Err(bad());
+        };
+        if w <= 0 || h <= 0 {
+            return Err(bad());
+        }
+        rects.push((x, y, w, h));
+    }
+    Ok(rects)
+}
+
+/// What to ask of `ext_background_effect_surface_v1` (the `--bg-effect` flags and the `bg-effect`
+/// stdin command).
+#[derive(Debug, PartialEq, Eq)]
+pub enum BgEffect {
+    /// `set_blur_region` of these rectangles.
+    Set(Vec<Rect>),
+    /// `set_blur_region(null)`: the effect is removed at the next commit.
+    Null,
+    /// Destroy the effect object (its regions are removed at the next commit).
+    Destroy,
+}
+
+impl BgEffect {
+    /// `X,Y,W,H[;…]`, `null` or `destroy`.
+    pub fn parse(text: &str) -> Result<BgEffect, String> {
+        match text.trim() {
+            "null" => Ok(BgEffect::Null),
+            "destroy" => Ok(BgEffect::Destroy),
+            rects => parse_rects(rects).map(BgEffect::Set),
+        }
+    }
+}
+
+/// What to ask of `org_kde_kwin_blur` (`--kde-blur`, the `kde-blur` stdin command).
+#[derive(Debug, PartialEq, Eq)]
+pub enum KdeBlur {
+    /// `set_region` of these rectangles; `None` is the null region, which KDE means as the whole
+    /// surface.
+    Set(Option<Vec<Rect>>),
+    /// `org_kde_kwin_blur_manager.unset` and release the object.
+    Off,
+}
+
+impl KdeBlur {
+    /// Nothing (the whole surface), `X,Y,W,H[;…]` or `off`.
+    pub fn parse(text: &str) -> Result<KdeBlur, String> {
+        match text.trim() {
+            "" => Ok(KdeBlur::Set(None)),
+            "off" => Ok(KdeBlur::Off),
+            rects => parse_rects(rects).map(|rects| KdeBlur::Set(Some(rects))),
+        }
+    }
+}
+
+fn rects_json(rects: &[Rect]) -> Value {
+    Value::Array(rects.iter().map(|&(x, y, w, h)| json!([x, y, w, h])).collect())
+}
+
+/// The `bg-effect-capabilities` line for a `capabilities` event: the raw flags and whether `blur`
+/// (bit 0) is in them.
+pub fn capabilities_json(flags: u32) -> Value {
+    json!({ "event": "bg-effect-capabilities", "flags": flags, "blur": flags & 1 != 0 })
+}
+
+/// A client's two ways of asking for blur behind its surface: `ext_background_effect_v1` and
+/// KDE's `org_kde_kwin_blur`. Either global may be missing (a compositor that does not implement
+/// it, as Skarn before EFX.5): the requests then report `unsupported` instead of failing, so the
+/// probes run against any compositor and the scenario decides what the answer must be.
+#[derive(Default)]
+pub struct EffectClient {
+    ext_manager: Option<ExtBackgroundEffectManagerV1>,
+    kde_manager: Option<OrgKdeKwinBlurManager>,
+    ext: Option<ExtBackgroundEffectSurfaceV1>,
+    kde: Option<OrgKdeKwinBlur>,
+}
+
+impl EffectClient {
+    /// Binds whichever of the two managers the compositor offers. The manager's `capabilities`
+    /// event is for the caller's `Dispatch` (report it with [`capabilities_json`]).
+    pub fn bind<D>(globals: &GlobalList, qh: &QueueHandle<D>) -> EffectClient
+    where
+        D: Dispatch<ExtBackgroundEffectManagerV1, ()> + Dispatch<OrgKdeKwinBlurManager, ()> + 'static,
+    {
+        EffectClient {
+            ext_manager: globals.bind(qh, 1..=1, ()).ok(),
+            kde_manager: globals.bind(qh, 1..=1, ()).ok(),
+            ext: None,
+            kde: None,
+        }
+    }
+
+    /// A wl_region of `rects`.
+    fn region<D>(compositor: &WlCompositor, qh: &QueueHandle<D>, rects: &[Rect]) -> WlRegion
+    where
+        D: Dispatch<WlRegion, ()> + 'static,
+    {
+        let region = compositor.create_region(qh, ());
+        for &(x, y, w, h) in rects {
+            region.add(x, y, w, h);
+        }
+        region
+    }
+
+    /// Makes the request and returns the line to report: `{"event":"bg-effect","status":…}` with
+    /// `set` (and `regions`), `removed`, `destroyed` or `unsupported`. It does not commit: the
+    /// effect is double-buffered, so the caller commits the surface.
+    pub fn bg_effect<D>(
+        &mut self,
+        compositor: &WlCompositor,
+        surface: &WlSurface,
+        qh: &QueueHandle<D>,
+        request: &BgEffect,
+    ) -> Value
+    where
+        D: Dispatch<ExtBackgroundEffectSurfaceV1, ()> + Dispatch<WlRegion, ()> + 'static,
+    {
+        let Some(manager) = &self.ext_manager else {
+            return json!({ "event": "bg-effect", "status": "unsupported" });
+        };
+        if let BgEffect::Destroy = request {
+            if let Some(effect) = self.ext.take() {
+                effect.destroy();
+            }
+            return json!({ "event": "bg-effect", "status": "destroyed" });
+        }
+        let effect = self
+            .ext
+            .get_or_insert_with(|| manager.get_background_effect(surface, qh, ()));
+        match request {
+            BgEffect::Set(rects) => {
+                let region = Self::region(compositor, qh, rects);
+                effect.set_blur_region(Some(&region));
+                region.destroy();
+                json!({ "event": "bg-effect", "status": "set", "regions": rects_json(rects) })
+            }
+            _ => {
+                effect.set_blur_region(None);
+                json!({ "event": "bg-effect", "status": "removed" })
+            }
+        }
+    }
+
+    /// The same for KDE's blur: `{"event":"kde-blur","status":…}` with `set` (`regions` is `null`
+    /// for the whole surface), `unset` or `unsupported`. `commit` is sent on the blur object; the
+    /// caller commits the surface.
+    pub fn kde_blur<D>(
+        &mut self,
+        compositor: &WlCompositor,
+        surface: &WlSurface,
+        qh: &QueueHandle<D>,
+        request: &KdeBlur,
+    ) -> Value
+    where
+        D: Dispatch<OrgKdeKwinBlur, ()> + Dispatch<WlRegion, ()> + 'static,
+    {
+        let Some(manager) = &self.kde_manager else {
+            return json!({ "event": "kde-blur", "status": "unsupported" });
+        };
+        match request {
+            KdeBlur::Off => {
+                manager.unset(surface);
+                if let Some(blur) = self.kde.take() {
+                    blur.release();
+                }
+                json!({ "event": "kde-blur", "status": "unset" })
+            }
+            KdeBlur::Set(rects) => {
+                let blur = self.kde.get_or_insert_with(|| manager.create(surface, qh, ()));
+                match rects {
+                    Some(rects) => {
+                        let region = Self::region(compositor, qh, rects);
+                        blur.set_region(Some(&region));
+                        region.destroy();
+                    }
+                    None => blur.set_region(None),
+                }
+                blur.commit();
+                json!({ "event": "kde-blur", "status": "set", "regions": rects.as_deref().map(rects_json) })
+            }
+        }
+    }
 }
 
 /// Pixels of a 4-byte shm `format` (the wl_shm code) as RGB bytes, rows of `stride` bytes.
@@ -307,6 +564,25 @@ pub fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// The `n` values after `--name` (a flag with several, as `--split A B`), if all are there.
+pub fn arg_values<'a>(args: &'a [String], name: &str, n: usize) -> Option<Vec<&'a str>> {
+    let at = args.iter().position(|arg| arg == name)?;
+    let values = args.get(at + 1..at + 1 + n)?;
+    Some(values.iter().map(String::as_str).collect())
+}
+
+/// The value of a flag whose value is optional (`--kde-blur [REGION]`): `None` when the flag is
+/// absent, `Some("")` when it has no value (it is last, or another flag follows).
+pub fn optional_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let at = args.iter().position(|arg| arg == name)?;
+    Some(
+        args.get(at + 1)
+            .map(String::as_str)
+            .filter(|value| !value.starts_with("--"))
+            .unwrap_or(""),
+    )
+}
+
 /// Whether the flag `--name` is in `args`.
 pub fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
@@ -336,6 +612,81 @@ mod tests {
             to_rgb(wl_shm::Format::Xrgb8888, &padded, 1, 2, 8).unwrap(),
             [3, 2, 1, 6, 5, 4]
         );
+    }
+
+    #[test]
+    fn alpha_is_premultiplied() {
+        assert_eq!(parse_alpha("0.5"), Ok(128));
+        assert_eq!(parse_alpha("0"), Ok(0));
+        assert_eq!(parse_alpha("1"), Ok(255));
+        assert!(parse_alpha("1.5").is_err());
+        assert!(parse_alpha("half").is_err());
+        // Little-endian Argb8888 bytes are B, G, R, A; the colour is scaled by the alpha.
+        assert_eq!(argb_pixel([200, 100, 50], 255), [50, 100, 200, 255]);
+        assert_eq!(argb_pixel([200, 100, 50], 128), [25, 50, 100, 128]);
+        assert_eq!(argb_pixel([200, 100, 50], 0), [0, 0, 0, 0]);
+        assert_eq!(argb_pixel([255, 255, 255], 128), [128, 128, 128, 128]);
+        // Opaque, it is the pixel `solid` makes.
+        assert_eq!(
+            tinted(2, 1, [1u8, 2, 3], None, None),
+            solid(wl_shm::Format::Xrgb8888, 2, 1, [1u8, 2, 3].map(u16::from))
+        );
+        assert_eq!(tinted_format(None), wl_shm::Format::Xrgb8888);
+        assert_eq!(tinted_format(Some(10)), wl_shm::Format::Argb8888);
+    }
+
+    #[test]
+    fn split_halves_meet_in_the_middle() {
+        let bytes = tinted(5, 2, [255, 0, 0], Some([0, 0, 255]), Some(128));
+        let rgb = to_rgb(wl_shm::Format::Argb8888, &bytes, 5, 2, 20).unwrap();
+        // Columns 0 and 1 are left (x < 5 / 2), 2 to 4 right; both rows alike.
+        let pixels: Vec<&[u8]> = rgb.chunks(3).collect();
+        for row in pixels.chunks(5) {
+            assert_eq!(row[1], [128, 0, 0]);
+            assert_eq!(row[2], [0, 0, 128]);
+        }
+        assert_eq!(bytes[3], 128);
+        let even = tinted(4, 1, [9, 9, 9], Some([1, 1, 1]), None);
+        assert_eq!(&even[4..8], [9, 9, 9, 255]);
+        assert_eq!(&even[8..12], [1, 1, 1, 255]);
+    }
+
+    #[test]
+    fn regions_parse() {
+        assert_eq!(parse_rects("10,20,30,40"), Ok(vec![(10, 20, 30, 40)]));
+        assert_eq!(parse_rects("0,0,5,5;-3,4,6,7"), Ok(vec![(0, 0, 5, 5), (-3, 4, 6, 7)]));
+        for bad in ["", "1,2,3", "1,2,3,4,5", "0,0,0,5", "0,0,5,-1", "a,b,c,d", "1,2,3,4;"] {
+            assert!(parse_rects(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(BgEffect::parse("null"), Ok(BgEffect::Null));
+        assert_eq!(BgEffect::parse("destroy"), Ok(BgEffect::Destroy));
+        assert_eq!(BgEffect::parse("1,2,3,4"), Ok(BgEffect::Set(vec![(1, 2, 3, 4)])));
+        assert!(BgEffect::parse("").is_err());
+        assert_eq!(KdeBlur::parse(""), Ok(KdeBlur::Set(None)));
+        assert_eq!(KdeBlur::parse("off"), Ok(KdeBlur::Off));
+        assert_eq!(KdeBlur::parse("1,2,3,4"), Ok(KdeBlur::Set(Some(vec![(1, 2, 3, 4)]))));
+        assert!(KdeBlur::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn capabilities_report_blur() {
+        assert_eq!(capabilities_json(1)["blur"], true);
+        assert_eq!(capabilities_json(0)["blur"], false);
+        assert_eq!(capabilities_json(1)["flags"], 1);
+    }
+
+    #[test]
+    fn multi_value_flags() {
+        let args: Vec<String> = ["--split", "ff0000", "0000ff", "--kde-blur", "--alpha", "0.5", "--x"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(arg_values(&args, "--split", 2), Some(vec!["ff0000", "0000ff"]));
+        assert_eq!(arg_values(&args, "--x", 1), None);
+        assert_eq!(arg_values(&args, "--nope", 1), None);
+        assert_eq!(optional_value(&args, "--kde-blur"), Some(""));
+        assert_eq!(optional_value(&args, "--alpha"), Some("0.5"));
+        assert_eq!(optional_value(&args, "--x"), Some(""));
+        assert_eq!(optional_value(&args, "--nope"), None);
     }
 
     #[test]

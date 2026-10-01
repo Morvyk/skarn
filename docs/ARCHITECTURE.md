@@ -11,8 +11,9 @@ This document is the contract between the modules. Exact Smithay 0.7 signatures
 live in the API maps produced during design (`docs/apimaps/`), which are the
 ground truth for trait shapes. What the user sees is described elsewhere:
 `docs/WORKSPACES.md` (workspaces, bindings, the shell protocols, lock, idle,
-DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md` and
-`docs/HDR.md`; the designs the code was built from are in `docs/design/`
+DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md`,
+`docs/HDR.md`, `docs/PANEL.md` (the native panel) and `docs/UI-KIT.md` (the widget kit and the
+panel host); the designs the code was built from are in `docs/design/`
 (`shell/00-contract.md` is authoritative for milestone S1).
 
 ## Glossary
@@ -68,7 +69,9 @@ DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md` and
 
 ## Crate layout
 
-The repository is a Cargo workspace: the compositor (`skarn`, the root package) and five members,
+The repository is a Cargo workspace: the compositor (`skarn`, the root package) and nine members,
+the five below and the four of the native panel (`panel-proto/`, `panel-helper/`, `auth/`,
+`testkit/`, described in "The native panel"),
 `protocols/` (`skarn-protocols`: the private `skarn_portal_v1` protocol and the vendored
 hyprland-toplevel-export, generated with wayland-scanner, server bindings for Skarn and client
 bindings for the portal and the tests), `ipc/` (`skarn-ipc`: every type of the IPC's wire, the
@@ -112,6 +115,8 @@ src/
   x11_helper.rs      A second X connection: _NET_WM_ICON, X client pids, XKillClient
   config/            The config file, the default bindings, bind compilation, spawning, live reload
   decor/             Titlebars and borders
+  effects/           Opacity and blur by rule: the config types, the rule engine, the client blur
+                     protocols, the backdrops and their cache (see "Window, layer and panel effects")
   color/             Colour management: wp_color_management_v1, conversions, tone mapping
   capture/           Screen capture: toplevel list, capture sources, copy-capture sessions,
                      cursor sessions, hyprland-toplevel-export, capture rendering, mirrors and
@@ -122,6 +127,10 @@ src/
                      (PNG, saving, OCR), notifications, [screenshot]
   portal/            The portal's supervisor and session environment, skarn_portal_v1,
                      shortcut grabs, dialog clients, parent windows, skarn_notifier_v1
+  helpers/           The supervisor shared by the portal and the panel's helpers: restart policy,
+                     process spawning, the binary lookup
+  panel/             The native panel (see "The native panel"): config, the link and model replica,
+                     the shell host, the bar and every component, the lock screen, the preview
   ui/                Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers,
                      the screenshot editor), the sharing indicator, the modal manager, the widget
                      kit (ui/kit/), --ui-preview
@@ -152,6 +161,7 @@ src/
     sync.rs          VulkanFence (Smithay `Fence` impl), sync_fd export/import
     upload.rs        Staging buffers for shm uploads (ImportMem)
     offscreen.rs     Offscreen textures (capture staging images, mirrors, thumbnails)
+    blur/            The blur: plan, look and CPU reference, the FP16 images, the chain's passes
     export.rs        Readback (ExportMem), synchronous and asynchronous
     selftest.rs      `--test-renderer`: render + readback on the render node, no KMS
 shaders/             GLSL sources, compiled by build.rs with glslc (prebuilt fallback)
@@ -160,8 +170,14 @@ protocols/           skarn-protocols: skarn-portal-v1.xml, hyprland-toplevel-exp
 ipc/                 skarn-ipc (see "The IPC" below)
 portal/              xdg-desktop-portal-skarn (see below)
 file-chooser/        skarn-file-chooser (see below)
+panel-proto/         skarn-panel-proto: the wire of the panel's helpers (see "The native panel")
+panel-helper/        skarn-panel-helper: D-Bus, PipeWire, the network and every image decode
+auth/                skarn-auth: PAM and the polkit agent
+testkit/             skarn-testkit: private buses, PipeWire and fakes for the helpers' tests and e2e
 e2e/                 skarn-e2e (see "Headless backend and the end-to-end suite" below)
-data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop
+data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop,
+                     pam/skarn-lock (the lock screen's PAM service), weather/ (the control
+                     centre's ten drawings)
 ```
 
 ## Renderer design
@@ -372,7 +388,8 @@ type:
   in the vblank handler, after KMS has waited on the render fence.
 * Overlay planes stay enabled (anvil and cosmic-comp clear them on NVIDIA);
   `SKARN_NO_OVERLAY_PLANES=1` is the kill switch and
-  `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition.
+  `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition, `SKARN_DISABLE_PADDING=1` turns off the
+  element list's padding ([Damage and frame accounting](#damage-and-frame-accounting-srcbackenddamagers-paddingrs)).
 * Render: `elements = cursor element(s) ++ space_render_elements(...)`, then
   `compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)`
   (DEFAULT allows primary, overlay and cursor plane scanout). If the result is
@@ -587,6 +604,255 @@ already has the focus (region permitting). `on_pointer_motion` sends relative mo
 then keeps a locked pointer in place or slides a confined one along its region/surface edge;
 Smithay deactivates constraints when the focus leaves the surface. Cursor position hints warp
 the pointer while the lock is active so it is in the right place when the lock ends.
+
+## Damage and frame accounting (src/backend/damage.rs, padding.rs)
+
+**What is counted.** Every output keeps a `DamageStats` (in its `SurfaceData`), fed by the frame
+loop in `surface.rs`: renders that built an element list (`renders`), frames the sink produced
+(`frames_rendered`), frames queued (`frames_submitted`), renders that found nothing to draw
+(`empty_frames`: no frame is queued for them), and what each frame did to the planes: the primary
+plane painted (`primary_frames`, with its damage), a client buffer scanned out on it
+(`scanout_frames`), only a cursor or overlay plane changed (`plane_only_frames`). The area painted
+on the primary plane is kept as `damage_px_total`, `damage_px_max`, `damage_px_last`,
+`last_rects` and `bounds` (the box around everything painted, the padding's pixels aside), in
+physical pixels; `output_px` is the output's size, so a fraction is one division. The renderer counts
+what its scissors covered per pass (`clear`, `solid`, `texture`, `shadow`; `VulkanRenderer::take_stats`)
+around each output's render: `scissored_total` and `scissored_last` are the fragment work a frame asked
+for (every draw is one quad through one scissor, so a pixel drawn under three layers counts three
+times). `wakeups` counts renders by why they ran (`repaint`: a request with nothing in flight;
+`after_flip`: the render a fraction of a frame after a page flip; `animation`: a timer for an animated
+cursor, a commit deadline or a panel animation; `retry`), those that arrived while a flip was in flight
+(`deferred`), and the flips themselves. All of it is a few integer additions per frame in every build.
+
+**Where it is read.** The test socket's `damage-stats` verb (`{"reset": true}` zeroes the counters
+after they were read) answers `{"outputs": {NAME: counters}}`; the e2e client is
+`TestCtl::damage_stats()` / `damage_stats_reset()` (`e2e/src/testctl.rs`) and `e2e/tests/damage.rs`
+holds the scenarios (`matrix_*` print the table below, `dmg1`..`dmg8` assert). The IPC has no
+diagnostics topic, so `skarn msg` does not show them.
+
+**The log.** `RUST_LOG=skarn::damage=debug` writes one line per frame, at most one every 100 ms
+(`skipped_lines` says how many were left out); `skarn::damage=trace` writes every frame and adds
+`changed`, the elements that appeared, moved or changed content since the last frame, which is how the
+cause of a large damage is found. A line reads
+
+```text
+frame output="DP-1" wake="repaint" frame="primary" rects=2 damage_px=2416 damage_percent=0.029
+  scissored_px=6520 draws=6 overlays=0 pointer=true cursor_plane=false skipped_lines=0
+  damage=0,0 32x35 | 3688,2119 36x36 changed=texture new 3688,2119 36x36 | gone -4,-1 36x36
+```
+
+`frame` is `primary` (the primary plane was painted), `scanout` (a client buffer is on it), `planes`
+(only a cursor or overlay plane changed) or `empty`. `pointer` says the pointer's element was in the
+list and `cursor_plane` whether the DRM compositor put it on the cursor plane
+(`RenderFrameResult::cursor_element`); `overlays` counts elements on overlay planes.
+
+**Measured** (headless, real Vulkan renderer, 3840x2160 at scale 1.5, `e2e/tests/damage.rs`). Areas are
+fractions of the output, per frame.
+
+| scenario | before | after |
+|----------|--------|-------|
+| idle 5 s, panel and a window | 0 renders; the event loop woke 14 times (the IPC stall timer, the harness's calls) | 0 renders, 0 wakeups |
+| pointer over desktop, window, titlebar | 31 frames plus 31 empty renders after the flips; 0.031 % a frame (the pointer's two 36x36 rectangles) | 32 frames, no empty render; 0.031 % |
+| client changes 16x16 px, 40 commits | 40 frames plus 40 empty renders; 0.0069 % a frame | 40 frames, no empty render; 0.0069 % |
+| 1x1 px commit, SDR and HDR | not measured | 1 px damaged, at most 2 px scissored |
+| window drag | 11.4 % mean (old and new outline) | the same |
+| the clock's tooltip, two windows behind | 52.7 % of the screen in a frame | 0.056 % |
+| control centre opens over a window | 63 % in a frame; about 13 000 empty renders a second while open | 12.8 % (its card, sliding in); its ring's 126x126 px frames |
+| control centre closes | 63 % | 12.8 % |
+| focus one of two windows side by side | 13.5 % (both windows, completely) | 2 % (two titlebars and borders) |
+
+The 12.8 % frames are the popup's card sliding in and out: every element of it moves, so the tracker
+paints old and new place. The window behind is not touched.
+
+**Three things the measurement found.**
+
+1. *A render after every flip.* `frame_finish` scheduled a render 0.6 frames after each page flip
+   whether or not anything asked for one, and each found nothing to draw (one empty render per frame drawn:
+   the element list, the panel scene and the tracker's damage, twice the loop's wakeups). A flip now
+   schedules the next render only if something asked for one while it was in flight
+   (`needs_repaint`) or something time-based wants one soon (`followup`, set by the render that
+   queued the frame: an animated cursor, a commit deadline, a panel animation). Everything that changes
+   state already requests a repaint, so nothing waits longer than before, and a commit still gets its
+   frame callback from the render it asks for.
+2. *The z-index rule of smithay's damage tracker.* `OutputDamageTracker` (inside `DrmCompositor` and
+   in `HeadlessSink`) remembers for every element its geometry, source, transform, alpha **and its
+   position among the visible elements** of the front-to-back list; an element whose remembered position
+   differs is damaged completely (smithay 0.7.0, `backend/renderer/damage/mod.rs`: `instance_matches`
+   and the loop "if the element has been moved or it's alpha or z index changed, damage it"). Any visible
+   element appearing or leaving in front of others (a tooltip, a popup, a toast, a titlebar button's
+   highlight, a window's own decoration changing) therefore redrew every element behind it in full, however
+   far away: the numbers above. It cannot be switched off from outside and `DrmCompositor`'s own tracker
+   is private, so `padding.rs` keeps the positions still. The display's list is made of *groups*: the
+   overlays and the drag icon, the panel's popup band with the two layers and the toast band around
+   it, the bar band, and each window with its decoration (`Mark`s recorded by `output_elements_except`).
+   Each group is padded, behind its own elements, with `PadElement`s (one pixel, draw nothing, no
+   storage) up to a size that only grows (at least 16 visible elements, and when it grows rounded up to 8
+   with a quarter of room), so the group always contributes the same number of visible elements. Visibility
+   is worked out the way the tracker does it (front to back, minus the opaque regions of what came before;
+   `DrmCompositor` does the same first, in `backend/drm/compositor/mod.rs` at the "completely obscured"
+   test), and a pad sits on a pixel nothing opaque covers, so it counts; a group that is hidden altogether
+   still pads. A group that grows (the first popup of a session) shifts what is behind it once. Not
+   padded: the pointer (the DRM compositor takes it out of the tracker's list when it goes on the cursor
+   plane) and a fullscreen or locked list, where the window alone in the list is what lets the compositor
+   scan it out. `SKARN_DISABLE_PADDING=1` turns it off; with it off the `dmg8` scenario paints 47.8 % of
+   the screen for a tooltip.
+   Raising a window moved it to the front of the list too, which changes the position of every element of
+   the windows it passed, so clicking between two windows side by side painted both completely (13.5 % of
+   a 4K screen for two 600x400 windows). The display now lists the windows in the order they were first
+   drawn in, except that windows whose drawings overlap (shadows and popups included) keep their stacking
+   (`stable_order` in `render_elements.rs`): focusing a window that overlaps nothing paints two titlebars and
+   two borders (2 %, `dmg9`). Captures keep the stacking order.
+3. *The control centre spun.* `panel_ui_tick` ran with every apply and compared the whole `WallTime`,
+   whose monotonic field changes at every read; the control centre's `wall_changed` always answers
+   "lay me out again" (its ring), so each apply invalidated the popup, which marked a repaint and pinged the
+   host, which applied: about 13 000 renders a second for as long as it was open. Only the wall clock's
+   timer (and a jump of it) ticks the components now; an apply catches up with the time only when the
+   second or the zone changed. The ring itself still moves in half-pixel steps (`clock_card::ring_steps`),
+   which keeps an output rendering about 20 frames a second, 126x126 px each, while the control centre
+   is open: that is the design.
+
+**Idle.** With the panel on, a window open and nothing moving, the main thread does not return from its
+wait once in 5 s (`dmg1`). What kept it awake was the IPC's stall check, a 5 s timer for the life of the
+server; it now runs only while a connection has output waiting (`arm_stall_timer`). The NVIDIA driver's
+own helper threads wake about a hundred times a second inside Skarn's process whatever it does (an unnamed
+thread created right after Vulkan initialisation, beside `[vkps] Update`); they are not Skarn's, which
+is why the scenarios count only the main thread's voluntary context switches
+(`/proc/<pid>/task/<pid>/status`). The timers in the tree are all event-driven: the wall clock's (next
+minute, or second while a visible surface shows seconds), the panel host's (only for a wish further than
+a frame), the tooltip's, key repeats, the idle notifier's flush, the power pacer (only for an output that
+is off), the screenshot and lock deadlines, the HDR auto-mode debounce.
+
+**What the DRM compositor does with the pointer**, read from smithay 0.7.0 (`backend/drm/compositor/mod.rs`)
+and `cursor.rs`/`render_elements.rs`. The pointer is a `Kind::Cursor` `MemoryRenderBufferRenderElement` of a
+`MemoryRenderBuffer` made once per cursor frame and colour state (`SurfaceData::cursor_buffer` keeps the
+CPU-converted PQ copies), so its `Id` and commit counter are stable: the element is rebuilt every frame
+but is the same element. `try_assign_cursor_plane` puts it on the cursor plane if
+`ALLOW_CURSOR_PLANE_SCANOUT` is set (it is in `FrameFlags::DEFAULT`, which `frame_flags` passes except with
+`SKARN_DISABLE_DIRECT_SCANOUT`), the element is `Kind::Cursor` and not larger than the device's cursor size,
+and `copy_element_to_cursor_bo` can copy it: no crop, **the element's physical size equal to its buffer's
+pixel size** (`element_src.size / element_size == 1`), no transform, `Argb8888`, `UnderlyingStorage::Memory`.
+`ColorManaged` keeps `underlying_storage` for a passthrough element without a corner clip and the pointer
+image is tagged as already in the output's encoding, so HDR does not take it off the plane. Skarn builds no
+`renderer_pixman` fallback, so an element that fails the copy is composited into the primary plane (damage:
+its old and new rectangle, the software cursor measured above). The BO is copied again only when the
+element's id, commit or size, the output scale or transform, or the plane's size change (a new cursor shape);
+a move is "repositioning cursor plane", a plane property change with no primary-plane render, and
+`render_frame` reports a non-empty frame (a commit is queued and waits for its flip, so the flip rate follows
+the pointer up to the refresh rate). The named cursor is drawn 1:1 (`named_cursor_placement` takes its
+logical size from `round(pixels / scale)`), which is exactly its pixel size when
+`round(round(P / scale) * scale) == P`: true for 24, 32 and 48 px images at scale 1.5, false for 64 or 40 px.
+The e2e suite cannot show any of this: the headless backend has no planes and its pointer is the software
+cursor, the case measured above.
+
+When the image would not be drawn at its pixel size (a 40 or 64 px image at scale 1.5) Skarn warns once per
+output: "the pointer image is not drawn at its pixel size at this scale, so it cannot go on the cursor plane"
+(`fits_cursor_plane`).
+
+*What to look for in a real session.* `RUST_LOG=skarn::damage=debug skarn` and move the pointer over the desktop,
+a window and the bar: with the cursor on its plane the lines read `frame="planes" pointer=true cursor_plane=true
+damage_px=0`; `frame="primary" cursor_plane=false` with two damage rectangles of the pointer's size means it was
+composited (add `smithay::backend::drm::compositor=trace` for the reason: "too big for cursor plane", "failed
+to copy element to cursor bo", "failed to create cursor buffer"); a `damage_percent` near 100 on a pointer move
+is a full redraw, and `skarn::damage=trace` names the elements (`changed=`). `wake="after-flip" frame="empty"`
+in a stream of pointer moves should not appear any more.
+
+*Not done, and why.* `FrameFlags::SKIP_CURSOR_ONLY_UPDATES` would skip cursor-only commits while VRR is on;
+it also freezes the pointer over an idle fullscreen window under `vrr = "auto"`, so it stays off. The capture
+pipelines (`ScenePipeline`, `SceneView`) build their lists with the same function but are not padded: a popup
+appearing over a captured window redraws it in the capture's own trackers.
+
+## Window, layer and panel effects (src/effects, src/render/blur)
+
+Opacity and blur by rule. The user-facing guide is `docs/EFFECTS.md`; the design is
+`docs/design/effects/00-contract.md` (§14 is its log, and wins where it differs). Three decisions
+shape everything: **one rule engine** generic over three subjects (a window, a layer surface, a panel
+surface), so a later effect is a new field and not a new mechanism; **the blurred background is a cache
+of its own** (a private FP16 copy of what is beneath a surface, never a read of the framebuffer), which
+is what makes damage, buffer age and per-rect scissors correct without special cases; and **blur is
+computed in linear light** for SDR and PQ outputs alike (`docs/HDR.md`).
+
+**Module map.**
+
+| Module | What it is |
+|--------|------------|
+| `effects/config.rs`, `pattern.rs` | The serde types of `[blur]`, `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` and `[panel.effects]` (every range an error, not a clamp; `Serialize` mirrors `Deserialize`), and the whole-value regular expressions (anchored, size-limited) |
+| `effects/rules.rs` | The pure engine: subject structs, `Rules` (the compiled tables), `resolve_window/layer/panel` (file order, per-field last writer wins, `unset`, `exclude`), `Resolved` (what the renderer reads), the `uses_*` bits and the subject hash that let an evaluation be skipped |
+| `effects/state.rs`, `subject.rs`, `window.rs`, `layer.rs` | `Skarn::effects` (`Effects`: the rules, `[blur]`, a `generation` bumped on every config apply, evaluation counters), the subjects built from live windows and layer surfaces, and where the result is stored (`WindowEffects` and `LayerEffects` in `user_data()`) with the IPC override |
+| `effects/view.rs` | What the list builders read: the alpha of a window or a layer surface (`window_alpha`, `layer_alpha`), `EffectsMode { Display, Raw }`, a window's surface elements with its popups at alpha 1 |
+| `effects/client.rs`, `protocol/{mod,ext,kde}.rs` | `ClientBlur` (a client's request as disjoint rectangles) and the two hand-written globals, `ext-background-effect-v1` and `org_kde_kwin_blur`, whose requests are Smithay cached surface state applied at the commit |
+| `effects/blurred.rs` | The decision: `blur_spec` (rule, client request and `[blur]` in, the surface's blur out), the shape, the visibility rule, and `BlurScene`, what a list builder holds |
+| `effects/backdrop.rs`, `track.rs`, `context.rs` | `BackdropElement` (the element in the list), the damage arithmetic, and `BlurContext` (per output: the backdrops, their pending work, the image pool and the budgets) |
+| `effects/stats.rs` | The counters' presentation: the test socket's `effects-state` reply, the `skarn::effects` log and its rate limit, `SKARN_EFFECTS_TIMING` |
+| `render/blur/` | `plan.rs` (`BlurPlan`: levels, offset, reach from size, passes and scale), `look.rs` (`BlurLook` and its CPU twin), `reference.rs` (the CPU chain every GPU test is compared with), `image.rs` (`BlurImages`), `pass.rs` (`blur_chain`, `draw_backdrop`, the optional GPU timestamps), `mod.rs` (`working_state`) |
+| `shaders/blur_down.frag`, `blur_up.frag`, `backdrop.frag` | The two passes of the dual-Kawase chain (taps fetched and weighted by hand, clamped to the level's valid rectangle) and the composite with the look |
+| `panel/host.rs`, `host/scene.rs`, `panel/config.rs` | `PanelKind` on every `SurfaceSpec`, the per-surface `SurfaceEffects` (resolved from a `PanelRules` snapshot the compositor pushes at each config apply), opacity in `PaintCx`, backdrop requests before the shadow, `PanelConfig::effects` |
+
+**Data flow.**
+
+1. *Configuration.* `config::parse` reads the tables (one `--check-config` line each, notes from
+   `config/lint.rs`); `apply_config` calls `effects_apply_config`, which rebuilds `Rules`, bumps the
+   generation, re-evaluates every window and layer surface, pushes a `PanelRules` snapshot to the panel
+   host and sets the protocols' capability (`blur` iff `[blur] enabled && client_requests`).
+2. *Evaluation, never at render time.* A window is evaluated when it maps and when a fact a rule reads
+   changes (`on_window_changed`, `on_focus_changed`, `tag-window`, a reload); a layer surface at creation
+   and at every commit; a panel surface when it opens or updates. An evaluation is skipped when the hash
+   of exactly the facts the rule set uses is unchanged. The result is stored with the object and a
+   change of it repaints (`window-changed` with `"effects"`).
+3. *The list.* `output_elements_except` is the one assembly point. A window's elements get the alpha
+   `Resolved::opacity_for(focused, fullscreen)` (popups at 1.0; decorations untouched), a layer surface's
+   its rule's; `ColorManaged::underlying_storage` is `None` for an element below alpha 1, so it is never
+   scanned out. After a surface's elements (and, for a window, its decoration) `BlurScene` asks
+   `blur_spec` and, when the surface needs a blur and is not opaque over its whole shape, inserts a
+   `BackdropElement` as the **last** element of the surface's group, so everything after it in the list is
+   what it blurs (`xray_start` marks where the layers below the windows begin). The fullscreen and lock
+   branches ask for nothing. The panel host does the same for its surfaces in `ShellScene::paint`, behind
+   the card's shadow.
+4. *Two phases per frame* (`backend/surface.rs`, around `sink.render_frame`): `BlurContext::track` (CPU)
+   asks a Smithay damage tracker, per backdrop, what changed in the elements behind it, grows that by the
+   plan's reach and clips it to the shape (the backdrop's own damage), and leaves a pending job;
+   `BlurContext::execute` (GPU) runs at most six pending jobs, back to front: it draws the scene beneath
+   into the backdrop's `S` (relocated to the region's corner, in the working colour state) and runs the
+   chain over it in one command buffer without a CPU wait; a job over the budget waits a frame. Then
+   the display frame draws each backdrop as one textured quad of its blurred level, through Smithay's
+   damage tracker like any element.
+5. *Idle.* Nothing in this owns a timer, an animation or a wake-up. A backdrop whose beneath did not
+   change costs neither GPU nor CPU; the cursor, hover and the surface's own contents are in front of the
+   backdrop and are in no beneath list.
+
+**The backdrop pipeline.** For a region `R` grown by the plan's reach and clipped to the output, `S` is
+an FP16 texture of `R` (rounded up to the pool's 128 px buckets and a multiple of `2^levels`), levels
+`1..P` are halved copies, and the chain is `P` down passes (5-tap) and `P-1` up passes (8-tap) back to
+level 1, which is kept (half the resolution of `S`) and sampled bilinearly by the composite. `levels` is
+the largest count the plan's `passes` ceiling allows for the target radius (a light blur is cheap by
+itself) and `reach` is the measured support, which is what the damage expansion uses. The working state is
+extended linear in the output's primaries with 1.0 = `sdr_white`; the composite applies brightness,
+contrast, vibrancy and the position-hashed noise (`render/blur/look.rs` is the CPU model of
+`backdrop.frag`). Xray backdrops of one plan on an output share one job over their bounding box. Limits:
+16 backdrops and 4x the output's area per list, `MAX_BLUR_BYTES` (768 MiB) of images per output
+(pooled, freed after 5 s), `MAX_JOBS_PER_TURN = 6`; a request beyond one is refused with one warning.
+
+**Damage and the cache.** A backdrop's key is (owner, region, scale, plan, colour state, renderer
+generation); a job runs when it is new, the key changed (a move, a resize, `[blur] size` or `passes`, an
+HDR toggle, a session resume) or the probe found beneath damage. The `look` (noise, brightness, ...) is
+in the composite only: changing it re-blurs nothing and damages the shapes. A change of a rule that leaves
+`Resolved` equal does nothing. `skarn::damage`'s frame line carries `backdrop_px` and `blur_px`.
+
+**Protocols.** Both globals are created at startup and shown only to regular and sandboxed clients
+(`can_view`); a client's region becomes `ClientBlur` at the commit that applies it, and only the roots of
+toplevels and layer surfaces use it. `blur_spec` is the policy table (rule `blur` unset, `true`,
+`"client"`, `false` against no request, a request and `[blur] enabled`/`client_requests`).
+
+**Captures.** An output capture builds its element list like the display's (`capture::scene::output_scene`)
+with one `BlurContext` per captured output (not per session), pruned when nothing needs it, so it
+contains opacity and blur; a window capture uses `EffectsMode::Raw` and shows the client's own pixels.
+Captures render in SDR. The screenshot tool's stills use a cold one-shot context per output.
+
+**Tests.** The pure engine and config have unit tests (and keep `docs/EFFECTS.md` and
+`config.example.toml` in step with the types); `BlurContext` runs over a fake GPU in unit tests and over
+the real renderer in `effects/blur_tests.rs`, `render_tests.rs` and `capture_tests.rs`; `--test-renderer`
+checks the chain against the reference; `--ui-preview` draws the `effects-*` scenes against the CPU model
+with goldens in `tests/golden/effects` (`docs/UI-KIT.md`); `e2e/tests/effects.rs` runs EF-1 to EF-17
+(`e2e/README.md`).
 
 ## Layer shell (src/layer.rs)
 
@@ -874,9 +1140,11 @@ draws the view sees only what changed. The all-outputs source is composed of one
 translucent window spanning two outputs is not blended twice and nothing shows in the gaps.
 Mirrors are updated in every repaint of their output while an all-outputs session or a
 thumbnail needs them, and dropped otherwise (each holds a whole output's worth of video
-memory). Thumbnails, the pictures in Skarn's picker, are not sessions: they are drawn in two
-steps (a view at twice the size, then halved, a box filter), at most 15 times a second, only
-when their source changed, and never show overlays. `SKARN_DEBUG_THUMBNAILS=1` shows them all
+memory). Thumbnails are not sessions: they are drawn in two
+steps (a view at twice the size, then halved, a box filter), only when their source changed, and
+never show overlays. Each thumbnail set has its own frame cap, at most `MAX_THUMBNAIL_FPS` (30):
+Skarn's pickers (`thumbs::PICKER_FPS`) draw at most 15 times a second, the panel's hover previews
+of the open applications (`PanelUi::task_preview`) up to 30. `SKARN_DEBUG_THUMBNAILS=1` shows them all
 in a strip.
 
 **Cursor sessions (`cursor.rs`).** For the portal's Metadata cursor mode: `enter`/`leave` as
@@ -1290,10 +1558,102 @@ port's committed `main` to `$(CARGO_TARGET_DIR)/e2e-qs` and runs them (`SKARN_E2
 under the Vulkan validation layer). A stale-binary guard refuses a `skarn` older than its sources.
 `e2e/README.md` has the harness; `docs/S1-TTY-CHECKLIST.md` what only the real machine can check.
 
+## The native panel (src/panel, src/helpers, panel-proto/, panel-helper/, auth/)
+
+`[general] panel = true` makes Skarn draw a desktop panel itself (user guide: `docs/PANEL.md`; the kit
+and the host: `docs/UI-KIT.md`; the design and its decisions: `docs/design/panel/00-contract.md`).
+With it false there is no helper process, no D-Bus name, no reserved zone, no image held and no extra
+bind: every hook body starts with a test of `self.panel.enabled`, and S1's behaviour is untouched.
+
+**Processes.** Skarn owns all panel state and draws every pixel; two unprivileged helpers, started
+and supervised by Skarn (`src/helpers/`, the generalisation of the portal's supervisor), do what must
+not block or be trusted:
+
+| Process | Crate | Does | Sandbox |
+|---------|-------|------|---------|
+| `skarn-panel-helper` | `panel-helper/` | D-Bus (notification server, tray watcher and host, dbusmenu, MPRIS, logind, desktop activation), PipeWire (own thread), the application catalogue, calculator, stats, weather over `curl`, the clipboard store, the wallpaper scan, and **every untrusted image decode** | Landlock and `no_new_privs`, applied on the first thread before any other exists |
+| `skarn-auth` | `auth/` | PAM for the lock screen, the polkit agent on the system bus | non-dumpable, no core dumps, locked and zeroed secret pages, reduced environment; no `no_new_privs` (`unix_chkpwd` is setuid) |
+
+Each has one `SOCK_SEQPACKET` socket pair to Skarn, its end inherited as an open descriptor: there is
+no path to connect to, and the helpers' environment has no `WAYLAND_DISPLAY`, `DISPLAY` or
+`SKARN_SOCKET`. They are found like the portal (override variable, beside Skarn, `LIBEXECDIR`), and
+`--build-info` gives their 16-byte build id, which must equal Skarn's (a helper built from another
+tree is refused, not restarted). `RestartPolicy` restarts a helper after 1 s, doubling to 30 s, and
+gives up after five restarts in 60 s. A lock that is held never depends on either helper (starting one
+does need skarn-auth to be able to unlock, else it is refused).
+
+**The protocol** (`panel-proto/`, `skarn-panel-proto`) is postcard over the link, with descriptors:
+`Snapshot`, `Upsert`, `Remove` and `Done` batches per domain (apps, tray, audio, notifications,
+players, stats, weather, clipboard, power, wallpapers, prefs and each service's `Status`), typed
+`Req`/`Answer`/`Failure` round trips, latest-wins controls for sliders, transient `Event`s and
+`Watch` sets that switch the expensive domains (stats, weather refresh) on only while a popup shows
+them. Images are premultiplied ARGB8888 in a memfd sealed against shrinking, growing and writing;
+Skarn maps them read-only into the kit's `ImageStore` (a 96 MiB LRU, wallpapers apart, uploads banded
+to 4 MiB a frame). Every message is bounded and validated on receipt (`Validate`, fuzzed): a
+violation is a protocol error and restarts the helper. Secrets travel only from Skarn to skarn-auth,
+in a `Secret` held in one `mlock`ed, `MADV_DONTDUMP` page and zeroed on drop.
+
+**Skarn's side** is `Skarn::panel: Panel`. The link is one non-blocking calloop source with a budget
+per turn; `PanelCore` (`src/panel/core/`) applies batches to the model replica, sends requests and
+controls, and holds the image and clipboard glue, the skarn-auth conversations and the launcher's
+spawns. S1's hooks gain three (`on_panel_config_changed`, `on_panel_service_changed`,
+`on_clipboard_changed`), and `StartupGate` waits for `Portal`, `PanelNames` and `AuthAgent`, for at
+most two seconds, so `[general] startup` runs once the helper owns the notification and tray names.
+
+**Layout of `src/panel/`:**
+
+```
+mod.rs, config.rs   Panel, [panel] and its tables, PanelConfigDiff (what a reload changes)
+stats.rs            the counters of the test socket's panel-stats
+theme.rs            PanelTheme: [decorations] accent and panel_* keys, fonts
+core/               the link, the model replica, requests and controls, images, the clipboard
+                    feed, the skarn-auth glue (auth/), launching
+host.rs, host/      the shell host: surfaces in bands, placement, input and focus, anchors,
+                    timers, the scene (docs/UI-KIT.md section 9)
+zone.rs             the bar's exclusive zone, subtracted in Skarn::work_area
+component.rs        PanelUi (the one ShellSource), Component, PanelPopup, Intent, World
+apply.rs, desk.rs   applying the model to the UI each turn; DeskView (windows, workspaces)
+bar.rs              the bar's items and their order
+workspaces.rs, tasks/, tray/, notifications/, mixer.rs, clock.rs, calendar.rs, control_centre/,
+power_grid.rs, launcher/, clipboard.rs, wallpaper/, lock_screen.rs, idle.rs, polkit.rs, tooltip.rs,
+strings.rs          one module per component (tasks/: grouping, hover previews, the menu, matching
+                    streams and players to windows)
+fixtures.rs, preview.rs, preview/, testkit.rs
+                    the fixture model, the --ui-preview scenes and goldens, the in-process
+                    harness (FakeHelper, FakeAuth, PanelHarness)
+```
+
+**What draws where.** The kit draws (`src/ui/kit/`); the host places kit-drawn surfaces in *bands* of
+the scene: the wallpaper band (below the background layer), the bar, toasts and popups, and the
+**secure band**, which holds the whole lock screen and which captures never contain (the lock branch
+of the scene draws only the lock colour). The clipboard manager, the power grid and the wallpaper
+picker are popups (captured); the polkit dialog is one of S1's modal dialogs (overlay: never
+captured). The bar reserves its strip through `Skarn::work_area`; a layer-shell bar anchored to the
+bottom overlaps it and both zones come out of the windows' area. The wall clock (`WallClock`,
+`src/ui/kit/time.rs`) is a `timerfd` on `CLOCK_REALTIME` with `TFD_TIMER_CANCEL_ON_SET`, armed at the
+next minute, or second while something visible shows seconds: an idle desktop has no timer wake-ups
+and draws no frame. The hover previews and the pickers' thumbnails come from the capture engine's
+views ("Mirrors and thumbnails"): 30 fps for the panel's, 15 for the pickers'.
+
+**The native lock** is `LockPhase::Internal` in `src/lock.rs`: physical keys become
+`KeyAction::LockUi`, the keyboard focus stays none, a client locker is refused unless skarn-auth has
+failed, and only a PAM success in skarn-auth (`unlock_internal(generation)`) ends it. `lock_ready`
+counts a presented frame that held the secure surface of this generation, which is what lets the
+sleep inhibitor go. The idle timers are the panel's (`src/panel/idle.rs`, `[idle] lock_after` and
+`screen_off_after`).
+
+**Tests.** Unit tests beside the code; the helpers' crate tests on private buses (`testkit/`,
+`skarn-testkit`: `PrivateBus`, `PrivatePipeWire`, a fake logind, polkit authority and agent helper,
+MPRIS players, StatusNotifier items, a notification client); the in-process `PanelHarness` on the
+seat harness; `--ui-preview` scenes with model, damage and golden checks (`tests/golden/panel/`);
+the headless scenarios PN-0…PN-55 and K-1…K-7 (`e2e/tests/panel.rs`, `kit.rs`). The test socket's
+`set-wall-clock`, `panel-layout` and `panel-stats` serve them (`docs/PANEL.md`).
+
 ## The Quickshell port
 
-The desktop shell Skarn was built for is not in this repository: it is a Quickshell configuration
-in a git repository of its own, the user's `~/.config/quickshell/skarn`, run as `qs -c skarn` from
+The native panel (above) replaces this shell, which remains available with `[general] panel = false`
+(or beside the panel, see `docs/PANEL.md`). The desktop shell Skarn was built for in S1 is not in this
+repository: it is a Quickshell configuration in a repository of its own, the user's `~/.config/quickshell/skarn`, run as `qs -c skarn` from
 `[general] startup`. It is an ordinary regular client and uses only what Skarn offers every shell,
 so it doubles as the proof that those interfaces suffice:
 
@@ -1322,8 +1682,13 @@ and `main` returns 0. A crash restores nothing.
 
 ## Roadmap
 
-S2: a panel drawn by Skarn itself, fed by a supervised helper (the `skarn-ipc` client and
-`Replica` are ready for it). Window rules, pinned or sticky and always-on-top
-windows; wheel bindings and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an
-HDR file beside the SDR screenshot; blur and animations; a window switcher; keyboard-driven window
-placement; linear-light compositing (blending currently happens in the encoded space); multi-GPU.
+S2, the native panel, is done, and so is milestone EFX (window, layer and panel rules for opacity and
+blur, client-requested blur: `docs/EFFECTS.md`). Follow-ups they left: a vendored layer-shell arrange so a
+client bar can stack above the native panel, panel positions other than the bottom, smooth scrolling,
+compose and dead keys in the panel's text fields, a volume OSD, `first_weekday`, seccomp for the panel
+helper; for the effects, blur of popups of windows and layer surfaces, rules for titlebars and borders,
+and other rule effects than opacity and blur (workspace, size, position: the engine takes new fields).
+Remaining from before: pinned or sticky and always-on-top windows; wheel bindings and touchpad
+workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file beside the SDR screenshot;
+animations; a window switcher; keyboard-driven window placement; linear-light compositing (blending
+currently happens in the encoded space; only the blur is linear); multi-GPU.

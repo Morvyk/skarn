@@ -19,11 +19,22 @@
 //! **Validation (00 §1.7).** With `SKARN_E2E_VALIDATION=1` Skarn runs under the Vulkan
 //! validation layer; the session fails when the layer was not enabled, and when Skarn's log has a
 //! `VUID-` or hazard line by the time it is dropped.
+//!
+//! **Panel sessions (S2, 04 §2.6).** [`SessionBuilder::panel`] turns the panel on
+//! (`[general] panel = true`) with both helpers of this build (`skarn-panel-helper` and a
+//! `skarn-auth` built with its test seams, both behind the stale-binary guard), a private system
+//! bus carrying the fakes of logind and polkit (`skarn-testkit`'s, contract A12), polkit's fake
+//! agent-helper socket, the helpers' test seams (offline, fixture weather, fixed GPU and `/proc`
+//! readings), a lock PAM stack that accepts [`dirs::PANEL_PASSWORD`] only, a wallpaper folder and
+//! desktop entries of the session's, and a fake `xdg-open`; `start` returns once both helpers are
+//! `running`. Tests find the panel's places by their anchors ([`Session::anchor`],
+//! [`Session::click_anchor`]), never by pixel positions. [`SessionBuilder::pipewire`] adds a
+//! private PipeWire daemon at the session's `pipewire-0`.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -32,12 +43,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use skarn_ipc::model::Window;
+use skarn_testkit::{FakeAgentHelper, FakeLogind, FakePolkit, PrivatePipeWire};
 
-use crate::bus::PrivateBus;
-use crate::dirs::{self, Env, PrivateDirs};
+use crate::bus::{self, BusKind, PrivateBus};
+use crate::dirs::{self, Env, PanelDirs, PrivateDirs};
 use crate::image::{Image, Rgb};
 use crate::ipc::Ipc;
-use crate::testctl::{LogicalRect, TestCtl};
+use crate::testctl::{LogicalRect, PanelLayout, PanelStats, TestCtl, WallClockSet};
 use crate::{PATIENCE, Skip, quickshell, tools};
 
 /// How long Skarn may take to become ready (Vulkan device creation dominates; the validation
@@ -54,6 +66,26 @@ const VALIDATION_LAYER_PATH: &str = "/mnt/HDD/Projects/Bounce/.cache/validation/
 const VALIDATION_LIBRARY_PATH: &str = "/mnt/HDD/Projects/Bounce/.cache/validation/usr/lib";
 /// What Skarn logs when it enabled the layer.
 const VALIDATION_ENABLED: &str = "enabling VK_LAYER_KHRONOS_validation";
+
+/// The sources the helpers' protocol crate is built from: Skarn and both helpers link it.
+const PROTO_SOURCES: [&str; 3] = ["panel-proto/src", "panel-proto/build", "panel-proto/build.rs"];
+/// The sources of Skarn's binary (04 TD15), the protocol crate included.
+const SKARN_SOURCES: &[&str] = &[
+    "src",
+    "protocols",
+    "ipc/src",
+    "shaders",
+    "build.rs",
+    PROTO_SOURCES[0],
+    PROTO_SOURCES[1],
+    PROTO_SOURCES[2],
+];
+/// The polkit agent-helper socket's name in a panel session's runtime directory, where the fake
+/// agent helper listens and `SKARN_AUTH_POLKIT_SOCKET` points skarn-auth.
+const AGENT_HELPER_SOCKET: &str = "polkit-agent-helper.socket";
+/// The PipeWire daemon's socket name in the session's runtime directory: every process of the
+/// session finds it by default.
+const PIPEWIRE_SOCKET: &str = "pipewire-0";
 
 /// One output of the session.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +116,14 @@ pub struct SessionBuilder {
     quickshell: Option<PathBuf>,
     quickshell_env: Vec<(OsString, OsString)>,
     parent_env: Option<Env>,
+    panel: bool,
+    pipewire: bool,
+    bus_services: bool,
+    bus_service_files: Vec<(String, String)>,
+    startup: Vec<String>,
+    skarn_env: Vec<(OsString, OsString)>,
+    wait_helpers: bool,
+    alone: bool,
 }
 
 impl Default for SessionBuilder {
@@ -111,6 +151,14 @@ impl SessionBuilder {
             quickshell: None,
             quickshell_env: Vec::new(),
             parent_env: None,
+            panel: false,
+            pipewire: false,
+            bus_services: false,
+            bus_service_files: Vec::new(),
+            startup: Vec::new(),
+            skarn_env: Vec::new(),
+            wait_helpers: true,
+            alone: false,
         }
     }
 
@@ -209,15 +257,79 @@ impl SessionBuilder {
         self
     }
 
+    /// Turns Skarn's panel on (`[general] panel = true`) with everything a panel session has (the
+    /// module's docs, 04 §2.6): a private system bus with the fake logind and polkit, the fake
+    /// agent-helper socket, the helpers' test seams, `TZ=UTC` and `LC_ALL=C.UTF-8`, the session's
+    /// lock PAM stack, wallpaper folder and desktop entries, and the fake `xdg-open`. `start`
+    /// waits until both helpers are `running`.
+    pub fn panel(mut self) -> SessionBuilder {
+        self.panel = true;
+        self
+    }
+
+    /// Runs a private PipeWire daemon (04 §2.6.3: two null sinks, a virtual source, the default
+    /// sink's metadata) whose socket is the session's `$XDG_RUNTIME_DIR/pipewire-0`, so the panel
+    /// helper finds it by default. Skips without `pipewire`.
+    pub fn pipewire(mut self) -> SessionBuilder {
+        self.pipewire = true;
+        self
+    }
+
+    /// Gives the session bus one service directory, [`Session::bus_services_dir`], whose
+    /// `.service` files it may activate (PN-39's canary). `dbus-daemon` notices files written
+    /// there after it started.
+    pub fn bus_services_dir(mut self) -> SessionBuilder {
+        self.bus_services = true;
+        self
+    }
+
+    /// Puts `<name>.service` (`Exec=` `exec`) into the session bus's service directory before the
+    /// bus starts, so that a name nobody owns is activatable from the first moment (PN-39's
+    /// canary: a startup command that reaches the bus before the panel owns the name would start
+    /// it). Implies [`SessionBuilder::bus_services_dir`].
+    pub fn bus_service(mut self, name: &str, exec: &str) -> SessionBuilder {
+        self.bus_services = true;
+        self.bus_service_files.push((name.into(), exec.into()));
+        self
+    }
+
+    /// Runs a copy of Skarn's binary from a directory of the session's own, where no helper sits
+    /// beside it: Skarn looks a helper up next to its executable when its variable names nothing
+    /// that runs, so this is what makes `SKARN_AUTH_HELPER=/nonexistent` leave skarn-auth
+    /// `missing` (PN-36).
+    pub fn skarn_alone(mut self) -> SessionBuilder {
+        self.alone = true;
+        self
+    }
+
+    /// Adds `command` to `[general] startup`, after any a config snippet lists.
+    pub fn startup(mut self, command: &str) -> SessionBuilder {
+        self.startup.push(command.into());
+        self
+    }
+
+    /// Sets `name` in Skarn's own environment, over the seams a panel session gets anyway
+    /// ([`SessionBuilder::panel`]): `SKARN_PANEL_HELPER` naming a script that fails on purpose
+    /// (PN-34), `SKARN_AUTH_HELPER=/nonexistent` (PN-36). Skarn's helpers inherit it.
+    pub fn skarn_env(mut self, name: &str, value: impl Into<OsString>) -> SessionBuilder {
+        self.skarn_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Makes [`SessionBuilder::start`] return when Skarn is ready, without waiting for both
+    /// helpers to run: for the scenarios in which one of them never does (`outdated`, `missing`).
+    /// The panel and `skarn_env` scenarios of a broken helper use it.
+    pub fn without_helper_wait(mut self) -> SessionBuilder {
+        self.wait_helpers = false;
+        self
+    }
+
     /// Starts the session. Behind the gate (contract A32); skips when a tool the session needs
     /// is missing; panics when Skarn does not start.
     pub fn start(self) -> Result<Session, Skip> {
         crate::gate()?;
-        let skarn = binary(
-            "skarn",
-            "SKARN_E2E_SKARN",
-            &["src", "protocols", "ipc/src", "shaders", "build.rs"],
-        );
+        let skarn = binary("skarn", "SKARN_E2E_SKARN", SKARN_SOURCES);
+        let helpers = self.panel.then(panel_helpers);
         let portal = self.portal.then(|| {
             binary(
                 "xdg-desktop-portal-skarn",
@@ -238,15 +350,61 @@ impl SessionBuilder {
         let validation = std::env::var_os("SKARN_E2E_VALIDATION").is_some_and(|v| v == "1");
 
         let dirs = PrivateDirs::new().expect("cannot make the session's directories");
+        let skarn = if self.alone {
+            let dir = dirs.path().join("skarn-alone");
+            fs::create_dir(&dir).expect("cannot make the directory of Skarn's copy");
+            let copy = dir.join("skarn");
+            fs::copy(&skarn, &copy).expect("cannot copy Skarn's binary");
+            copy
+        } else {
+            skarn
+        };
         let parent = self.parent_env.clone().unwrap_or_else(dirs::process_env);
-        // The bus itself gets the base environment with an address that leads nowhere.
-        let bus = PrivateBus::start(&dirs.run, &dirs::base_env(&parent, &dirs, "unix:path=/nonexistent"))?;
-        let base = dirs::base_env(&parent, &dirs, bus.address());
+        // The buses themselves get the base environment with addresses that lead nowhere.
+        let bus_env = dirs::base_env(&parent, &dirs, "unix:path=/nonexistent", None);
+        let bus_services = self.bus_services.then(|| {
+            let dir = dirs.path().join("dbus-services");
+            fs::create_dir_all(&dir).expect("cannot make the bus's service directory");
+            for (name, exec) in &self.bus_service_files {
+                fs::write(
+                    dir.join(format!("{name}.service")),
+                    format!("[D-BUS Service]\nName={name}\nExec={exec}\n"),
+                )
+                .expect("cannot write a bus service file");
+            }
+            dir
+        });
+        let bus = bus::start(BusKind::Session, &dirs.run, &bus_env, bus_services.as_deref())?;
+        let system_bus = match self.panel {
+            true => Some(bus::start(BusKind::System, &dirs.run, &bus_env, None)?),
+            false => None,
+        };
+        let mut base = dirs::base_env(
+            &parent,
+            &dirs,
+            bus.address(),
+            system_bus.as_ref().map(PrivateBus::address),
+        );
+        let panel = match (&system_bus, &helpers) {
+            (Some(system), Some(helpers)) => {
+                let files = PanelDirs::create(&dirs, &profile_dir()).expect("cannot make the panel's files");
+                dirs::panel_env(&mut base, &files);
+                Some(PanelSession::start(files, helpers.clone(), system.address(), &dirs.run))
+            }
+            _ => None,
+        };
+        let pipewire = match self.pipewire {
+            true => Some(
+                PrivatePipeWire::start_in(&dirs.run, PIPEWIRE_SOCKET)
+                    .map_err(|skarn_testkit::Skip(reason)| Skip(reason))?,
+            ),
+            false => None,
+        };
 
         let config_dir = dirs.config.join("skarn");
         fs::create_dir_all(&config_dir).unwrap();
         let config_path = config_dir.join("config.toml");
-        let config = self.config_text(&dirs.pictures);
+        let config = self.config_text(&dirs.pictures, panel.as_ref().map(|panel| &panel.dirs));
         fs::write(&config_path, &config).unwrap();
 
         let mut skarn_env = base.clone();
@@ -255,6 +413,14 @@ impl SessionBuilder {
         skarn_env.insert("NO_COLOR".into(), "1".into());
         if let Some(portal) = &portal {
             skarn_env.insert("SKARN_PORTAL".into(), portal.into());
+        }
+        if let Some(panel) = &panel {
+            for (name, value) in panel_seams(&panel.helpers, &dirs.run, panel.dirs.proc.as_deref()) {
+                skarn_env.insert(name.into(), value);
+            }
+        }
+        for (name, value) in &self.skarn_env {
+            skarn_env.insert(name.clone(), value.clone());
         }
         if validation {
             for (name, value) in validation_env(&parent) {
@@ -275,32 +441,18 @@ impl SessionBuilder {
         args.push("--test-socket".into());
         args.push(test_socket.clone().into());
 
-        let (ready_read, ready_write) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("cannot make the ready pipe");
-        // The write end is inherited (not close-on-exec) for as long as the spawn takes.
-        rustix::io::fcntl_setfd(&ready_write, rustix::io::FdFlags::empty()).unwrap();
-        args.push("--ready-fd".into());
-        args.push(ready_write.as_raw_fd().to_string().into());
-
         let log_path = dirs.logs.join("skarn.log");
-        let log = File::create(&log_path).unwrap();
-        let child = Command::new(&skarn)
-            .args(&args)
-            .env_clear()
-            .envs(&skarn_env)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap_or_else(|err| panic!("cannot start {}: {err}", skarn.display()));
-        drop(ready_write);
+        let (child, ready_read) = spawn_skarn(&skarn, &args, &skarn_env, &log_path);
 
         let mut session = Session {
             skarn: Mutex::new(child),
             skarn_path: skarn,
+            skarn_args: args,
+            skarn_env,
             pid: 0,
             ready: Value::Null,
             wayland_display: String::new(),
+            xwayland: self.xwayland,
             x_display: None,
             outputs: self.outputs.iter().map(|spec| spec.name.clone()).collect(),
             ctl: None,
@@ -312,33 +464,18 @@ impl SessionBuilder {
             qs_env: Mutex::new(Env::new()),
             readbacks: Mutex::new(0),
             log_path,
+            log_start: 0,
             config_path,
+            panel,
+            pipewire,
+            bus_services,
+            system_bus,
             bus,
             dirs,
             finished: AtomicBool::new(false),
+            wait_helpers: self.wait_helpers,
         };
-        let ready = session.read_ready(ready_read);
-        session.pid = ready["pid"].as_u64().expect("the ready line has no pid") as u32;
-        session.wayland_display = ready["wayland_display"]
-            .as_str()
-            .expect("the ready line has no wayland_display")
-            .to_owned();
-        let test_socket = ready["test_socket"]
-            .as_str()
-            .expect("Skarn serves no test socket")
-            .to_owned();
-        let ipc_socket = ready["ipc_socket"].as_str().map(PathBuf::from);
-        session.ready = ready;
-        session.ctl = Some(TestCtl::connect(Path::new(&test_socket)).expect("cannot connect to the test socket"));
-        if validation && !session.log().contains(VALIDATION_ENABLED) {
-            panic!("SKARN_E2E_VALIDATION=1 but Skarn did not enable the validation layer (is it installed?)");
-        }
-        if let Some(path) = ipc_socket {
-            session.ipc = Some(Ipc::connect(&path).expect("cannot connect to the IPC"));
-        }
-        if self.xwayland {
-            session.x_display = Some(session.wait_x_display());
-        }
+        session.connect(ready_read);
         if let Some(source) = &self.quickshell {
             let installed = quickshell::install(source, &session.dirs.config, &session.dirs.path().join("pam"))
                 .unwrap_or_else(|err| panic!("cannot copy the Quickshell config {}: {err}", source.display()));
@@ -351,14 +488,29 @@ impl SessionBuilder {
         Ok(session)
     }
 
-    /// The config file's text.
-    fn config_text(&self, pictures: &Path) -> String {
+    /// The config file's text; `panel` holds a panel session's files.
+    fn config_text(&self, pictures: &Path, panel: Option<&PanelDirs>) -> String {
         let mut config: toml::Table = toml::from_str(&format!(
             "[general]\nexport_environment = false\nkeyboard_layout = \"us\"\nportal = {}\nxwayland = {}\n\
              [ipc]\nenable = true\n",
             self.portal, self.xwayland
         ))
         .unwrap();
+        if let Some(panel) = panel {
+            let text = |path: &Path| toml::Value::from(path.to_string_lossy().into_owned());
+            let mut lock = toml::Table::new();
+            lock.insert("pam_config_dir".into(), text(&panel.pam));
+            let mut wallpaper = toml::Table::new();
+            wallpaper.insert("folder".into(), text(&panel.wallpapers));
+            let mut panel_table = toml::Table::new();
+            panel_table.insert("wallpaper".into(), wallpaper.into());
+            config["general"]
+                .as_table_mut()
+                .unwrap()
+                .insert("panel".into(), true.into());
+            config.insert("lock".into(), lock.into());
+            config.insert("panel".into(), panel_table.into());
+        }
         let mut outputs = toml::Table::new();
         for spec in &self.outputs {
             if let Some(scale) = spec.scale {
@@ -382,6 +534,15 @@ impl SessionBuilder {
                 "a config snippet has a [binds] table: use SessionBuilder::bind (contract A32)"
             );
             merge(&mut config, table);
+        }
+        if !self.startup.is_empty() {
+            let general = config["general"].as_table_mut().unwrap();
+            let startup = general
+                .entry("startup")
+                .or_insert_with(|| toml::Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("[general] startup is not a list");
+            startup.extend(self.startup.iter().map(|command| toml::Value::from(command.as_str())));
         }
         let mut binds = toml::Table::new();
         for (n, spec) in self.outputs.iter().enumerate().take(9) {
@@ -531,13 +692,143 @@ pub fn validation_failures(log: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The panel's helpers of this build, behind the stale-binary guard: `skarn-panel-helper`
+/// (`$SKARN_E2E_PANEL_HELPER`, else next to the test executable) and `skarn-auth`
+/// (`$SKARN_E2E_AUTH`, else next to it), which must have been built with its test seams: without
+/// them it would ignore `SKARN_AUTH_POLKIT_SOCKET` and talk to the machine's polkit agent helper.
+fn panel_helpers() -> PanelHelpers {
+    let sources = |own: &'static str| {
+        let mut sources = vec![own];
+        sources.extend(PROTO_SOURCES);
+        sources
+    };
+    let panel = binary(
+        "skarn-panel-helper",
+        "SKARN_E2E_PANEL_HELPER",
+        &sources("panel-helper/src"),
+    );
+    let auth = binary("skarn-auth", "SKARN_E2E_AUTH", &sources("auth/src"));
+    let output = Command::new(&auth)
+        .arg("--build-info")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|err| panic!("cannot run {} --build-info: {err}", auth.display()));
+    let info = String::from_utf8_lossy(&output.stdout);
+    if !auth_has_seams(&info) {
+        panic!(
+            "{} says {:?}: the panel sessions need skarn-auth's test seams (make e2e-build, or cargo build -p \
+             skarn-auth --features test-seams)",
+            auth.display(),
+            info.trim()
+        );
+    }
+    PanelHelpers { panel, auth }
+}
+
+/// Whether `skarn-auth --build-info`'s line says the binary has its test seams.
+fn auth_has_seams(build_info: &str) -> bool {
+    let line = build_info.trim_end();
+    line.starts_with("skarn-auth ") && line.ends_with(" test-seams=yes")
+}
+
+/// The binaries of a panel session's helpers.
+#[derive(Clone, Debug)]
+pub struct PanelHelpers {
+    pub panel: PathBuf,
+    pub auth: PathBuf,
+}
+
+/// The variables Skarn gets in a panel session, which its helpers inherit (04 §2.2, 00 §1.7):
+/// this build's helpers, no network, the fixture forecast, fixed GPU readings, the session's fake
+/// `/proc` when there is one ([`PanelDirs::proc`]), and the fake polkit agent-helper socket.
+fn panel_seams(helpers: &PanelHelpers, run: &Path, proc: Option<&Path>) -> Vec<(&'static str, OsString)> {
+    let mut weather = OsString::from("file://");
+    weather.push(quickshell::weather_fixture());
+    let mut seams = vec![
+        ("SKARN_PANEL_HELPER", helpers.panel.clone().into()),
+        ("SKARN_AUTH_HELPER", helpers.auth.clone().into()),
+        ("SKARN_PANEL_OFFLINE", "1".into()),
+        ("SKARN_PANEL_WEATHER_URL", weather),
+        ("SKARN_PANEL_GPU_STATS", dirs::PANEL_GPU_STATS.into()),
+        ("SKARN_AUTH_POLKIT_SOCKET", run.join(AGENT_HELPER_SOCKET).into()),
+    ];
+    // Without the fixture the helper reads the machine's `/proc` (read only).
+    if let Some(proc) = proc {
+        seams.push(("SKARN_PANEL_PROC", proc.into()));
+    }
+    seams
+}
+
+/// Starts Skarn with `args` and the whole environment `env`, its output appended to `log`, and
+/// returns it with the read end of its ready pipe (`--ready-fd`).
+fn spawn_skarn(skarn: &Path, args: &[OsString], env: &Env, log: &Path) -> (Child, OwnedFd) {
+    let (ready_read, ready_write) =
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("cannot make the ready pipe");
+    // The write end is inherited (not close-on-exec) for as long as the spawn takes.
+    rustix::io::fcntl_setfd(&ready_write, rustix::io::FdFlags::empty()).unwrap();
+    // Appended: a restarted Skarn's log follows the first one's, so nothing of either is lost.
+    let log = OpenOptions::new().create(true).append(true).open(log).unwrap();
+    let child = Command::new(skarn)
+        .args(args)
+        .arg("--ready-fd")
+        .arg(ready_write.as_raw_fd().to_string())
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap_or_else(|err| panic!("cannot start {}: {err}", skarn.display()));
+    drop(ready_write);
+    (child, ready_read)
+}
+
+/// What only a panel session has: its files, its helpers and the fakes on its system bus.
+pub struct PanelSession {
+    pub dirs: PanelDirs,
+    pub helpers: PanelHelpers,
+    pub logind: FakeLogind,
+    pub polkit: FakePolkit,
+    pub agent_helper: FakeAgentHelper,
+}
+
+impl PanelSession {
+    /// Starts the fakes on the system bus at `system_bus`, and the agent-helper socket in `run`.
+    fn start(dirs: PanelDirs, helpers: PanelHelpers, system_bus: &str, run: &Path) -> PanelSession {
+        let logind = FakeLogind::start(system_bus);
+        let polkit = FakePolkit::start(system_bus);
+        let agent_helper = FakeAgentHelper::start(&run.join(AGENT_HELPER_SOCKET), system_bus);
+        PanelSession {
+            dirs,
+            helpers,
+            logind,
+            polkit,
+            agent_helper,
+        }
+    }
+}
+
+/// One of the panel's helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperKind {
+    /// skarn-panel-helper.
+    Panel,
+    /// skarn-auth.
+    Auth,
+}
+
 /// A running session.
 pub struct Session {
     skarn: Mutex<Child>,
     skarn_path: PathBuf,
+    /// Skarn's arguments but `--ready-fd`, and its whole environment: a restart reuses them.
+    skarn_args: Vec<OsString>,
+    skarn_env: Env,
     pid: u32,
     ready: Value,
     wayland_display: String,
+    xwayland: bool,
     x_display: Option<String>,
     outputs: Vec<String>,
     ctl: Option<TestCtl>,
@@ -550,14 +841,320 @@ pub struct Session {
     qs_env: Mutex<Env>,
     readbacks: Mutex<u32>,
     log_path: PathBuf,
+    /// Where the running Skarn's part of the log starts (after a restart, past the first's).
+    log_start: u64,
     config_path: PathBuf,
+    /// Dropped before the buses, so the fakes leave them while they still run.
+    panel: Option<PanelSession>,
+    pipewire: Option<PrivatePipeWire>,
+    bus_services: Option<PathBuf>,
+    system_bus: Option<PrivateBus>,
     bus: PrivateBus,
     dirs: PrivateDirs,
     /// The validation check already ran (it runs once, on drop or when asked).
     finished: AtomicBool,
+    /// [`SessionBuilder::without_helper_wait`] not called: `connect` waits for both helpers.
+    wait_helpers: bool,
 }
 
 impl Session {
+    /// Reads the ready line of the Skarn just started and connects to it: the test socket, the
+    /// IPC, XWayland's display, and in a panel session both helpers `running`.
+    fn connect(&mut self, ready_read: OwnedFd) {
+        let ready = self.read_ready(ready_read);
+        self.pid = ready["pid"].as_u64().expect("the ready line has no pid") as u32;
+        self.wayland_display = ready["wayland_display"]
+            .as_str()
+            .expect("the ready line has no wayland_display")
+            .to_owned();
+        let test_socket = ready["test_socket"]
+            .as_str()
+            .expect("Skarn serves no test socket")
+            .to_owned();
+        let ipc_socket = ready["ipc_socket"].as_str().map(PathBuf::from);
+        self.ready = ready;
+        self.ctl = Some(TestCtl::connect(Path::new(&test_socket)).expect("cannot connect to the test socket"));
+        if self.validation && !self.run_log().contains(VALIDATION_ENABLED) {
+            panic!("SKARN_E2E_VALIDATION=1 but Skarn did not enable the validation layer (is it installed?)");
+        }
+        self.ipc = ipc_socket.map(|path| Ipc::connect(&path).expect("cannot connect to the IPC"));
+        self.x_display = self.xwayland.then(|| self.wait_x_display());
+        if self.panel.is_some() && self.wait_helpers {
+            self.wait_helpers_running();
+        }
+    }
+
+    /// Waits until `panel-stats` shows both helpers `running`; fails at once when one cannot
+    /// run (`failed`, `missing`, `outdated`).
+    fn wait_helpers_running(&self) {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            let stats = self.panel_stats();
+            let helpers = [
+                ("skarn-panel-helper", &stats.helpers.panel),
+                ("skarn-auth", &stats.helpers.auth),
+            ];
+            if helpers.iter().all(|(_, helper)| helper.state == "running") {
+                return;
+            }
+            for (name, helper) in helpers {
+                if matches!(helper.state.as_str(), "failed" | "missing" | "outdated" | "disabled") {
+                    panic!("{name} is {}:\n{}", helper.state, self.log_tail(40));
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "the helpers were not running after {READY_TIMEOUT:?} (panel {}, auth {}):\n{}",
+                    stats.helpers.panel.state,
+                    stats.helpers.auth.state,
+                    self.log_tail(40)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stops Skarn as a logout would (SIGTERM) and waits until it exited and, in a panel session,
+    /// both helpers did too (they exit when their link closes): the helper that outlives Skarn
+    /// fails the test. The buses, the fakes and PipeWire keep running. Returns Skarn's exit
+    /// status; after it only [`Session::restart_skarn`] makes the session usable again.
+    pub fn stop_skarn(&mut self) -> ExitStatus {
+        if let Some(status) = self.skarn.get_mut().unwrap().try_wait().unwrap() {
+            return status;
+        }
+        let helpers: Vec<u32> = match self.panel {
+            Some(_) => {
+                let stats = self.panel_stats();
+                [stats.helpers.panel.pid, stats.helpers.auth.pid]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let skarn = self.skarn.get_mut().unwrap();
+        if let Some(pid) = rustix::process::Pid::from_raw(skarn.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let deadline = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = skarn.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = skarn.kill();
+                let _ = skarn.wait();
+                panic!("Skarn did not exit {PATIENCE:?} after SIGTERM:\n{}", self.log_tail(40));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.ctl = None;
+        self.ipc = None;
+        let left = || {
+            helpers
+                .iter()
+                .copied()
+                .filter(|&pid| running(pid))
+                .collect::<Vec<u32>>()
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !left().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = left();
+        if !left.is_empty() {
+            kill_and_wait(&left);
+            panic!(
+                "the helpers {left:?} outlived Skarn by {PATIENCE:?}:\n{}",
+                self.log_tail(40)
+            );
+        }
+        status
+    }
+
+    /// Stops Skarn ([`Session::stop_skarn`]) and starts it again in the same directories with the
+    /// same config, buses, fakes and PipeWire, as a user logging in again would; returns once it
+    /// is ready (in a panel session, once both helpers run again). A running `qs` is restarted
+    /// with it.
+    pub fn restart_skarn(&mut self) {
+        let qs = self.qs_pid().is_some();
+        self.stop_qs();
+        self.stop_skarn();
+        self.log_start = fs::metadata(&self.log_path).map(|meta| meta.len()).unwrap_or(0);
+        let (child, ready_read) = spawn_skarn(&self.skarn_path, &self.skarn_args, &self.skarn_env, &self.log_path);
+        *self.skarn.get_mut().unwrap() = child;
+        self.x_display = None;
+        self.connect(ready_read);
+        if qs {
+            self.start_qs();
+        }
+    }
+
+    /// The part of Skarn's log the running Skarn wrote.
+    fn run_log(&self) -> String {
+        let log = fs::read(&self.log_path).unwrap_or_default();
+        let start = (self.log_start as usize).min(log.len());
+        String::from_utf8_lossy(&log[start..]).into_owned()
+    }
+
+    /// The panel session's parts; panics in a session without the panel.
+    pub fn panel(&self) -> &PanelSession {
+        self.panel
+            .as_ref()
+            .expect("not a panel session: SessionBuilder::panel starts one")
+    }
+
+    /// The private system bus's address (a panel session's); `None` elsewhere, where the address
+    /// leads nowhere.
+    pub fn system_bus_address(&self) -> Option<&str> {
+        self.system_bus.as_ref().map(PrivateBus::address)
+    }
+
+    /// The fake logind on the system bus.
+    pub fn logind(&self) -> &FakeLogind {
+        &self.panel().logind
+    }
+
+    /// The fake polkit authority on the system bus.
+    pub fn polkit(&self) -> &FakePolkit {
+        &self.panel().polkit
+    }
+
+    /// The fake polkit agent helper skarn-auth's `SKARN_AUTH_POLKIT_SOCKET` leads to.
+    pub fn agent_helper(&self) -> &FakeAgentHelper {
+        &self.panel().agent_helper
+    }
+
+    /// The private PipeWire daemon; panics in a session without one ([`SessionBuilder::pipewire`]).
+    pub fn pipewire(&self) -> &PrivatePipeWire {
+        self.pipewire
+            .as_ref()
+            .expect("no PipeWire: SessionBuilder::pipewire starts one")
+    }
+
+    /// The private PipeWire daemon, to stop or restart it.
+    pub fn pipewire_mut(&mut self) -> &mut PrivatePipeWire {
+        self.pipewire
+            .as_mut()
+            .expect("no PipeWire: SessionBuilder::pipewire starts one")
+    }
+
+    /// The session bus's service directory ([`SessionBuilder::bus_services_dir`]).
+    pub fn bus_services_dir(&self) -> Option<&Path> {
+        self.bus_services.as_deref()
+    }
+
+    /// `panel-layout` on `output` (contract A13): the bar, the anchors, the open popups and toasts,
+    /// and the lock. Panics with the panel off.
+    pub fn panel_layout(&self, output: &str) -> PanelLayout {
+        self.ctl().panel_layout(output)
+    }
+
+    /// `dialog`: the polkit dialog's title, message, dot count and line, `None` when none is open.
+    pub fn dialog(&self) -> Option<crate::testctl::DialogInfo> {
+        self.ctl().dialog()
+    }
+
+    /// `panel-stats` (contract A13): the panel's counters and both helpers.
+    pub fn panel_stats(&self) -> PanelStats {
+        self.ctl().panel_stats()
+    }
+
+    /// `set-wall-clock` (contract A13): the panel's wall clock from `set`, a pass-through to
+    /// [`TestCtl::set_wall_clock`] (it answers `{}` with the panel off too).
+    pub fn set_wall_clock(&self, set: WallClockSet) {
+        self.ctl().set_wall_clock(set);
+    }
+
+    /// The helper's process id while it runs (from `panel-stats`).
+    pub fn helper_pid(&self, kind: HelperKind) -> Option<u32> {
+        let stats = self.panel_stats();
+        match kind {
+            HelperKind::Panel => stats.helpers.panel.pid,
+            HelperKind::Auth => stats.helpers.auth.pid,
+        }
+    }
+
+    /// Waits until the panel shows the anchor `key` on `output` and returns its rectangle,
+    /// output-local and logical.
+    pub fn anchor(&self, output: &str, key: &str) -> LogicalRect {
+        crate::wait_until(&format!("the panel's anchor {key:?} on {output}"), PATIENCE, || {
+            self.panel_layout(output).anchor(key).map(|anchor| anchor.rect)
+        })
+    }
+
+    /// Clicks (left button) the centre of the anchor `key` on `output` once it shows, and returns
+    /// its rectangle ([`Session::anchor`]).
+    pub fn click_anchor(&self, output: &str, key: &str) -> LogicalRect {
+        let rect = self.anchor(output, key);
+        let (x, y) = self.output_origin(output);
+        self.ctl().click(
+            x + f64::from(rect.x) + f64::from(rect.width) / 2.0,
+            y + f64::from(rect.y) + f64::from(rect.height) / 2.0,
+        );
+        rect
+    }
+
+    /// Where `output` is in the global logical space (from the IPC).
+    pub fn output_origin(&self, output: &str) -> (f64, f64) {
+        let outputs = self.ipc().outputs();
+        let found = outputs
+            .iter()
+            .find(|candidate| candidate.name.as_str() == output)
+            .unwrap_or_else(|| panic!("no output {output} in the IPC's outputs"));
+        (f64::from(found.logical.x), f64::from(found.logical.y))
+    }
+
+    /// Every line containing `text` in the session's logs: Skarn's (with its helpers' stderr), each
+    /// client's, the fake `xdg-open`'s `opened-urls`, and in a panel session the fakes' records
+    /// (`logind: Suspend false`, `polkit: RegisterAuthenticationAgent …`,
+    /// `agent-helper: <user> <cookie> Correct`).
+    pub fn logs_contain(&self, text: &str) -> Vec<String> {
+        let mut files: Vec<PathBuf> = fs::read_dir(&self.dirs.logs)
+            .map(|entries| entries.filter_map(|entry| Some(entry.ok()?.path())).collect())
+            .unwrap_or_default();
+        files.sort();
+        let mut lines: Vec<String> = files
+            .iter()
+            .filter_map(|file| fs::read(file).ok())
+            .flat_map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if let Some(panel) = &self.panel {
+            lines.extend(panel.logind.calls().into_iter().map(|call| format!("logind: {call}")));
+            lines.extend(panel.polkit.calls().into_iter().map(|call| format!("polkit: {call}")));
+            lines.extend(panel.agent_helper.sessions().into_iter().map(|session| {
+                format!(
+                    "agent-helper: {} {} {:?}",
+                    session.user, session.cookie, session.verdict
+                )
+            }));
+        }
+        lines.retain(|line| line.contains(text));
+        lines
+    }
+
+    /// The processes of the session that are neither its buses nor its PipeWire daemon (found by
+    /// their `XDG_RUNTIME_DIR`): after [`Session::stop_skarn`], what outlived Skarn. A process that
+    /// made itself undumpable (skarn-auth) hides its environment and is not among them:
+    /// `stop_skarn` checks the helpers by their pids.
+    pub fn leftover_processes(&self) -> Vec<u32> {
+        let daemons: Vec<u32> = [Some(self.bus.pid())]
+            .into_iter()
+            .chain([self.system_bus.as_ref().map(PrivateBus::pid)])
+            .chain([self.pipewire.as_ref().map(PrivatePipeWire::pid)])
+            .flatten()
+            .collect();
+        session_processes(&self.dirs.run)
+            .into_iter()
+            .filter(|pid| !daemons.contains(pid) && running(*pid))
+            .collect()
+    }
+
     /// Reads the ready line, failing with Skarn's log when it exits or takes too long.
     fn read_ready(&self, fd: std::os::fd::OwnedFd) -> Value {
         let mut file = File::from(fd);
@@ -602,7 +1199,7 @@ impl Session {
 
     /// Waits for XWayland's display name in Skarn's log (`xwayland ready display=":1"`).
     fn wait_x_display(&self) -> String {
-        crate::wait_until("XWayland to be ready", PATIENCE, || x_display_in(&self.log()))
+        crate::wait_until("XWayland to be ready", PATIENCE, || x_display_in(&self.run_log()))
     }
 
     /// Starts `qs -c skarn` on the installed config (again, after [`Session::stop_qs`]), with
@@ -954,6 +1551,8 @@ impl Drop for Session {
         }
         drop(skarn);
         kill_and_wait(&children);
+        // The fakes release their names while the system bus still runs.
+        drop(self.panel.take());
         // Then whatever of the session still runs, wherever it was reparented to: what `qs`
         // started detached (`wl-copy`), a client's own children (`cliphist store` under
         // `wl-paste --watch`). Each has the session's `XDG_RUNTIME_DIR`, and one still running
@@ -1233,7 +1832,7 @@ mod tests {
 
     #[test]
     fn the_config_merges_snippets_over_the_harness_settings() {
-        let text = builder().config_text(Path::new("/tmp/p"));
+        let text = builder().config_text(Path::new("/tmp/p"), None);
         let config: toml::Table = toml::from_str(&text).unwrap();
         let general = config["general"].as_table().unwrap();
         assert_eq!(general["export_environment"].as_bool(), Some(false));
@@ -1264,7 +1863,7 @@ mod tests {
     fn a_snippet_may_not_bring_binds() {
         SessionBuilder::new()
             .config("[binds]\n\"Super+X\" = \"exit\"\n")
-            .config_text(Path::new("/tmp"));
+            .config_text(Path::new("/tmp"), None);
     }
 
     #[test]
@@ -1363,5 +1962,126 @@ mod tests {
         fs::write(dir.path().join("qs.log"), "").unwrap();
         assert_eq!(unique_path(dir.path(), "qs", "log"), dir.path().join("qs-2.log"));
         assert_eq!(unique_path(dir.path(), "skarn", "log"), dir.path().join("skarn.log"));
+    }
+
+    #[test]
+    fn a_session_without_the_panel_leaves_it_off() {
+        let text = builder().config_text(Path::new("/tmp/p"), None);
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        assert!(config["general"].get("panel").is_none());
+        assert!(config.get("panel").is_none());
+        assert!(config.get("lock").is_none());
+    }
+
+    /// A panel session's config: the panel on, the lock's PAM stack and the wallpaper folder of the
+    /// session's, a snippet's `[panel]` keys merged beside them, and `startup` commands after a
+    /// snippet's.
+    #[test]
+    fn a_panel_session_s_config() {
+        let dirs = PrivateDirs::new().unwrap();
+        let panel = PanelDirs::create(&dirs, Path::new("/nonexistent")).unwrap();
+        let builder = SessionBuilder::new()
+            .panel()
+            .config("[general]\nstartup = [\"first\"]\n[panel]\nheight = 50\n")
+            .startup("e2e-probe bus-owners --out x org.freedesktop.Notifications");
+        let text = builder.config_text(&dirs.pictures, Some(&panel));
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(config["general"]["panel"].as_bool(), Some(true));
+        assert_eq!(
+            config["lock"]["pam_config_dir"].as_str(),
+            Some(&*panel.pam.to_string_lossy())
+        );
+        assert_eq!(
+            config["panel"]["wallpaper"]["folder"].as_str(),
+            Some(&*panel.wallpapers.to_string_lossy())
+        );
+        assert_eq!(config["panel"]["height"].as_integer(), Some(50));
+        let startup: Vec<&str> = config["general"]["startup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| command.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            startup,
+            ["first", "e2e-probe bus-owners --out x org.freedesktop.Notifications"]
+        );
+        // Without a snippet's list, the builder's commands are the list.
+        let text = SessionBuilder::new()
+            .startup("true")
+            .config_text(Path::new("/tmp"), None);
+        let config: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(config["general"]["startup"].as_array().unwrap().len(), 1);
+    }
+
+    /// The helpers get this build's binaries and every seam of 04 §2.2, and nothing leads to the
+    /// network or the machine's polkit.
+    #[test]
+    fn the_panel_seams() {
+        let helpers = PanelHelpers {
+            panel: "/b/skarn-panel-helper".into(),
+            auth: "/b/skarn-auth".into(),
+        };
+        let seams = panel_seams(&helpers, Path::new("/tmp/s/run"), Some(Path::new("/tmp/s/proc")));
+        let get = |name: &str| {
+            seams
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_str().unwrap().to_owned())
+        };
+        assert_eq!(get("SKARN_PANEL_HELPER").as_deref(), Some("/b/skarn-panel-helper"));
+        assert_eq!(get("SKARN_AUTH_HELPER").as_deref(), Some("/b/skarn-auth"));
+        assert_eq!(get("SKARN_PANEL_OFFLINE").as_deref(), Some("1"));
+        let weather = get("SKARN_PANEL_WEATHER_URL").unwrap();
+        assert!(weather.starts_with("file:///") && weather.ends_with("fixtures/open-meteo.json"));
+        assert!(Path::new(weather.strip_prefix("file://").unwrap()).is_file());
+        assert_eq!(get("SKARN_PANEL_GPU_STATS").as_deref(), Some(dirs::PANEL_GPU_STATS));
+        assert_eq!(
+            get("SKARN_AUTH_POLKIT_SOCKET").as_deref(),
+            Some("/tmp/s/run/polkit-agent-helper.socket")
+        );
+        assert_eq!(get("SKARN_PANEL_PROC").as_deref(), Some("/tmp/s/proc"));
+        let seams = panel_seams(&helpers, Path::new("/tmp/s/run"), None);
+        assert!(!seams.iter().any(|(key, _)| *key == "SKARN_PANEL_PROC"));
+    }
+
+    #[test]
+    fn only_a_skarn_auth_with_its_seams_is_taken() {
+        assert!(auth_has_seams("skarn-auth 0.1.0 build=0a1b test-seams=yes\n"));
+        assert!(!auth_has_seams("skarn-auth 0.1.0 build=0a1b test-seams=no\n"));
+        assert!(!auth_has_seams(""));
+        assert!(!auth_has_seams("something-else test-seams=yes"));
+    }
+
+    /// The guard's sources: Skarn and both helpers are rebuilt when the protocol crate changes.
+    #[test]
+    fn the_stale_guard_covers_the_protocol_crate() {
+        let root = repo_root();
+        for source in SKARN_SOURCES
+            .iter()
+            .chain(&PROTO_SOURCES)
+            .chain(&["panel-helper/src", "auth/src"])
+        {
+            assert!(root.join(source).exists(), "{source} does not exist");
+        }
+        for source in PROTO_SOURCES {
+            assert!(SKARN_SOURCES.contains(&source));
+        }
+    }
+
+    /// A restarted Skarn's log is appended to the first one's.
+    #[test]
+    fn skarn_s_log_is_appended_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("skarn.log");
+        fs::write(&log, "first run\n").unwrap();
+        let args = [OsString::from("-c"), OsString::from("echo second run")];
+        let env: Env = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]
+            .into_iter()
+            .collect();
+        let (mut child, _ready) = spawn_skarn(Path::new("/bin/sh"), &args, &env, &log);
+        // `sh -c … --ready-fd N` takes the extra arguments as $0 and $1.
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "first run\nsecond run\n");
     }
 }

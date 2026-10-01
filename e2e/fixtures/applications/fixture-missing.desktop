@@ -1,0 +1,8 @@
+# skarn-e2e: its TryExec names a program that is nowhere, so the launcher leaves it out.
+[Desktop Entry]
+Type=Application
+Name=Fixture Missing
+Icon=fixture-app
+TryExec=skarn-e2e-no-such-program
+Exec=skarn-e2e-no-such-program
+Categories=Utility;

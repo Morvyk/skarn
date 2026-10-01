@@ -1,0 +1,36 @@
+[package]
+name = "skarn-panel-helper-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Fuzz targets of skarn-panel-helper: cargo fuzz run decode | markup (nightly, cargo-fuzz)"
+
+# Not a member of Skarn's workspace, and not part of `make check`: it needs a nightly toolchain and
+# cargo-fuzz. Run from panel-helper/: `cargo +nightly fuzz run decode` (or `markup`). The targets
+# call `skarn_panel_helper::images::fuzzing` and `skarn_panel_helper::services::markup::fuzzing`,
+# whose bodies the crate's own tests also run over mutated input.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+skarn-panel-helper = { path = ".." }
+
+# Its own workspace, so that Skarn's does not claim it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markup"
+path = "fuzz_targets/markup.rs"
+test = false
+doc = false
+bench = false

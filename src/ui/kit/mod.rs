@@ -8,7 +8,8 @@
 //! [`FocusStop`]s for the keyboard and the [`ScrollArea`]s. The widgets in [`widgets`] are
 //! functions that append to a frame. Nothing is measured while laying out: text gets the line
 //! height its style reserves ([`Theme::line`]) and is fitted into its rectangle (ellipsised if
-//! it is too long) only when it is painted.
+//! it is too long) only when it is painted. The panel's surfaces, which size themselves to their
+//! text, measure it while laying out ([`layout::LayoutCx`], [`measure::TextMeasure`]).
 //!
 //! A frame is kept until something it was built from changes, so hit testing and keyboard
 //! navigation ([`nav`]) work on the cached frame and input never lays anything out again.
@@ -29,19 +30,33 @@
 //! them. Colours are straight 8-bit sRGB ([`Rgba`]) like the decoration colours; everything is
 //! drawn as sRGB SDR content and converted for HDR outputs by the shaders, as decorations are.
 
+pub mod image;
+pub mod layout;
+pub mod measure;
 pub mod nav;
 pub mod paint;
+pub mod raster;
+pub mod shape;
+pub mod text;
 pub mod text_edit;
+pub mod time;
 pub mod widgets;
 
-use std::collections::HashMap;
+pub use image::{Fit, ImageKey, RoundClip};
+pub use shape::{Caps, Paint, Shape, SmallStops};
+pub use text::{RichText, Span};
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use smithay::{
     input::pointer::CursorIcon,
     utils::{Logical, Point, Rectangle, Size},
 };
 
-use crate::decor::{buttons::Glyph, DecorationsConfig, IconSource, Rgba};
+use crate::{
+    decor::{buttons::Glyph, DecorationsConfig, IconSource, Rgba},
+    panel::theme::PanelTheme,
+};
 
 /// A widget's identity across frames: the hash of a stable key (see [`widget_id`]).
 pub type WidgetId = u64;
@@ -89,16 +104,34 @@ pub enum TextStyle {
     Heading,
 }
 
-/// A font size (logical pixels) and weight; the family is `[decorations] font`.
+/// A font: size (logical pixels), weight and family.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Font {
     pub size: f32,
     pub bold: bool,
+    pub family: FontFamily,
+}
+
+/// Which configured family a [`Font`] uses. Only the choice travels in a frame, so `Font` stays
+/// `Copy` and primitives stay cheap to compare; the names come from the config when the text is
+/// measured or painted ([`Decorations::family_name`](crate::decor::Decorations::family_name)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    /// `[decorations] font`: the dialogs and the titles (`""`: fontconfig's sans-serif).
+    #[default]
+    Ui,
+    /// `[panel] font` ("JetBrainsMono Nerd Font").
+    Panel,
+    /// Nerd Font icon glyphs: the panel font when it is a Nerd Font, else the first installed of
+    /// "Symbols Nerd Font Mono" and "Symbols Nerd Font", else the panel font anyway (02 §4.4;
+    /// resolved once the fonts are loaded, see
+    /// [`TextRenderer::glyphs_family`](crate::decor::text::TextRenderer::glyphs_family)).
+    Glyphs,
 }
 
 /// Line height relative to the font size, the one [`TextRenderer`](crate::decor::text::TextRenderer)
 /// rasterises with, so the lines a layout reserves are the lines text is drawn in.
-const LINE_HEIGHT_SCALE: f32 = 1.25;
+pub(crate) const LINE_HEIGHT_SCALE: f32 = 1.25;
 
 /// The dialogs' colours, corner radius and font, from `[decorations]`.
 ///
@@ -115,7 +148,8 @@ pub struct Theme {
     pub text: Rgba,
     /// Secondary text: `inactive_text`.
     pub text_dim: Rgba,
-    /// Primary buttons, selections and switched-on switches: `active_border`.
+    /// Primary buttons, selections and switched-on switches: `accent` (contract A4; no longer
+    /// `active_border`, which is only a border).
     pub accent: Rgba,
     /// Text and glyphs on [`Theme::accent`]: black or white, whichever contrasts more with it.
     pub on_accent: Rgba,
@@ -136,12 +170,35 @@ pub struct Theme {
     /// The [`Decorations::generation`](crate::decor::Decorations::generation) this theme was
     /// built from.
     pub generation: u64,
+    /// The family of every font of the theme: [`FontFamily::Ui`] for the dialogs,
+    /// [`FontFamily::Panel`] for the panel.
+    pub family: FontFamily,
+    /// A selection, an open button, the current tab.
+    pub active: Rgba,
+    /// Dividers, and the tracks of sliders and rings.
+    pub divider: Rgba,
+    /// Warnings and middling readings.
+    pub warning: Rgba,
+    /// Success.
+    pub positive: Rgba,
+    /// The colour of drop shadows: black at 40 %.
+    pub shadow: Rgba,
+    /// Corner radius of buttons and cells (the dialogs round them as their cards, the panel less).
+    pub control_radius: i32,
 }
+
+/// Black at 40 %: the drop shadow of every card (02 §3.2, a constant, 02 §13.3).
+const SHADOW: Rgba = Rgba::rgba(0, 0, 0, 0x66);
 
 impl Theme {
     /// The theme for the (sanitised) decorations config `config` of generation `generation`.
+    ///
+    /// The tokens the dialogs did not have are derived, so they keep their look: `active` is the
+    /// accent at 25 %, `divider` the outline, `warning` and `positive` Breeze Dark's, and buttons
+    /// are rounded like cards.
     pub fn new(config: &DecorationsConfig, generation: u64) -> Theme {
-        let accent = config.active_border.with_alpha(255);
+        let accent = config.accent.with_alpha(255);
+        let radius = config.corner_radius.clamp(6, 16);
         Theme {
             card: config.active_background.with_alpha(255),
             tile: config.inactive_background.with_alpha(255),
@@ -153,34 +210,64 @@ impl Theme {
             danger: config.close_hover,
             outline: config.inactive_border,
             scrim: Rgba::rgba(0, 0, 0, 0x80),
-            radius: config.corner_radius.clamp(6, 16),
+            radius,
             font_size: config.font_size,
             bold: config.bold,
             generation,
+            family: FontFamily::Ui,
+            active: accent.with_alpha(0x40),
+            divider: config.inactive_border,
+            warning: Rgba::rgb(0xf6, 0x74, 0x00),
+            positive: Rgba::rgb(0x27, 0xae, 0x60),
+            shadow: SHADOW,
+            control_radius: radius,
+        }
+    }
+
+    /// The panel's palette (03 §1.4) for the kit's widgets: every colour keeps its alpha (the
+    /// panel is translucent, unlike the dialogs' opaque cards), cards are rounded by 6 and
+    /// buttons and cells by 4, and every font is the panel's family.
+    pub fn panel(theme: &PanelTheme, generation: u64) -> Theme {
+        Theme {
+            card: theme.popup,
+            tile: theme.card,
+            text: theme.text,
+            text_dim: theme.subtext,
+            accent: theme.accent,
+            on_accent: theme.on_accent,
+            hover: theme.card_hover,
+            danger: theme.negative,
+            outline: theme.border,
+            // The polkit dialog's and the weather card's scrim (03 §1.4).
+            scrim: Rgba::rgba(0, 0, 0, 0x59),
+            radius: 6,
+            font_size: theme.font_size,
+            bold: false,
+            generation,
+            family: FontFamily::Panel,
+            active: theme.card_active,
+            divider: theme.divider,
+            warning: theme.neutral,
+            positive: theme.positive,
+            shadow: SHADOW,
+            control_radius: 4,
         }
     }
 
     /// The font of `style`.
     pub fn font(&self, style: TextStyle) -> Font {
         let u = self.font_size;
-        match style {
-            TextStyle::Title => Font {
-                size: u * 1.4,
-                bold: true,
-            },
-            TextStyle::Body => Font {
-                size: u,
-                bold: self.bold,
-            },
-            TextStyle::Strong => Font { size: u, bold: true },
-            TextStyle::Caption => Font {
-                size: u * 0.9,
-                bold: self.bold,
-            },
-            TextStyle::Heading => Font {
-                size: u * 0.9,
-                bold: true,
-            },
+        let (size, bold) = match style {
+            TextStyle::Title => (u * 1.4, true),
+            TextStyle::Body => (u, self.bold),
+            TextStyle::Strong => (u, true),
+            TextStyle::Caption => (u * 0.9, self.bold),
+            TextStyle::Heading => (u * 0.9, true),
+        };
+        Font {
+            size,
+            bold,
+            family: self.family,
         }
     }
 
@@ -251,12 +338,21 @@ pub struct WidgetState {
     pub focus_visible: bool,
     /// Scroll offsets of the scroll views, in logical pixels from the top of their content.
     pub scroll: HashMap<WidgetId, i32>,
+    /// The selected item of each virtual list or grid, by index: the keyboard moves it without
+    /// the items being laid out ([`widgets::grid`], [`nav`]).
+    pub selected: HashMap<WidgetId, usize>,
 }
 
 impl WidgetState {
     /// The scroll offset of scroll view `id`, as last set (the layout clamps it).
     pub fn scroll_offset(&self, id: WidgetId) -> i32 {
         self.scroll.get(&id).copied().unwrap_or(0)
+    }
+
+    /// The selected item of virtual list or grid `id`, as last set (the layout clamps it).
+    #[cfg_attr(not(test), allow(dead_code))] // The panel's lists (CMP.*).
+    pub fn selected(&self, id: WidgetId) -> Option<usize> {
+        self.selected.get(&id).copied()
     }
 }
 
@@ -293,7 +389,8 @@ pub enum Prim {
         align: Align,
         clip: Option<Rect>,
     },
-    /// An application or window icon, scaled into the square centred in `rect`.
+    /// An application or window icon, scaled into the square centred in `rect`. Looked up off
+    /// the main thread (02 §5.3): the square stays empty until the icon arrives.
     Icon {
         key: PrimKey,
         rect: Rect,
@@ -319,30 +416,101 @@ pub enum Prim {
         color: Rgba,
         clip: Option<Rect>,
     },
+    /// A picture of the image store (02 §5): `fit` into `rect`, rounded with `radii`, then cut
+    /// to `round` (another rounded rectangle, for a picture larger than its card, whose corners
+    /// then replace `radii`) and to `clip`; drawn at `opacity` (255: opaque). Until the picture
+    /// is there (unknown, evicted, still uploading) its slot shows `placeholder` as a fill with
+    /// the picture's radii, or nothing.
+    Image {
+        key: PrimKey,
+        rect: Rect,
+        image: ImageKey,
+        fit: Fit,
+        radii: [f32; 4],
+        round: Option<RoundClip>,
+        opacity: u8,
+        placeholder: Option<Rgba>,
+        clip: Option<Rect>,
+    },
+    /// Wrapped text (02 §4.2): lines of `rect`'s width, top-aligned in it and aligned in the width
+    /// as `align` says, at most `max_lines` of them and no more than `rect` holds, the last one
+    /// ellipsised when there is more. Links are drawn in `link_color` and underlined.
+    Paragraph {
+        key: PrimKey,
+        rect: Rect,
+        text: Arc<RichText>,
+        font: Font,
+        color: Rgba,
+        link_color: Rgba,
+        max_lines: u16,
+        align: Align,
+        clip: Option<Rect>,
+    },
+    /// A secret (02 §4.5): `len` dots in a row (at most [`text::MAX_DOTS`], and as many as
+    /// `rect` holds), centred vertically and aligned as `align` says, never the text itself.
+    Dots {
+        key: PrimKey,
+        rect: Rect,
+        len: u16,
+        font: Font,
+        color: Rgba,
+        align: Align,
+        clip: Option<Rect>,
+    },
+    /// A vector shape (02 §6.1) in `rect`, rasterised on the CPU at the output's scale and drawn
+    /// as a texture covering `rect`.
+    Shape {
+        key: PrimKey,
+        rect: Rect,
+        shape: Shape,
+        clip: Option<Rect>,
+    },
+    /// The soft shadow of the rounded box `rect` (02 §6.2), drawn by the GPU: the box grown by
+    /// `spread` and moved by `offset` (logical pixels), blurred by a Gaussian of standard
+    /// deviation `blur` (logical pixels), in `color` where the box covers fully. It reaches 3σ
+    /// past its box; `rect` is the card's, and a card drawn after its shadow covers it.
+    Shadow {
+        key: PrimKey,
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        spread: i32,
+        offset: (i32, i32),
+        color: Rgba,
+        clip: Option<Rect>,
+    },
 }
 
 impl Prim {
     /// The primitive's identity.
-    // Read by the tests; the painter takes it apart itself.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn key(&self) -> PrimKey {
         match self {
             Prim::Fill { key, .. }
             | Prim::Text { key, .. }
             | Prim::Icon { key, .. }
             | Prim::Glyph { key, .. }
-            | Prim::Thumb { key, .. } => *key,
+            | Prim::Thumb { key, .. }
+            | Prim::Image { key, .. }
+            | Prim::Paragraph { key, .. }
+            | Prim::Dots { key, .. }
+            | Prim::Shape { key, .. }
+            | Prim::Shadow { key, .. } => *key,
         }
     }
 
-    /// Where the primitive is drawn, before clipping.
+    /// Where the primitive is drawn, before clipping (a shadow's box: the shadow reaches past it).
     pub fn rect(&self) -> Rect {
         match self {
             Prim::Fill { rect, .. }
             | Prim::Text { rect, .. }
             | Prim::Icon { rect, .. }
             | Prim::Glyph { rect, .. }
-            | Prim::Thumb { rect, .. } => *rect,
+            | Prim::Thumb { rect, .. }
+            | Prim::Image { rect, .. }
+            | Prim::Paragraph { rect, .. }
+            | Prim::Dots { rect, .. }
+            | Prim::Shape { rect, .. }
+            | Prim::Shadow { rect, .. } => *rect,
         }
     }
 
@@ -353,7 +521,35 @@ impl Prim {
             | Prim::Text { clip, .. }
             | Prim::Icon { clip, .. }
             | Prim::Glyph { clip, .. }
-            | Prim::Thumb { clip, .. } => *clip,
+            | Prim::Thumb { clip, .. }
+            | Prim::Image { clip, .. }
+            | Prim::Paragraph { clip, .. }
+            | Prim::Dots { clip, .. }
+            | Prim::Shape { clip, .. }
+            | Prim::Shadow { clip, .. } => *clip,
+        }
+    }
+}
+
+/// How a [`Prim::Image`] is drawn (see there): [`Frame::image`]'s options, by default covering
+/// its rectangle, square, opaque, with nothing in its place until it is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageStyle {
+    pub fit: Fit,
+    pub radii: [f32; 4],
+    pub round: Option<RoundClip>,
+    pub opacity: u8,
+    pub placeholder: Option<Rgba>,
+}
+
+impl Default for ImageStyle {
+    fn default() -> ImageStyle {
+        ImageStyle {
+            fit: Fit::Cover,
+            radii: [0.0; 4],
+            round: None,
+            opacity: 255,
+            placeholder: None,
         }
     }
 }
@@ -365,6 +561,40 @@ pub struct Hit {
     /// Already cut to the scroll viewport the widget is in.
     pub rect: Rect,
     pub cursor: CursorIcon,
+    /// How hovering it is timed (the panel's host, 02 §9.3; the dialogs ignore it).
+    pub opts: HitOpts,
+}
+
+/// How the panel's host times hovering a widget (02 §9.3): the delay before it hears
+/// `HoverEnter`, the grace before `HoverLeave` (the pointer may come back meanwhile and it hears
+/// neither), and whether it has a tooltip, which is due after the pointer rested on it for
+/// [`TOOLTIP_DELAY`]. By default hovering is told at once and there is no tooltip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitOpts {
+    pub hover_delay: Duration,
+    pub leave_grace: Duration,
+    pub tooltip: bool,
+}
+
+/// How long the pointer rests on a widget before its tooltip is due (02 §7.6).
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// The direction a scroll view scrolls or a drag area follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Axis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+/// A widget that captures the pointer while a button is held on it (a slider): the panel's host
+/// sends it the drag's start, every move wherever the pointer goes, and its end (02 §9.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragArea {
+    pub id: WidgetId,
+    /// Already cut to the scroll viewport the widget is in.
+    pub rect: Rect,
+    pub axis: Axis,
 }
 
 /// A widget the keyboard can focus.
@@ -379,6 +609,9 @@ pub struct FocusStop {
     /// The group of widgets laid out in rows (a grid of tiles) the widget is in: Left and Right
     /// walk the group in reading order ([`nav`]).
     pub group: Option<WidgetId>,
+    /// Whether it takes typed text (a text field): the panel's keyboard gives it every key that
+    /// types, bound or not, and keeps the keys that edit text away from navigation (02 §9.7).
+    pub text: bool,
 }
 
 /// A scroll view of a frame.
@@ -389,14 +622,20 @@ pub struct ScrollArea {
     pub viewport: Rect,
     /// The height of everything in it.
     pub content_height: i32,
-    /// The offset the frame was laid out at (clamped to the content).
+    /// The offset the frame was laid out at (clamped to the content), along `axis`.
     pub offset: i32,
+    /// Which way it scrolls; a horizontal one (a row of chips) is as wide as `content_width`.
+    pub axis: Axis,
+    pub content_width: i32,
 }
 
 impl ScrollArea {
-    /// The largest offset: the content's bottom at the viewport's bottom.
+    /// The largest offset: the content's far end at the viewport's far end.
     pub fn max_offset(&self) -> i32 {
-        (self.content_height - self.viewport.size.h).max(0)
+        match self.axis {
+            Axis::Vertical => (self.content_height - self.viewport.size.h).max(0),
+            Axis::Horizontal => (self.content_width - self.viewport.size.w).max(0),
+        }
     }
 }
 
@@ -413,6 +652,11 @@ pub struct Frame {
     pub stops: Vec<FocusStop>,
     /// The scroll views.
     pub scrolls: Vec<ScrollArea>,
+    /// The widgets that capture the pointer while pressed, back to front.
+    pub drags: Vec<DragArea>,
+    /// The virtual lists and grids: each is one focus stop whose items the keyboard walks by
+    /// index ([`nav`]).
+    pub virtuals: Vec<widgets::grid::VirtualArea>,
     /// The viewport of the scroll view being laid out, which everything added is cut to.
     clip: Option<Rect>,
     /// The scroll view being laid out.
@@ -522,29 +766,180 @@ impl Frame {
         });
     }
 
+    /// The picture `image` in `rect`, drawn as `style` says. A transparent one (`opacity` 0)
+    /// keeps its place, like a transparent fill.
+    pub fn image(&mut self, key: PrimKey, rect: Rect, image: ImageKey, style: ImageStyle) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        let ImageStyle {
+            fit,
+            radii,
+            round,
+            opacity,
+            placeholder,
+        } = style;
+        self.prims.push(Prim::Image {
+            key,
+            rect,
+            image,
+            fit,
+            radii,
+            round,
+            opacity,
+            placeholder,
+            clip,
+        });
+    }
+
+    /// The paragraph `text` in `rect` (see [`Prim::Paragraph`]); blank text adds nothing. The
+    /// text is shared, so a frame laid out again holds the same paragraph without copying it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paragraph(
+        &mut self,
+        key: PrimKey,
+        rect: Rect,
+        text: &Arc<RichText>,
+        font: Font,
+        color: Rgba,
+        link_color: Rgba,
+        max_lines: u16,
+        align: Align,
+    ) {
+        if rect.is_empty() || max_lines == 0 || text.is_blank() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Paragraph {
+            key,
+            rect,
+            text: Arc::clone(text),
+            font,
+            color,
+            link_color,
+            max_lines,
+            align,
+            clip,
+        });
+    }
+
+    /// `len` dots in `rect` for a secret of `len` characters (see [`Prim::Dots`]); none adds
+    /// nothing.
+    pub fn dots(&mut self, key: PrimKey, rect: Rect, len: usize, font: Font, color: Rgba, align: Align) {
+        if rect.is_empty() || len == 0 {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Dots {
+            key,
+            rect,
+            len: len.min(usize::from(text::MAX_DOTS)) as u16,
+            font,
+            color,
+            align,
+            clip,
+        });
+    }
+
+    /// The shape `shape` in `rect` (see [`Prim::Shape`]). One that draws nothing (an arc swept
+    /// over 0°) keeps its place, like a transparent fill, so an animation never adds or removes an
+    /// element.
+    pub fn shape(&mut self, key: PrimKey, rect: Rect, shape: Shape) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Shape { key, rect, shape, clip });
+    }
+
+    /// The shadow of the rounded box `rect` (see [`Prim::Shadow`]), added before the card that
+    /// casts it so that the card covers it. A transparent one keeps its place, like a transparent
+    /// fill.
+    // For cards inside a surface (the components, CMP.*); a surface's own shadow is the host's
+    // (`src/panel/host/scene.rs`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadow(
+        &mut self,
+        key: PrimKey,
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        spread: i32,
+        offset: (i32, i32),
+        color: Rgba,
+    ) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Shadow {
+            key,
+            rect,
+            radii,
+            blur,
+            spread,
+            offset,
+            color,
+            clip,
+        });
+    }
+
     /// Makes `rect` act on widget `id` for the pointer (the part inside the current scroll
     /// viewport; nothing when none of it is).
     pub fn hit(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon) {
+        self.hit_with(id, rect, cursor, HitOpts::default());
+    }
+
+    /// [`Frame::hit`] with its hover timed as `opts` says (the panel's host).
+    pub fn hit_with(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon, opts: HitOpts) {
+        if let Some(rect) = self.cut(rect) {
+            self.hits.push(Hit { id, rect, cursor, opts });
+        }
+    }
+
+    /// Makes `rect` a drag area of widget `id` following `axis` (the part inside the current
+    /// scroll viewport; nothing when none of it is). It is a hit as well, with `cursor`.
+    pub fn drag(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon, axis: Axis) {
+        if let Some(rect) = self.cut(rect) {
+            self.hits.push(Hit {
+                id,
+                rect,
+                cursor,
+                opts: HitOpts::default(),
+            });
+            self.drags.push(DragArea { id, rect, axis });
+        }
+    }
+
+    /// `rect` cut to the current scroll viewport, `None` when nothing of it is left.
+    fn cut(&self, rect: Rect) -> Option<Rect> {
         let rect = match self.clip {
-            Some(clip) => match rect.intersection(clip) {
-                Some(rect) => rect,
-                None => return,
-            },
+            Some(clip) => rect.intersection(clip)?,
             None => rect,
         };
-        if !rect.is_empty() {
-            self.hits.push(Hit { id, rect, cursor });
-        }
+        (!rect.is_empty()).then_some(rect)
     }
 
     /// Makes widget `id` at `rect` focusable (the next stop in tab order).
     pub fn stop(&mut self, id: WidgetId, rect: Rect) {
+        self.push_stop(id, rect, false);
+    }
+
+    /// Makes text field `id` at `rect` focusable: a stop that takes typed text.
+    pub fn text_stop(&mut self, id: WidgetId, rect: Rect) {
+        self.push_stop(id, rect, true);
+    }
+
+    fn push_stop(&mut self, id: WidgetId, rect: Rect, text: bool) {
         let (scroll, group) = (self.scroll, self.group);
         self.stops.push(FocusStop {
             id,
             rect,
             scroll,
             group,
+            text,
         });
     }
 
@@ -579,6 +974,11 @@ impl Frame {
         self.stops.iter().find(|stop| stop.id == id)
     }
 
+    /// Virtual list or grid `id`.
+    pub fn virtual_area(&self, id: WidgetId) -> Option<&widgets::grid::VirtualArea> {
+        self.virtuals.iter().find(|area| area.id == id)
+    }
+
     /// Scroll view `id`.
     pub fn scroll_area(&self, id: WidgetId) -> Option<&ScrollArea> {
         self.scrolls.iter().find(|area| area.id == id)
@@ -590,6 +990,11 @@ impl Frame {
             .iter()
             .rev()
             .find(|area| area.viewport.to_f64().contains(point))
+    }
+
+    /// The front-most drag area containing `point`.
+    pub fn drag_at(&self, point: Point<f64, Logical>) -> Option<&DragArea> {
+        self.drags.iter().rev().find(|area| area.rect.to_f64().contains(point))
     }
 }
 
@@ -725,10 +1130,12 @@ mod tests {
     #[test]
     fn default_theme_follows_the_decorations() {
         let theme = Theme::new(&DecorationsConfig::default(), 7);
-        assert_eq!(theme.card, Rgba::rgb(0x2b, 0x2b, 0x31));
-        assert_eq!(theme.tile, Rgba::rgb(0x1e, 0x1e, 0x22));
-        assert_eq!(theme.text, Rgba::rgb(0xec, 0xec, 0xee));
-        assert_eq!(theme.accent, Rgba::rgb(0x4c, 0x5a, 0x78));
+        // Breeze Dark (contract A4).
+        assert_eq!(theme.card, Rgba::rgb(0x27, 0x2c, 0x31));
+        assert_eq!(theme.tile, Rgba::rgb(0x20, 0x24, 0x28));
+        assert_eq!(theme.text, Rgba::rgb(0xfc, 0xfc, 0xfc));
+        assert_eq!(theme.accent, Rgba::rgb(0x3d, 0xae, 0xe9));
+        assert_eq!(theme.danger, Rgba::rgb(0xda, 0x44, 0x53));
         assert_eq!(theme.hover, Rgba::rgba(0xff, 0xff, 0xff, 0x28));
         assert_eq!(theme.hover_overlay(true).a, 0x58);
         assert_eq!(theme.radius, 10);
@@ -739,12 +1146,26 @@ mod tests {
             theme.font(TextStyle::Title),
             Font {
                 size: 13.0 * 1.4,
-                bold: true
+                bold: true,
+                family: FontFamily::Ui,
             }
         );
         assert_eq!(theme.line(TextStyle::Title), 23);
         assert_eq!(theme.line(TextStyle::Caption), 15);
         assert!(!theme.font(TextStyle::Body).bold && theme.font(TextStyle::Heading).bold);
+        // The panel's tokens, derived so the dialogs keep their look (02 §3.2).
+        assert_eq!(theme.family, FontFamily::Ui);
+        assert_eq!(theme.active, Rgba::rgba(0x3d, 0xae, 0xe9, 0x40));
+        assert_eq!(theme.divider, theme.outline);
+        assert_eq!(theme.warning, Rgba::rgb(0xf6, 0x74, 0x00));
+        assert_eq!(theme.positive, Rgba::rgb(0x27, 0xae, 0x60));
+        assert_eq!(theme.shadow, Rgba::rgba(0, 0, 0, 0x66));
+        assert_eq!(theme.control_radius, theme.radius);
+        let panel = Theme {
+            family: FontFamily::Panel,
+            ..theme.clone()
+        };
+        assert_eq!(panel.font(TextStyle::Caption).family, FontFamily::Panel);
 
         // Translucent backgrounds become opaque; the radius stays in 6..=16.
         let config = DecorationsConfig {
@@ -760,6 +1181,15 @@ mod tests {
             ..DecorationsConfig::default()
         };
         assert_eq!(Theme::new(&round, 1).radius, 16);
+
+        // The accent is `accent`, opaque; `active_border` is only the focused window's border.
+        let accented = DecorationsConfig {
+            accent: Rgba::rgba(0x11, 0x22, 0x33, 0x44),
+            active_border: Rgba::rgb(0xff, 0x00, 0x00),
+            ..DecorationsConfig::default()
+        };
+        assert_eq!(Theme::new(&accented, 1).accent, Rgba::rgb(0x11, 0x22, 0x33));
+        assert_eq!(Theme::new(&accented, 1).on_accent, Rgba::rgb(255, 255, 255));
     }
 
     #[test]
@@ -774,15 +1204,17 @@ mod tests {
         let grey = Rgba::rgb(0x77, 0x77, 0x77);
         assert!((contrast(grey, white) - 4.48).abs() < 0.01, "{}", contrast(grey, white));
 
-        // Text on the accent is white on the default dark blue, black on a light accent.
+        // Text on the accent is white on a dark blue, black on a light accent (Breeze's blue
+        // included).
         assert_eq!(on_colour(Rgba::rgb(0x4c, 0x5a, 0x78)), white);
         assert_eq!(on_colour(Rgba::rgb(0xe0, 0xe0, 0xa0)), black);
         assert_eq!(on_colour(Rgba::rgb(0xff, 0xcc, 0x00)), black);
-        let light = DecorationsConfig {
-            active_border: Rgba::rgb(0xa0, 0xd0, 0xff),
+        assert_eq!(Theme::new(&DecorationsConfig::default(), 1).on_accent, black);
+        let dark = DecorationsConfig {
+            accent: Rgba::rgb(0x4c, 0x5a, 0x78),
             ..DecorationsConfig::default()
         };
-        assert_eq!(Theme::new(&light, 1).on_accent, black);
+        assert_eq!(Theme::new(&dark, 1).on_accent, white);
         // Whatever the accent, the chosen colour is readable on it (4.5:1 is always reachable
         // with black or white: their contrasts multiply to at least 21).
         for accent in [

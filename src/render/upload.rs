@@ -35,6 +35,9 @@ pub(super) struct UploadBatch {
     pub staging: Vec<(vk::Buffer, vk::DeviceMemory)>,
     /// Textures written by `cb`, kept alive until it is submitted.
     pub textures: Vec<VulkanTexture>,
+    /// The bytes copied into `staging` so far: the batch is submitted before the next frame, so
+    /// this is what the frame being prepared has copied ([`VulkanRenderer::pending_upload_bytes`]).
+    pub bytes: usize,
 }
 
 /// Per-surface cache of the texture backing a `wl_shm` buffer, keyed by renderer context.
@@ -85,6 +88,7 @@ impl VulkanRenderer {
             cb,
             staging: Vec::new(),
             textures: Vec::new(),
+            bytes: 0,
         });
         Ok(cb)
     }
@@ -418,8 +422,77 @@ impl VulkanRenderer {
         if let Some(staging) = staging {
             batch.staging.push(staging);
         }
+        batch.bytes += total;
         batch.textures.push(texture.clone());
         Ok(())
+    }
+
+    /// The bytes of pixels copied for upload since the last frame was submitted: the upload
+    /// batch goes to the GPU right before the next frame, so a caller that spreads a large
+    /// upload over frames (the kit's image store, 02 §5.2) keeps this under its budget.
+    pub fn pending_upload_bytes(&self) -> usize {
+        self.upload.as_ref().map_or(0, |batch| batch.bytes)
+    }
+
+    /// Submits the uploads recorded so far without waiting for them. A frame submits them
+    /// first anyway; this is for a frame that renders nothing (no damage) while a large upload
+    /// goes on band by band, whose next band would otherwise wait for a frame that renders.
+    pub fn submit_uploads(&mut self) -> Result<(), VulkanError> {
+        self.flush_uploads()
+    }
+
+    /// An empty texture of `size` pixels in `format`, to be filled with
+    /// [`VulkanRenderer::update_memory_rows`] (02 §5.2): `import_memory` copies every row into a
+    /// staging buffer at once, which for a 4K wallpaper is 33 MB on the calling thread in one
+    /// frame. Its contents are undefined until every row was written: the caller draws it only
+    /// then.
+    pub fn create_memory_texture(
+        &mut self,
+        format: Fourcc,
+        size: Size<i32, BufferCoord>,
+    ) -> Result<VulkanTexture, VulkanError> {
+        let entry = self.upload_format(format)?;
+        self.create_upload_texture(entry, size, false)
+    }
+
+    /// Uploads rows `rows` of `texture` from `data`, the whole image with rows `stride` bytes
+    /// apart (a stride wider than the texture's rows is allowed: the helpers' images may pad
+    /// them). The first call on a texture made by [`VulkanRenderer::create_memory_texture`]
+    /// initialises it; later calls keep what earlier ones wrote.
+    pub fn update_memory_rows(
+        &mut self,
+        texture: &VulkanTexture,
+        data: &[u8],
+        stride: usize,
+        rows: std::ops::Range<i32>,
+    ) -> Result<(), VulkanError> {
+        if texture.0.kind != TextureKind::Uploaded {
+            return Err(VulkanError::Other(
+                "update_memory_rows: only uploaded textures accept uploads".into(),
+            ));
+        }
+        let size = texture.size();
+        let row_bytes = size.w as usize * texture.0.bpp;
+        let (start, end) = (rows.start.clamp(0, size.h), rows.end.clamp(0, size.h));
+        if stride < row_bytes {
+            return Err(VulkanError::Other(format!(
+                "update_memory_rows: stride {stride} is shorter than a row ({row_bytes} bytes)"
+            )));
+        }
+        if end <= start {
+            return Ok(());
+        }
+        let needed = (end as usize - 1) * stride + row_bytes;
+        if data.len() < needed {
+            return Err(VulkanError::UnexpectedSize {
+                expected: needed,
+                actual: data.len(),
+            });
+        }
+        let band = Rectangle::new((0, start).into(), (size.w, end - start).into());
+        // SAFETY: `data` covers every byte of rows `start..end` at `stride` (checked above), and
+        // `upload_rects` reads nothing outside `band`.
+        unsafe { self.upload_rects(texture, data.as_ptr(), stride, &[band]) }
     }
 }
 

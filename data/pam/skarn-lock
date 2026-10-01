@@ -1,0 +1,7 @@
+#%PAM-1.0
+# Skarn's lock screen: the password of the user who is logged in, checked by pam_unix alone. No
+# `include login` and so no pam_faillock: a mistyped password at the lock does not count towards
+# locking the account. `[lock] pam_service` and `pam_config_dir` in Skarn's config choose another
+# stack. Installed by `make install` in $(PAMDIR), /etc/pam.d unless a package sets another.
+auth       required     pam_unix.so
+account    required     pam_unix.so

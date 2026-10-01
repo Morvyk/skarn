@@ -16,9 +16,22 @@
 //! window protocols), created first so that neither side waits for the other. Each says who
 //! calls it.
 
-use smithay::{desktop::Window, output::Output, reexports::wayland_server::protocol::wl_output::WlOutput};
+use std::sync::Arc;
 
-use crate::state::{KeyboardFocusTarget, Skarn};
+use smithay::{
+    desktop::Window,
+    output::Output,
+    reexports::wayland_server::{
+        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+        Client,
+    },
+    wayland::selection::SelectionSource,
+};
+
+use crate::{
+    selection::OwnedSelection,
+    state::{KeyboardFocusTarget, Skarn},
+};
 
 bitflags::bitflags! {
     /// What changed about a window, for [`Skarn::on_window_changed`]. Several bits may come at
@@ -56,6 +69,30 @@ pub enum ActivityKind {
     Pointer,
 }
 
+/// Who owns the clipboard now, for [`Skarn::on_clipboard_changed`] (the panel's clipboard
+/// history, S2 CORE.4). The primary selection is never reported.
+#[derive(Clone, Debug)]
+pub enum ClipboardOwner {
+    /// A Wayland client, through `wl_data_device` or a data-control device: `source` to ask for
+    /// the data, and `client`, the one that set it, when it is known (for `wl_data_device` the
+    /// one with the keyboard focus, which Smithay requires). Who the client is (its pid, app id,
+    /// sandbox) is looked up by the bodies that care, not at every copy.
+    Client {
+        source: SelectionSource,
+        client: Option<Client>,
+    },
+    /// An X client, through the XWM, offering `mime_types`.
+    X11 { mime_types: Vec<String> },
+    /// Skarn itself (a screenshot, OCR text, a calculator result), or an entry of the panel's
+    /// clipboard history put back (`from_history`).
+    Skarn {
+        selection: Arc<OwnedSelection>,
+        from_history: bool,
+    },
+    /// Nobody: the clipboard was cleared.
+    None,
+}
+
 #[cfg(test)]
 thread_local! {
     /// How often [`Skarn::on_user_activity`] ran on this thread: the tests' way to tell that
@@ -87,8 +124,10 @@ impl Skarn {
         self.ui_window_closed(window);
         self.portal_window_closed(window);
         self.ipc_window_closed(window);
+        self.effects_window_closed(window);
         self.workspace_window_closed(window);
         self.ftm.mark_dirty();
+        self.panel_desk_dirty();
     }
 
     /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
@@ -99,6 +138,7 @@ impl Skarn {
     pub fn on_window_opened(&mut self, window: &Window) {
         self.ipc_window_opened(window);
         self.ftm.mark_dirty();
+        self.panel_desk_dirty();
     }
 
     /// Something about `window` changed, as `change` says. Called from:
@@ -125,12 +165,14 @@ impl Skarn {
             self.window_icon_changed(window);
         }
         self.ipc_window_changed(window, change);
+        self.effects_window_changed(window, change);
         if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
             self.ftm.mark_dirty();
         }
         if change.contains(WindowChange::URGENT) {
             self.workspace_protocol_changed();
         }
+        self.panel_desk_dirty();
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -145,10 +187,16 @@ impl Skarn {
     /// freezes the compositor.
     pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         self.ipc_focus_changed(focus);
+        // After the IPC followed the focus: the subject reads `focused` from it.
+        self.effects_focus_changed();
         self.workspace_focus_changed(focus);
         self.activation_focus_changed(focus);
         self.shortcuts_inhibit_focus_changed(focus);
         self.ftm.mark_dirty();
+        // A panel surface whose keyboard was taken closes (A26).
+        self.panel_focus_changed(focus);
+        // Only marks and wakes: the keyboard is locked here.
+        self.panel_desk_dirty();
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
@@ -159,6 +207,7 @@ impl Skarn {
         self.ipc_workspaces_changed();
         self.ftm.mark_dirty();
         self.workspace_protocol_changed();
+        self.panel_desk_dirty();
     }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
@@ -167,6 +216,7 @@ impl Skarn {
     /// output went.
     pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {
         self.ipc_focused_output_changed();
+        self.panel_desk_dirty();
     }
 
     /// `output` was powered off (`on = false`) or back on, once the change took effect. Called
@@ -177,6 +227,10 @@ impl Skarn {
         self.ipc.touch(skarn_ipc::Topic::Outputs);
         // An output that went dark counts as locked.
         self.lock_check();
+        // For a sleep lock too, when the lock was abandoned (no `lock_check` then).
+        self.panel_sleep_lock_check();
+        self.panel_host_power_changed(output);
+        self.panel_desk_dirty();
     }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
@@ -189,14 +243,18 @@ impl Skarn {
         if locked {
             self.screenshot_session_locked();
         }
+        self.panel_lock_changed(locked);
+        self.panel_host_lock_changed(locked);
+        self.panel_desk_dirty();
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
     /// and pointer are grabbed) or gave it back (the last one closed). Called by the modal
     /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
-    pub fn on_modal_changed(&mut self, _modal: bool) {
+    pub fn on_modal_changed(&mut self, modal: bool) {
         self.synthetic_refresh();
         self.ipc_modal_changed();
+        self.panel_host_modal_changed(modal);
     }
 
     /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
@@ -224,6 +282,9 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_added(output);
+        self.panel_outputs_changed(None);
+        self.panel_host_output_added(output);
+        self.panel_desk_dirty();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -236,6 +297,9 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_removed(output);
+        self.panel_outputs_changed(Some(output));
+        self.panel_host_output_removed(output);
+        self.panel_desk_dirty();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -248,6 +312,8 @@ impl Skarn {
         if let Some(host) = self.ui.host() {
             self.schedule_repaint_output(&host);
         }
+        // So are the open task preview's (CMP.6).
+        self.panel_task_preview_repaint();
     }
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor
@@ -264,6 +330,73 @@ impl Skarn {
     /// with `result` saying whether it was applied or why not (the previous config then stays).
     pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
         self.ipc_config_reloaded(result);
+        self.effects_client_config_changed();
+    }
+
+    /// The blur request a client made through `ext-background-effect-v1` or KDE's blur protocol
+    /// became current with a commit (or was removed by one). Called from `CompositorHandler::commit`.
+    /// Bodies: a repaint of what shows the surface (EFX.5); the window's (or the layer's) IPC object
+    /// says whether its blur comes from the client now (`effects.blur`), so it is rebuilt. The
+    /// backdrop itself needs no invalidation: the list builder reads the committed request afresh
+    /// for every list, and a region that changed changes the backdrop's shape, which is part of
+    /// what the context damages and re-blurs (EFX.8).
+    pub fn on_client_blur_changed(&mut self, surface: &WlSurface) {
+        if self.layer_for_surface(surface).is_some() {
+            self.ipc.touch(skarn_ipc::Topic::Layers);
+        } else if let Some(window) = self.window_for_surface_tree(surface) {
+            self.ipc.touch_window(&window);
+        }
+        self.schedule_repaint_for_surface(surface);
+    }
+
+    /// The configuration was reloaded: `[blur] enabled` and `client_requests` decide whether
+    /// `ext-background-effect-v1` advertises `blur`, sent to every bound manager when it changed
+    /// (contract §7.1). Requests are kept while it is off and apply again when it returns, so a
+    /// change repaints everything.
+    fn effects_client_config_changed(&mut self) {
+        let allowed = crate::effects::client::client_requests_allowed(&self.config.blur);
+        if self.background_effect.set_blur_capability(allowed) {
+            self.schedule_repaint_all();
+        }
+    }
+
+    /// A reload changed something of the panel's: `[general] panel`, `[panel]`, the panel's
+    /// `[decorations]` colours, or the `[idle]` and `[lock]` keys the panel and its helpers use,
+    /// by class as `diff` says (04 §1.6, contract A24). Called by [`Skarn::apply_panel_config`]
+    /// once per reload that changed any of them, after the rest of the config was applied and
+    /// with the new values already in [`Skarn::panel`]. Bodies: the helpers switched on and off and their `Config` (CORE.2), the
+    /// helper's pictures dropped and the wallpapers looked at again (CORE.3), the
+    /// surfaces, theme, zone and clock (KIT.7), the bar's contents (CMP.1); each returns at once
+    /// while the panel is off, unless `diff.enabled` switched it.
+    pub fn on_panel_config_changed(&mut self, diff: &crate::panel::config::PanelConfigDiff) {
+        self.panel_core_config_changed(diff);
+        self.panel_images_config_changed(diff);
+        self.panel_host_config_changed(diff);
+        self.panel_ui_config_changed(diff);
+    }
+
+    /// The clipboard (never the primary selection) has a new owner, or none. Called from
+    /// `SelectionHandler::new_selection` for a Wayland client's selection (`wl_data_device`, ext-
+    /// and wlr-data-control), from the XWM's `new_selection` and `cleared_selection` for an X
+    /// client's, and from [`Skarn::set_owned_selection`] and the functions that restore or clear
+    /// Skarn's own ([`crate::selection`]). Bodies: the panel's clipboard feed (CORE.4), which
+    /// returns at once while the panel is off.
+    pub fn on_clipboard_changed(&mut self, owner: &ClipboardOwner) {
+        self.panel_clipboard_changed(owner);
+    }
+
+    /// A service of the panel helper changed state (`Ready`, `Taken` by another program,
+    /// `Unavailable`, …; contract A24). Called by [`Skarn::panel_refresh`] when the helper
+    /// reports a state that differs from the last one, with the new state already in
+    /// `self.panel.core.services`; likewise for skarn-auth's `Pam` and `Polkit`, in
+    /// `self.panel.core.auth.services` (CORE.5). Only while the panel is on. Bodies: the
+    /// components' "Handled by another program" (CMP.1).
+    pub fn on_panel_service_changed(
+        &mut self,
+        service: skarn_panel_proto::panel::Service,
+        state: &skarn_panel_proto::panel::ServiceState,
+    ) {
+        self.panel_ui_service_changed(service, state);
     }
 
     /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched

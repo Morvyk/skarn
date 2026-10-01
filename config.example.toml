@@ -55,6 +55,16 @@ xwayland = true
 # environment overrides the binary. See docs/PORTAL.md.
 portal = true
 
+# Draw Skarn's own panel: a bar along the bottom of each output with the launcher,
+# workspaces, open applications, system tray, notifications, volume, the control centre
+# and the clock, plus the lock screen (Super+L, [idle] lock_after), the polkit password
+# dialog, the clipboard history (Super+C) and the wallpaper picker. Two helper programs
+# Skarn starts itself do the talking to D-Bus, PipeWire and the network
+# (skarn-panel-helper) and check passwords (skarn-auth). false: none of it exists, as with
+# a bar of your own (Quickshell, waybar). Switching it on while another panel runs: see
+# docs/PANEL.md. Its settings are [panel] below, its colours are in [decorations].
+panel = false
+
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
 # D-Bus-activated services and the systemd user manager, and let the portal restart an
 # xdg-desktop-portal that was started for another desktop. Both are shared by every
@@ -314,6 +324,37 @@ vrr = "auto"
 #   { toggle-hdr = "DP-1" }     toggle HDR on that output ("*" = the output under the
 #                               pointer) until the next config reload
 #
+# With the native panel ([general] panel = true), also:
+#   { panel-toggle = "launcher" }
+#                               open or close a popup of the panel on the focused output:
+#                               "launcher", "calendar", "notifications", "mixer",
+#                               "control-centre", "clipboard", "wallpaper", "power"
+#   "lock"                      lock the session with the panel's lock screen
+#   { volume = "+5" }           the default speakers' volume: "+5", "-5" or "40" (percent);
+#                               { volume = { change = "+5", target = "input" } } is the
+#                               microphone's
+#   "toggle-mute"               mute the default speakers; { toggle-mute = "input" } the
+#                               microphone
+#   { media = "play-pause" }    the media player (the first that is playing, else the first
+#                               listed): "play-pause", "next", "previous", "stop"
+# and a second set of default bindings, added after the one below (so this table
+# overrides them the same way, and default_binds = false drops them too;
+# `skarn --check-config` notes an entry here that overrides one):
+#   "Super+Space" = { panel-toggle = "launcher" }
+#   "Super+C" = { panel-toggle = "clipboard" }
+#   "Super+L" = "lock"
+#   "Super+W" = { panel-toggle = "wallpaper" }
+#   "XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
+#   "XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
+#   "XF86AudioMute" = { toggle-mute = "output", when-locked = true }
+#   "XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
+#   "XF86AudioPlay" and "XF86AudioPause" = { media = "play-pause", when-locked = true }
+#   "XF86AudioNext" = { media = "next", when-locked = true }
+#   "XF86AudioPrev" = { media = "previous", when-locked = true }
+# Other panel bindings to add yourself, for example:
+#   "Super+A" = { panel-toggle = "control-centre" }
+#   "Super+Shift+P" = { panel-toggle = "power" }
+#
 # Mouse buttons: a chord whose key is MouseLeft, MouseRight, MouseMiddle, MouseBack
 # or MouseForward (with at least one modifier) is a pointer binding, and takes one of
 # two actions, without flags:
@@ -390,7 +431,8 @@ vrr = "auto"
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
 # screen sharing picker, the shortcuts dialog, the screenshot editor, the colour and
 # window pickers), the sharing indicator and the portal's file dialog take their
-# colours and font from here too.
+# colours and font from here too, and the panel ([general] panel) its colours (the
+# panel_* keys and accent; its font is [panel] font).
 # ---------------------------------------------------------------------------
 [decorations]
 
@@ -427,19 +469,54 @@ bold = false
 # (their .desktop file's Icon= is used). "" = the GNOME/GTK setting, then hicolor.
 icon_theme = ""
 
-# Colours of the focused window's bar and title, and of the other windows'.
-active_background = "#2b2b31"
-active_text = "#ececee"
-inactive_background = "#1e1e22"
-inactive_text = "#8c8c94"
+# The colours' defaults are KDE's Breeze Dark
+# (/usr/share/color-schemes/BreezeDark.colors), its names in brackets.
 
-# Highlight behind the hovered minimize/maximize button, and behind the close button.
+# Colours of the focused window's bar and title, and of the other windows'
+# ([WM] activeBackground, activeForeground, inactiveBackground, inactiveForeground).
+active_background = "#272c31"
+active_text = "#fcfcfc"
+inactive_background = "#202428"
+inactive_text = "#a1a9b1"
+
+# Highlight behind the hovered minimize/maximize button, and behind the close button
+# (ForegroundNegative).
 button_hover = "#ffffff28"
-close_hover = "#e0443e"
+close_hover = "#da4453"
 
-# Border colour of the focused window and of the others.
-active_border = "#4c5a78"
-inactive_border = "#26262c"
+# Border colour of the focused window (DecorationFocus) and of the others (the inactive
+# titlebar's). Only borders: the accent below is what Skarn's dialogs and the panel use.
+active_border = "#3daee9"
+inactive_border = "#202428"
+
+# The accent of Skarn's dialogs and of the panel: selections, focus rings, primary
+# buttons, switches, progress (DecorationFocus).
+accent = "#3daee9"
+
+# The panel's colours ([general] panel). Each keeps its alpha, except that popups stay
+# at least 90 % opaque and the desktop colour fully opaque.
+# The bar ([Colors:Window] BackgroundNormal at 94 %), and popups, toasts and menus (96 %).
+panel_background = "#202326f0"
+panel_popup_background = "#202326f5"
+# Cards, tiles and fields (white at 5 %), hovered (10 %) and selected or open (the accent
+# at 25 %).
+panel_card = "#ffffff0d"
+panel_card_hover = "#ffffff1a"
+panel_card_active = "#3daee940"
+# The bar's top line and card edges (white at 8 %), dividers and slider tracks (10 %).
+panel_border = "#ffffff14"
+panel_divider = "#ffffff1a"
+# Text (ForegroundNormal), secondary text (ForegroundInactive), text on the accent.
+panel_text = "#fcfcfc"
+panel_subtext = "#a1a9b1"
+panel_on_accent = "#1b1e20"
+# Errors and critical notifications, warnings, success (ForegroundNegative,
+# ForegroundNeutral, ForegroundPositive).
+panel_negative = "#da4453"
+panel_neutral = "#f67400"
+panel_positive = "#27ae60"
+# Behind the wallpaper, and the lock screen without one.
+panel_desktop = "#1b1e20"
 
 
 # ---------------------------------------------------------------------------
@@ -658,6 +735,15 @@ wake_on_key = true
 # Moving the pointer, a button or scrolling does too.
 wake_on_pointer = true
 
+# With [general] panel = true only: lock the session with the panel's lock screen
+# after this many seconds without a key or the pointer, and turn every
+# output off after screen_off_after seconds. 0 ... 86400; 0 = never. Idle
+# inhibitors (a playing video, skarn msg inhibit-idle) hold both off, and saving
+# the file restarts the count. With the panel off an idle daemon of your own
+# (Quickshell's IdleMonitor, swayidle) does this and these two do nothing.
+lock_after = 300
+screen_off_after = 600
+
 
 # ---------------------------------------------------------------------------
 # [lock]: the session lock (ext-session-lock: Quickshell's WlSessionLock,
@@ -676,3 +762,467 @@ color = "#000000"
 # A command run once when the lock screen dies while the session is locked
 # (a string runs through sh -c, a list is run as it is). Unset: nothing runs.
 # recovery = "qs -c skarn"
+
+# The rest is the panel's own lock screen ([general] panel = true: Super+L, the
+# lock action, [idle] lock_after), which checks passwords through PAM. Color and
+# recovery above are for lock screens of your own.
+#
+# The PAM service it checks them with: a file of that name in pam_config_dir,
+# else in /etc/pam.d. skarn-lock (installed by make install) checks the password
+# with pam_unix alone, so typing it wrong never locks the account. 1 ... 64 of
+# A-Z a-z 0-9 . _ -.
+pam_service = "skarn-lock"
+
+# A PAM directory of your own for that service (an absolute path; ~/ and $HOME
+# work). It and the service's file in it must belong to root or to you and be
+# writable by nobody else, or the lock refuses them (skarn --check-config says
+# so). Unset: the system's PAM directory.
+# pam_config_dir = "~/.config/skarn/pam.d"
+
+# Lock before the machine suspends or hibernates, so it wakes up locked.
+lock_on_sleep = true
+
+# Lock when logind asks (loginctl lock-session, a lock-on-lid-close setting).
+lock_on_logind_request = true
+
+
+# ---------------------------------------------------------------------------
+# [panel]: Skarn's own panel, which [general] panel = true switches on (see
+# docs/PANEL.md). Nothing here does anything while it is false; `skarn
+# --check-config` still checks it all, so a config can be checked before it is
+# switched on. The panel's colours are the panel_* keys and accent of
+# [decorations]. Applied live, except sandbox and polkit_agent, which apply when
+# the helpers next start.
+# ---------------------------------------------------------------------------
+[panel]
+
+# Which edge the bar is on: only "bottom" for now.
+position = "bottom"
+
+# The bar's height in logical pixels, 32 ... 96. Maximized windows fit above it.
+height = 46
+
+# The panel's font: a family name as fc-list shows it ("" = fontconfig's monospace
+# font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are
+# Nerd Font glyphs: without a Nerd Font they show as boxes. A family that is not
+# installed is not an error: the panel uses the monospace font (--check-config says so).
+font = "JetBrainsMono Nerd Font"
+font_size = 13.0
+
+# The outputs that get a bar: "all", or a list of output names (1 ... 16 of them,
+# as `skarn msg outputs` shows them): outputs = ["DP-1"].
+outputs = "all"
+
+# The workspace pills next to the launcher.
+workspace_pills = true
+
+# The clock on the bar, its tooltip, and the date in the control centre: strftime
+# formats (%H hours, %M minutes, %S seconds, %a weekday, %d/%m/%Y the date; see
+# `man strftime`), at most 64 bytes, on one line. The panel only wakes every second
+# while something it shows has seconds.
+clock_format = "%H:%M"
+clock_tooltip_format = "%H:%M:%S"
+date_format = "%d/%m/%Y"
+
+# The calendar's first column: "monday" ... "sunday". Accepted and checked, but not
+# honoured yet: the calendar starts on Monday whatever this says. Its week numbers are
+# ISO 8601's.
+first_weekday = "monday"
+
+# Answer polkit's password requests (an application asking for administrator rights)
+# with the panel's own dialog. false leaves them to another polkit agent.
+polkit_agent = true
+
+# Run skarn-panel-helper, which parses what other programs send (notifications, tray
+# menus, images, the network), in a Landlock sandbox that lets it write only its own
+# state and cache directories.
+sandbox = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.launcher]: the application launcher (Super+Space).
+# ---------------------------------------------------------------------------
+[panel.launcher]
+
+# The web search offered for what the launcher does not find: an http:// or https://
+# URL with %s once, where the query goes (percent-encoded). Opened with xdg-open.
+search_url = "https://duckduckgo.com/?q=%s"
+
+# Where the favourites are kept. "" = $XDG_STATE_HOME/skarn/panel/favourites.json.
+# Paths here may start with ~/, $HOME, $XDG_PICTURES_DIR, $XDG_STATE_HOME,
+# $XDG_DATA_HOME or $XDG_CACHE_HOME and must be absolute.
+favourites_file = ""
+
+# What runs applications that need a terminal (Terminal=true in their .desktop
+# file), as shell words the command follows ("kitty", "foot -e"). "" =
+# xdg-terminal-exec, which finds your preferred terminal.
+terminal = ""
+
+# The calculator for what looks like maths or a unit or currency conversion:
+#   "auto"     qalc when it is installed, else the built-in one;
+#   "qalc"     qalc only (libqalculate);
+#   "builtin"  the built-in one only;
+#   "off"      no calculator.
+calculator = "auto"
+
+# Fetch the European Central Bank's exchange rates once a day for currency
+# conversions.
+currency_rates = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.weather]: the control centre's weather card (Open-Meteo, no account).
+# ---------------------------------------------------------------------------
+[panel.weather]
+
+# false: nothing is fetched and the card says the weather is off.
+enable = true
+
+# Where: coordinates (both or neither; they win), else a place name looked up once
+# ("Stockholm", at most 128 bytes), else, with ip_location, the place is looked up
+# once from your IP address (ipinfo.io).
+place = ""
+# latitude = 59.33
+# longitude = 18.07
+ip_location = true
+
+# "celsius" or "fahrenheit", and how often the forecast is fetched, 5 ... 180 minutes.
+units = "celsius"
+refresh_minutes = 15
+
+
+# ---------------------------------------------------------------------------
+# [panel.notifications]: the notification server, its toasts and its history.
+# ---------------------------------------------------------------------------
+[panel.notifications]
+
+# Be the session's notification server (org.freedesktop.Notifications). false
+# leaves that to another one (mako, dunst); the bell then shows nothing.
+enable = true
+
+# The history: how many notifications are kept (0 ... 1000; 0 keeps none, toasts
+# only), and for how many days (0 ... 365; 0 = until the count pushes them out).
+history_size = 200
+history_days = 7
+
+# How long a toast stays: long enough to read it, clamped to these seconds (the
+# minimum 1 ... 60, the maximum from it to 300). Critical notifications stay until
+# dismissed.
+toast_min_seconds = 4.0
+toast_max_seconds = 20.0
+
+# Let a sender's own timeout lengthen its toast (never shorten it). false ignores it.
+honour_app_timeout = false
+
+# Critical notifications still show while Do Not Disturb is on.
+critical_in_dnd = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.clipboard]: the clipboard history (Super+C).
+# ---------------------------------------------------------------------------
+[panel.clipboard]
+
+# Record what is copied. false records nothing (the history kept on disk stays).
+enable = true
+
+# Keep the history on disk, in $XDG_STATE_HOME/skarn/panel/clipboard/ (not
+# encrypted). false keeps it in memory only.
+persist = true
+
+# How many entries are kept (1 ... 1000), and the largest copy recorded (1 ... 256
+# MiB).
+history_size = 500
+max_item_mib = 32
+
+# Applications (app ids) whose copies are never recorded. What a password manager
+# marks as secret never is, whatever this says.
+ignore_apps = ["org.keepassxc.KeePassXC"]
+
+# Record what sandboxed (Flatpak) applications copy.
+record_sandboxed = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.wallpaper]: the wallpaper, which Skarn draws below every layer-shell
+# surface (a wallpaper program such as swaybg covers it), and its picker (Super+W).
+# ---------------------------------------------------------------------------
+[panel.wallpaper]
+
+# Draw the wallpaper. false leaves the desktop the panel_desktop colour.
+enable = true
+
+# The folder the picker shows, with its subfolders.
+folder = "$XDG_PICTURES_DIR/Wallpapers"
+
+# How a picture fills an output of another shape: "cover" (cut to fill it),
+# "contain" (all of it, panel_desktop around it) or "stretch".
+fill = "cover"
+
+# The cross-fade to a new wallpaper, 0 ... 2000 milliseconds.
+transition_ms = 400
+
+
+# ---------------------------------------------------------------------------
+# [panel.mixer]: the volume sliders.
+# ---------------------------------------------------------------------------
+[panel.mixer]
+
+# The top of the volume sliders in percent (100 ... 150; above 100 amplifies), and
+# the step of a wheel notch or a volume key (1 ... 25 percentage points).
+max_volume = 100
+step = 5
+
+
+# ---------------------------------------------------------------------------
+# [panel.tray]: the system tray (StatusNotifierItem).
+# ---------------------------------------------------------------------------
+[panel.tray]
+
+# Be the session's tray (org.kde.StatusNotifierWatcher) and show it. false shows no
+# tray and leaves the name to another program.
+enable = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.system_monitor]: the control centre's system readings.
+# ---------------------------------------------------------------------------
+[panel.system_monitor]
+
+# Where the GPU's load and memory come from: "auto" (NVIDIA's NVML, then AMD's
+# driver), "nvidia", "amd" or "none".
+gpu = "auto"
+
+
+# ---------------------------------------------------------------------------
+# [panel.effects.<kind or group>]: opacity and blur of the panel's own surfaces,
+# by kind (see [[panel_rule]] below for the match by output and for lists).
+#
+# Kinds: bar, launcher, calendar, notifications, mixer, control_centre, task_preview,
+# task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip,
+# toast, lock. Groups: popups (launcher ... task_overflow and clipboard), menus
+# (task_menu, tray_menu), covers (wallpaper_picker, power_grid), all.
+#
+# A surface takes, in this order, the built-in defaults (the bar blurs only what is
+# below the windows: blur_xray = true), [panel.effects.all], its group, its kind, then
+# every matching [[panel_rule]]: a later table's field replaces an earlier one's. A
+# table takes the effect fields of [[panel_rule]] below (opacity, blur, blur_size ...
+# blur_xray; no "client", no blur_radius: a surface takes its card's corner radius).
+# `opacity` multiplies the whole surface: its card, shadow and text fade together.
+#
+# The panel is drawn OVER its blur: to see it, lower the alpha of panel_background
+# (the bar) or panel_popup_background (popups, menus and toasts) in [decorations]. The
+# popups' background is held at 90 % opaque, or at 40 % while a table here turns blur
+# on for them (a [[panel_rule]] does not lift it). The lock screen takes opacity only:
+# nothing is drawn behind it, so blur = true for "lock" is an error.
+# ---------------------------------------------------------------------------
+# A frosted bar (with panel_background = "#202326b8") and frosted popups:
+# [panel.effects.bar]
+# blur = true
+# blur_size = 30.0
+# blur_xray = true
+#
+# [panel.effects.popups]
+# blur = true
+#
+# [panel.effects.tooltip]
+# opacity = 0.9
+
+
+# ---------------------------------------------------------------------------
+# [blur]: the look of blurred backgrounds (frosted glass behind translucent
+# windows, layer surfaces and panel surfaces). Which surfaces are blurred is
+# decided by the rules below, or by the application itself when it asks for blur
+# (ext-background-effect-v1). The numbers are Hyprland's: a slightly darkened glass.
+# docs/EFFECTS.md is the guide to the rules and the blur.
+# ---------------------------------------------------------------------------
+[blur]
+
+# The master switch. false builds no blur anywhere and withdraws the protocol's
+# capability; opacity rules are not affected.
+enabled = true
+
+# The blur radius in logical pixels (1 ... 128; the same on every scale) and the most
+# down/up levels it may use (1 ... 6): a small size uses fewer levels by itself, so
+# `passes` is a ceiling on the cost, not a quality knob.
+size = 12.0
+passes = 3
+
+# The look, per blurred surface: grain amplitude (0 ... 0.2, hides banding), a
+# multiplier on the blurred colour (0 ... 2), contrast about mid-grey (0 ... 2),
+# a saturation boost (0 ... 1) and how much of it dark colours get (0 ... 1).
+# For plain blur: noise = 0.0, brightness = 1.0, contrast = 1.0, vibrancy = 0.0.
+noise = 0.0117
+brightness = 0.8172
+contrast = 0.8916
+vibrancy = 0.1696
+vibrancy_darkness = 0.0
+
+# Blur only what is below the windows (the wallpaper and the bottom layers): much
+# cheaper while windows move, but a window behind another one is not seen through.
+xray = false
+
+# Honour applications that ask for blur behind their windows (ext-background-effect-v1
+# and KDE's org_kde_kwin_blur). A rule's `blur` still wins over the request.
+client_requests = true
+
+
+# ---------------------------------------------------------------------------
+# [[window_rule]], [[layer_rule]], [[panel_rule]]: opacity and blur by rule.
+#
+# A rule has match fields and effect fields. Rules are read in file order; every rule
+# that matches contributes the fields it sets, and a later rule's field replaces an
+# earlier one's (per field). A rule without match fields matches everything. At most
+# 256 rules in all.
+#
+# Patterns are regular expressions matched against the WHOLE value, case-sensitively
+# (app_id = "kitty" is ^(?:kitty)$; "(?i)kitty" ignores case; "org\\.gnome\\..*" is a
+# prefix). A list matches when any element does, `exclude = { ... }` takes the same
+# match fields and turns the rule off where it matches. Several fields must all match.
+#
+# [[window_rule]] match fields: app_id, title, x11_class, x11_instance, x11_type,
+#   program (the process name), sandbox_app_id (Flatpak), workspace, output, tag, and
+#   true/false tests: xwayland, focused, fullscreen, maximized, minimized, urgent,
+#   floating, modal, dialog, server_decorated.
+# [[layer_rule]] match fields: namespace, layer ("background", "bottom", "top",
+#   "overlay" or a list), output, program.
+# [[panel_rule]] match fields: kind (bar, launcher, calendar, notifications, mixer,
+#   control_centre, task_preview, task_overflow, clipboard, wallpaper_picker,
+#   power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups,
+#   menus, covers, all; a list is allowed), output.
+#
+# Effect fields (all optional):
+#   opacity             0.1 ... 1.0, multiplies the surface's own alpha
+#   opacity_inactive    used instead while the window is not focused (windows)
+#   opacity_fullscreen  used instead of both while it is fullscreen (windows)
+#   blur                true/"on": blur behind it; false/"off": never (also refuses
+#                       the application's request); "client": only when the application
+#                       asks (not for panel surfaces; the lock screen is never blurred)
+#   blur_size 1 ... 128, blur_passes 1 ... 6, blur_noise 0 ... 0.2,
+#   blur_brightness 0 ... 2, blur_contrast 0 ... 2, blur_vibrancy 0 ... 1,
+#   blur_xray true/false: this surface's own look instead of [blur]'s
+#   blur_radius         0 ... 64, corner radius of the blurred shape (windows, layers)
+#   unset               give earlier rules' values back: ["opacity"], ["blur"] (blur and
+#                       every blur_*) or any single field name
+#
+# Popups of a translucent window stay opaque; a window capture shows the window's own
+# pixels, a screenshot of a screen shows what the screen shows.
+# ---------------------------------------------------------------------------
+
+# A translucent terminal, frosted:
+# [[window_rule]]
+# app_id = "kitty"
+# opacity = 0.92
+# opacity_inactive = 0.85
+# blur = true
+# blur_size = 6.0
+
+# A browser is opaque and never blurred, except its picture-in-picture window:
+# [[window_rule]]
+# app_id = ["firefox", "org\\.mozilla\\..*"]
+# exclude = { title = "Picture-in-Picture" }
+# opacity_fullscreen = 1.0
+# blur = false
+
+# A launcher, blurred harder than the rest:
+# [[layer_rule]]
+# namespace = "rofi"
+# layer = "overlay"
+# blur = true
+# blur_size = 20.0
+# opacity = 0.95
+
+# A shell's surfaces are blurred only where the shell asks:
+# [[layer_rule]]
+# namespace = "quickshell.*"
+# blur = "client"
+
+# Skarn's own toasts and tooltips, on one output (a rule overrides [panel.effects]):
+# [[panel_rule]]
+# kind = ["toast", "tooltip"]
+# output = "DP-1"
+# opacity = 0.9
+
+
+# ---------------------------------------------------------------------------
+# More recipes (docs/EFFECTS.md explains each, and how to find an app id or a
+# layer-shell namespace: `skarn msg windows`, `skarn msg layers`).
+# ---------------------------------------------------------------------------
+
+# A frosted panel: the bar and the popups must be translucent to show the blur.
+# [decorations]
+# panel_background = "#202326b8"
+# panel_popup_background = "#202326c0"
+#
+# [panel.effects.bar]
+# blur = true
+# blur_size = 30.0
+#
+# [panel.effects.popups]
+# blur = true
+#
+# [panel.effects.menus]
+# blur = true
+#
+# [panel.effects.toast]
+# blur = true
+
+# kitty with its own translucent background (background_opacity 0.85 in
+# kitty.conf): the text stays crisp, Skarn blurs what is behind it.
+# [[window_rule]]
+# app_id = "kitty"
+# blur = true
+# blur_size = 8.0
+
+# The same done entirely here (the text becomes translucent too):
+# [[window_rule]]
+# app_id = "kitty"
+# opacity = 0.85
+# opacity_inactive = 0.75
+# blur = true
+# blur_size = 8.0
+
+# rofi, a layer-shell surface (its own theme must be translucent; check the
+# namespace with `skarn msg layers` while it is open):
+# [[layer_rule]]
+# namespace = "rofi"
+# blur = true
+# blur_size = 20.0
+# blur_radius = 12.0
+
+# A Quickshell bar: it must draw a translucent background itself. Xray keeps the
+# blur free while windows move.
+# [[layer_rule]]
+# namespace = "quickshell.*"
+# layer = "top"
+# blur = true
+# blur_size = 24.0
+# blur_xray = true
+
+# Every window slightly transparent while it has no focus, a few exceptions, and
+# no translucent video:
+# [[window_rule]]
+# opacity_inactive = 0.92
+#
+# [[window_rule]]
+# app_id = ["firefox", "mpv", "org\\.mozilla\\..*"]
+# unset = ["opacity_inactive"]
+#
+# [[window_rule]]
+# fullscreen = true
+# opacity_fullscreen = 1.0
+
+# Let KDE and Qt applications ask for blur (the default), with this strength for
+# one of them and none for another:
+# [[window_rule]]
+# app_id = "org\\.kde\\.konsole"
+# blur_size = 16.0
+#
+# [[window_rule]]
+# app_id = "org\\.kde\\.kate"
+# blur = false
+
+# Keys for the runtime overrides (add them to [binds]; `skarn msg set-window-opacity
+# 0.7` and `skarn msg set-window-blur toggle` do the same):
+#   "Super+Shift+O" = { set-window-opacity = 0.7 }
+#   "Super+Shift+B" = { set-window-blur = "toggle" }

@@ -54,6 +54,7 @@
 
 pub mod selftest;
 
+pub mod blur;
 mod device;
 mod dmabuf;
 mod export;
@@ -99,7 +100,7 @@ use upload::UploadBatch;
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
-pub use frame::{CornerClip, VulkanFrame};
+pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 
@@ -237,6 +238,13 @@ pub struct VulkanRenderer {
     output_color: OutputColorState,
     /// The conversion computed for the last source description drawn (with `output_color`).
     conversion_cache: Option<(ImageDescription, Conversion)>,
+    /// What the frames since the last [`VulkanRenderer::take_stats`] drew.
+    stats: RenderStats,
+    /// How many times a frame or blur chain had to wait on the CPU for the GPU to free its slot
+    /// (every slot of a full ring in flight): the no-stall promise of the blur, counted.
+    blocked_waits: u64,
+    /// GPU timestamps around the blur chains (`SKARN_EFFECTS_TIMING=1`; inert otherwise).
+    chain_timer: blur::pass::ChainTimer,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -333,6 +341,9 @@ impl VulkanRenderer {
             scratch_opaque: Vec::new(),
             output_color: OutputColorState::SDR,
             conversion_cache: None,
+            stats: RenderStats::default(),
+            blocked_waits: 0,
+            chain_timer: blur::pass::ChainTimer::new(crate::effects::stats::timing_enabled()),
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -455,6 +466,13 @@ impl VulkanRenderer {
             .min(limits.max_framebuffer_width)
             .min(limits.max_framebuffer_height);
         i32::try_from(side).unwrap_or(i32::MAX)
+    }
+
+    /// What the frames drew since the last call (draws and the pixels their scissors covered, per
+    /// pass), and starts counting anew. The backend takes it around one output's render, so the
+    /// figures are that frame's: the measure of how much GPU work a frame cost.
+    pub fn take_stats(&mut self) -> RenderStats {
+        std::mem::take(&mut self.stats)
     }
 
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
@@ -683,11 +701,19 @@ impl VulkanRenderer {
         self.slots.len()
     }
 
+    /// How often recording had to wait for the GPU because the whole ring was in flight.
+    fn blocked_waits(&self) -> u64 {
+        self.blocked_waits
+    }
+
     /// Waits for the slot's previous frame (already complete unless [`Self::acquire_slot`]
     /// found the ring full), resets its command buffers, fence and descriptor pools and
     /// starts recording.
     pub(crate) fn prepare_slot(&mut self, index: usize) -> Result<(), VulkanError> {
         let value = self.slots[index].value;
+        if value > 0 && value > self.completed_value()? {
+            self.blocked_waits += 1;
+        }
         self.wait_timeline(value)?;
         let slot = &mut self.slots[index];
         let dev = &self.device.device;
@@ -805,6 +831,7 @@ impl Drop for VulkanRenderer {
                 dev.destroy_fence(slot.fence, None);
                 dev.free_command_buffers(pool, &[slot.cb_acquire, slot.cb_render]);
             }
+            self.chain_timer.destroy(&dev);
             self.pipelines.destroy(&dev);
             self.samplers.destroy(&dev);
             if self.timeline != vk::Semaphore::null() {

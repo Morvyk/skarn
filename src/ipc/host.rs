@@ -16,9 +16,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use skarn_ipc::{
     model::{
-        Anchor, Bind, BindSource, CaptureSession, CaptureTarget, ConfigInfo, Cursor, CursorTarget, HdrInfo,
-        InputDevice, Keyboard, KeyboardLayout, Layer, Mode, Output as IpcOutput, Peer, PidSource, Power, SandboxInfo,
-        SessionState, Size as IpcSize, VrrInfo, Window as IpcWindow, Workspace, X11Info,
+        Anchor, Bind, BindSource, CaptureSession, CaptureTarget, ConfigInfo, Cursor, CursorTarget,
+        Effects as IpcEffects, HdrInfo, InputDevice, Keyboard, KeyboardLayout, Layer, Mode, Output as IpcOutput, Peer,
+        PidSource, Power, SandboxInfo, SessionState, Size as IpcSize, VrrInfo, Window as IpcWindow, Workspace, X11Info,
     },
     request::{
         BindsReply, CaptureSessionsReply, ConfigReply, CursorReply, FocusReply, InputDevicesReply, KeyboardReply,
@@ -51,6 +51,10 @@ use crate::{
     client::{process_name, ClientRole, ClientState},
     color::ColorMode,
     decor::PointerTarget,
+    effects::{
+        blurred::client_blur_stands, client::client_blur, layer::LayerEffects, window::WindowEffects, BlurMode,
+        BlurSetting,
+    },
     power::OutputPower,
     state::{KeyboardFocusTarget, Skarn},
     window as win,
@@ -214,7 +218,9 @@ impl Skarn {
                 Some(window) => Focused::Window(window),
                 None => Focused::Other,
             },
-            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) => Focused::Other,
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_)) => {
+                Focused::Other
+            }
             None => Focused::Nothing,
         };
         // The window that loses the focus and the one that gets it; whether the active window
@@ -270,6 +276,31 @@ impl Skarn {
             .toplevels()
             .find(|info| info.window == window)
             .map(|info| info.identifier.to_string())
+    }
+
+    /// The `effects` of a window: the opacity it is drawn with in its current state, the blur's
+    /// source and the `[[window_rule]]`s that match (EFX contract §8.1).
+    fn ipc_window_effects(&self, window: &Window) -> IpcEffects {
+        let data = WindowEffects::of(window);
+        let resolved = data.resolved();
+        let focused = self.ipc.active.get() == Some(window);
+        let ipc_blur = data.override_().blur == Some(BlurSetting::On);
+        // A blur stands by the client's request when the policy lets it through; and
+        // `[blur] enabled = false` withdraws every blur, so nothing is reported as blurred.
+        let global = self.effects.blur();
+        let client = window.toplevel().and_then(|toplevel| client_blur(toplevel.wl_surface()));
+        let (mode, stands) = if global.enabled {
+            (resolved.blur, client_blur_stands(&resolved, client.as_ref(), global))
+        } else {
+            (BlurMode::Off, false)
+        };
+        model::effects(
+            resolved.opacity_for(focused, win::is_fullscreen(window)),
+            mode,
+            ipc_blur,
+            stands,
+            data.matched(),
+        )
     }
 
     /// The outputs of the layout, for [`model::window_output`].
@@ -353,6 +384,7 @@ impl Skarn {
                 captured: self.capture.is_captured(info.identifier),
                 tags: data.tags(),
                 icon: data.icon(),
+                effects: self.ipc_window_effects(window),
             },
             outputs,
         )
@@ -360,7 +392,7 @@ impl Skarn {
 
     /// The process behind `window`: its pid and where that came from, its program, and the
     /// sandbox its client connected through.
-    fn ipc_window_process(
+    pub(crate) fn ipc_window_process(
         &self,
         window: &Window,
     ) -> (Option<u32>, Option<PidSource>, Option<String>, Option<SandboxInfo>) {
@@ -432,7 +464,8 @@ impl Skarn {
                     None => WindowAtReply::default(),
                 }
             }
-            None => WindowAtReply::default(),
+            // The panel's surfaces are no window's or layer's.
+            Some(PointerTarget::Shell(_)) | None => WindowAtReply::default(),
         }
     }
 
@@ -579,6 +612,8 @@ impl Skarn {
             Some(KeyboardFocusTarget::Layer(layer)) => Holder::Layer(layer_id(&layer)),
             // `Focus.keyboard` says "lock" from `is_locked` itself.
             Some(KeyboardFocusTarget::Lock(_)) => Holder::Nothing,
+            // The panel is Skarn's own, as its dialogs are.
+            Some(KeyboardFocusTarget::Shell(_)) => Holder::Nothing,
             Some(KeyboardFocusTarget::Popup(popup)) => match self.layer_for_surface(popup.wl_surface()) {
                 Some((_, layer)) => Holder::Layer(layer_id(&layer)),
                 None => Holder::Window,
@@ -684,6 +719,18 @@ impl Skarn {
             focused,
             pid: peer.pid,
             program: peer.program,
+            effects: {
+                let resolution = LayerEffects::of(layer).resolution();
+                let resolved = resolution.resolved();
+                let global = self.effects.blur();
+                let client = client_blur(layer.wl_surface());
+                let (mode, stands) = if global.enabled {
+                    (resolved.blur, client_blur_stands(&resolved, client.as_ref(), global))
+                } else {
+                    (BlurMode::Off, false)
+                };
+                model::effects(resolved.opacity_for(true, false), mode, false, stands, resolution.matched)
+            },
         }
     }
 

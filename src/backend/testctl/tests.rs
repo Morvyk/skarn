@@ -221,6 +221,207 @@ fn bad_lines_are_bad_requests_with_their_id_when_they_have_one() {
         .contains("frobnicate"));
 }
 
+/// A13: `unix_ms` or `offset_ms` (both refused together, neither is the system's clock), with
+/// `utc_offset_s` and `frozen`.
+#[test]
+fn set_wall_clock_parses_into_an_override() {
+    let clock = |line: &str| match request(line) {
+        TestRequest::SetWallClock(WallClockSet(set)) => set,
+        other => panic!("{line} parsed as {other:?}"),
+    };
+    assert_eq!(clock(r#"{"id":1,"verb":"set-wall-clock"}"#), None, "the system's clock");
+    assert_eq!(
+        clock(r#"{"id":2,"verb":"set-wall-clock","unix_ms":1790517910000}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Absolute {
+                unix_ms: 1_790_517_910_000
+            },
+            utc_offset_s: 0,
+            frozen: false,
+        })
+    );
+    assert_eq!(
+        clock(r#"{"id":3,"verb":"set-wall-clock","offset_ms":-65000,"utc_offset_s":-18000,"frozen":true}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Offset { ms: -65_000 },
+            utc_offset_s: -18_000,
+            frozen: true,
+        })
+    );
+    assert_eq!(
+        clock(r#"{"id":4,"verb":"set-wall-clock","unix_ms":0,"utc_offset_s":3600,"extra":1}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Absolute { unix_ms: 0 },
+            utc_offset_s: 3600,
+            frozen: false,
+        })
+    );
+    for (line, what) in [
+        (
+            r#"{"id":5,"verb":"set-wall-clock","unix_ms":1,"offset_ms":2}"#,
+            "not both",
+        ),
+        (r#"{"id":5,"verb":"set-wall-clock","frozen":true}"#, "need"),
+        (r#"{"id":5,"verb":"set-wall-clock","utc_offset_s":0}"#, "need"),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","unix_ms":9223372036854775807}"#,
+            "out of range",
+        ),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","offset_ms":0,"utc_offset_s":86400}"#,
+            "out of range",
+        ),
+        (r#"{"id":5,"verb":"set-wall-clock","unix_ms":1.5}"#, "i64"),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","offset_ms":0,"frozen":"yes"}"#,
+            "bool",
+        ),
+    ] {
+        let (id, err) = refused(line);
+        assert_eq!(id, Some(5), "{line}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{line}: {err}");
+        assert!(err.message.contains(what), "{line}: {err}");
+    }
+}
+
+/// DMG.1: `damage-stats` takes an optional `reset`.
+#[test]
+fn damage_stats_parses_with_and_without_reset() {
+    assert_eq!(
+        request(r#"{"id":1,"verb":"damage-stats"}"#),
+        TestRequest::DamageStats { reset: false }
+    );
+    assert_eq!(
+        request(r#"{"id":1,"verb":"damage-stats","reset":true}"#),
+        TestRequest::DamageStats { reset: true }
+    );
+    assert!(parse_line(br#"{"id":1,"verb":"damage-stats","reset":"yes"}"#).is_err());
+}
+
+/// EFX.13: `effects-state` takes an optional `reset`.
+#[test]
+fn effects_state_parses_with_and_without_reset() {
+    assert_eq!(
+        request(r#"{"id":1,"verb":"effects-state"}"#),
+        TestRequest::EffectsState { reset: false }
+    );
+    assert_eq!(
+        request(r#"{"id":1,"verb":"effects-state","reset":true}"#),
+        TestRequest::EffectsState { reset: true }
+    );
+    assert!(parse_line(br#"{"id":1,"verb":"effects-state","reset":1}"#).is_err());
+}
+
+/// The keys of a JSON object, sorted.
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// EFX.13: the `effects-state` reply's schema, which `e2e/src/testctl.rs` decodes.
+#[test]
+fn the_effects_state_reply_has_the_documented_keys() {
+    use crate::effects::{context::BlurContext, stats::EffectsState};
+    let mut outputs = std::collections::BTreeMap::new();
+    outputs.insert("HEADLESS-1".to_string(), BlurContext::<crate::render::blur::BlurImages>::new().snapshot());
+    let reply = serde_json::to_value(EffectsState {
+        generation: 1,
+        eval: Default::default(),
+        outputs,
+    })
+    .unwrap();
+    assert_eq!(keys(&reply), ["eval", "generation", "outputs"]);
+    assert_eq!(keys(&reply["eval"]), ["layer", "panel", "skipped", "window"]);
+    assert_eq!(
+        keys(&reply["outputs"]["HEADLESS-1"]),
+        [
+            "allocated_bytes",
+            "backdrops",
+            "budget_deferred",
+            "cache_hits",
+            "failures",
+            "generation",
+            "gpu",
+            "job_pixels",
+            "jobs",
+            "list",
+            "planned_jobs",
+            "pool_hits",
+            "pool_misses",
+            "pooled",
+            "reasons",
+            "refusals",
+            "timing",
+        ]
+    );
+    assert_eq!(keys(&reply["outputs"]["HEADLESS-1"]["gpu"]), ["chains", "last_ns", "max_ns", "total_ns"]);
+}
+
+/// EFX.13: `damage-stats` is extended additively: every key DMG.1 wrote is still there, and the
+/// `scissored_*` objects gain `backdrop` and `blur`.
+#[test]
+fn the_damage_stats_reply_keeps_its_keys_and_gains_the_blur_passes() {
+    let reply = serde_json::to_value(crate::backend::damage::DamageStats::default()).unwrap();
+    assert_eq!(
+        keys(&reply),
+        [
+            "bounds",
+            "cursor_plane_frames",
+            "damage_px_last",
+            "damage_px_max",
+            "damage_px_total",
+            "empty_frames",
+            "frames_rendered",
+            "frames_submitted",
+            "last_rects",
+            "output_px",
+            "plane_only_frames",
+            "primary_frames",
+            "renders",
+            "scanout_frames",
+            "scissored_last",
+            "scissored_px_max",
+            "scissored_total",
+            "wakeups",
+        ]
+    );
+    for scissored in ["scissored_total", "scissored_last"] {
+        assert_eq!(
+            keys(&reply[scissored]),
+            ["backdrop", "blur", "clear", "shadow", "solid", "texture", "total"]
+        );
+    }
+}
+
+/// A13: `panel-layout` names its output, `panel-stats` takes nothing.
+#[test]
+fn the_panel_verbs_parse() {
+    assert_eq!(
+        request(r#"{"id":1,"verb":"panel-layout","output":"HEADLESS-1"}"#),
+        TestRequest::PanelLayout {
+            output: "HEADLESS-1".into()
+        }
+    );
+    assert_eq!(request(r#"{"id":2,"verb":"panel-stats"}"#), TestRequest::PanelStats);
+    assert_eq!(request(r#"{"id":2,"verb":"dialog"}"#), TestRequest::Dialog);
+    assert_eq!(
+        request(r#"{"id":2,"verb":"panel-stats","extra":1}"#),
+        TestRequest::PanelStats
+    );
+    for line in [
+        r#"{"id":3,"verb":"panel-layout"}"#,
+        r#"{"id":3,"verb":"panel-layout","output":1}"#,
+        r#"{"id":3,"verb":"panel_layout","output":"A"}"#,
+        r#"{"id":3,"verb":"panel-status"}"#,
+        r#"{"id":3,"verb":"panel-state"}"#,
+    ] {
+        let (id, err) = refused(line);
+        assert_eq!(id, Some(3), "{line}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{line}: {err}");
+    }
+}
+
 #[test]
 fn replies_are_one_json_line() {
     let ok = reply_line(Some(1), Ok(json!({"version": "0.1.0", "headless": true})));
@@ -254,6 +455,9 @@ fn replies_are_one_json_line() {
         (ErrorCode::Busy, "busy"),
         (ErrorCode::Timeout, "timeout"),
         (ErrorCode::NoKeysym, "no-keysym"),
+        (ErrorCode::NoPanel, "no-panel"),
+        (ErrorCode::NoDialog, "no-dialog"),
+        (ErrorCode::Unsupported, "unsupported"),
     ];
     for (code, name) in codes {
         assert_eq!(code.as_str(), name);
@@ -768,4 +972,270 @@ fn a_live_socket_is_refused_and_a_stale_one_replaced() {
     assert!(path.exists());
     drop(other);
     drop(listener);
+}
+
+/*
+ * The panel's verbs (A13), on the whole compositor without a GPU
+ */
+
+mod panel {
+    use std::{rc::Rc, time::Duration};
+
+    use skarn_panel_proto::{
+        common::Unavailable,
+        panel::{Domain, Service, ServiceState},
+    };
+
+    use super::*;
+    use crate::{
+        config::Config,
+        input::seat_tests::Harness,
+        panel::{
+            host::{
+                tests::{bar_button_rect, Shared, TestSource, TestSurface, FIELD},
+                AnchorState, Band, Place, SurfaceSpec,
+            },
+            testkit::{Options, PanelHarness, OUT},
+        },
+        ui::kit::time::Tick,
+    };
+
+    /// A panel harness with the host's test source standing in, its wallpaper blank so the only
+    /// anchors are the bar's and those of what a test opens.
+    fn harness() -> Option<(PanelHarness, Rc<TestSource>)> {
+        let source = Rc::new(TestSource::default());
+        let mut h = PanelHarness::with(Options {
+            stand_in: Some(Box::new(Shared(source.clone()))),
+            ..Options::default()
+        })?;
+        if let Some(wallpaper) = h.state.panel.host.wallpaper(OUT) {
+            source.set(wallpaper, TestSurface::Blank);
+            h.state.panel.host.invalidate(wallpaper);
+        }
+        Some((h, source))
+    }
+
+    fn json_rect(rect: Rectangle<i32, Logical>) -> Value {
+        json!({ "x": rect.loc.x, "y": rect.loc.y, "width": rect.size.w, "height": rect.size.h })
+    }
+
+    #[test]
+    fn the_panel_verbs_answer_no_panel_with_the_panel_off() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        harness.add_output(OUT, (1280, 720), (0, 0));
+        assert!(!harness.state.panel.enabled);
+        let err = harness.state.testctl_panel_layout(OUT).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoPanel, "{err}");
+        let err = harness.state.testctl_panel_stats().unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoPanel, "{err}");
+        // Switched on, and off again by a reload.
+        let mut on = Config::default();
+        on.general.panel = true;
+        harness.state.apply_panel_config(&Config::default(), &on);
+        harness.dispatch();
+        assert!(harness.state.testctl_panel_layout(OUT).is_ok());
+        assert!(harness.state.testctl_panel_stats().is_ok());
+        harness.state.apply_panel_config(&on, &Config::default());
+        harness.dispatch();
+        assert_eq!(
+            harness.state.testctl_panel_layout(OUT).unwrap_err().code,
+            ErrorCode::NoPanel
+        );
+        assert_eq!(
+            harness.state.testctl_panel_stats().unwrap_err().code,
+            ErrorCode::NoPanel
+        );
+    }
+
+    /// 04 §2.2's shape: the bar, the anchors back to front, the popups and toasts named by their
+    /// surface's anchor, and the lock with `internal` false until CMP.14.
+    #[test]
+    fn panel_layout_has_04s_shape() {
+        let Some((mut h, source)) = harness() else {
+            return;
+        };
+        let layout = h.state.testctl_panel_layout(OUT).unwrap();
+        let buttons: Vec<Value> = (0..3)
+            .map(|n| {
+                let button = bar_button_rect(n);
+                let at = Rectangle::new((button.loc.x, 674 + button.loc.y).into(), button.size);
+                json!({ "key": format!("button:{n}"), "rect": json_rect(at), "state": [] })
+            })
+            .collect();
+        assert_eq!(
+            layout,
+            json!({
+                "bar": {"x": 0, "y": 674, "width": 1280, "height": 46},
+                "anchors": buttons,
+                "popups": [],
+                "toasts": [],
+                "lock": {"phase": "unlocked", "internal": false},
+            })
+        );
+
+        // A popup and a toast: listed by their surfaces' anchors' keys, the popup's field with
+        // its label, the owner's states by name.
+        let now: Duration = h.state.clock.now().into();
+        let popup = h
+            .state
+            .panel
+            .host
+            .open(SurfaceSpec::new(Band::Popup, OUT, Place::Centred), now);
+        source.set(popup, TestSurface::Popup);
+        let toast = h
+            .state
+            .panel
+            .host
+            .open(SurfaceSpec::new(Band::Toast, OUT, Place::Centred), now);
+        source.set(toast, TestSurface::Tooltip);
+        source.mark(
+            "button:1",
+            AnchorState {
+                open: true,
+                selected: true,
+                ..AnchorState::default()
+            },
+        );
+        let bar = h.state.panel.host.bar(OUT).unwrap();
+        h.state.panel.host.invalidate(bar);
+        let layout = h.state.testctl_panel_layout(OUT).unwrap();
+        let host = &h.state.panel.host;
+        let (popup_rect, toast_rect) = (host.rect(popup).unwrap(), host.rect(toast).unwrap());
+        let field = host.widget_rect(popup, FIELD).unwrap();
+        assert_eq!(
+            layout["popups"],
+            json!([{ "kind": "popup", "rect": json_rect(popup_rect) }])
+        );
+        assert_eq!(
+            layout["toasts"],
+            json!([{ "kind": "tooltip", "rect": json_rect(toast_rect) }])
+        );
+        let anchors = layout["anchors"].as_array().unwrap();
+        let keys: Vec<&str> = anchors.iter().map(|anchor| anchor["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            ["button:0", "button:1", "button:2", "tooltip", "popup", "popup:field"]
+        );
+        assert_eq!(anchors[1]["state"], json!(["open", "selected"]));
+        assert_eq!(
+            anchors[5],
+            json!({ "key": "popup:field", "rect": json_rect(field), "label": "text", "state": [] })
+        );
+        assert!(anchors[4].get("label").is_none(), "no label key without text");
+
+        // An output the compositor does not have.
+        let err = h.state.testctl_panel_layout("OUT-9").unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoSuchOutput, "{err}");
+    }
+
+    /// `panel-stats` answers the counters KIT.7 and CORE.2 moved, the image store's contents
+    /// and both helpers' states from `panel_status()`.
+    #[test]
+    fn panel_stats_returns_the_counters_as_they_moved() {
+        let Some((mut h, _source)) = harness() else {
+            return;
+        };
+        // Nothing paints without a GPU: `panel-layout` lays the bar out, as a paint would.
+        h.state.testctl_panel_layout(OUT).unwrap();
+        let before = h.state.testctl_panel_stats().unwrap();
+        assert_eq!(before["enabled"], true);
+        // The bar was laid out, and the handshakes went over the link.
+        assert!(before["layouts"].as_u64().unwrap() > 0, "{before}");
+        assert!(
+            before["helpers"]["panel"]["packets_in"].as_u64().unwrap() > 0,
+            "{before}"
+        );
+        assert!(
+            before["helpers"]["panel"]["packets_out"].as_u64().unwrap() > 0,
+            "{before}"
+        );
+        let images = h.state.decorations.images().stats();
+        assert_eq!(
+            before["images"],
+            json!({ "count": images.count, "bytes": images.bytes })
+        );
+
+        // The helpers as panel_status() sees them: attached, past their hellos, every service
+        // ready under 04's names.
+        let panel = &before["helpers"]["panel"];
+        assert_eq!(panel["state"], "running");
+        assert_eq!(panel["restarts"], 0);
+        assert!(panel["version"].is_string(), "{panel}");
+        assert_eq!(panel["services"]["notifications"], "owned");
+        assert_eq!(panel["services"]["status-notifier-watcher"], "owned");
+        assert_eq!(panel["services"]["pipewire"], "ok");
+        assert_eq!(panel["services"]["logind"], "ok");
+        assert_eq!(panel["services"]["weather"], "ok");
+        assert_eq!(panel["services"].as_object().unwrap().len(), 15);
+        assert_eq!(panel["domains"].as_object().unwrap().len(), Domain::ALL.len());
+        assert_eq!(
+            panel["domains"]["apps"],
+            json!({ "synced": false, "stale": false, "objects": 0 })
+        );
+        let auth = &before["helpers"]["auth"];
+        assert_eq!(auth["state"], "running");
+        assert_eq!(
+            auth["services"],
+            json!({ "pam": "ready", "polkit-agent": "registered" })
+        );
+
+        // A wall-clock tick is a timer wake-up; a snapshot and its `Done` are packets in and a
+        // synced domain.
+        let mono: Duration = h.state.clock.now().into();
+        let tick = Tick {
+            now: h.state.panel.clock.now(mono),
+            stepped: false,
+        };
+        h.state.panel_wall_tick(tick);
+        h.helper.snapshot(Domain::Apps, []);
+        h.helper.done();
+        h.turn_until("the apps' snapshot", |state| {
+            state.testctl_panel_stats().unwrap()["helpers"]["panel"]["domains"]["apps"]["synced"] == true
+        });
+        let after = h.state.testctl_panel_stats().unwrap();
+        let delta = |path: &[&str]| {
+            let at = |value: &Value| path.iter().fold(value, |value, key| &value[*key]).as_u64().unwrap();
+            at(&after) - at(&before)
+        };
+        assert_eq!(delta(&["timer_wakeups"]), 1);
+        assert!(delta(&["helpers", "panel", "packets_in"]) >= 2, "{after}");
+        // What the verb answers is CFG.1's struct, whole.
+        let back: crate::panel::stats::PanelStats = serde_json::from_value(after).unwrap();
+        assert_eq!(back.timer_wakeups, h.state.panel.stats.timer_wakeups);
+    }
+
+    #[test]
+    fn service_states_have_04s_names() {
+        let ready = ServiceState::Ready;
+        assert_eq!(service_value(Service::Notifications, &ready), "owned");
+        assert_eq!(service_value(Service::TrayWatcher, &ready), "owned");
+        assert_eq!(service_value(Service::Polkit, &ready), "registered");
+        assert_eq!(service_value(Service::Pam, &ready), "ready");
+        assert_eq!(service_value(Service::Weather, &ready), "ok");
+        assert_eq!(service_value(Service::Weather, &ServiceState::Disabled), "off");
+        assert_eq!(service_value(Service::Weather, &ServiceState::Starting), "starting");
+        let taken = |owner_pid, owner: Option<&str>| ServiceState::Taken {
+            owner_pid,
+            owner: owner.map(str::to_owned),
+        };
+        assert_eq!(
+            service_value(Service::Notifications, &taken(Some(7), Some("qs"))),
+            "taken:qs"
+        );
+        assert_eq!(service_value(Service::Notifications, &taken(Some(7), None)), "taken:7");
+        assert_eq!(
+            service_value(Service::Notifications, &taken(None, None)),
+            "taken:unknown"
+        );
+        let unavailable = ServiceState::Unavailable {
+            reason: Unavailable::NoPipeWire,
+            detail: "no socket".into(),
+        };
+        assert_eq!(service_value(Service::Audio, &unavailable), "unavailable:no-pipewire");
+        assert_eq!(service_name(Service::Audio), "pipewire");
+        assert_eq!(service_name(Service::TrayWatcher), "status-notifier-watcher");
+        assert_eq!(service_name(Service::Polkit), "polkit-agent");
+    }
 }

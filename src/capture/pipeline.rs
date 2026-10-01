@@ -21,6 +21,12 @@
 //! bind, a failed render or readback) replaces the pipeline, so the next frame is drawn and
 //! reported whole: a probe must never have taken damage the client did not get.
 //!
+//! An output's scene may hold the backdrops of blurred windows ([`PaintElement::Scene`] elements like
+//! any other, [`crate::effects::context::BlurContext`] keeps their pictures). The pipeline does
+//! not know them: the capture hook tracks the scene before the probe, so a change behind a
+//! backdrop is damage like any, and runs the context's jobs after the probe found something and
+//! before the painter draws ([`super::render`]).
+//!
 //! Captures are upright (`Transform::Normal`) with their origin at the buffer's top-left
 //! corner, so the physical coordinates the trackers work in are the buffer coordinates the
 //! protocol reports damage in.
@@ -44,6 +50,7 @@ use smithay::{
 
 use crate::{
     backend::render_elements::SkarnRenderElement,
+    effects::track::Beneath,
     render::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget, VulkanTexture},
 };
 
@@ -200,6 +207,9 @@ pub(crate) enum PaintElement<'a> {
     Scene(&'a SkarnRenderElement),
     /// A view drawn as a texture: an output's mirror in the all-outputs source.
     Texture(&'a TextureRenderElement<VulkanTexture>),
+    /// An element of the display's list seen from a blurred backdrop's region
+    /// ([`crate::effects::track::Beneath`]): the scene beneath the backdrop, drawn into `S`.
+    Beneath(Beneath<'a>),
 }
 
 impl Element for PaintElement<'_> {
@@ -208,6 +218,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.id(),
             PaintElement::Scene(e) => e.id(),
             PaintElement::Texture(e) => e.id(),
+            PaintElement::Beneath(e) => e.id(),
         }
     }
 
@@ -216,6 +227,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.current_commit(),
             PaintElement::Scene(e) => e.current_commit(),
             PaintElement::Texture(e) => e.current_commit(),
+            PaintElement::Beneath(e) => e.current_commit(),
         }
     }
 
@@ -224,6 +236,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.location(scale),
             PaintElement::Scene(e) => e.location(scale),
             PaintElement::Texture(e) => e.location(scale),
+            PaintElement::Beneath(e) => e.location(scale),
         }
     }
 
@@ -233,6 +246,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Scene(e) => e.src(),
             // The texture element has an inherent `src` (in its own logical space) as well.
             PaintElement::Texture(e) => Element::src(*e),
+            PaintElement::Beneath(e) => e.src(),
         }
     }
 
@@ -241,6 +255,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.transform(),
             PaintElement::Scene(e) => e.transform(),
             PaintElement::Texture(e) => e.transform(),
+            PaintElement::Beneath(e) => e.transform(),
         }
     }
 
@@ -249,6 +264,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.geometry(scale),
             PaintElement::Scene(e) => e.geometry(scale),
             PaintElement::Texture(e) => e.geometry(scale),
+            PaintElement::Beneath(e) => e.geometry(scale),
         }
     }
 
@@ -257,6 +273,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.damage_since(scale, commit),
             PaintElement::Scene(e) => e.damage_since(scale, commit),
             PaintElement::Texture(e) => Element::damage_since(*e, scale, commit),
+            PaintElement::Beneath(e) => e.damage_since(scale, commit),
         }
     }
 
@@ -265,6 +282,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.opaque_regions(scale),
             PaintElement::Scene(e) => e.opaque_regions(scale),
             PaintElement::Texture(e) => e.opaque_regions(scale),
+            PaintElement::Beneath(e) => e.opaque_regions(scale),
         }
     }
 
@@ -273,6 +291,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.alpha(),
             PaintElement::Scene(e) => e.alpha(),
             PaintElement::Texture(e) => e.alpha(),
+            PaintElement::Beneath(e) => e.alpha(),
         }
     }
 
@@ -281,6 +300,7 @@ impl Element for PaintElement<'_> {
             PaintElement::Injector(e) => e.kind(),
             PaintElement::Scene(e) => e.kind(),
             PaintElement::Texture(e) => e.kind(),
+            PaintElement::Beneath(e) => e.kind(),
         }
     }
 }
@@ -301,6 +321,7 @@ impl RenderElement<VulkanRenderer> for PaintElement<'_> {
             PaintElement::Texture(e) => {
                 RenderElement::<VulkanRenderer>::draw(*e, frame, src, dst, damage, opaque_regions)
             }
+            PaintElement::Beneath(e) => e.draw(frame, src, dst, damage, opaque_regions),
         }
     }
 

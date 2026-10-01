@@ -54,11 +54,14 @@
 //! small part of either image, and reaches the thumbnail's consumer as that part's damage.
 //!
 //! * A **window** is drawn into its view from its scene ([`window_scene`]): its client area,
-//!   without Skarn's decorations, like a window capture.
+//!   without Skarn's decorations, like a window capture: raw pixels, with no rule opacity and no
+//!   blur (contract §3.5).
 //! * An **output** is drawn from its mirror, a view at the output's native resolution. Drawing
 //!   the output's scene at the view's scale instead would draw its windows' decorations at that
 //!   scale too, and the decorations keep each window's title at one scale only: the display and
-//!   the thumbnail would take turns rendering it again.
+//!   the thumbnail would take turns rendering it again. The mirror holds what the screen shows,
+//!   blur and rule opacity included: the output hook runs the scene's blur jobs before it updates
+//!   the mirror.
 //! * **All outputs** are composed of the mirrors of every output, as its captures are.
 //!
 //! Mirrors exist while a thumbnail of an output or of the all-outputs source does, and are brought up to
@@ -404,9 +407,9 @@ impl Mirrors {
  * Thumbnails.
  */
 
-/// The most times a second a thumbnail is drawn: live enough for a preview, cheap enough for a
-/// picker full of them.
-pub const MAX_THUMBNAIL_FPS: u32 = 15;
+/// The most times a second a thumbnail is drawn: the panel's hover previews play at this rate
+/// (03 C15). A picker full of thumbnails asks for fewer ([`crate::ui::thumbs::PICKER_FPS`]).
+pub const MAX_THUMBNAIL_FPS: u32 = 30;
 
 /// The box the thumbnails `SKARN_DEBUG_THUMBNAILS` makes fit into, in pixels.
 const DEBUG_THUMBNAIL_SIZE: (i32, i32) = (256, 160);
@@ -1654,7 +1657,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thumbnail_is_drawn_fifteen_times_a_second_at_most() {
+    fn a_thumbnail_is_drawn_thirty_times_a_second_at_most() {
         let start = Instant::now();
         let mut fast = Throttle::new(60);
         fast.updated(start, true);

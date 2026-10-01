@@ -216,7 +216,9 @@ impl TestState {
                 | KeyAction::RepeatBind(_)
                 | KeyAction::VtSwitch(_)
                 | KeyAction::Swallowed
-                | KeyAction::ClientBind { .. },
+                | KeyAction::ClientBind { .. }
+                | KeyAction::Shell(_)
+                | KeyAction::LockUi(_),
             )
             | None => {}
         }
@@ -568,6 +570,7 @@ impl Harness {
             locked: false,
             lock_focused: false,
             inhibited: false,
+            shell: crate::input::ShellKeys::None,
         };
         let action = filter.press(key, &mut self.state.suppressed);
         match &action {
@@ -589,6 +592,7 @@ impl Harness {
             locked: false,
             lock_focused: false,
             inhibited: false,
+            shell: crate::input::ShellKeys::None,
         };
         let keycode = Keycode::new(keycode);
         let action = filter.release(keycode, &mut self.state.suppressed);
@@ -649,7 +653,8 @@ impl Harness {
             ModalOwner::Shortcuts(_)
             | ModalOwner::ColorPicker(_)
             | ModalOwner::Screenshot(_)
-            | ModalOwner::Ipc { .. } => None,
+            | ModalOwner::Ipc { .. }
+            | ModalOwner::Polkit(_) => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -672,6 +677,7 @@ impl Harness {
             }
             ModalOwner::Screenshot(id) => format!("s{id}"),
             ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
+            ModalOwner::Polkit(req) => format!("k{req}"),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }
