@@ -760,3 +760,24 @@ This refines §8's attached-comment proposal: a label survives removing a redund
 restoring a built-in value, without adding unknown TOML keys. Other comments and key spelling stay
 intact, including when a binding is renamed. Completed row edits and draft typing have separate
 undo histories. Config release actions are also cancelled when inhibition changes.
+
+### SET.7 implementation record
+
+Common field cards now provide bounded sliders and number inputs, optional and ordinary toggles,
+enum pickers, RGBA controls with hex input, editable/reorderable lists, and environment-variable
+rows that retain key comments when renamed. Installed fonts and cursor/icon themes are discovered
+on request. Appearance has reversible light/dark presets, a frame preview, and draft colours/fonts;
+the global effects page has a local approximate blur sample. Workspace tables are keyed by their
+actual number or special name. Search includes dynamic field templates and existing workspace rows.
+
+Path controls use the portal chooser on a dedicated cancellable bus connection. Advanced supports
+validation/effective output, opening the file, import/export (also via typed paths without a portal),
+and a confirmed reset of the draft. Imports keep the original disk base and remain undoable. Line
+and column diagnostics map through retained TOML spans. Open-Meteo search is explicit and uses the
+panel's complete-URL fixture seam; choosing a place stages its name and coordinates together.
+Clock/strftime examples refresh while editing, with no idle clock timer. The blur sample is an
+approximation, not a reproduction of HDR output rendering.
+
+The new control simulator tests cover each generated page, workspace/preset/reset interactions,
+partial numeric list entries, variable renames, import undo, and diagnostic paths. They found and
+fixed the first-insertion case for comment-only files: their header now remains above new tables.

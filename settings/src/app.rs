@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug)]
 pub enum Message {
     Page(String),
+    Control(crate::controls::Edit),
+    PageEdit(crate::pages::Edit),
     Hotkey(crate::hotkey_view::Edit),
     Search(String),
-    Edit(usize, String),
-    Reset(usize),
     Apply,
     BindsChecked(Result<Vec<skarn_ipc::model::Bind>, String>),
     Saved(Result<Saved, SaveError>),
@@ -22,8 +22,6 @@ pub enum Message {
     Redo,
     Discard,
     External(Result<Snapshot, String>),
-    Resolve(usize, bool),
-    Help(usize),
     Key(iced::keyboard::Event),
     Icons(Vec<Option<iced::widget::svg::Handle>>),
     Monitor(crate::monitor_canvas::Edit),
@@ -68,17 +66,17 @@ pub struct Trial {
 
 pub struct App {
     pub model: Model,
+    pub pages: crate::pages::State,
     pub hotkeys: crate::hotkeys::Editor,
     pub programs: Option<Vec<(String, String)>>,
     pub options: Options,
     pub report: String,
     pub saving: bool,
     pub invalid_source: Option<String>,
-    pub expanded_help: BTreeSet<usize>,
     pub icons: Vec<Option<iced::widget::svg::Handle>>,
     pub monitors: skarn_settings::monitors::Layout,
     pub live_monitors: Vec<skarn_settings::monitors::Monitor>,
-    session: Arc<Mutex<SaveSession>>,
+    pub(crate) session: Arc<Mutex<SaveSession>>,
     pub connection: Option<crate::live::Connection>,
     pub live: Option<crate::live::Snapshot>,
     pub connection_notice: String,
@@ -110,6 +108,10 @@ impl App {
         };
         let monitors = skarn_settings::monitors::Layout::configured(&model.document);
         Ok(Self {
+            pages: crate::pages::State {
+                font: theme::font(&model.document),
+                ..Default::default()
+            },
             model,
             hotkeys: Default::default(),
             programs: None,
@@ -117,7 +119,6 @@ impl App {
             report,
             saving: false,
             invalid_source,
-            expanded_help: BTreeSet::new(),
             icons: Vec::new(),
             monitors,
             live_monitors: Vec::new(),
@@ -142,6 +143,16 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::PageEdit(edit) => return crate::pages::update(self, edit),
+            Message::Control(crate::controls::Edit::Choices) => {
+                return Task::perform(async { crate::choices::installed() }, |items| {
+                    Message::PageEdit(crate::pages::Edit::Installed(items))
+                })
+            }
+            Message::Control(crate::controls::Edit::Browse(target)) => {
+                return crate::pages::browse(self, crate::pages::Selection::Field(target))
+            }
+            Message::Control(edit) => return crate::controls::update(self, edit),
             Message::Hotkey(edit) => return crate::hotkey_view::update(self, edit),
             Message::AdvancedHdr => self.advanced_hdr = !self.advanced_hdr,
             Message::OutputPosition(name, axis, value) if !self.saving => {
@@ -435,11 +446,6 @@ impl App {
                 }
             }
             Message::Icons(icons) => self.icons = icons,
-            Message::Help(index) => {
-                if !self.expanded_help.remove(&index) {
-                    self.expanded_help.insert(index);
-                }
-            }
             Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 if modifiers.control()
                     && self.model.page == "Hotkeys"
@@ -471,25 +477,21 @@ impl App {
                 self.model.page = page;
             }
             Message::Search(text) => self.model.search = text,
-            Message::Edit(index, text) if !self.saving => {
-                self.model.edit(&schema::fields()[index], text)
-            }
-            Message::Reset(index) if !self.saving => {
-                if let Err(error) = self.model.commit_field(&schema::fields()[index], true) {
-                    self.report = error;
-                }
-            }
             Message::Undo if !self.saving => {
+                self.pages.errors.clear();
                 self.model.undo();
                 self.refresh_monitors();
             }
             Message::Redo if !self.saving => {
+                self.pages.errors.clear();
                 self.model.redo();
                 self.refresh_monitors();
             }
             Message::Discard if !self.saving => {
                 if let Ok(model) = Model::new(self.model.document.original()) {
                     self.model = model;
+                    self.pages.errors.clear();
+                    self.pages.list_inputs.clear();
                     self.refresh_monitors();
                 }
             }
@@ -547,6 +549,13 @@ impl App {
                             Message::BindsChecked,
                         );
                     }
+                }
+                if self.pages.validating || self.pages.io_busy || self.pages.dialog.is_some() {
+                    return Task::none();
+                }
+                if let Err(error) = crate::pages::commit_drafts(self) {
+                    self.report = error;
+                    return Task::none();
                 }
                 for field in schema::fields() {
                     if self.model.drafts.contains_key(&field.id()) {
@@ -660,7 +669,7 @@ impl App {
                         if let Ok(model) = Model::new(&self.model.document.text()) { self.model = model; self.model.page = page; }
                     }
                     Err(SaveError::Conflict) => self.report = "The file changed outside Settings. Your draft is retained; reload and resolve the changes before saving.".into(),
-                    Err(SaveError::Validation(error) | SaveError::Io(error)) => self.report = error,
+                    Err(SaveError::Validation(error) | SaveError::Io(error)) => { crate::pages::show_diagnostic(self, &error); self.report = error; },
                 }
                 // Watch events can arrive while the transaction is running. Re-read
                 // once after it finishes, including after a detected save conflict.
@@ -694,14 +703,9 @@ impl App {
                 }
             }
             Message::External(Err(error)) => self.report = format!("Config watch: {error}"),
-            Message::Resolve(index, keep) => {
-                if let Err(error) = self.model.resolve_conflict(&schema::fields()[index], keep) {
-                    self.report = error;
-                }
-            }
             _ => {}
         }
-        Task::none()
+        crate::pages::refresh_theme(self)
     }
 
     fn keep_preview(&mut self) -> Task<Message> {
@@ -861,7 +865,7 @@ impl App {
         }
     }
     pub fn theme(&self) -> Theme {
-        theme::from_document(&self.model.document)
+        theme::from_document(&crate::pages::theme_document(self))
     }
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![

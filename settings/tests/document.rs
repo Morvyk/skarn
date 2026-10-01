@@ -263,3 +263,13 @@ fn replacing_an_existing_value_keeps_key_quoting_and_its_leading_comment() {
         "[binds]\n# keep this\n'Super+Q' = \"toggle-fullscreen\" # trailing\n"
     );
 }
+
+#[test]
+fn diagnostic_paths_preserve_quoted_keys_and_rule_indices() {
+    let source =
+        "[outputs.\"DP.1\"]\nscale = 1.5\n[[window_rule]]\napp_id = 'test'\nopacity = 0.8\n";
+    let doc = Document::parse(source).unwrap();
+    assert_eq!(doc.path_at(2, 9).unwrap(), ["outputs", "DP.1", "scale"]);
+    assert_eq!(doc.path_at(5, 11).unwrap(), ["window_rule", "0", "opacity"]);
+    assert_eq!(doc.path_at(4, 1).unwrap(), ["window_rule", "0", "app_id"]);
+}

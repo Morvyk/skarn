@@ -103,3 +103,24 @@ fn a_new_dynamic_draft_detects_an_external_edit_to_the_same_connector_field() {
     model.resolve_conflict(&field, false).unwrap();
     assert_eq!(model.field_text(&field), "2.0");
 }
+
+#[test]
+fn union_strings_remain_toml_and_dynamic_workspace_drafts_are_resolved() {
+    let mut model = Model::new("[panel]\noutputs = 'all'\n").unwrap();
+    let field = field("panel.outputs");
+    assert_eq!(model.field_text(field), "'all'");
+    model.edit(field, "[\"DP.1\"]".into());
+    model.commit_field(field, false).unwrap();
+    let mut field = schema::fields()
+        .iter()
+        .find(|f| f.id() == "workspaces.rules.{workspace}.output")
+        .unwrap()
+        .clone();
+    field.path[2] = "special:dev.tools".into();
+    model.edit(&field, "DP.1".into());
+    let drafts = model.draft_fields();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].path, field.path);
+    model.commit_field(&drafts[0], false).unwrap();
+    assert_eq!(model.field_text(&field), "DP.1");
+}

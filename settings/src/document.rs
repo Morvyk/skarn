@@ -75,6 +75,57 @@ impl Document {
         self.rendered.clone()
     }
 
+    /// Explicit import/reset replaces the draft, while retaining the on-disk base for conflicts.
+    pub fn replace_text(&mut self, source: &str) -> Result<(), String> {
+        let next = Self::parse(source)?;
+        self.parsed = next.parsed;
+        self.rendered = next.rendered;
+        Ok(())
+    }
+
+    /// Locate a parser diagnostic in the original syntax tree, retaining connector names as one
+    /// path component. Key spans catch unknown-key diagnostics; value spans catch bad values.
+    pub fn path_at(&self, line: usize, column: usize) -> Option<Vec<String>> {
+        let source = &self.rendered;
+        let offset = source
+            .split_inclusive('\n')
+            .take(line.saturating_sub(1))
+            .map(str::len)
+            .sum::<usize>()
+            + column.saturating_sub(1);
+        let parsed = toml_edit::Document::parse(source.as_str()).ok()?;
+        fn find(item: &Item, offset: usize, path: &mut Vec<String>) -> Option<Vec<String>> {
+            if let Some(table) = item.as_table_like() {
+                for (key, item) in table.iter() {
+                    path.push(key.into());
+                    if table
+                        .key(key)
+                        .and_then(|k| k.span())
+                        .is_some_and(|s| s.contains(&offset))
+                    {
+                        return Some(path.clone());
+                    }
+                    if let Some(found) = find(item, offset, path) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+            } else if let Some(array) = item.as_array_of_tables() {
+                for (index, table) in array.iter().enumerate() {
+                    path.push(index.to_string());
+                    if let Some(found) = find(&Item::Table(table.clone()), offset, path) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+            }
+            item.span()
+                .filter(|span| span.contains(&offset))
+                .map(|_| path.clone())
+        }
+        find(parsed.as_item(), offset, &mut vec![])
+    }
+
     pub fn original(&self) -> &str {
         &self.original
     }
@@ -311,7 +362,23 @@ impl Document {
     /// toml_edit normalizes CRLF while parsing. Apply its smallest changed span to
     /// the original spelling so untouched text, including mixed newlines, survives.
     fn patch_rendered(&mut self, before: &str) {
-        let after = self.parsed.to_string();
+        let mut after = self.parsed.to_string();
+        // A comment-only file is parsed as trailing trivia. Its first setting belongs after
+        // that header, not before it; otherwise a preset would visibly move the user's text.
+        if !before.is_empty()
+            && before
+                .lines()
+                .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+            && after != before
+        {
+            if let Some(body) = after.strip_suffix(before) {
+                let separator = if before.ends_with('\n') { "" } else { "\n" };
+                after = format!("{before}{separator}{body}");
+                self.parsed = after
+                    .parse()
+                    .expect("moving a comment header preserves valid TOML");
+            }
+        }
         if before == after {
             return;
         }
@@ -411,6 +478,16 @@ pub enum SaveError {
     Validation(String),
     Io(String),
 }
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("The configuration changed outside Settings"),
+            Self::Validation(message) | Self::Io(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for SaveError {}
 
 impl From<io::Error> for SaveError {
     fn from(error: io::Error) -> Self {

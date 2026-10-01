@@ -1,11 +1,9 @@
 //! The shell and typed schema controls. Dedicated editors use the same field metadata.
 
 use crate::app::{App, Message};
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Column,
-};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Column};
 use iced::{Element, Fill};
-use skarn_settings::schema::{self, Kind};
+use skarn_settings::schema;
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let navigation =
@@ -17,7 +15,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 if let Some(Some(icon)) = app.icons.get(index) {
                     label = label.push(iced::widget::svg(icon.clone()).width(20).height(20));
                 }
-                label = label.push(text(*page));
+                label = label.push(text(*page).font(app.pages.font));
                 items.push(
                     button(label)
                         .width(Fill)
@@ -36,7 +34,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     )
     .padding(16)
     .width(230);
-    let mut content = column![text(app.model.page.clone()).size(28)]
+    let mut content = column![text(app.model.page.clone()).size(28).font(app.pages.font)]
         .spacing(18)
         .padding(20);
     if app.model.page == "Monitors" && app.model.search.is_empty() {
@@ -68,6 +66,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.model.page == "Hotkeys" {
         content = content.push(crate::hotkey_view::view(app));
     }
+    if app.model.search.is_empty() {
+        content = content.push(crate::pages::extra(app));
+    }
     if app.model.page == "Advanced" {
         content = content.push(
             text(
@@ -78,7 +79,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .font(iced::Font::MONOSPACE),
         );
     } else {
-        for (index, field) in schema::fields().iter().enumerate().filter(|(_, field)| {
+        for (index, _) in schema::fields().iter().enumerate().filter(|(_, field)| {
             !field.dynamic()
                 && if app.model.search.trim().is_empty() {
                     field.page == app.model.page
@@ -86,65 +87,36 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     field.matches(&app.model.search)
                 }
         }) {
-            let value = app.model.field_text(field);
-            let control: Element<'_, Message> = match field.kind {
-                Kind::Bool => checkbox(value == "true")
-                    .label("Enabled")
-                    .on_toggle(move |on| Message::Edit(index, on.to_string()))
-                    .into(),
-                Kind::Enum if !field.choices.is_empty() => {
-                    pick_list(field.choices.clone(), Some(value), move |value| {
-                        Message::Edit(index, value)
-                    })
-                    .into()
-                }
-                _ => text_input("Automatic / inherited", &value)
-                    .on_input(move |value| Message::Edit(index, value))
-                    .id(format!("field-{}", field.id()))
-                    .width(Fill)
-                    .into(),
-            };
-            let help = if app.expanded_help.contains(&index) {
-                field.help.clone()
-            } else {
-                field.help.chars().take(160).collect()
-            };
-            let mut field_row = column![
-                row![
-                    text(field.label.clone()).width(Fill),
-                    button("Reset").on_press(Message::Reset(index))
-                ]
-                .spacing(8),
-                control,
-                text(help).size(13),
-                text(field.id()).size(11),
-            ]
-            .spacing(6);
-            if field.help.chars().count() > 160 {
-                field_row = field_row.push(
-                    button(if app.expanded_help.contains(&index) {
-                        "Less help"
-                    } else {
-                        "More help"
-                    })
-                    .on_press(Message::Help(index)),
+            content = content.push(crate::controls::view(
+                app,
+                crate::controls::Target::at(index),
+            ));
+        }
+        if !app.model.search.trim().is_empty() {
+            for target in crate::pages::workspace_targets(app)
+                .into_iter()
+                .filter(|target| target.field().matches(&app.model.search))
+            {
+                content = content.push(crate::controls::view(app, target));
+            }
+            for field in schema::fields()
+                .iter()
+                .filter(|field| field.dynamic() && field.matches(&app.model.search))
+            {
+                content = content.push(
+                    button(text(format!("{} — {}", field.label, field.id()))).on_press(
+                        Message::PageEdit(crate::pages::Edit::SearchPage(field.page.clone())),
+                    ),
                 );
             }
-            if app.model.conflicts.contains(&field.id()) {
-                field_row = field_row.push(
-                    row![
-                        text("Changed outside Settings"),
-                        button("Keep my value").on_press(Message::Resolve(index, true)),
-                        button("Use file value").on_press(Message::Resolve(index, false))
-                    ]
-                    .spacing(8),
-                );
-            }
-            content = content.push(field_row);
         }
     }
+
     let mut apply = button(if app.saving { "Saving…" } else { "Apply" });
     if !app.saving
+        && !app.pages.validating
+        && !app.pages.io_busy
+        && app.pages.dialog.is_none()
         && app.model.dirty()
         && app.invalid_source.is_none()
         && app.model.conflicts.is_empty()
@@ -187,6 +159,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ]
         .spacing(10)
         .padding(12);
+    }
+    if app.pages.dialog.is_some() {
+        footer = footer.push(
+            row![
+                text("File chooser is open"),
+                button("Cancel file selection")
+                    .on_press(Message::PageEdit(crate::pages::Edit::CancelDialog))
+            ]
+            .spacing(8),
+        );
     }
     let mut body = column![scrollable(content).height(Fill)];
     if !app.report.is_empty() {

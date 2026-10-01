@@ -3550,6 +3550,7 @@ dependencies = [
 name = "skarn-settings"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "chrono",
  "freedesktop-icons",
  "iced",
@@ -3560,10 +3561,12 @@ dependencies = [
  "sha2",
  "skarn-ipc",
  "tempfile",
+ "tokio",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]

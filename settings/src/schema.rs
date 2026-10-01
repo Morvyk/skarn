@@ -55,6 +55,26 @@ impl Field {
             .any(|text| text.to_lowercase().contains(&query))
     }
 
+    pub fn key_path(&self) -> crate::document::KeyPath {
+        self.path
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 1
+                    && matches!(
+                        self.path.first().map(String::as_str),
+                        Some("window_rule" | "layer_rule" | "panel_rule")
+                    )
+                {
+                    if let Ok(index) = part.parse() {
+                        return crate::document::Segment::Index(index);
+                    }
+                }
+                crate::document::Segment::Key(part.clone())
+            })
+            .collect()
+    }
+
     pub fn dynamic(&self) -> bool {
         self.path.iter().any(|part| part.starts_with('{'))
     }

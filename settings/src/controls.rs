@@ -1,0 +1,718 @@
+//! Typed controls share the checked field inventory. Targets retain structured path components
+//! so output names, workspace names and rule indices never depend on splitting a dotted label.
+use crate::{
+    app::{App, Message},
+    pages,
+};
+use iced::{
+    widget::{button, checkbox, column, container, pick_list, row, slider, text, text_input},
+    Element, Fill,
+};
+use skarn_settings::{
+    document::{value_text, Segment},
+    schema::{self, Field, Kind},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub index: usize,
+    pub path: Vec<String>,
+}
+impl Target {
+    pub fn at(index: usize) -> Self {
+        Self {
+            index,
+            path: schema::fields()[index].path.clone(),
+        }
+    }
+    pub fn field(&self) -> Field {
+        let mut field = schema::fields()[self.index].clone();
+        field.path = self.path.clone();
+        field
+    }
+    pub fn id(&self) -> String {
+        self.path.join(".")
+    }
+}
+#[derive(Clone, Debug)]
+pub enum Edit {
+    Set(Target, String),
+    Reset(Target),
+    Resolve(Target, bool),
+    Colour(Target, usize, f32),
+    ListSet(Target, usize, String),
+    ListAdd(Target),
+    ListRemove(Target, usize),
+    ListMove(Target, usize, bool),
+    MapValue(Target, String, String),
+    MapRemove(Target, String),
+    MapName(Target, String),
+    MapAdd(Target),
+    MapRenameDraft(Target, String, String),
+    MapRename(Target, String),
+    Choices,
+    Browse(Target),
+}
+fn msg(edit: Edit) -> Message {
+    Message::Control(edit)
+}
+fn array(app: &App, target: &Target) -> Result<toml_edit::Array, String> {
+    app.model
+        .field_text(&target.field())
+        .parse::<toml_edit::Value>()
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .ok_or_else(|| "Enter a TOML array".into())
+}
+fn strings(target: &Target) -> bool {
+    !matches!(
+        target.id().as_str(),
+        "screenshot.text_sizes" | "screenshot.widths"
+    )
+}
+fn stage(app: &mut App, target: &Target, value: String) {
+    let field = target.field();
+    app.model.edit(&field, value);
+    // Check partial input immediately, while retaining it for the next keystroke. The real
+    // compositor parser is still required before any file replacement.
+    let mut probe = skarn_settings::model::Model::new(&app.model.document.text()).unwrap();
+    probe.edit(&field, app.model.field_text(&field));
+    match probe.commit_field(&field, false) {
+        Ok(()) => {
+            app.pages.errors.remove(&target.id());
+        }
+        Err(error) => {
+            app.pages.errors.insert(target.id(), error);
+        }
+    }
+}
+pub fn update(app: &mut App, edit: Edit) -> iced::Task<Message> {
+    if app.saving || app.pages.io_busy {
+        return iced::Task::none();
+    }
+    let result: Result<(), String> = (|| {
+        match edit {
+            Edit::Set(target, value) => stage(app, &target, value),
+            Edit::Reset(target) => {
+                app.model.commit_field(&target.field(), true)?;
+                app.pages.errors.remove(&target.id());
+                app.pages
+                    .list_inputs
+                    .retain(|(id, _), _| *id != target.id());
+            }
+            Edit::Resolve(target, keep) => app.model.resolve_conflict(&target.field(), keep)?,
+            Edit::Colour(target, channel, value) => {
+                let color = crate::theme::rgba(&app.model.field_text(&target.field()))
+                    .unwrap_or(iced::Color::BLACK);
+                let mut rgba = [color.r, color.g, color.b, color.a];
+                if let Some(component) = rgba.get_mut(channel) {
+                    *component = value.clamp(0.0, 1.0);
+                }
+                stage(
+                    app,
+                    &target,
+                    format!(
+                        "#{:02x}{:02x}{:02x}{:02x}",
+                        (rgba[0] * 255.).round() as u8,
+                        (rgba[1] * 255.).round() as u8,
+                        (rgba[2] * 255.).round() as u8,
+                        (rgba[3] * 255.).round() as u8
+                    ),
+                );
+            }
+            Edit::ListSet(target, index, value) => {
+                app.pages
+                    .list_inputs
+                    .insert((target.id(), index), value.clone());
+                let parsed = if strings(&target)
+                    && !(target.id() == "general.startup" && value.trim_start().starts_with('['))
+                {
+                    Ok(toml_edit::Value::from(value))
+                } else {
+                    value
+                        .parse()
+                        .map_err(|e: toml_edit::TomlError| e.to_string())
+                };
+                match parsed {
+                    Ok(mut value) => {
+                        let mut values = array(app, &target)?;
+                        let previous =
+                            values.get_mut(index).ok_or("List entry no longer exists")?;
+                        *value.decor_mut() = previous.decor().clone();
+                        *previous = value;
+                        stage(app, &target, values.to_string());
+                        app.pages.list_inputs.remove(&(target.id(), index));
+                    }
+                    Err(error) => {
+                        app.pages.errors.insert(target.id(), error);
+                    }
+                }
+            }
+            Edit::ListAdd(target) => {
+                let mut values = array(app, &target)?;
+                values.push(if strings(&target) {
+                    toml_edit::Value::from("")
+                } else {
+                    toml_edit::Value::from(1.0)
+                });
+                stage(app, &target, values.to_string());
+            }
+            Edit::ListRemove(target, index) => {
+                let mut values = array(app, &target)?;
+                if index < values.len() {
+                    values.remove(index);
+                }
+                app.pages
+                    .list_inputs
+                    .retain(|(id, _), _| *id != target.id());
+                stage(app, &target, values.to_string());
+            }
+            Edit::ListMove(target, index, up) => {
+                let mut values = array(app, &target)?;
+                let other = if up {
+                    index.checked_sub(1)
+                } else {
+                    index.checked_add(1).filter(|i| *i < values.len())
+                };
+                if let Some(other) = other {
+                    let a = values
+                        .get(index)
+                        .ok_or("List entry no longer exists")?
+                        .clone();
+                    let b = values.get(other).unwrap().clone();
+                    *values.get_mut(index).unwrap() = b;
+                    *values.get_mut(other).unwrap() = a;
+                    app.pages
+                        .list_inputs
+                        .retain(|(id, _), _| *id != target.id());
+                    stage(app, &target, values.to_string());
+                }
+            }
+            Edit::MapName(target, value) => {
+                app.pages.map_names.insert(target.id(), value);
+            }
+            Edit::MapValue(target, key, value) => {
+                let mut path: Vec<_> = target.path.iter().cloned().map(Segment::Key).collect();
+                path.push(Segment::Key(key));
+                app.model
+                    .transaction(|doc| doc.set(&path, Some(value.into())))?;
+            }
+            Edit::MapRemove(target, key) => {
+                let mut path: Vec<_> = target.path.iter().cloned().map(Segment::Key).collect();
+                path.push(Segment::Key(key));
+                app.model.transaction(|doc| doc.set(&path, None))?;
+            }
+            Edit::MapAdd(target) => {
+                let key = app
+                    .pages
+                    .map_names
+                    .get(&target.id())
+                    .cloned()
+                    .unwrap_or_default();
+                if key.trim().is_empty() {
+                    return Err("Enter a variable name".into());
+                }
+                let mut path: Vec<_> = target.path.iter().cloned().map(Segment::Key).collect();
+                path.push(Segment::Key(key));
+                if app.model.document.value(&path).is_some() {
+                    return Err("That variable already exists".into());
+                }
+                app.model
+                    .transaction(|doc| doc.set(&path, Some("".into())))?;
+                app.pages.map_names.remove(&target.id());
+            }
+            Edit::MapRenameDraft(target, key, value) => {
+                app.pages.map_renames.insert((target.id(), key), value);
+            }
+            Edit::MapRename(target, key) => {
+                if let Some(name) = app.pages.map_renames.get(&(target.id(), key.clone())) {
+                    if name.trim().is_empty() {
+                        return Err("Enter a variable name".into());
+                    }
+                    let path: Vec<_> = target.path.iter().cloned().map(Segment::Key).collect();
+                    app.model
+                        .transaction(|doc| doc.rename_key(&path, &key, name))?;
+                }
+                app.pages.map_renames.remove(&(target.id(), key));
+            }
+            Edit::Choices | Edit::Browse(_) => unreachable!(),
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        app.report = error;
+    }
+    pages::refresh_theme(app)
+}
+
+pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
+    let field = target.field();
+    let value = app.model.field_text(&field);
+    let input = |placeholder: &str| {
+        let target = target.clone();
+        text_input(placeholder, &value)
+            .id(format!("field-{}", target.id()))
+            .font(app.pages.font)
+            .on_input(move |value| msg(Edit::Set(target.clone(), value)))
+    };
+    let control: Element<'a, Message> = match field.kind {
+        Kind::Bool if field.default.is_none() => {
+            let target = target.clone();
+            pick_list(
+                vec!["Automatic".to_owned(), "true".into(), "false".into()],
+                Some(if value.is_empty() {
+                    "Automatic".into()
+                } else {
+                    value.clone()
+                }),
+                move |value: String| {
+                    msg(Edit::Set(
+                        target.clone(),
+                        if value == "Automatic" {
+                            String::new()
+                        } else {
+                            value
+                        },
+                    ))
+                },
+            )
+            .font(app.pages.font)
+            .into()
+        }
+        Kind::Bool => {
+            let target = target.clone();
+            checkbox(value == "true")
+                .label("Enabled")
+                .font(app.pages.font)
+                .on_toggle(move |on| msg(Edit::Set(target.clone(), on.to_string())))
+                .into()
+        }
+        Kind::Enum if !field.choices.is_empty() => {
+            let target = target.clone();
+            let mut choices = field.choices.clone();
+            if field.default.is_none() {
+                choices.insert(0, "Automatic".into());
+            }
+            pick_list(
+                choices,
+                Some(if value.is_empty() {
+                    "Automatic".into()
+                } else {
+                    value.clone()
+                }),
+                move |v: String| {
+                    msg(Edit::Set(
+                        target.clone(),
+                        if v == "Automatic" { String::new() } else { v },
+                    ))
+                },
+            )
+            .font(app.pages.font)
+            .into()
+        }
+        Kind::Integer | Kind::Number => {
+            let mut line = row![input("Automatic").width(140)].spacing(12);
+            if let (Some(min), Some(max)) = (field.min, field.max) {
+                let target = target.clone();
+                let integer = field.kind == Kind::Integer;
+                line = line.push(
+                    slider(
+                        min..=max,
+                        value.parse::<f64>().unwrap_or(min).clamp(min, max),
+                        move |n| {
+                            msg(Edit::Set(
+                                target.clone(),
+                                if integer {
+                                    (n.round() as i64).to_string()
+                                } else {
+                                    format!("{n:.4}")
+                                },
+                            ))
+                        },
+                    )
+                    .step(if integer { 1.0 } else { (max - min) / 500.0 })
+                    .width(Fill),
+                );
+                line = line.push(text(format!("{min}–{max}")).size(12));
+            }
+            line.into()
+        }
+        Kind::Color => {
+            let color = crate::theme::rgba(&value).unwrap_or(iced::Color::BLACK);
+            let mut group = column![row![
+                container(text("  "))
+                    .width(50)
+                    .height(30)
+                    .style(move |_| container::Style::default().background(color)),
+                input("#RRGGBBAA")
+            ]
+            .spacing(10)]
+            .spacing(5);
+            for (channel, (label, value)) in ["Red", "Green", "Blue", "Alpha"]
+                .into_iter()
+                .zip([color.r, color.g, color.b, color.a])
+                .enumerate()
+            {
+                let target = target.clone();
+                group = group.push(
+                    row![
+                        text(label).size(12).width(55),
+                        slider(0.0..=1.0, value, move |v| msg(Edit::Colour(
+                            target.clone(),
+                            channel,
+                            v
+                        )))
+                        .step(1.0_f32 / 255.0_f32)
+                    ]
+                    .spacing(8),
+                );
+            }
+            group.into()
+        }
+        Kind::List => list(app, &target),
+        Kind::Map => map(app, &target),
+        Kind::Path => row![
+            input("Path").width(Fill),
+            button("Browse…").on_press(msg(Edit::Browse(target.clone())))
+        ]
+        .spacing(8)
+        .into(),
+        Kind::Font => installed_picker(
+            app,
+            &target,
+            input("Font family"),
+            &app.pages.installed.fonts,
+        ),
+        _ if field.id() == "decorations.icon_theme" => installed_picker(
+            app,
+            &target,
+            input("Icon theme"),
+            &app.pages.installed.icons,
+        ),
+        _ if field.id() == "general.cursor_theme" => installed_picker(
+            app,
+            &target,
+            input("Cursor theme"),
+            &app.pages.installed.cursors,
+        ),
+        _ => input(if field.kind == Kind::Union {
+            "TOML value"
+        } else {
+            "Automatic / inherited"
+        })
+        .width(Fill)
+        .into(),
+    };
+    let mut card = column![
+        row![
+            text(field.label.clone()).font(app.pages.font).width(Fill),
+            button("Reset").on_press(msg(Edit::Reset(target.clone())))
+        ]
+        .spacing(8),
+        control,
+        text(field.help.clone()).size(13).font(app.pages.font),
+        text(field.id()).size(11)
+    ]
+    .spacing(7);
+    if let Some(error) = app.pages.errors.get(&field.id()) {
+        card = card.push(text(error).color(iced::Color::from_rgb8(220, 70, 80)));
+    }
+    if app.model.conflicts.contains(&field.id()) {
+        card = card.push(
+            row![
+                text("Changed outside Settings"),
+                button("Keep my value").on_press(msg(Edit::Resolve(target.clone(), true))),
+                button("Use file value").on_press(msg(Edit::Resolve(target.clone(), false)))
+            ]
+            .spacing(8),
+        );
+    }
+    if matches!(
+        field.id().as_str(),
+        "panel.clock_format"
+            | "panel.clock_tooltip_format"
+            | "panel.date_format"
+            | "screenshot.path"
+    ) {
+        card = card.push(
+            text(format!(
+                "Preview: {}",
+                crate::choices::format_time(&value, app.pages.now).unwrap_or_else(|e| e)
+            ))
+            .size(14),
+        );
+    }
+    container(card)
+        .padding(14)
+        .style(container::bordered_box)
+        .into()
+}
+fn installed_picker<'a>(
+    app: &'a App,
+    target: &Target,
+    input: iced::widget::TextInput<'a, Message>,
+    choices: &[String],
+) -> Element<'a, Message> {
+    let mut group = column![row![
+        input.width(Fill),
+        button("Installed…").on_press(msg(Edit::Choices))
+    ]
+    .spacing(8)]
+    .spacing(6);
+    if app.pages.choices_open {
+        let target = target.clone();
+        group = group.push(
+            pick_list(choices.to_vec(), None::<String>, move |v| {
+                msg(Edit::Set(target.clone(), v))
+            })
+            .placeholder("Choose an installed item")
+            .font(app.pages.font),
+        );
+    }
+    group.into()
+}
+fn list<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
+    let mut group = column![].spacing(7);
+    let values = array(app, target).unwrap_or_default();
+    for (i, value) in values.iter().enumerate() {
+        let value = app
+            .pages
+            .list_inputs
+            .get(&(target.id(), i))
+            .cloned()
+            .unwrap_or_else(|| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value_text(value))
+            });
+        let input_target = target.clone();
+        group = group.push(
+            row![
+                text_input("Entry", &value)
+                    .on_input(move |v| msg(Edit::ListSet(input_target.clone(), i, v)))
+                    .id(format!("list-{}-{i}", target.id()))
+                    .font(app.pages.font)
+                    .width(Fill),
+                button("↑").on_press_maybe((i > 0).then(|| msg(Edit::ListMove(
+                    target.clone(),
+                    i,
+                    true
+                )))),
+                button("↓").on_press_maybe((i + 1 < values.len()).then(|| msg(Edit::ListMove(
+                    target.clone(),
+                    i,
+                    false
+                )))),
+                button("Remove").on_press(msg(Edit::ListRemove(target.clone(), i)))
+            ]
+            .spacing(6),
+        );
+    }
+    group
+        .push(button("+ Add entry").on_press(msg(Edit::ListAdd(target.clone()))))
+        .into()
+}
+fn map<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
+    let mut group = column![].spacing(8);
+    let path: Vec<_> = target.path.iter().cloned().map(Segment::Key).collect();
+    if let Some(table) = app
+        .model
+        .document
+        .value(&path)
+        .and_then(|v| v.as_table_like())
+    {
+        for (key, item) in table.iter() {
+            let value = item.as_str().unwrap_or("");
+            let name = app
+                .pages
+                .map_renames
+                .get(&(target.id(), key.into()))
+                .map(String::as_str)
+                .unwrap_or(key);
+            let (t, k) = (target.clone(), key.to_owned());
+            let name = text_input("Variable", name)
+                .on_input(move |v| msg(Edit::MapRenameDraft(t.clone(), k.clone(), v)))
+                .width(Fill);
+            let (t, k) = (target.clone(), key.to_owned());
+            let value = text_input("Value", value)
+                .on_input(move |v| msg(Edit::MapValue(t.clone(), k.clone(), v)))
+                .width(Fill);
+            group = group.push(
+                column![
+                    row![
+                        name,
+                        button("Rename").on_press(msg(Edit::MapRename(target.clone(), key.into())))
+                    ]
+                    .spacing(6),
+                    row![
+                        value,
+                        button("Remove").on_press(msg(Edit::MapRemove(target.clone(), key.into())))
+                    ]
+                    .spacing(6)
+                ]
+                .spacing(5),
+            );
+        }
+    }
+    let name = app
+        .pages
+        .map_names
+        .get(&target.id())
+        .map(String::as_str)
+        .unwrap_or("");
+    let t = target.clone();
+    group
+        .push(
+            row![
+                text_input("New variable name", name)
+                    .on_input(move |v| msg(Edit::MapName(t.clone(), v))),
+                button("+ Add variable").on_press(msg(Edit::MapAdd(target.clone())))
+            ]
+            .spacing(8),
+        )
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_test::simulator::{press_key, Simulator};
+    fn target(id: &str) -> Target {
+        Target::at(schema::fields().iter().position(|f| f.id() == id).unwrap())
+    }
+    fn app(dir: &std::path::Path, source: &str) -> App {
+        std::fs::write(dir.join("config.toml"), source).unwrap();
+        App::open(crate::Options {
+            config: dir.join("config.toml"),
+            socket: None,
+            offline: true,
+            validator: "never-run-in-simulator".into(),
+        })
+        .unwrap()
+    }
+    fn type_into(app: &mut App, target: Target, id: &str, value: &str) {
+        let messages: Vec<_> = {
+            let mut ui =
+                Simulator::with_size(iced::Settings::default(), (850., 1300.), view(app, target));
+            ui.click(iced::widget::Id::from(id.to_owned())).unwrap();
+            let mut select = press_key(iced::keyboard::Key::Character("a".into()), None);
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modifiers, .. }) =
+                &mut select
+            {
+                *modifiers = iced::keyboard::Modifiers::CTRL;
+            }
+            ui.simulate([
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::CTRL,
+                )),
+                select,
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::default(),
+                )),
+            ]);
+            ui.typewrite(value);
+            ui.into_messages().collect()
+        };
+        for message in messages {
+            let _ = app.update(message);
+        }
+    }
+    #[test]
+    fn generated_widgets_on_each_settings_page_edit_the_expected_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path(), "# hand-written header\n");
+        for (id, value) in [
+            ("general.cursor_theme", "Adwaita"),
+            ("input.accel_speed", "0.4"),
+            ("decorations.active_background", "#abcdef80"),
+            ("blur.size", "20"),
+            ("switcher.delay_ms", "230"),
+            ("idle.lock_after", "900"),
+            ("screenshot.path", "/tmp/Capture_%Y.png"),
+            ("panel.clock_format", "%H:%M:%S"),
+        ] {
+            let target = target(id);
+            app.model.page = target.field().page;
+            type_into(&mut app, target.clone(), &format!("field-{id}"), value);
+            assert_eq!(app.model.field_text(&target.field()), value, "{id}");
+            app.model.commit_field(&target.field(), false).unwrap();
+            assert!(
+                app.model
+                    .document
+                    .value(&target.field().key_path())
+                    .is_some(),
+                "{id}"
+            );
+        }
+        for id in ["workspaces.wrap", "ipc.audit"] {
+            let target = target(id);
+            let messages: Vec<_> = {
+                let mut ui = Simulator::with_size(
+                    iced::Settings::default(),
+                    (850., 500.),
+                    view(&app, target.clone()),
+                );
+                ui.click("Enabled").unwrap();
+                ui.into_messages().collect()
+            };
+            for message in messages {
+                let _ = app.update(message);
+            }
+            app.model.commit_field(&target.field(), false).unwrap();
+            assert_eq!(
+                app.model
+                    .document
+                    .value(&target.field().key_path())
+                    .unwrap()
+                    .as_bool(),
+                Some(false)
+            );
+        }
+        assert!(app
+            .model
+            .document
+            .text()
+            .starts_with("# hand-written header\n"));
+    }
+    #[test]
+    fn partial_list_numbers_block_apply_and_map_renames_preserve_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(
+            dir.path(),
+            "[general.env]\n# keep variable note\nOLD = 'value' # keep inline\n",
+        );
+        let widths = target("screenshot.widths");
+        type_into(&mut app, widths.clone(), "list-screenshot.widths-0", "-");
+        assert!(app.pages.errors.contains_key("screenshot.widths"));
+        assert!(pages::commit_drafts(&mut app).is_err());
+        type_into(&mut app, widths.clone(), "list-screenshot.widths-0", "3.5");
+        pages::commit_drafts(&mut app).unwrap();
+        assert_eq!(
+            app.model
+                .document
+                .value(&key_path(&["screenshot", "widths"]))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_float(),
+            Some(3.5)
+        );
+        let env = target("general.env");
+        let _ = app.update(msg(Edit::MapRenameDraft(
+            env.clone(),
+            "OLD".into(),
+            "NEW".into(),
+        )));
+        let _ = app.update(msg(Edit::MapRename(env, "OLD".into())));
+        assert!(app
+            .model
+            .document
+            .text()
+            .contains("NEW = 'value' # keep inline"));
+        assert!(app.model.document.text().contains("# keep variable note"));
+    }
+    use skarn_settings::document::key_path;
+}

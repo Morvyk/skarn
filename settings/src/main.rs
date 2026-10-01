@@ -1,6 +1,11 @@
 //! A normal Wayland settings window. No session or service is started by the CLI.
 
 mod app;
+mod choices;
+mod controls;
+mod pages;
+mod file_dialog;
+mod previews;
 mod action_catalog;
 mod hotkeys;
 mod programs;

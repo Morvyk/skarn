@@ -53,12 +53,15 @@ impl Model {
         if let Some(text) = self.drafts.get(&field.id()) {
             return text.clone();
         }
-        let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+        let path: Vec<_> = field.key_path();
         self.document
             .value(&path)
             .and_then(|item| item.as_value())
             .map(|value| {
-                if let Some(text) = value.as_str() {
+                if let Some(text) = value
+                    .as_str()
+                    .filter(|_| field.kind != crate::schema::Kind::Union)
+                {
                     text.to_owned()
                 } else {
                     value_text(value)
@@ -71,6 +74,7 @@ impl Model {
                     .and_then(|v| v.parse::<toml_edit::Value>().ok())
                     .map(|v| {
                         v.as_str()
+                            .filter(|_| field.kind != crate::schema::Kind::Union)
                             .map(str::to_owned)
                             .unwrap_or_else(|| v.to_string())
                     })
@@ -78,11 +82,37 @@ impl Model {
             })
     }
 
+    /// Resolve stored structured draft paths against the same inventory that built the widgets.
+    pub fn draft_fields(&self) -> Vec<Field> {
+        self.draft_paths
+            .iter()
+            .filter(|(id, _)| self.drafts.contains_key(*id))
+            .filter_map(|(_, path)| {
+                crate::schema::fields()
+                    .iter()
+                    .find(|field| {
+                        field.path.len() == path.len()
+                            && field.path.iter().zip(path).all(|(a, b)| {
+                                a.starts_with('{') || matches!(b, Segment::Key(key) if key == a)
+                            })
+                    })
+                    .map(|template| {
+                        let mut field = template.clone();
+                        field.path = path
+                            .iter()
+                            .map(|p| match p {
+                                Segment::Key(key) => key.clone(),
+                                Segment::Index(index) => index.to_string(),
+                            })
+                            .collect();
+                        field
+                    })
+            })
+            .collect()
+    }
+
     pub fn edit(&mut self, field: &Field, text: String) {
-        self.draft_paths.insert(
-            field.id(),
-            field.path.iter().cloned().map(Segment::Key).collect(),
-        );
+        self.draft_paths.insert(field.id(), field.key_path());
         self.drafts.insert(field.id(), text);
     }
 
@@ -128,7 +158,7 @@ impl Model {
                 Some(value)
             }
         };
-        let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+        let path: Vec<_> = field.key_path();
         let previous = self.document.clone();
         self.document.set(&path, value)?;
         self.undo.push(previous);
@@ -190,7 +220,7 @@ impl Model {
         );
         for field in crate::schema::fields().iter().filter(|f| !f.dynamic()) {
             if self.drafts.contains_key(&field.id()) {
-                paths.insert(field.path.iter().cloned().map(Segment::Key).collect());
+                paths.insert(field.key_path());
             }
         }
         let equal = |a: Option<&toml_edit::Item>, b: Option<&toml_edit::Item>| match (
@@ -253,7 +283,7 @@ impl Model {
     pub fn resolve_conflict(&mut self, field: &Field, keep_mine: bool) -> Result<(), String> {
         if !keep_mine {
             let disk = Document::parse(self.document.original())?;
-            let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+            let path: Vec<_> = field.key_path();
             self.document
                 .set(&path, disk.value(&path).and_then(|i| i.as_value()).cloned())?;
             if field.path.first().is_some_and(|p| p == "binds") {

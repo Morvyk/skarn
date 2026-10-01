@@ -76,7 +76,7 @@ pub fn icons(theme: String) -> Vec<Option<iced::widget::svg::Handle>> {
     .collect()
 }
 
-fn rgba(hex: &str) -> Option<Color> {
+pub fn rgba(hex: &str) -> Option<Color> {
     let hex = hex.trim().trim_start_matches('#');
     let expanded = match hex.len() {
         3 | 4 => hex.chars().flat_map(|ch| [ch, ch]).collect::<String>(),
