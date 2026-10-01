@@ -12,3 +12,6 @@ pub mod model;
 pub mod schema;
 
 pub mod hardware_protocol;
+
+pub mod geometry;
+pub mod monitors;

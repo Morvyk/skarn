@@ -17,6 +17,23 @@ pub struct Model {
 }
 
 impl Model {
+    /// One undoable operation, even when an editor changes several related keys.
+    pub fn transaction(
+        &mut self,
+        edit: impl FnOnce(&mut Document) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let before = self.document.clone();
+        if let Err(error) = edit(&mut self.document) {
+            self.document = before;
+            return Err(error);
+        }
+        if before.text() != self.document.text() {
+            self.undo.push(before);
+            self.redo.clear();
+        }
+        Ok(())
+    }
+
     pub fn new(source: &str) -> Result<Self, String> {
         Ok(Self {
             document: Document::parse(source)?,
