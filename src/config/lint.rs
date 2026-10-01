@@ -209,12 +209,12 @@ fn dev_tree_pam_dir(exe: &Path) -> Option<PathBuf> {
 /// newline: the summary, one line per table in the file's order (04 §1.7), the outputs and
 /// binds, then the notes.
 pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<String> {
-    let binds = super::compile_all_binds(cfg);
+    let (binds, switcher_binds) = super::compile_all_binds(cfg);
     let mut lines = vec![format!(
         "{}: OK ({} output entries, {} bindings)",
         path.display(),
         cfg.outputs.len(),
-        binds.len()
+        binds.len() + switcher_binds.len()
     )];
     let env_vars: Vec<String> = cfg
         .general
@@ -319,7 +319,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         ));
     }
     lines.push(format!("  binds: default_binds={}", cfg.general.default_binds));
-    for bind in &binds {
+    for bind in binds.iter().chain(&switcher_binds) {
         let flags = [
             (bind.repeat, " repeat"),
             (bind.locked, " when-locked"),
@@ -335,7 +335,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
         lines.push(format!("  bind {chord} -> {} ({origin})", bind.action.name()));
     }
-    let switcher_notes = crate::switcher::notes(&cfg.switcher, &binds);
+    let switcher_notes = crate::switcher::notes(cfg);
     for note in notes(cfg)
         .into_iter()
         .chain(effect_notes(cfg, panel_effects))

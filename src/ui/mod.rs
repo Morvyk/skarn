@@ -1965,6 +1965,25 @@ impl Ui {
 
 #[cfg(test)]
 impl Ui {
+    /// Whether the visible dialog draws anything: a card with something on it, or the scrim.
+    pub(crate) fn draws(&mut self) -> bool {
+        let (Some(theme), Some(active)) = (self.theme.clone(), self.active.as_mut()) else {
+            return false;
+        };
+        let card = active.ensure_layout(&theme) && active.layout.as_ref().is_some_and(|l| !l.frame.prims.is_empty());
+        card || active.entry.dialog.scrim()
+    }
+
+    /// Where widget `id` has its centre on the visible dialog's host output, output-local.
+    pub(crate) fn centre_of(&mut self, id: WidgetId) -> Option<Point<f64, Logical>> {
+        let (theme, active) = (self.theme.clone()?, self.active.as_mut()?);
+        active.ensure_layout(&theme);
+        let layout = active.layout.as_ref()?;
+        let at = layout.frame.stop_of(id)?.rect;
+        let origin = active.entry.dialog.card_origin(layout.key.host, layout.frame.size);
+        Some(origin.to_f64() + at.loc.to_f64() + Point::from((f64::from(at.size.w) / 2.0, f64::from(at.size.h) / 2.0)))
+    }
+
     /// What [`Skarn::ui_apply`] does with dialogs, for the tests of their owners (the portal
     /// protocol's): shows the next waiting dialog on `host` at `now` (refused as `unavailable`
     /// without one), ends the session when none is left, and returns the answers, which the

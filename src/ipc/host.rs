@@ -838,7 +838,7 @@ impl Skarn {
      */
 
     /// Every bind in match order (contract A28): `[binds]`, the connections' runtime binds, then
-    /// the portal's global shortcuts.
+    /// the portal's global shortcuts, the switcher's chords.
     pub(crate) fn ipc_binds(&self) -> Vec<Bind> {
         let config = self.binds.iter().map(|bind| {
             let chord = bind.chord();
@@ -860,7 +860,19 @@ impl Skarn {
             app_id: Some(grab.app_id.clone()),
             ..Bind::default()
         });
-        config.chain(client).chain(portal).collect()
+        // The switcher's chords are tried after those (`KeyFilter`), so they are listed last.
+        let switcher = self.switcher_binds.iter().map(|bind| {
+            let chord = bind.chord();
+            Bind {
+                id: super::binds::config_bind_id(&chord),
+                chord: chord.canonical(),
+                description: chord.describe(),
+                source: BindSource::Config,
+                action: Some(bind.action.clone()),
+                ..Bind::default()
+            }
+        });
+        config.chain(client).chain(portal).chain(switcher).collect()
     }
 
     /// The config file's state (02 §7.9).

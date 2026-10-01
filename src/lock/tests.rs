@@ -1196,7 +1196,7 @@ fn keys_while_locked_reach_the_lock_surface_and_when_locked_binds_only() {
 
     let config: crate::config::Config =
         toml::from_str("[binds]\n\"Super+Shift+E\" = { exit = {}, when-locked = true }\n").unwrap();
-    harness.state.binds = crate::config::compile_all_binds(&config);
+    harness.state.binds = crate::config::compile_binds(&config);
     harness.super_shift_e(crate::input::InputSource::Physical, true);
     assert!(!harness.state.running, "a when-locked bind fires");
     assert!(locker.unlock(&mut harness));

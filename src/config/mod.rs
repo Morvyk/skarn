@@ -1068,12 +1068,12 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     binds
 }
 
-/// Every key binding the compositor runs: [`compile_binds`] with the switcher's two chords after
-/// them ([`crate::switcher::add_binds`]), so a chord `[binds]` binds stays the user's.
-pub fn compile_all_binds(config: &Config) -> Vec<Keybind> {
+/// Every key binding the compositor runs: [`compile_binds`] and, apart, the switcher's two chords
+/// ([`crate::switcher::claim_binds`]) that the key filter tries last.
+pub fn compile_all_binds(config: &Config) -> (Vec<Keybind>, Vec<Keybind>) {
     let mut binds = compile_binds(config);
-    crate::switcher::add_binds(&mut binds, &config.switcher);
-    binds
+    let switcher = crate::switcher::claim_binds(&mut binds, &config.switcher);
+    (binds, switcher)
 }
 
 /// Builds the [`std::process::Command`] for `command` and starts it detached from the
@@ -1559,10 +1559,10 @@ impl Skarn {
     /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
     /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
     pub fn apply_input_config(&mut self, config: &Config) {
-        self.binds = compile_all_binds(config);
+        (self.binds, self.switcher_binds) = compile_all_binds(config);
         self.pointer_binds = crate::pointer_binds::compile_pointer_binds(config);
         info!(
-            binds = self.binds.len(),
+            binds = self.binds.len() + self.switcher_binds.len(),
             pointer_binds = self.pointer_binds.len(),
             "key bindings applied"
         );

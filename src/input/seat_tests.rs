@@ -71,7 +71,7 @@ use super::InputSource;
 use crate::{
     backend::{Backend, Options},
     client::ClientRole,
-    config::{compile_binds, Config},
+    config::{compile_all_binds, Config},
     cursor::Cursor,
     state::Skarn,
 };
@@ -170,7 +170,7 @@ impl Harness {
         let mut event_loop = EventLoop::try_new().expect("an event loop");
         let display = Display::new().expect("a display");
         let mut state = Skarn::new(display, &mut event_loop, backend).expect("the compositor");
-        state.binds = compile_binds(&Config::default());
+        (state.binds, state.switcher_binds) = compile_all_binds(&Config::default());
         let keyboard = state.seat.get_keyboard().expect("a keyboard");
         let us = XkbConfig {
             layout: "us",
@@ -489,6 +489,14 @@ impl Toplevel {
     /// Asks for another title; takes effect at the next [`App::sync`].
     pub(crate) fn set_title(&self, title: &str) {
         self._toplevel.set_title(title.into());
+    }
+
+    /// Destroys the window, as a client that closes it does; takes effect at the next
+    /// [`App::sync`].
+    pub(crate) fn destroy(self) {
+        self._toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
     }
 
     /// Sets the application id; takes effect at the next [`App::sync`].

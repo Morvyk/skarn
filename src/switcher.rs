@@ -26,7 +26,7 @@ use smithay::{desktop::Window, utils::IsAlive};
 use tracing::debug;
 
 use crate::{
-    config::{parse_chord, Action, BindFlags, BindOrigin, Keybind},
+    config::{parse_chord, Action, BindFlags, BindOrigin, Config, Keybind},
     decor::with_decoration,
     ipc::actions::{ActionContext, IpcError},
     state::Skarn,
@@ -187,13 +187,16 @@ mod columns {
     }
 }
 
-/// Puts the switcher's chords among `binds`, the compiled `[binds]` ([`crate::config::compile_binds`]):
-/// a chord that `[binds]` binds to something stays the user's, one that only Skarn's defaults bind
-/// (`Super+Tab` is `cycle-window`) is taken over, and the exit chord is never touched. They repeat
-/// while held, so that holding Tab walks the windows.
-pub fn add_binds(binds: &mut Vec<Keybind>, config: &SwitcherConfig) {
+/// The switcher's two chords as key bindings, taken out of what `[binds]` leaves: `binds` is the
+/// compiled `[binds]` ([`crate::config::compile_binds`]). A chord `[binds]` binds to something stays
+/// the user's and is left out; one that only Skarn's defaults bind (`Super+Tab` is `cycle-window`)
+/// is taken over, which removes the default; the exit chord is never touched. The chords repeat
+/// while held, so that holding Tab walks the windows. They are matched after the runtime binds and
+/// the global shortcuts ([`crate::input::KeyFilter`]), so a shell that registered Alt+Tab keeps it.
+pub fn claim_binds(binds: &mut Vec<Keybind>, config: &SwitcherConfig) -> Vec<Keybind> {
+    let mut claimed = Vec::new();
     if !config.enabled {
-        return;
+        return claimed;
     }
     for (chord, direction) in config.chords() {
         let flags = BindFlags {
@@ -205,49 +208,51 @@ pub fn add_binds(binds: &mut Vec<Keybind>, config: &SwitcherConfig) {
         };
         bind.origin = BindOrigin::Default;
         match binds.iter().position(|bound| bound.chord() == bind.chord()) {
-            Some(index) if binds[index].origin == BindOrigin::Config || binds[index].action == Action::EXIT => {}
-            Some(index) => binds[index] = bind,
-            None => binds.push(bind),
+            Some(index) if binds[index].origin == BindOrigin::Config || binds[index].action == Action::EXIT => continue,
+            Some(index) => {
+                binds.remove(index);
+            }
+            None => {}
         }
+        claimed.push(bind);
     }
+    claimed
 }
 
-/// The notes `--check-config` prints about the switcher's chords, from the compiled `binds`: a
-/// chord a `[binds]` entry keeps for itself (the switcher does not take it), and a default it
-/// takes over.
-pub fn notes(config: &SwitcherConfig, binds: &[Keybind]) -> Vec<String> {
-    if !config.enabled {
+/// The notes `--check-config` prints about the switcher's chords: a chord a `[binds]` entry keeps
+/// for itself (the switcher does not take it), and a default it takes over.
+pub fn notes(config: &Config) -> Vec<String> {
+    let switcher = &config.switcher;
+    if !switcher.enabled {
         return Vec::new();
     }
+    let binds = crate::config::compile_binds(config);
     let defaults = crate::config::default_bind_table();
     let mut notes = Vec::new();
-    for ((chord, direction), name) in config.chords().into_iter().zip(["forward", "backward"]) {
+    for ((chord, _), name) in switcher.chords().into_iter().zip(["forward", "backward"]) {
         let Ok(parsed) = parse_chord(chord) else {
             continue;
         };
         let Some(bound) = binds.iter().find(|bind| bind.chord() == parsed) else {
             continue;
         };
-        match &bound.action {
-            Action::SwitchWindow { direction: bound } if *bound == direction => {
-                let replaced = defaults
-                    .iter()
-                    .find(|(default, _)| parse_chord(default).is_ok_and(|default| default == parsed));
-                if let Some((default, value)) = replaced {
-                    notes.push(format!(
-                        "[switcher] {name} = {chord:?} replaces the default {default} = {}; bind that action to \
-                         another chord in [binds] to keep it",
-                        match value {
-                            crate::config::BindValue::Bind { action, .. } => action.name(),
-                            crate::config::BindValue::Unbind => "none",
-                        }
-                    ));
-                }
-            }
-            other => notes.push(format!(
-                "[switcher] {name} = {chord:?} is not used: [binds] binds it to {other}; the switcher has no \
-                 {name} chord until one of them changes"
-            )),
+        if bound.origin == BindOrigin::Default && bound.action != Action::EXIT {
+            let default = defaults
+                .iter()
+                .find(|(default, _)| parse_chord(default).is_ok_and(|default| default == parsed))
+                .map(|(default, _)| default.as_str())
+                .unwrap_or(chord);
+            notes.push(format!(
+                "[switcher] {name} = {chord:?} replaces the default {default} = {}; bind that action to another \
+                 chord in [binds] to keep it",
+                bound.action.name()
+            ));
+        } else {
+            notes.push(format!(
+                "[switcher] {name} = {chord:?} is not used: [binds] binds it to {}; the switcher has no {name} \
+                 chord until one of them changes",
+                bound.action.name()
+            ));
         }
     }
     notes
@@ -464,7 +469,7 @@ impl Skarn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{compile_all_binds as compile_binds, parse};
+    use crate::config::{compile_all_binds, parse};
 
     fn rank(stamp: u64, depth: usize) -> Rank {
         Rank { stamp, depth }
@@ -545,8 +550,8 @@ mod tests {
 
     #[test]
     fn the_default_binds_open_the_switcher_and_repeat() {
-        let binds = compile_binds(&Config::default());
-        let forward = bound(&binds, "Alt+Tab").expect("Alt+Tab is bound");
+        let (binds, switcher) = compile_all_binds(&Config::default());
+        let forward = bound(&switcher, "Alt+Tab").expect("Alt+Tab is the switcher's");
         assert_eq!(
             forward.action,
             Action::SwitchWindow {
@@ -555,13 +560,15 @@ mod tests {
         );
         assert!(forward.repeat, "holding Tab walks the windows");
         assert_eq!(forward.origin, BindOrigin::Default);
-        let backward = bound(&binds, "Alt+Shift+Tab").expect("Alt+Shift+Tab is bound");
+        let backward = bound(&switcher, "Alt+Shift+Tab").expect("Alt+Shift+Tab is bound");
         assert_eq!(
             backward.action,
             Action::SwitchWindow {
                 direction: SwitchDirection::Backward
             }
         );
+        // They are not among `[binds]`: runtime binds and global shortcuts are not refused their chords.
+        assert!(bound(&binds, "Alt+Tab").is_none() && bound(&binds, "Alt+Shift+Tab").is_none());
         // Skarn's own Super+Tab is still there.
         assert_eq!(bound(&binds, "Super+Tab").unwrap().action, Action::CycleWindow {});
     }
@@ -575,35 +582,40 @@ mod tests {
     #[test]
     fn a_disabled_switcher_binds_nothing() {
         let config = parse("[switcher]\nenabled = false\n").unwrap();
-        let binds = compile_binds(&config);
-        assert!(bound(&binds, "Alt+Tab").is_none() && bound(&binds, "Alt+Shift+Tab").is_none());
-        assert!(notes(&config.switcher, &binds).is_empty());
+        let (_, switcher) = compile_all_binds(&config);
+        assert!(switcher.is_empty());
+        assert!(notes(&config).is_empty());
     }
 
     #[test]
     fn the_users_binds_win_over_the_switchers_chords_and_the_defaults_give_way() {
         let config = parse("[binds]\n\"Alt+Tab\" = { spawn = \"rofi\" }\n").unwrap();
-        let binds = compile_binds(&config);
+        let (binds, switcher) = compile_all_binds(&config);
         assert!(matches!(bound(&binds, "Alt+Tab").unwrap().action, Action::Spawn { .. }));
         assert!(
-            bound(&binds, "Alt+Shift+Tab").is_some(),
+            bound(&switcher, "Alt+Tab").is_none(),
+            "the user's chord is left to them"
+        );
+        assert!(
+            bound(&switcher, "Alt+Shift+Tab").is_some(),
             "the other chord is still the switcher's"
         );
-        let said = notes(&config.switcher, &binds);
+        let said = notes(&config);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("forward") && said[0].contains("spawn"), "{}", said[0]);
 
         // A chord only Skarn's defaults bind is the switcher's once it names it.
         let config = parse("[switcher]\nforward = \"Super+Tab\"\n").unwrap();
-        let binds = compile_binds(&config);
+        let (binds, switcher) = compile_all_binds(&config);
         assert_eq!(
-            bound(&binds, "Super+Tab").unwrap().action,
+            bound(&switcher, "Super+Tab").unwrap().action,
             Action::SwitchWindow {
                 direction: SwitchDirection::Forward
             },
             "an explicit [switcher] chord replaces Skarn's default"
         );
-        let said = notes(&config.switcher, &binds);
+        assert!(bound(&binds, "Super+Tab").is_none(), "cycle-window gave the chord up");
+        let said = notes(&config);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
             said[0].contains("replaces the default Super+Tab = cycle-window"),
@@ -615,18 +627,20 @@ mod tests {
     #[test]
     fn the_exit_chord_is_never_taken() {
         let config = parse("[switcher]\nforward = \"Super+Shift+E\"\n").unwrap();
-        let binds = compile_binds(&config);
+        let (binds, switcher) = compile_all_binds(&config);
         assert_eq!(bound(&binds, "Super+Shift+E").unwrap().action, Action::EXIT);
+        assert!(bound(&switcher, "Super+Shift+E").is_none());
     }
 
     #[test]
     fn a_reload_changes_the_chords() {
         // `[switcher]` is read when the binds are compiled, which a reload does again.
-        let before = compile_binds(&parse("").unwrap());
-        let after = compile_binds(&parse("[switcher]\nforward = \"Ctrl+Tab\"\n").unwrap());
+        let before = compile_all_binds(&parse("").unwrap()).1;
+        let after = compile_all_binds(&parse("[switcher]\nforward = \"Ctrl+Tab\"\n").unwrap()).1;
         assert!(bound(&before, "Alt+Tab").is_some() && bound(&before, "Ctrl+Tab").is_none());
         assert!(bound(&after, "Alt+Tab").is_none() && bound(&after, "Ctrl+Tab").is_some());
     }
-
-    use crate::config::Config;
 }
+
+#[cfg(test)]
+mod seat_tests;
