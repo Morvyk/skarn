@@ -345,8 +345,10 @@ scenario! {
         });
         assert!(window_of(&s, "solid.a").fullscreen, "focusing b took a out of fullscreen");
         assert_eq!(effects_of(&s, "solid.a").opacity, 0.7, "fullscreen beats inactive");
+        // a no longer covers the output once b has the focus (it is behind b, in the normal
+        // scene), so the wallpaper, not the clear colour, is what its translucency shows.
         eventually("a, fullscreen and inactive, at `opacity_fullscreen`", || {
-            close(sample(&s, WIDTH - 40, 40), blend(a, 0.7, [0.0; 3]), 1.5)
+            close(sample(&s, WIDTH - 40, 40), blend(a, 0.7, behind), 1.5)
         });
         Ok(())
     }
