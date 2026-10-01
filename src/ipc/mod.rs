@@ -827,6 +827,7 @@ mod feature_tests {
             "bind-origins",
             "release-binds",
             "runtime-binds",
+            "software-brightness",
             "configure-output",
             "output-settings",
             "output-preview",
