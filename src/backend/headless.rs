@@ -271,6 +271,8 @@ impl HeadlessOptions {
 /// What the headless backend keeps beside the outputs ([`Backend::headless`]).
 #[derive(Debug)]
 pub struct HeadlessState {
+    /// Physically present virtual connectors, including those disabled by configuration.
+    pub(crate) connectors: Vec<HeadlessOutputSpec>,
     /// The render node everything is rendered on; the outputs' device.
     pub render_node: DrmNode,
     /// The index of the next output's synthetic handles; never reused, so a late timer of a
@@ -390,6 +392,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         pointers: Vec::new(),
         options: options_env,
         headless: Some(HeadlessState {
+            connectors: Vec::new(),
             render_node,
             next_index: 0,
             test_socket: options.test_socket.clone(),
@@ -610,6 +613,7 @@ pub(crate) fn headless_for_tests(state: &mut Skarn) -> Result<(), String> {
     state.backend.headless = Some(HeadlessState {
         render_node,
         next_index: 0,
+        connectors: Vec::new(),
         test_socket: None,
         testctl: None,
         fatal: None,
@@ -620,7 +624,7 @@ pub(crate) fn headless_for_tests(state: &mut Skarn) -> Result<(), String> {
 
 /// The HDR capabilities a headless output claims: none, or for `,hdr` PQ and BT.2020 with
 /// [`HDR_LUMINANCE`].
-fn hdr_capabilities(hdr: bool) -> HdrCapabilities {
+pub(crate) fn hdr_capabilities(hdr: bool) -> HdrCapabilities {
     if !hdr {
         return HdrCapabilities::default();
     }
@@ -647,6 +651,15 @@ impl Skarn {
     /// offscreen target, the colour state, and the announcement. `None` when the configuration
     /// disables it.
     pub fn add_headless_output(&mut self, spec: &HeadlessOutputSpec) -> Result<Option<Output>, HeadlessOutputError> {
+        let headless = self.backend.headless.as_mut().ok_or(HeadlessOutputError::NotHeadless)?;
+        if headless.connectors.iter().any(|entry| entry.name == spec.name) { return Err(HeadlessOutputError::Exists(spec.name.clone())); }
+        headless.connectors.push(spec.clone());
+        let result = self.create_headless_output(spec);
+        if result.is_err() { self.backend.headless.as_mut().unwrap().connectors.retain(|entry| entry.name != spec.name); }
+        result
+    }
+
+    fn create_headless_output(&mut self, spec: &HeadlessOutputSpec) -> Result<Option<Output>, HeadlessOutputError> {
         let name = spec.name.clone();
         let exists = self.space.outputs().any(|output| output.name() == name)
             || self
@@ -774,9 +787,49 @@ impl Skarn {
         Ok(Some(output))
     }
 
+    /// Apply scale, transform, enabled state and all colour controls to a present
+    /// virtual connector. Its advertised native mode stays the mode it supports.
+    pub(crate) fn apply_headless_output_config(&mut self, name: &str) -> Result<(), String> {
+        let headless = self.backend.headless.as_ref().ok_or("not headless")?;
+        let node = headless.render_node;
+        let spec = headless.connectors.iter().find(|spec| spec.name == name).cloned().ok_or("no such headless connector")?;
+        let config = self.output_config(name);
+        let output = self.backend.devices.get(&node).and_then(|device| device.surfaces.iter().find(|(_, surface)| surface.output.name() == name).map(|(crtc, surface)| (*crtc, surface.output.clone())));
+        if !config.enabled {
+            if output.is_some() { self.disable_headless_output(name).map_err(|e| format!("{e:?}"))?; }
+            return Ok(());
+        }
+        let Some((crtc, output)) = output else {
+            return self.create_headless_output(&spec).map(|_| ()).map_err(|e| format!("{e:?}"));
+        };
+        let scale = parse_scale(config.scale, name);
+        let transform = config.transform.as_deref().and_then(parse_transform).unwrap_or(Transform::Normal);
+        let changed = output.current_scale().fractional_scale() != scale.fractional_scale() || output.current_transform() != transform;
+        output.change_current_state(None, Some(transform), Some(scale), None);
+        let surface = self.backend.devices.get_mut(&node).unwrap().surfaces.get_mut(&crtc).unwrap();
+        if changed || surface.color.brightness != config.brightness { surface.sink.reset_buffers(); }
+        surface.vrr.mode = config.vrr;
+        surface.color.apply_config(&config);
+        if let Some(token) = surface.color.auto_timer.take() { self.handle.remove(token); }
+        let target = surface.color.desired_state();
+        self.request_color_state(node, crtc, target, super::hdr::ColorChangeReason::Config);
+        self.schedule_repaint_output(&output);
+        Ok(())
+    }
+
     /// Removes the headless output `name`, as an unplugged monitor goes: its layer surfaces are
     /// closed, its windows move to the remaining outputs.
     pub fn remove_headless_output(&mut self, name: &str) -> Result<(), HeadlessOutputError> {
+        let headless = self.backend.headless.as_mut().ok_or(HeadlessOutputError::NotHeadless)?;
+        let index = headless.connectors.iter().position(|spec| spec.name == name).ok_or_else(|| HeadlessOutputError::NoSuchOutput(name.into()))?;
+        headless.connectors.remove(index);
+        match self.disable_headless_output(name) {
+            Err(HeadlessOutputError::NoSuchOutput(_)) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn disable_headless_output(&mut self, name: &str) -> Result<(), HeadlessOutputError> {
         let Some(node) = self.backend.headless.as_ref().map(|headless| headless.render_node) else {
             return Err(HeadlessOutputError::NotHeadless);
         };

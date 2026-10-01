@@ -175,6 +175,8 @@ pub fn reply(request: &Request, ok: Value) -> Result<String, String> {
             }
         }
         Request::RegisterBind(_) => bind(&parse::<BindReply>(ok)?.bind),
+        Request::OutputSettings(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
+        | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => serde_json::to_string_pretty(&ok).map_err(|e| e.to_string())?,
     })
 }
 

@@ -232,7 +232,7 @@ from the version. Skarn reports, in this order:
 | `x11-icons` | besides `icons`, the X11 helper is connected to XWayland, so X11 windows' `_NET_WM_ICON` pixels are read |
 | `software-brightness` | final linear-light display dimming through `[outputs] brightness` and `configure-output brightness`; captures remain undimmed |
 | `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
-| `configure-output` | the backend applies `configure-output` (not with `--headless`) |
+| `configure-output` | the backend applies `configure-output`, including headless connectors |
 
 A reload that turns `[input] virtual_devices` off or on changes the answer of the next `version`.
 Whether a connection may use a feature is a separate question, which its [classes](#classes)
@@ -682,7 +682,7 @@ What these do in detail, and their errors (`no-outputs`, `no-such-output`, `no-s
 | Action | Fields | Class | Does | Reply |
 |--------|--------|-------|------|-------|
 | `set-output-power` | **`state`**: toggle, *`output`* = `"*"` | output | switches outputs off or on (DPMS); `"*"` is every output; `"toggle"` turns every output on if any is off, else every one off | `{outputs}` |
-| `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*: `[x, y]`, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`brightness`*, *`reset`* = false | output | a runtime override over `[outputs]` in the file's own spellings (`mode = "3840x2160@144"`, `"3840x2160"` or `"max"`; `vrr`/`hdr` = `"off"`, `"on"`, `"auto"`), checked by the config's parsers; `reset` drops it. Only that output is re-applied. The next successful reload clears every override. A bad value or a mode the monitor lacks is `invalid-params` before anything changes; a modeset the driver refuses keeps the previous state and is `io-error`; the last lit output cannot be disabled; with `--headless` it is `unsupported` (`configure-output-headless`) | `{output}` |
+| `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*: `[x, y]`, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`brightness`*, *`sdr_transfer`*, *`auto_hdr_timeout`*, *`max_luminance`*, *`min_luminance`*, *`max_fall`*, *`clear`*: nullable key names, *`reset`* = false | output | a runtime override over `[outputs]` in the file's own spellings (`mode = "3840x2160@144"`, `"3840x2160"` or `"max"`; `vrr`/`hdr` = `"off"`, `"on"`, `"auto"`), checked by the config's parsers; `reset` drops it. Only that output is re-applied. The next successful reload clears every override. A bad value or a mode the monitor lacks is `invalid-params` before anything changes; a modeset the driver refuses keeps the previous state and is `io-error`; the last lit output cannot be disabled | `{output}` |
 | `toggle-hdr` | **`output`**: a connector name, or `"*"` for the output **under the pointer** | output | switches HDR on or off until the next reload. Other output references are `unsupported` (`data.feature = "output-references"`) | `{}` |
 | `inhibit-idle` | **`state`** = toggle, *`reason`* | output | holds or releases an idle inhibitor: one per IPC connection, released when it closes; bindings share one (a caffeine toggle), and a binding fired by an IPC `key` holds the connection's | `{}` |
 | `switch-keyboard-layout` | **`layout`** | window | sets the active layout; an unknown name or index is `invalid-params` | `{layout}` |
@@ -1590,3 +1590,39 @@ audit = true
 | window tags | 64 bytes each, 32 per window | `invalid-params` |
 | `hello` client name | 64 bytes | cut |
 | `shutdown` flush | 100 ms | closed anyway |
+
+
+### Monitor settings and confirmation
+
+`output-settings` (class `read`) returns `{outputs, revision, config_reloads}`. Each entry names a
+physically connected monitor, including disabled ones, with `current` (an enabled `Output` or
+null), its offered `modes` (refresh in mHz), resolved `configuration`, nullable HDR/VRR capability
+flags, and EDID luminance values. Unknown capabilities are null. The regular `outputs` query
+continues to list enabled outputs only. `revision` covers geometry, modes, power and policies;
+focus, workspaces and content-driven HDR/VRR activity do not invalidate an editor's draft.
+
+`configure-output` accepts every output setting. `clear` removes a nullable value, for example
+`["mode", "max_luminance"]`; setting and clearing the same field is invalid. `reset: true` starts a
+new override from just this request's fields. These controls use the `output` capability class.
+
+The `output-preview` feature offers a connection-owned confirmation transaction:
+
+* `preview-outputs {outputs, revision, config_reloads, candidate_sha256}` validates up to 32 patches,
+  each with `reset: true`, against the `output-settings` revision. It rejects disconnected layouts,
+  overlap, unavailable modes and disabling the last lit monitor before applying. The reply is
+  `{lease, state: "previewing", remaining_ms, message}`, after the backend has applied the trial.
+* The compositor runs the 15-second timer. Owner disconnect, lock, hotplug, explicit Revert or
+  expiry restores the previous runtime overrides, including HDR toggles. Concurrent output writers
+  receive `busy`. Cross-GPU changes use coordinated rollback.
+* `keep-output-preview {lease}` from the same connection enters a single 5-second persistence
+  window. The editor atomically replaces its already validated candidate; only a successful reload
+  of those exact SHA-256 bytes completes the transaction. Keep alone does not save anything.
+* `revert-output-preview {lease}` cancels the owner's trial. `output-preview-status {lease}` reports
+  the current state or one of the most recent 32 completed records. Completed states are `kept`,
+  `reverted`, `superseded` or `failed`. Reconnection may query status, but cannot take ownership.
+* A different successful config reload supersedes the trial. Rollback never rewrites the file.
+  A saved candidate that fails backend verification is reported as failed, with the file retained
+  for an explicit corrective edit. Timer and backend errors appear in `message`.
+
+Headless connectors support the same scale, transform, enable, position and colour transaction,
+with real target reconfiguration. Their modes and hardware capabilities are those of the fixture.

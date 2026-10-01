@@ -183,6 +183,9 @@ focus_follows_mouse = false
 # [outputs."<name>"]: one table per output, keyed by the connector name (DP-1,
 # HDMI-A-1, ...). "*" holds the defaults for every output without its own table.
 # ---------------------------------------------------------------------------
+# Inheritance is per setting: a connector table overrides only the keys it contains.
+# Migration: older Skarn ignored the whole "*" table when a connector table existed.
+# To retain an old connector's built-in value, set it explicitly in that connector table.
 [outputs."*"]
 
 # false turns the output off.

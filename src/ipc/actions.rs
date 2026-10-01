@@ -404,6 +404,7 @@ impl Skarn {
 
             // Outputs and keyboard.
             Action::SetOutputPower { state, output } => {
+                if let Err(err) = self.output_preview_writer_allowed() { return ActionStart::Done(Err(err)); }
                 let cause = match origin {
                     ActionOrigin::Bind => crate::power::PowerCause::Bind,
                     ActionOrigin::Ipc { .. } | ActionOrigin::SyntheticBind { .. } => crate::power::PowerCause::Ipc,
@@ -416,6 +417,7 @@ impl Skarn {
                 ActionStart::Done(self.configure_output(configure))
             }
             Action::ToggleHdr { output } => {
+                if let Err(err) = self.output_preview_writer_allowed() { return ActionStart::Done(Err(err)); }
                 // `"*"` keeps its old meaning, the output under the pointer (00 §1.4). The other
                 // references need the focused output (the workspaces).
                 let name = match output {

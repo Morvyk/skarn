@@ -34,6 +34,7 @@ pub mod conn;
 pub mod host;
 pub mod icons;
 pub mod model;
+pub mod output_settings;
 pub mod publisher;
 pub mod server;
 pub mod shot;
@@ -230,6 +231,7 @@ pub struct IpcState {
     pub(crate) icons: icons::IconService,
     /// The connections' runtime binds (02 §16).
     pub(crate) client_binds: binds::ClientBinds,
+    pub(crate) output_previews: output_settings::OutputPreviews,
 }
 
 impl IpcState {
@@ -265,6 +267,7 @@ impl IpcState {
             },
             icons: icons::IconService::default(),
             client_binds: binds::ClientBinds::default(),
+            output_previews: output_settings::OutputPreviews::default(),
         }
     }
 
@@ -415,6 +418,11 @@ impl Dispatcher for Skarn {
             return Handled::Done(result);
         }
         let feature = match request {
+            Request::OutputSettings(_) => return Handled::Done(serde_json::to_value(self.ipc_output_settings()).map_err(|e| IpcError::new(skarn_ipc::ErrorCode::InternalError, e.to_string()))),
+            Request::PreviewOutputs(params) => return self.ipc_preview_outputs(conn, params),
+            Request::KeepOutputPreview(params) => return Handled::Done(self.ipc_keep_output_preview(conn, params.lease)),
+            Request::RevertOutputPreview(params) => return Handled::Done(self.ipc_revert_output_preview(conn, params.lease)),
+            Request::OutputPreviewStatus(params) => return Handled::Done(self.ipc_output_preview_status(params.lease)),
             Request::WindowIcon(params) => return self.ipc_window_icon(conn, params),
             Request::ConfigGet(params) => return Handled::Done(self.config_get(params.key.as_deref())),
             Request::Screenshot(params) => return self.ipc_screenshot(conn, peer, params, fd),
@@ -448,10 +456,7 @@ impl Dispatcher for Skarn {
         }
         features.push("runtime-binds");
         features.push("software-brightness");
-        // Headless outputs keep the configuration they were created with.
-        if self.backend.headless.is_none() {
-            features.push("configure-output");
-        }
+        features.extend(["configure-output", "output-settings", "output-preview"]);
         features.into_iter().map(str::to_owned).collect()
     }
 
@@ -517,6 +522,7 @@ impl Skarn {
     /// connections with work left over. Nothing else when there are no connections and the gate
     /// did not close.
     pub fn ipc_refresh(&mut self) {
+        self.output_preview_refresh();
         self.synthetic_refresh();
         if self.ipc.active.settle() {
             self.ipc.touch(Topic::Focus);

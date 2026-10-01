@@ -56,6 +56,8 @@ no_params! {
     FocusedWindowParams,
     /// `outputs`.
     OutputsParams,
+    /// `output-settings`: includes disabled connectors and an optimistic revision.
+    OutputSettingsParams,
     /// `focused-output`.
     FocusedOutputParams,
     /// `focus`.
@@ -76,6 +78,61 @@ no_params! {
     PickColorParams,
     /// `pick-window`: a crosshair; a click picks a window, Esc cancels.
     PickWindowParams,
+}
+
+/// A physically connected monitor, including one disabled by configuration. Unknown hardware
+/// capabilities are null until a backend can report them; absence never means support.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSettings {
+    pub name: String,
+    pub current: Option<Output>,
+    pub modes: Vec<crate::model::Mode>,
+    pub hdr_capable: Option<bool>,
+    pub vrr_capable: Option<bool>,
+    pub edid_max_luminance: Option<f32>,
+    pub edid_min_luminance: Option<f32>,
+    pub edid_max_fall: Option<f32>,
+    /// The resolved OutputConfig, using the config's key names.
+    pub configuration: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSettingsReply {
+    pub outputs: Vec<OutputSettings>,
+    pub revision: String,
+    pub config_reloads: u64,
+}
+
+/// A complete arrangement to try, bound to the configuration and hardware state the editor saw.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewOutputsParams {
+    pub outputs: Vec<crate::action::ConfigureOutput>,
+    pub revision: String,
+    pub config_reloads: u64,
+    pub candidate_sha256: String,
+}
+
+macro_rules! preview_params {
+    ($($name:ident),+ $(,)?) => { $(
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name { pub lease: u64 }
+    )+ };
+}
+preview_params!(KeepOutputPreviewParams, RevertOutputPreviewParams, OutputPreviewStatusParams);
+
+/// State is applying, previewing, persisting, kept, reverted, superseded or failed. Remaining
+/// time is server-monotonic; clients subtract transport time and never extend it locally.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputPreviewReply {
+    pub lease: u64,
+    pub state: String,
+    pub remaining_ms: u64,
+    pub message: String,
 }
 
 /// `hello`: optional; names the client in the log and checks the protocol major.
@@ -721,6 +778,11 @@ requests! {
     Workspace(WorkspaceParams) => "workspace", WorkspaceReply;
     FocusedWorkspace(FocusedWorkspaceParams) => "focused-workspace", MaybeWorkspaceReply;
     Outputs(OutputsParams) => "outputs", OutputsReply;
+    OutputSettings(OutputSettingsParams) => "output-settings", OutputSettingsReply;
+    PreviewOutputs(PreviewOutputsParams) => "preview-outputs", OutputPreviewReply;
+    KeepOutputPreview(KeepOutputPreviewParams) => "keep-output-preview", OutputPreviewReply;
+    RevertOutputPreview(RevertOutputPreviewParams) => "revert-output-preview", OutputPreviewReply;
+    OutputPreviewStatus(OutputPreviewStatusParams) => "output-preview-status", OutputPreviewReply;
     Output(OutputParams) => "output", OutputReply;
     FocusedOutput(FocusedOutputParams) => "focused-output", MaybeOutputReply;
     Focus(FocusParams) => "focus", FocusReply;
@@ -761,6 +823,7 @@ impl Request {
             | Request::Workspace(_)
             | Request::FocusedWorkspace(_)
             | Request::Outputs(_)
+            | Request::OutputSettings(_)
             | Request::Output(_)
             | Request::FocusedOutput(_)
             | Request::Focus(_)
@@ -776,6 +839,8 @@ impl Request {
             Request::Cursor(_) => Some(Class::Cursor),
             Request::Screenshot(_) | Request::PickColor(_) => Some(Class::Capture),
             Request::RegisterBind(_) | Request::UnregisterBind(_) => Some(Class::Binds),
+            Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
+            | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => Some(Class::Output),
         }
     }
 

@@ -258,3 +258,24 @@ fn software_brightness_rejects_nonfinite_and_out_of_range_files() {
         );
     }
 }
+
+#[test]
+fn connector_fields_inherit_individually_and_explicit_defaults_override_wildcards() {
+    let config = parse(r#"
+[outputs."*"]
+enabled = false
+hdr = "auto"
+scale = 1.5
+brightness = 0.6
+[outputs.DP-1]
+enabled = true
+hdr = "off"
+position = [-1920, 0]
+"#).unwrap();
+    let resolved = crate::backend::apply::OutputOverrides::default().effective(&config, "DP-1");
+    assert!(resolved.enabled);
+    assert_eq!(resolved.hdr, ColorMode::Sdr);
+    assert_eq!(resolved.scale, Some(1.5));
+    assert_eq!(resolved.brightness, 0.6);
+    assert_eq!(resolved.position, Some([-1920, 0]));
+}

@@ -1575,7 +1575,8 @@ renders nothing, as on KMS. Headless Skarn never exports the session environment
 and treats a config that does not parse as fatal (exit 3). Once the outputs are mapped, the
 globals created, XWayland started (if configured) and the startup gate armed, one line of JSON goes
 to `--ready-fd`. A headless `,hdr` output has HDR capabilities and renders PQ into an FP16 target;
-`configure-output` answers `unsupported` headless.
+`configure-output` reconfigures headless targets too. `ipc/output_settings.rs` owns bounded
+output-preview leases, preserving override snapshots across timeout, disconnect and hotplug.
 
 **The test control socket (`backend/testctl.rs`, `--test-socket PATH`).** Only headless, never on
 KMS (its verbs could drive a real desktop, and the IPC's stable schema has no place for them): a

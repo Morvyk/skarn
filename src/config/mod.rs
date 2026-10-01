@@ -373,70 +373,75 @@ fn env_vars<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
     Ok(vars)
 }
 
-/// `[outputs."DP-1"]`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutputConfig {
-    /// `false` disables the output.
-    pub enabled: bool,
-    /// `"3840x2160@144"`, `"3840x2160"` or `"max"` (largest size, fastest refresh); the
-    /// preferred mode when unset.
-    pub mode: Option<String>,
-    /// Logical position `[x, y]`; laid out left to right when unset.
-    pub position: Option<[i32; 2]>,
-    /// Scale factor, integer or fractional (`1.5`).
-    pub scale: Option<f64>,
-    /// `"normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270"`.
-    pub transform: Option<String>,
-    /// `"off" | "on" | "auto"`.
-    pub hdr: ColorMode,
-    /// Luminance of SDR white in HDR mode, cd/m².
-    pub sdr_white: f32,
-    /// Final linear-light presentation multiplier, 0.05 ..= 1.0.
-    #[serde(deserialize_with = "software_brightness")]
-    pub brightness: f32,
-    /// `"gamma22" | "srgb"`: how sRGB content is decoded in HDR mode.
-    pub sdr_transfer: SdrTransfer,
-    /// Override of the display's maximum luminance for `HDR_OUTPUT_METADATA`, cd/m².
-    pub max_luminance: Option<f32>,
-    /// Override of the display's minimum luminance, cd/m².
-    pub min_luminance: Option<f32>,
-    /// Override of the maximum frame-average luminance, cd/m².
-    pub max_fall: Option<f32>,
-    /// Seconds to stay in HDR after the last HDR surface disappeared (`hdr = "auto"`).
-    pub auto_hdr_timeout: f32,
-    /// `"off" | "on" | "auto"` (`auto` = while a window is fullscreen on the output).
-    pub vrr: crate::backend::vrr::VrrMode,
-}
-
-impl Default for OutputConfig {
-    fn default() -> Self {
-        OutputConfig {
-            enabled: true,
-            mode: None,
-            position: None,
-            scale: None,
-            transform: None,
-            hdr: ColorMode::Sdr,
-            sdr_white: crate::color::OutputColorState::DEFAULT_SDR_WHITE,
-            brightness: 1.0,
-            sdr_transfer: SdrTransfer::Gamma22,
-            max_luminance: None,
-            min_luminance: None,
-            max_fall: None,
-            auto_hdr_timeout: 3.0,
-            vrr: crate::backend::vrr::VrrMode::Off,
+/// Keep the accepted fields, resolved defaults and inheritance in one declaration.
+/// The presence set distinguishes an explicitly written default from an absent key.
+macro_rules! output_config {
+    ($( $(#[$meta:meta])* $field:ident: $ty:ty = $default:expr; )+) => {
+        #[derive(Clone, Debug, Serialize, PartialEq)]
+        pub struct OutputConfig {
+            $( $(#[$meta])* pub $field: $ty, )+
+            #[serde(skip)]
+            pub(crate) specified: std::collections::BTreeSet<&'static str>,
         }
-    }
+        impl Default for OutputConfig {
+            fn default() -> Self {
+                Self { $( $field: $default, )+ specified: [$(stringify!($field)),+].into_iter().collect() }
+            }
+        }
+        impl<'de> Deserialize<'de> for OutputConfig {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Default, Deserialize)]
+                #[serde(default, deny_unknown_fields)]
+                struct Entry { $( $field: Option<$ty>, )+ }
+                let entry = Entry::deserialize(deserializer)?;
+                let mut value = Self::default();
+                value.specified.clear();
+                $( if let Some(field) = entry.$field { value.$field = field; value.specified.insert(stringify!($field)); } )+
+                if !value.brightness.is_finite() || !(0.05..=1.0).contains(&value.brightness) {
+                    return Err(serde::de::Error::custom("brightness must be a finite number in 0.05 ..= 1.0"));
+                }
+                Ok(value)
+            }
+        }
+        impl OutputConfig {
+            /// Per-setting connector overrides over `[outputs."*"]` and built-ins.
+            pub fn inherit(&self, defaults: &Self) -> Self {
+                let mut value = defaults.clone();
+                $( if self.specified.contains(stringify!($field)) { value.$field.clone_from(&self.$field); } )+
+                value.specified = Self::default().specified;
+                value
+            }
+        }
+    };
 }
 
-fn software_brightness<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
-    let value = f32::deserialize(deserializer)?;
-    if value.is_finite() && (0.05..=1.0).contains(&value) {
-        Ok(value)
-    } else {
-        Err(serde::de::Error::custom("brightness must be a finite number in 0.05 ..= 1.0"))
-    }
+output_config! {
+    /// `false` disables the output.
+    enabled: bool = true;
+    /// `"3840x2160@144"`, `"3840x2160"` or `"max"`; preferred when unset.
+    mode: Option<String> = None;
+    /// Logical position; laid out left to right when unset.
+    position: Option<[i32; 2]> = None;
+    /// Integer or fractional scale.
+    scale: Option<f64> = None;
+    /// normal, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270.
+    transform: Option<String> = None;
+    /// off, on or auto.
+    hdr: ColorMode = ColorMode::Sdr;
+    /// Luminance of SDR white in HDR mode, cd/m².
+    sdr_white: f32 = crate::color::OutputColorState::DEFAULT_SDR_WHITE;
+    /// Final presentation multiplier, 0.05 ..= 1.0.
+    brightness: f32 = 1.0;
+    /// gamma22 or srgb: decoding of SDR content in HDR mode.
+    sdr_transfer: SdrTransfer = SdrTransfer::Gamma22;
+    /// HDR metadata overrides, cd/m²; display values when absent.
+    max_luminance: Option<f32> = None;
+    min_luminance: Option<f32> = None;
+    max_fall: Option<f32> = None;
+    /// Seconds in HDR after the last HDR surface disappears (auto mode).
+    auto_hdr_timeout: f32 = 3.0;
+    /// off, on or auto (fullscreen).
+    vrr: crate::backend::vrr::VrrMode = crate::backend::vrr::VrrMode::Off;
 }
 
 /// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's
@@ -748,12 +753,20 @@ pub fn config_path() -> PathBuf {
 
 /// Loads and parses the config file; a missing file yields the defaults.
 pub fn load(path: &Path) -> Result<Config, String> {
+    load_with_digest(path).map(|(config, _)| config)
+}
+
+/// The digest belongs to precisely the bytes parsed, even if an editor replaces the file again
+/// before this reload finishes. Output preview persistence uses it to recognise its candidate.
+fn load_with_digest(path: &Path) -> Result<(Config, String), String> {
+    use sha2::{Digest, Sha256};
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
     };
-    parse(&text).map_err(|err| format!("{}: {err}", path.display()))
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    parse(&text).map(|config| (config, digest)).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// Parses config text; errors carry the line and column of the offending token. A key of
@@ -1699,8 +1712,9 @@ impl Skarn {
     /// replies with it (`config-error` with the parse error when it did not).
     pub fn try_reload_config(&mut self) -> Result<(), String> {
         let path = config_path();
-        let result = match load(&path) {
-            Ok(config) => {
+        let result = match load_with_digest(&path) {
+            Ok((config, digest)) => {
+                self.output_preview_config_loaded(&digest);
                 let old = std::mem::replace(&mut self.config, config.clone());
                 // A reload goes back to the file: `configure-output` overrides are forgotten
                 // (02 I31). A file that fails to load keeps them, as it keeps everything else.

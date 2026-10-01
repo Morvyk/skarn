@@ -796,6 +796,19 @@ pub struct ConfigureOutput {
     /// Final linear-light presentation multiplier, 0.05 ..= 1.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brightness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_transfer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_hdr_timeout: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_luminance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_luminance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fall: Option<f32>,
+    /// Explicitly unset nullable settings, independently of other overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear: Vec<String>,
     /// Drop the override: the output goes back to `[outputs]`.
     #[serde(default)]
     pub reset: bool,
