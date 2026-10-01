@@ -3303,7 +3303,9 @@ longitude = 18.07
         assert_eq!(at("outputs.DP-1.sdr_transfer"), "srgb");
         assert_eq!(at("outputs.DP-1.scale"), 1.5);
         assert_eq!(at("outputs.*.vrr"), "on", "the old boolean reads back as its word");
-        assert_eq!(at("outputs.*.hdr"), "off");
+        assert!(value_at(&json, "outputs.*.hdr").is_none(), "unwritten output fields remain inherited");
+        let resolved = config.outputs["*"].inherit(&OutputConfig::default());
+        assert_eq!(serde_json::to_value(resolved).unwrap()["hdr"], "off");
         assert_eq!(at("binds.Super+Shift+E"), "none");
         assert_eq!(
             at("binds.Super+Return"),
