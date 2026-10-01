@@ -139,6 +139,20 @@ startup = []
 # [binds]). false: only the bindings [binds] lists.
 default_binds = true
 
+# What happens to a fullscreen window when another window of its output takes the
+# focus (Alt+Tab, a click, a bind, the task list, a window opening). Wayland has no
+# exclusive or borderless fullscreen, so this is one choice for all windows:
+#   "lower"    behind the window that took the focus: the fullscreen window stays
+#              fullscreen-sized and keeps running, the wallpaper, the panel and the
+#              windows above it are drawn as usual, and it covers the output again
+#              (direct scanout, VRR "auto") once it is focused again. Default.
+#   "minimize" the window is minimized, and fullscreen again when it is restored.
+#   "keep"     it covers the output whatever has the focus (windows opened over it are
+#              hidden until it leaves fullscreen).
+# A window on another output never counts, nor does a layer-shell surface (rofi) or a
+# popup of the panel taking the keyboard. A reload applies at once.
+fullscreen_unfocus = "lower"
+
 
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every

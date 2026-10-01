@@ -229,6 +229,17 @@ pub enum FullscreenUnfocus {
     Keep,
 }
 
+impl FullscreenUnfocus {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FullscreenUnfocus::Lower => "lower",
+            FullscreenUnfocus::Minimize => "minimize",
+            FullscreenUnfocus::Keep => "keep",
+        }
+    }
+}
+
 /// `[general]`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -2027,6 +2038,23 @@ mod tests {
         for value in [(1u64 << 32) + 5, (1u64 << 32) + 6] {
             assert!(!chromium_takes_qt_version(&value.to_string()), "{value}");
         }
+    }
+
+    #[test]
+    fn fullscreen_unfocus_defaults_to_lower_and_takes_its_three_words() {
+        assert_eq!(Config::default().general.fullscreen_unfocus, FullscreenUnfocus::Lower);
+        assert_eq!(parse("[general]\n").unwrap().general.fullscreen_unfocus, FullscreenUnfocus::Lower);
+        for (word, mode) in [
+            ("lower", FullscreenUnfocus::Lower),
+            ("minimize", FullscreenUnfocus::Minimize),
+            ("keep", FullscreenUnfocus::Keep),
+        ] {
+            let config = parse(&format!("[general]\nfullscreen_unfocus = \"{word}\"\n")).unwrap();
+            assert_eq!(config.general.fullscreen_unfocus, mode);
+            assert_eq!(mode.as_str(), word);
+        }
+        assert!(parse("[general]\nfullscreen_unfocus = \"hide\"\n").is_err());
+        assert!(parse("[general]\nfullscreen_unfocus = true\n").is_err());
     }
 
     #[test]
