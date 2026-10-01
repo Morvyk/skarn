@@ -18,14 +18,24 @@
 //! that is hidden shows it on the focused output ([`Skarn::activate_window`]), which is how `all`
 //! switches workspace.
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use std::time::Duration;
 
+use serde::{de, Deserialize, Deserializer, Serialize};
 use skarn_ipc::{action::SwitchDirection, ActionReply};
+use smithay::{desktop::Window, utils::IsAlive};
+use tracing::debug;
 
 use crate::{
     config::{parse_chord, Action, BindFlags, BindOrigin, Keybind},
+    decor::with_decoration,
     ipc::actions::{ActionContext, IpcError},
     state::Skarn,
+    ui::{
+        picker::is_portal_dialog,
+        switcher::{first_selection, Entry, Hold, Spec, Switcher},
+        Modal, ModalOwner, SwitcherOutcome,
+    },
+    workspace::ActivationSource,
 };
 
 /// Which windows the switcher offers.
@@ -261,14 +271,193 @@ pub fn order(ranks: &[Rank]) -> Vec<usize> {
     indices
 }
 
+/// A window the switcher can offer, with what its tile shows.
+struct Candidate {
+    window: Window,
+    entry: Entry,
+}
+
 impl Skarn {
-    /// `switch-window`.
+    /// `switch-window`: with the switcher up it moves its selection on (or back); otherwise it
+    /// opens one on the windows [`Skarn::switcher_candidates`] gives. Nothing happens with the
+    /// switcher disabled, the session locked, another dialog up, or no window to switch to; a
+    /// single window that does not have the focus gets it.
     pub(crate) fn switcher_action(
         &mut self,
-        _direction: SwitchDirection,
+        direction: SwitchDirection,
         _ctx: &ActionContext,
     ) -> Result<ActionReply, IpcError> {
+        let backward = direction == SwitchDirection::Backward;
+        if self.ui.cycle(backward) {
+            self.ui_apply();
+            return Ok(ActionReply::default());
+        }
+        if !self.config.switcher.enabled || self.is_locked() || self.ui.modals().next().is_some() {
+            return Ok(ActionReply::default());
+        }
+        let (candidates, current_first) = self.switcher_candidates();
+        match candidates.len() {
+            0 => return Ok(ActionReply::default()),
+            1 => {
+                if !current_first {
+                    self.activate_window(&candidates[0].window, ActivationSource::Bind);
+                }
+                return Ok(ActionReply::default());
+            }
+            _ => {}
+        }
+        let held = self
+            .seat
+            .get_keyboard()
+            .map(|keyboard| Hold::of(&keyboard.modifier_state()))
+            .unwrap_or_default();
+        let config = &self.config.switcher;
+        // Nothing to wait for: the card is there at once and stays until Enter, a click or Esc.
+        let delay = if held.is_empty() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(config.delay_ms.into())
+        };
+        let spec = Spec {
+            delay,
+            hold: held,
+            columns_max: config.columns_max,
+            show_titles: config.show_titles,
+            host: self.focused_output().map(|output| output.name()),
+        };
+        let selected = first_selection(candidates.len(), current_first, backward);
+        let entries = candidates.into_iter().map(|candidate| candidate.entry).collect();
+        debug!(?held, ?delay, "window switcher opened");
+        self.ui_open(
+            Modal::new(Switcher::new(spec, entries, selected)),
+            ModalOwner::Switcher,
+            None,
+        );
+        if !delay.is_zero() {
+            self.ui_wake_after(delay);
+        }
         Ok(ActionReply::default())
+    }
+
+    /// The switcher's answer: the window chosen is activated (a minimized one is restored, a
+    /// hidden workspace shown). The seat is still held; the focus goes where the dialogs'
+    /// session puts it when it ends.
+    pub(crate) fn switcher_answered(&mut self, outcome: SwitcherOutcome) {
+        let SwitcherOutcome::Activate(identifier) = outcome else {
+            return;
+        };
+        let window = self
+            .capture
+            .toplevel(&identifier)
+            .map(|toplevel| toplevel.window.clone())
+            .filter(|window| window.alive());
+        match window {
+            Some(window) => self.activate_window(&window, ActivationSource::Bind),
+            None => debug!(identifier, "the window the switcher chose is gone"),
+        }
+    }
+
+    /// The tiles the switcher offers now, in order ([`Dialog::refresh`]).
+    pub(crate) fn switcher_entries(&mut self) -> Vec<Entry> {
+        let (candidates, _) = self.switcher_candidates();
+        candidates.into_iter().map(|candidate| candidate.entry).collect()
+    }
+
+    /// The windows `[switcher]` offers, most recently used first ([`order`]); and whether the
+    /// first is the window that has the keyboard focus, which the first step leaves.
+    ///
+    /// Listed windows (what the screencast picker offers: captured and named the same) that are
+    /// managed (not closed), not the portal's dialogs and not X11 menus; in the workspaces
+    /// `scope` says; minimized ones only with `include_minimized`; a dialog is left out when its
+    /// parent is offered, since focusing the parent brings the dialog with it.
+    fn switcher_candidates(&mut self) -> (Vec<Candidate>, bool) {
+        let config = self.config.switcher.clone();
+        let shown = self.focused_output_workspaces();
+        let output = self.focused_output().map(|output| output.name());
+        let mut stacking: Vec<Window> = self.managed_windows().cloned().collect();
+        let mapped = self.space.elements().count().min(stacking.len());
+        stacking[..mapped].reverse();
+        let in_scope = |state: &Skarn, window: &Window| {
+            let workspace = state.workspaces.set.workspace_of(window);
+            match config.scope {
+                Scope::All => true,
+                Scope::Workspace => shown.is_empty() || workspace.is_some_and(|id| shown.contains(&id)),
+                Scope::Output => {
+                    let on = workspace
+                        .and_then(|id| state.workspaces.set.get(id))
+                        .and_then(|workspace| workspace.output.clone());
+                    output.is_none() || on == output
+                }
+            }
+        };
+        let mut listed: Vec<(Window, String, String, String)> = self
+            .capture
+            .toplevels()
+            .filter(|toplevel| {
+                let window = toplevel.window;
+                window.alive()
+                    && stacking.contains(window)
+                    && !crate::window::is_override_redirect(window)
+                    && !is_portal_dialog(window)
+                    && (config.include_minimized || !self.is_minimized(window))
+                    && in_scope(self, window)
+            })
+            .map(|toplevel| {
+                (
+                    toplevel.window.clone(),
+                    toplevel.identifier.to_string(),
+                    toplevel.title.to_owned(),
+                    toplevel.app_id.to_owned(),
+                )
+            })
+            .collect();
+        let offered: Vec<Window> = listed.iter().map(|(window, ..)| window.clone()).collect();
+        listed.retain(|(window, ..)| {
+            !crate::window::transient_parent_window(window).is_some_and(|parent| offered.contains(&parent))
+        });
+        let ranks: Vec<Rank> = listed
+            .iter()
+            .map(|(window, ..)| Rank {
+                stamp: crate::window::focus_stamp(window),
+                depth: stacking.iter().position(|other| other == window).unwrap_or(usize::MAX),
+            })
+            .collect();
+        let mut candidates: Vec<Candidate> = order(&ranks)
+            .into_iter()
+            .map(|index| {
+                let (window, identifier, title, app_id) = listed[index].clone();
+                let mut icon = with_decoration(&window, |deco| deco.icon_source.clone());
+                if icon.app_id.is_empty() {
+                    icon.app_id = app_id;
+                }
+                let minimized = self.is_minimized(&window);
+                Candidate {
+                    window,
+                    entry: Entry {
+                        identifier,
+                        title,
+                        icon,
+                        minimized,
+                    },
+                }
+            })
+            .collect();
+        // The window with the keyboard focus (or the one a dialog of it belongs to) leads, so that
+        // the first step goes to the one used before it.
+        let mut focused = self.focused_window();
+        while let Some(parent) = focused
+            .as_ref()
+            .and_then(crate::window::transient_parent_window)
+            .filter(|parent| offered.contains(parent) && Some(parent) != focused.as_ref())
+        {
+            focused = Some(parent);
+        }
+        let current = focused.and_then(|focused| candidates.iter().position(|candidate| candidate.window == focused));
+        if let Some(index) = current {
+            let lead = candidates.remove(index);
+            candidates.insert(0, lead);
+        }
+        (candidates, current.is_some())
     }
 }
 

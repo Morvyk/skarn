@@ -263,7 +263,11 @@ fn passes_modal(action: &KeyAction) -> bool {
         KeyAction::VtSwitch(_) => true,
         KeyAction::Bind(action) | KeyAction::RepeatBind(action) => matches!(
             action,
-            Action::Exit {} | Action::StopSharing {} | Action::Vt { .. } | Action::Screenshot(_)
+            Action::Exit {}
+                | Action::StopSharing {}
+                | Action::Vt { .. }
+                | Action::Screenshot(_)
+                | Action::SwitchWindow { .. }
         ),
         _ => false,
     }
@@ -763,6 +767,12 @@ impl Skarn {
 
         match action {
             Some(KeyAction::Bind(action)) => self.run_bind(&action, source),
+            // The switcher's chords step it while it is up (`passes_modal`): the first one opens it,
+            // and the repeat that walks the windows while Tab is held is armed once it is.
+            Some(KeyAction::RepeatBind(action @ Action::SwitchWindow { .. })) => {
+                self.run_bind(&action, source);
+                self.start_bind_repeat(keycode, action, source);
+            }
             Some(KeyAction::RepeatBind(action)) => {
                 // Armed first, with the seat as it was when the key went down: an action that
                 // locks the session or opens a dialog ends its own repeat.
