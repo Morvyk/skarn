@@ -90,7 +90,9 @@ window changed), so a video keeps playing. A minimized window shows what it show
 not been drawn yet a placeholder. At most 40 tiles around the selection have a live picture; the pictures
 are given back when the card closes. Nothing of the card ever appears in a screen capture.
 
-Over a **fullscreen window** the card is drawn over it, and while it is, the window is composited with it
+Choosing another window than the fullscreen one lowers the fullscreen window behind it when the session
+ends (`[general] fullscreen_unfocus`, see [WORKSPACES.md](WORKSPACES.md)); choosing it covers the output
+again. Over a **fullscreen window** the card is drawn over it, and while it is, the window is composited with it
 instead of scanned out directly; the moment the card is gone, direct scanout comes back by itself. A quick
 tap draws nothing, so it never interrupts it. A pointer lock or confinement the window had (a game's) ends
 while the card is up and is back when it closes.

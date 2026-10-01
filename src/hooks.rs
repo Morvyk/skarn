@@ -126,6 +126,7 @@ impl Skarn {
         self.ipc_window_closed(window);
         self.effects_window_closed(window);
         self.workspace_window_closed(window);
+        self.refresh_covering_all();
         self.ftm.mark_dirty();
         self.panel_desk_dirty();
     }
@@ -164,6 +165,10 @@ impl Skarn {
         if change.contains(WindowChange::ICON) {
             self.window_icon_changed(window);
         }
+        // Minimized, restored, fullscreen: what covers an output may change.
+        if change.contains(WindowChange::STATE) {
+            self.refresh_covering_all();
+        }
         self.ipc_window_changed(window, change);
         self.effects_window_changed(window, change);
         if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
@@ -190,6 +195,8 @@ impl Skarn {
         // After the IPC followed the focus: the subject reads `focused` from it.
         self.effects_focus_changed();
         self.workspace_focus_changed(focus);
+        // A window with the keyboard covers its output, or stops a fullscreen window doing so.
+        self.refresh_covering_all();
         self.activation_focus_changed(focus);
         self.shortcuts_inhibit_focus_changed(focus);
         self.ftm.mark_dirty();

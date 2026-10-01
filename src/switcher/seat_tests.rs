@@ -573,18 +573,22 @@ fn over_a_fullscreen_window_the_card_draws_only_while_shown_and_a_tap_draws_noth
     assert_eq!(crate::shell::fullscreen_window(&output), Some(c.clone()));
 
     // A tap: the seat is held, but nothing of the switcher is ever drawn, so the fullscreen
-    // window keeps the output to itself (and its direct scanout) the whole time.
+    // window keeps the output to itself (and its direct scanout) while it is held. The window
+    // the tap chose is above it once the focus moves: the fullscreen window stops covering.
     rig.alt_tab();
     assert!(rig.modal() && !rig.draws());
+    assert_eq!(crate::shell::fullscreen_window(&output), Some(c.clone()), "covering while held");
     rig.up(ALT);
     assert!(!rig.modal() && !rig.draws());
     assert_eq!(rig.focused(), Some(b));
+    assert_eq!(crate::shell::fullscreen_window(&output), None, "behind the window that was chosen");
 
     // Held past the delay: the card and the scrim are drawn over it; when they close nothing
     // is, and the output is drawn again at once (the scanout decision is the compositor's, per
     // frame, from what is drawn).
     rig.state().config.switcher.delay_ms = 20;
     rig.focus_window(&c);
+    assert_eq!(crate::shell::fullscreen_window(&output), Some(c.clone()), "covering again when focused");
     rig.alt_tab();
     std::thread::sleep(Duration::from_millis(50));
     rig.turn();

@@ -5,7 +5,8 @@
 //! the compositor pointer (or the client's cursor surface), the drag icon and Skarn's own
 //! overlays (see [`crate::backend::overlay`]), followed by either the toplevel windows
 //! mapped in the [`Space`] (each window's surfaces and popups, then its decoration, see
-//! [`crate::decor`]) or, when a window is fullscreen on that output, only that window on an
+//! [`crate::decor`]) or, when a window covers that output (it is fullscreen and no other window of
+//! its workspace took the focus after it, see [`crate::covering`]), only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
 //! the primary plane (direct scanout) because nothing else has to be composited. Only the
 //! fullscreen window's transient children (its dialogs, see [`crate::window`]) are drawn over

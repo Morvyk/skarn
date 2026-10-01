@@ -467,6 +467,9 @@ pub struct MinimizedWindow {
     /// relative to the workspace's output); this is what the capture and the IPC report, and
     /// where a window no workspace holds returns to.
     pub location: Point<i32, Logical>,
+    /// It was fullscreen and minimized because another window took the focus (`[general]
+    /// fullscreen_unfocus = "minimize"`): restoring it makes it fullscreen again.
+    pub refullscreen: bool,
 }
 
 impl Skarn {
@@ -743,6 +746,13 @@ impl Skarn {
         if self.pointer.current_focus().as_ref() != Some(surface) {
             return;
         }
+        // A fullscreen window that does not cover its output is not the one being played.
+        if self
+            .window_for_surface_tree(surface)
+            .is_some_and(|window| self.is_uncovered_fullscreen(&window))
+        {
+            return;
+        }
         let Some(origin) = self.pointer_surface_origin(surface) else {
             return;
         };
@@ -802,6 +812,10 @@ impl Skarn {
                 "the keyboard focus goes to a modal dialog"
             );
         }
+        // Chosen: it counts as focused after every other window from here on, also when the
+        // keyboard has it already, which is what a fullscreen window covering its output or
+        // not goes by ([`crate::covering`]).
+        crate::window::stamp_focus(&target, self.clock.now().into());
         let stack: Vec<Window> = self.space.elements().cloned().collect();
         let family = crate::window::family_raise_order(&stack, &target, crate::window::transient_parent_window);
         for member in &family {

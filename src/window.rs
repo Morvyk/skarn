@@ -423,6 +423,7 @@ pub fn decoration_reply(requested: Option<DecorationMode>) -> (DecorationMode, D
 pub struct WindowFacts {
     urgent: Cell<bool>,
     focus_stamp: Cell<u64>,
+    cover_stamp: Cell<u64>,
     last_focused: Cell<Option<Duration>>,
     inhibits_idle: Cell<bool>,
     x11_urgency_hint: Cell<bool>,
@@ -451,6 +452,20 @@ impl WindowFacts {
     /// The stamp of the last time the window became the active window; 0 = never.
     pub fn focus_stamp(&self) -> u64 {
         self.focus_stamp.get()
+    }
+
+    /// Records that the window went fullscreen (under a fresh stamp of [`next_focus_stamp`], which
+    /// it returns): a fullscreen window covers its output unless a window of the output took
+    /// the focus after that ([`crate::covering`]).
+    pub fn stamp_cover(&self) -> u64 {
+        let stamp = next_focus_stamp();
+        self.cover_stamp.set(stamp);
+        stamp
+    }
+
+    /// The stamp of the last time the window went fullscreen; 0 = never.
+    pub fn cover_stamp(&self) -> u64 {
+        self.cover_stamp.get()
     }
 
     /// When the window last became the active window (clock time); `None` = never.
@@ -513,6 +528,16 @@ pub fn is_urgent(window: &Window) -> bool {
 /// [`focus_stamp`]. Called when the keyboard focus moves to it.
 pub fn stamp_focus(window: &Window, now: Duration) -> u64 {
     with_facts(window, |facts| facts.stamp_focus(now))
+}
+
+/// Records that `window` went fullscreen ([`WindowFacts::stamp_cover`]).
+pub fn stamp_cover(window: &Window) -> u64 {
+    with_facts(window, WindowFacts::stamp_cover)
+}
+
+/// The stamp of the last time `window` went fullscreen; 0 = never.
+pub fn cover_stamp(window: &Window) -> u64 {
+    with_facts(window, WindowFacts::cover_stamp)
 }
 
 /// The focus stamp of `window`: 0 if it never was the active window, else larger the more

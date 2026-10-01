@@ -404,7 +404,7 @@ impl Skarn {
         touched.sort();
         touched.dedup();
         for output in &touched {
-            self.refresh_fullscreen_cache(output);
+            self.refresh_covering(output);
         }
         if !hidden.is_empty() {
             self.end_grabs_of_hidden_windows(&hidden);
@@ -671,26 +671,6 @@ impl Skarn {
         }
     }
 
-    /// Sets the fullscreen cache of output `name` (read by the renderer, VRR and hit testing)
-    /// from the model (01 W11): the fullscreen window of the workspace it shows on top (the
-    /// special one when one is shown, whose lack of one leaves the output composited normally).
-    fn refresh_fullscreen_cache(&mut self, name: &str) {
-        let Some(output) = self.output_named(name) else {
-            return;
-        };
-        let set = &self.workspaces.set;
-        let window = set
-            .slot(name)
-            .map(|slot| slot.special.unwrap_or(slot.active))
-            .and_then(|id| set.get(id))
-            .and_then(|ws| ws.fullscreen.clone())
-            .filter(|window| win::is_fullscreen(window) && self.space.elements().any(|shown| shown == window));
-        if crate::shell::set_fullscreen_cache(&output, window) {
-            // The swapchain buffers are stale after direct scanout: force a full redraw.
-            self.backend.reset_buffers(&output);
-        }
-    }
-
     /// Whether `window` belongs to what `output` shows on top (its special workspace when one is
     /// shown, else its active one), or to no workspace at all: only then may it be the output's
     /// fullscreen window.
@@ -847,6 +827,7 @@ impl Skarn {
             return;
         }
         let target = self.modal_target(window);
+        win::stamp_focus(&target, self.clock.now().into());
         self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(

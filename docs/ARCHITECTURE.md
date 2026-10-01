@@ -589,7 +589,10 @@ queried once at initialisation, and the last value handed to the DRM compositor.
 runs at the start of every `render_frame`, before the elements are composed, so the frame it
 produces is committed with the new mode; it only touches `DrmCompositor::use_vrr` when the
 desired value actually changes, because a change can trigger a modeset. `auto` follows
-`shell::fullscreen_window(output).is_some()`. A driver that refuses the change is logged once
+`shell::fullscreen_window(output).is_some()`, which names the output's *covering* window: the
+fullscreen window of what the output shows, while no other window of its workspace took the focus after it
+(`src/covering.rs`, `docs/design/fullscreen-focus.md`). A fullscreen window that lost the focus is an
+ordinary window of the stack, so `auto` is off and the element list is the composited scene. A driver that refuses the change is logged once
 and not retried until the desired value changes again.
 
 ## Cursor and pointer constraints
@@ -874,7 +877,7 @@ therefore gives the space back.
 `Skarn::work_area` is the output geometry minus the exclusive zones, and is what
 `maximized_geometry` and `centre_window` use instead of the raw output rectangle. Rendering
 order comes from `layer::ABOVE` and `layer::BELOW`, which `output_elements` places around the
-window list; the fullscreen path adds only the overlay layer, and adds nothing when that layer
+window list; the fullscreen path (only while the window covers, see `src/covering.rs`) adds only the overlay layer, and adds nothing when that layer
 is empty so the window keeps its plane. `Skarn::layer_target` puts the same order into
 `pointer_target`.
 

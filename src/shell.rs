@@ -1018,6 +1018,8 @@ impl Skarn {
         let Some((output, geometry)) = self.output_geometry_of(window, output) else {
             return;
         };
+        // It covers the output however the focus was, before anything below looks at it.
+        win::stamp_cover(window);
         // Fullscreen is per workspace (01 W11): another fullscreen window of the same workspace
         // gives way.
         if let Some(previous) = self.workspaces.set.set_fullscreen(window, true) {
@@ -1028,10 +1030,8 @@ impl Skarn {
         self.save_geometry(window);
         win::set_fullscreen(window, true, Some(geometry), client_output);
         self.map_window(window, geometry.loc, true);
-        // The output shows it alone only while its workspace is what the output shows on top.
-        if self.shows_on_top(&output, window) && !self.is_parked(window) {
-            set_fullscreen_cache(&output, Some(window.clone()));
-        }
+        // The output shows it alone while its workspace is what the output shows on top.
+        self.refresh_covering(&output.name());
         win::send_configure(window, false);
         debug!(output = output.name(), "window went fullscreen");
         self.on_window_changed(window, WindowChange::STATE);
@@ -1097,6 +1097,7 @@ impl Skarn {
         self.minimized.push(MinimizedWindow {
             window: window.clone(),
             location,
+            refullscreen: false,
         });
         debug!("window minimized");
         self.on_window_changed(window, WindowChange::STATE);
@@ -1150,6 +1151,10 @@ impl Skarn {
         }
         self.configure_x11_from_space(window);
         self.on_window_changed(window, WindowChange::STATE);
+        if minimized.refullscreen {
+            // Minimized for a window that took the focus: back as it was.
+            self.fullscreen_window_on(window, None, None);
+        }
         self.focus_window(window, SERIAL_COUNTER.next_serial());
         debug!("window restored");
     }

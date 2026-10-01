@@ -205,7 +205,10 @@ itself.
 (PQ in the EDID, `Colorspace` and `HDR_OUTPUT_METADATA` present, FP16 on the
 primary plane). `hdr = "auto"`: SDR until an HDR surface (PQ, HLG or extended-range
 description) is visible on the output, then HDR; back to SDR a few seconds after
-the last HDR surface disappears.
+the last HDR surface disappears. A fullscreen HDR window that lost the focus to another window
+(`[general] fullscreen_unfocus`) is composited among the windows, still visible or not by the same rule,
+and `vrr = "auto"` follows the window that *covers* the output, not merely one that is fullscreen: it is
+off while that window is behind another, and on again, with direct scanout, when it is focused again.
 
 Switching modes: the swapchain format changes through `DrmCompositor::set_format`,
 the connector properties are committed with a separate atomic commit (with

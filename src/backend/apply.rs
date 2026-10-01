@@ -514,6 +514,7 @@ impl Skarn {
             for name in names { if let Err(err) = self.apply_headless_output_config(&name) { warn!(output = name, "config: {err}"); } }
         }
         self.outputs_reconfigured();
+        self.refresh_covering_all();
     }
 
     /// What follows a change of the outputs' configuration: the layout, what the outputs show,

@@ -223,12 +223,13 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         .map(|(name, value)| format!("{}={value:?}", name.as_str()))
         .collect();
     lines.push(format!(
-        "  general: xwayland={} portal={} panel={} export_environment={} chromium_prefer_qt6={} env=[{}]",
+        "  general: xwayland={} portal={} panel={} export_environment={} chromium_prefer_qt6={} fullscreen_unfocus={} env=[{}]",
         cfg.general.xwayland,
         cfg.general.portal,
         cfg.general.panel,
         cfg.general.export_environment,
         cfg.general.chromium_prefer_qt6,
+        cfg.general.fullscreen_unfocus.as_str(),
         env_vars.join(", ")
     ));
     lines.push(format!(
