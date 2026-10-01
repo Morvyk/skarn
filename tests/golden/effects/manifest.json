@@ -1,0 +1,8 @@
+{
+  "budget_bytes": 1048576,
+  "channel_tolerance": 2,
+  "fixture_version": 1,
+  "max_channel_diff": 48,
+  "max_differing": 0.002,
+  "suite": "effects"
+}
