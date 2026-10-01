@@ -133,6 +133,13 @@ impl App {
                     Err(SaveError::Conflict) => self.report = "The file changed outside Settings. Your draft is retained; reload and resolve the changes before saving.".into(),
                     Err(SaveError::Validation(error) | SaveError::Io(error)) => self.report = error,
                 }
+                // Watch events can arrive while the transaction is running. Re-read
+                // once after it finishes, including after a detected save conflict.
+                let path = self.options.config.clone();
+                return Task::perform(
+                    async move { Snapshot::read(&path).map_err(|e| e.to_string()) },
+                    Message::External,
+                );
             }
             Message::External(Ok(snapshot)) if !self.saving => {
                 if self.session.lock().unwrap().base != snapshot {
@@ -141,6 +148,7 @@ impl App {
                         .and_then(|source| self.model.rebase(&source))
                     {
                         Ok(()) => {
+                            self.invalid_source = None;
                             self.session.lock().unwrap().base = snapshot;
                             self.report = if self.model.conflicts.is_empty() {
                                 "Reloaded an external edit; your other changes were retained."

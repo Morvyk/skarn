@@ -381,8 +381,15 @@ impl SaveSession {
         let (mut file, candidate) = temporary(parent, mode)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        let metadata = file.metadata()?;
+        let committed = Snapshot {
+            bytes: bytes.to_vec(),
+            exists: true,
+            identity: Some((metadata.dev(), metadata.ino())),
+        };
         let report = validate(&candidate.0).map_err(SaveError::Validation)?;
-        if Snapshot::read(&self.path)? != self.base
+        if Snapshot::read(&candidate.0)? != committed
+            || Snapshot::read(&self.path)? != self.base
             || (self.path.is_symlink() && fs::canonicalize(&self.path)? != target)
         {
             return Err(SaveError::Conflict);
@@ -405,7 +412,9 @@ impl SaveSession {
             .and_then(|dir| dir.sync_all())
             .err()
             .map(|err| err.to_string());
-        self.base = Snapshot::read(&self.path)?;
+        // Record the inode and bytes we committed, not a later editor's replacement.
+        // The watch or the caller's post-save refresh reconciles any subsequent edit.
+        self.base = committed;
         Ok(Saved {
             report,
             durability_warning,

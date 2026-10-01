@@ -175,3 +175,17 @@ fn permissions_survive_and_concurrent_settings_instances_conflict() {
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), "# second\n");
 }
+
+#[test]
+fn a_candidate_changed_during_validation_is_never_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# base\n").unwrap();
+    let mut save = SaveSession::open(path.clone()).unwrap();
+    let result = save.save(b"# wanted\n", |candidate| {
+        fs::write(candidate, "# replaced during validation\n").unwrap();
+        Ok(String::new())
+    });
+    assert_eq!(result.unwrap_err(), SaveError::Conflict);
+    assert_eq!(fs::read_to_string(path).unwrap(), "# base\n");
+}
