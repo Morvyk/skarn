@@ -123,7 +123,7 @@ scenario! {
         s.ipc().action(json!({ "focus-output": { "output": "HEADLESS-2" } })).expect("focus-output");
         let _other = s.solid_window_with("other", [0, 255, 0], &["--size", "400x300"]);
         let other = s.wait_window(|w| w.app_id == "other" && w.visible && w.focused);
-        assert_eq!(other.output.as_ref().map(|o| o.as_str()), Some("HEADLESS-2"));
+        assert_eq!(other.output.as_deref(), Some("HEADLESS-2"));
         let covered = patch(&s, LogicalRect::new(100, 100, 40, 40));
         assert!(covered.all_near(Rgb(255, 0, 0), 1), "{}", covered.describe());
         Ok(())
