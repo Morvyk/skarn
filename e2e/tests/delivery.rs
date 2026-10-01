@@ -187,6 +187,8 @@ impl Install {
         let release = dir.path().join("target/release");
         for name in [
             "skarn",
+            "skarn-settings",
+            "skarn-settings-hardware",
             "xdg-desktop-portal-skarn",
             "skarn-file-chooser",
             "skarn-panel-helper",
@@ -270,6 +272,10 @@ fn make_install_installs_the_helpers_and_the_pam_service() {
     let files = install.files();
     for (path, mode) in [
         ("/usr/bin/skarn", 0o755),
+        ("/usr/bin/skarn-settings", 0o755),
+        ("/usr/lib/skarn/skarn-settings-hardware", 0o755),
+        ("/usr/share/applications/skarn-settings.desktop", 0o644),
+        ("/usr/share/icons/hicolor/scalable/apps/skarn-settings.svg", 0o644),
         ("/usr/lib/skarn/xdg-desktop-portal-skarn", 0o755),
         ("/usr/lib/skarn/skarn-file-chooser", 0o755),
         ("/usr/lib/skarn/skarn-panel-helper", 0o755),

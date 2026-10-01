@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Skarn Settings
+GenericName=Compositor Settings
+Comment=Configure displays, shortcuts, appearance and every Skarn setting
+Exec=skarn-settings
+Icon=skarn-settings
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=Skarn;Monitors;Displays;HDR;Shortcuts;Appearance;
+StartupNotify=true
+StartupWMClass=skarn-settings

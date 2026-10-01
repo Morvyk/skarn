@@ -146,6 +146,10 @@ pub fn search_place(query: &str) -> Result<Vec<Place>, String> {
             "https://geocoding-api.open-meteo.com/v1/search?count=10&format=json&name={escaped}"
         )
     };
+    fetch_places(&url)
+}
+
+fn fetch_places(url: &str) -> Result<Vec<Place>, String> {
     if !url.starts_with("https://")
         && !url.starts_with("http://127.0.0.1:")
         && !url.starts_with("http://[::1]:")
@@ -164,8 +168,10 @@ pub fn search_place(query: &str) -> Result<Vec<Place>, String> {
             "65536",
             "--proto",
             "=http,https",
+            "--noproxy",
+            "127.0.0.1,::1",
             "--url",
-            &url,
+            url,
         ]),
         Duration::from_secs(12),
     )?;
@@ -183,6 +189,41 @@ pub fn format_time(format: &str, now: chrono::DateTime<chrono::Local>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geocoding_uses_a_bounded_loopback_fixture() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "fixture was not contacted"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = [0; 2048];
+            let n = socket.read(&mut request).unwrap();
+            let body = r#"{"results":[{"name":"Göteborg","latitude":57.7,"longitude":11.9,"country":"Sweden"}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let result = fetch_places(&format!("http://{address}/fixture?name=G%C3%B6teborg"));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("GET /fixture?name=G%C3%B6teborg HTTP/1.1"));
+        let found = result.unwrap();
+        assert_eq!(found[0].name, "Göteborg");
+        assert_eq!(found[0].latitude, 57.7);
+    }
     #[test]
     fn places_filter_bad_coordinates_and_time_formats_never_panic() {
         let found = parse_places(r#"{"results":[{"name":"Göteborg","latitude":57.7,"longitude":11.9},{"name":"Bad","latitude":91,"longitude":0}]}"#).unwrap();

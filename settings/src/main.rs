@@ -1,6 +1,7 @@
 //! A normal Wayland settings window. No session or service is started by the CLI.
 
 mod app;
+mod startup;
 mod rule_view;
 mod rule_match;
 mod choices;
@@ -45,6 +46,7 @@ fn config_path() -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    startup::start();
     let mut options = Options {
         config: config_path(),
         socket: None,

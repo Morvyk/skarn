@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug)]
 pub enum Message {
     Page(String),
+    FirstFrame(std::time::Instant),
     Rule(crate::rule_view::Edit),
     Control(crate::controls::Edit),
     PageEdit(crate::pages::Edit),
@@ -24,7 +25,7 @@ pub enum Message {
     Discard,
     External(Result<Snapshot, String>),
     Key(iced::keyboard::Event),
-    Icons(Vec<Option<iced::widget::svg::Handle>>),
+    Icons(String, Vec<Option<iced::widget::svg::Handle>>),
     Monitor(crate::monitor_canvas::Edit),
     OutputSelect(String),
     OutputEdit(String, usize, String),
@@ -146,6 +147,10 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::FirstFrame(drawn) => {
+                crate::startup::first_frame(drawn);
+                return Task::none();
+            }
             Message::Rule(edit) => return crate::rule_view::update(self, edit),
             Message::PageEdit(edit) => return crate::pages::update(self, edit),
             Message::Control(crate::controls::Edit::Choices) => {
@@ -429,6 +434,7 @@ impl App {
                     reply.state.as_str(),
                     "applying" | "previewing" | "persisting" | "verifying"
                 ) {
+                    tracing::debug!(state = %reply.state, "output preview finished");
                     self.trial = None;
                     self.saving = self.keep_saving;
                     self.report = format!("{}: {}", reply.state, reply.message);
@@ -449,7 +455,8 @@ impl App {
                     Edit::Arrange => self.move_monitors(self.monitors.arranged()),
                 }
             }
-            Message::Icons(icons) => self.icons = icons,
+            Message::Icons(theme, icons) if theme == self.pages.icon_theme => self.icons = icons,
+            Message::Icons(..) => {}
             Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 if modifiers.control()
                     && self.model.page == "Hotkeys"
@@ -537,6 +544,9 @@ impl App {
                     && self.invalid_source.is_none()
                     && self.model.conflicts.is_empty() =>
             {
+                if self.pages.validating || self.pages.io_busy || self.pages.dialog.is_some() {
+                    return Task::none();
+                }
                 if self.hotkeys.draft.is_some() {
                     self.report = "Save or cancel the shortcut edit before applying.".into();
                     return Task::none();
@@ -881,6 +891,9 @@ impl App {
                 _ => None,
             }),
         ];
+        if crate::startup::awaiting_frame() {
+            subscriptions.push(iced::window::frames().map(Message::FirstFrame));
+        }
         if let Some(connection) = &self.connection {
             subscriptions.push(Subscription::run_with(connection.clone(), |connection| {
                 crate::live::events(connection.clone())
@@ -907,6 +920,7 @@ impl App {
 
 pub fn run(options: Options) -> Result<(), String> {
     let app = App::open(options)?;
+    crate::startup::step("configuration loaded");
     let font = theme::font(&app.model.document);
     let text_size = theme::text_size(&app.model.document);
     let icon_theme = app.model.field_text(
@@ -915,6 +929,8 @@ pub fn run(options: Options) -> Result<(), String> {
             .find(|f| f.id() == "decorations.icon_theme")
             .unwrap(),
     );
+    let mut app = app;
+    app.pages.icon_theme = icon_theme.clone();
     let initial = Mutex::new(Some((app, icon_theme)));
     iced::application(
         move || {
@@ -931,7 +947,10 @@ pub fn run(options: Options) -> Result<(), String> {
             (
                 app,
                 Task::batch([
-                    Task::perform(async move { theme::icons(icons) }, Message::Icons),
+                    Task::perform(
+                        async move { (icons.clone(), theme::icons(icons)) },
+                        |(name, icons)| Message::Icons(name, icons),
+                    ),
                     connect,
                 ]),
             )

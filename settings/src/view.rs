@@ -18,6 +18,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 label = label.push(text(*page).font(app.pages.font));
                 items.push(
                     button(label)
+                        .style(if app.model.page == *page {
+                            button::primary
+                        } else {
+                            button::text
+                        })
                         .width(Fill)
                         .on_press(Message::Page((*page).into())),
                 )
@@ -34,9 +39,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
     )
     .padding(16)
     .width(230);
-    let mut content = column![text(app.model.page.clone()).size(28).font(app.pages.font)]
-        .spacing(18)
-        .padding(20);
+    let mut content = column![text(if app.model.search.trim().is_empty() {
+        &app.model.page
+    } else {
+        "Search results"
+    })
+    .size(28)
+    .font(app.pages.font)]
+    .spacing(18)
+    .padding(20);
     if app.model.page == "Monitors" && app.model.search.is_empty() {
         use crate::monitor_canvas::{Canvas, Edit};
         content = content.push(iced::widget::canvas(Canvas { layout: &app.monitors }).width(Fill).height(330))
@@ -63,7 +74,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.model.page == "Monitors" && app.model.search.is_empty() {
         content = content.push(crate::monitor_options::view(app));
     }
-    if app.model.page == "Hotkeys" {
+    if app.model.page == "Hotkeys"
+        || (!app.model.search.trim().is_empty()
+            && crate::hotkeys::rows(
+                &app.model.document,
+                app.live.as_ref().map(|s| s.binds.as_slice()).unwrap_or(&[]),
+            )
+            .iter()
+            .any(|row| row.matches(&app.model.search)))
+    {
         content = content.push(crate::hotkey_view::view(app));
     }
     if app.model.search.is_empty() {
@@ -72,7 +91,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             content = content.push(crate::rule_view::view(app));
         }
     }
-    if app.model.page == "Advanced" {
+    if app.model.page == "Advanced" && app.model.search.trim().is_empty() {
         content = content.push(
             text(
                 app.invalid_source
@@ -219,6 +238,26 @@ mod tests {
             }
             assert_eq!(&app.model.page, page);
         }
+    }
+
+    #[test]
+    fn global_search_reaches_fields_from_advanced_and_shortcuts_from_general() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.model.page = "Advanced".into();
+        app.model.search = "input.accel_speed".into();
+        let mut ui = Simulator::with_size(iced::Settings::default(), (1100., 900.), view(&app));
+        ui.click(iced::widget::Id::from("field-input.accel_speed"))
+            .unwrap();
+        drop(ui);
+        app.model.page = "General".into();
+        app.model.search = "close-window".into();
+        let mut ui = Simulator::with_size(iced::Settings::default(), (1100., 900.), view(&app));
+        ui.click("Alt+F4").unwrap();
+        assert!(ui.into_messages().any(|message| matches!(
+            message,
+            Message::Hotkey(crate::hotkey_view::Edit::Open(Some(_)))
+        )));
     }
 
     #[test]

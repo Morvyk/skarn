@@ -112,6 +112,7 @@ pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
         }
         Edit::CancelCapture => editor.capture = None,
         Edit::Progress(id, modifiers) if editor.capture == Some(id) => {
+            tracing::debug!("chord capture ready");
             editor.capture_modifiers = modifiers
         }
         Edit::Captured(id, result) if editor.capture == Some(id) => {

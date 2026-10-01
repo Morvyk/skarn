@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub struct State {
     pub errors: BTreeMap<String, String>,
+    pub expanded_help: std::collections::BTreeSet<String>,
     pub list_inputs: BTreeMap<(String, usize), String>,
     pub map_names: BTreeMap<String, String>,
     pub map_renames: BTreeMap<(String, String), String>,
@@ -43,6 +44,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             errors: BTreeMap::new(),
+            expanded_help: Default::default(),
             list_inputs: BTreeMap::new(),
             map_names: BTreeMap::new(),
             map_renames: BTreeMap::new(),
@@ -136,7 +138,10 @@ pub fn refresh_theme(app: &mut App) -> Task<Message> {
     let next = app.model.field_text(field("decorations.icon_theme"));
     if app.pages.icon_theme != next {
         app.pages.icon_theme = next.clone();
-        return Task::perform(async move { theme::icons(next) }, Message::Icons);
+        return Task::perform(
+            async move { (next.clone(), theme::icons(next)) },
+            |(name, icons)| Message::Icons(name, icons),
+        );
     }
     Task::none()
 }

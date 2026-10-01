@@ -37,6 +37,7 @@ impl Target {
 #[derive(Clone, Debug)]
 pub enum Edit {
     Set(Target, String),
+    Help(Target),
     PatternText(Target, String),
     UseList(Target, bool),
     Reset(Target),
@@ -98,6 +99,11 @@ pub fn update(app: &mut App, edit: Edit) -> iced::Task<Message> {
     let result: Result<(), String> = (|| {
         match edit {
             Edit::Set(target, value) => stage(app, &target, value),
+            Edit::Help(target) => {
+                if !app.pages.expanded_help.remove(&target.id()) {
+                    app.pages.expanded_help.insert(target.id());
+                }
+            }
             Edit::PatternText(target, value) => {
                 stage(app, &target, toml_edit::Value::from(value).to_string())
             }
@@ -472,17 +478,40 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
         .width(Fill)
         .into(),
     };
+    let expanded = app.pages.expanded_help.contains(&target.id());
+    let help = if expanded || field.help.chars().count() <= 180 {
+        field.help.clone()
+    } else {
+        let short: String = field.help.chars().take(180).collect();
+        format!(
+            "{}…",
+            short.rsplit_once(' ').map(|(s, _)| s).unwrap_or(&short)
+        )
+    };
     let mut card = column![
         row![
             text(field.label.clone()).font(app.pages.font).width(Fill),
-            button("Reset").on_press(msg(Edit::Reset(target.clone())))
+            button("Reset")
+                .style(button::text)
+                .on_press(msg(Edit::Reset(target.clone())))
         ]
         .spacing(8),
         control,
-        text(field.help.clone()).size(13).font(app.pages.font),
+        text(help).size(13).font(app.pages.font),
         text(field.id()).size(11)
     ]
     .spacing(7);
+    if field.help.chars().count() > 180 {
+        card = card.push(
+            button(if expanded {
+                "Less detail"
+            } else {
+                "More detail"
+            })
+            .style(button::text)
+            .on_press(msg(Edit::Help(target.clone()))),
+        );
+    }
     if let Some(error) = app.pages.errors.get(&field.id()) {
         card = card.push(text(error).color(iced::Color::from_rgb8(220, 70, 80)));
     }

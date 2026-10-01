@@ -1,6 +1,6 @@
 # Builds and installs Skarn, its portal backend xdg-desktop-portal-skarn, the portal's file
 # dialog skarn-file-chooser, the panel's helper skarn-panel-helper, the authentication helper
-# skarn-auth, and the lock screen's PAM service skarn-lock.
+# skarn-auth, skarn-settings and its hardware helper, and the lock screen's PAM service skarn-lock.
 #
 #   make                  release build of the whole workspace
 #   make install          installs under $(PREFIX), staged under $(DESTDIR) when given
@@ -59,6 +59,8 @@ install: build
 	@$(RELEASE)/skarn-auth --build-info | grep -q ' test-seams=no$$' || \
 		{ echo "make install: $(RELEASE)/skarn-auth was built with test seams (or does not run)" >&2; exit 1; }
 	install -Dm755 $(RELEASE)/skarn                    $(DESTDIR)$(BINDIR)/skarn
+	install -Dm755 $(RELEASE)/skarn-settings           $(DESTDIR)$(BINDIR)/skarn-settings
+	install -Dm755 $(RELEASE)/skarn-settings-hardware  $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-settings-hardware
 	install -Dm755 $(RELEASE)/xdg-desktop-portal-skarn $(DESTDIR)$(SKARN_LIBEXECDIR)/xdg-desktop-portal-skarn
 	install -Dm755 $(RELEASE)/skarn-file-chooser       $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-file-chooser
 	install -Dm755 $(RELEASE)/skarn-panel-helper       $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-panel-helper
@@ -68,13 +70,19 @@ install: build
 	install -Dm644 data/skarn-portals.conf         $(DESTDIR)$(DATADIR)/xdg-desktop-portal/skarn-portals.conf
 	install -Dm644 data/skarn.desktop              $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop
 	install -Dm644 data/skarn-file-chooser.desktop $(DESTDIR)$(DATADIR)/applications/skarn-file-chooser.desktop
+	install -Dm644 data/skarn-settings.desktop     $(DESTDIR)$(DATADIR)/applications/skarn-settings.desktop
+	install -Dm644 data/skarn-settings.svg         $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/skarn-settings.svg
 
 install-user:
 	install -Dm644 data/skarn.portal       $(USER_DATADIR)/xdg-desktop-portal/portals/skarn.portal
 	install -Dm644 data/skarn-portals.conf $(USER_DATADIR)/xdg-desktop-portal/skarn-portals.conf
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/skarn $(DESTDIR)$(SKARN_LIBEXECDIR)/xdg-desktop-portal-skarn \
+	rm -f $(DESTDIR)$(BINDIR)/skarn $(DESTDIR)$(BINDIR)/skarn-settings \
+	      $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-settings-hardware \
+	      $(DESTDIR)$(DATADIR)/applications/skarn-settings.desktop \
+	      $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/skarn-settings.svg \
+	      $(DESTDIR)$(SKARN_LIBEXECDIR)/xdg-desktop-portal-skarn \
 	      $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-file-chooser \
 	      $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-panel-helper $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-auth \
 	      $(DESTDIR)$(PAMDIR)/skarn-lock \
