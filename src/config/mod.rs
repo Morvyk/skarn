@@ -214,6 +214,21 @@ pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
     }
 }
 
+/// What happens to a fullscreen window when another window of its output takes the focus
+/// (`[general] fullscreen_unfocus`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FullscreenUnfocus {
+    /// It goes behind the window that took the focus (still fullscreen-sized and running) and
+    /// covers the output again when it is focused again.
+    #[default]
+    Lower,
+    /// It is minimized, and fullscreen again when restored.
+    Minimize,
+    /// It keeps covering the output whatever has the focus.
+    Keep,
+}
+
 /// `[general]`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -263,6 +278,8 @@ pub struct GeneralConfig {
     /// Start `[binds]` from Skarn's default set ([`default_binds`]), which the table is merged
     /// over chord by chord; false leaves only the table (and the `exit` safety net).
     pub default_binds: bool,
+    /// What a fullscreen window does when another window of its output takes the focus.
+    pub fullscreen_unfocus: FullscreenUnfocus,
 }
 
 impl Default for GeneralConfig {
@@ -285,6 +302,7 @@ impl Default for GeneralConfig {
             chromium_prefer_qt6: true,
             env: BTreeMap::new(),
             default_binds: true,
+            fullscreen_unfocus: FullscreenUnfocus::Lower,
         }
     }
 }

@@ -466,6 +466,9 @@ pub struct MinimizedWindow {
     /// relative to the workspace's output); this is what the capture and the IPC report, and
     /// where a window no workspace holds returns to.
     pub location: Point<i32, Logical>,
+    /// It was fullscreen and minimized because another window took the focus (`[general]
+    /// fullscreen_unfocus = "minimize"`): restoring it makes it fullscreen again.
+    pub refullscreen: bool,
 }
 
 impl Skarn {
@@ -739,6 +742,13 @@ impl Skarn {
         // cleared the focus (window move, drag and drop) the surface under the pointer is
         // not focused and must not be told it is locked.
         if self.pointer.current_focus().as_ref() != Some(surface) {
+            return;
+        }
+        // A fullscreen window that does not cover its output is not the one being played.
+        if self
+            .window_for_surface_tree(surface)
+            .is_some_and(|window| self.is_uncovered_fullscreen(&window))
+        {
             return;
         }
         let Some(origin) = self.pointer_surface_origin(surface) else {

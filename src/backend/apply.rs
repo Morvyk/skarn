@@ -444,6 +444,7 @@ impl Skarn {
             self.apply_output_config(node);
         }
         self.outputs_reconfigured();
+        self.refresh_covering_all();
     }
 
     /// What follows a change of the outputs' configuration: the layout, what the outputs show,

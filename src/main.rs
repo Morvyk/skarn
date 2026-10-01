@@ -20,6 +20,7 @@ mod capture;
 mod client;
 mod color;
 mod config;
+mod covering;
 mod cursor;
 mod dead_roles;
 mod decor;
