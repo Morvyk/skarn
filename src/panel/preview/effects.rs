@@ -21,8 +21,11 @@
 //!   Tolerances are those of the in-process tests: 2/255 in sRGB, 4e-3 in PQ;
 //! * the **damage invariants**: a second idle render damages nothing and runs no job; a change of the
 //!   surface's own content runs no job and damages inside the surface; a change beneath a blurred
-//!   surface damages exactly the change plus its reach clipped to the surface's shape
-//!   (`(change ⊕ reach) ∩ shape`, §5.3), and runs one job per blurred surface that saw it;
+//!   surface makes its backdrop damage exactly `(change ⊕ reach) ∩ shape` (§5.3, read from the
+//!   backdrop elements before the tracker sees them) and runs one job per blurred surface that saw it,
+//!   while the display's damage covers that and the change and stays inside their bounding box
+//!   (Smithay's damage shaper merges rectangles into stripes that run a few pixels past a shape's
+//!   edge); a change above the xray line runs no job and has no reach;
 //! * the **goldens** of the SDR renders, cropped to the surfaces and a small margin
 //!   (`tests/golden/effects`, [`super::golden`]).
 //!
@@ -185,14 +188,24 @@ impl ShellSource for Rc<Source> {
                 }
             }
             Kind::Card { radius, .. } => {
-                frame.fill((widget_id("fx-preview/card"), 0), frame.bounds(), theme.popup, [radius; 4]);
+                frame.fill(
+                    (widget_id("fx-preview/card"), 0),
+                    frame.bounds(),
+                    theme.popup,
+                    [radius; 4],
+                );
                 // Always there, so that flipping it changes one element and adds none.
                 let colour = if self.marked.borrow().contains(&id) {
                     theme.accent
                 } else {
                     theme.card_active
                 };
-                frame.fill((widget_id("fx-preview/mark"), 0), rect(16, 16, 72, 20), colour, [4.0; 4]);
+                frame.fill(
+                    (widget_id("fx-preview/mark"), 0),
+                    rect(16, 16, 72, 20),
+                    colour,
+                    [4.0; 4],
+                );
             }
         }
         frame
@@ -273,7 +286,10 @@ fn patched(mut frame: Frame, n: u8, at: Rect, colour: Rgba) -> Frame {
 fn columns(host: Size<i32, Logical>, id: WidgetId, n: u8, colour: impl Fn(u8) -> Rgba) -> Frame {
     let mut frame = Frame::new(host);
     for i in 0..n {
-        let (x0, x1) = (host.w * i32::from(i) / i32::from(n), host.w * (i32::from(i) + 1) / i32::from(n));
+        let (x0, x1) = (
+            host.w * i32::from(i) / i32::from(n),
+            host.w * (i32::from(i) + 1) / i32::from(n),
+        );
         frame.fill((id, i), rect(x0, 0, x1 - x0, host.h), colour(i), [0.0; 4]);
     }
     frame
@@ -281,7 +297,12 @@ fn columns(host: Size<i32, Logical>, id: WidgetId, n: u8, colour: impl Fn(u8) ->
 
 /// Two opaque halves, red left and blue right.
 fn split(host: Size<i32, Logical>) -> Frame {
-    columns(host, widget_id("fx-preview/split"), 2, |i| if i == 0 { RED } else { BLUE })
+    columns(
+        host,
+        widget_id("fx-preview/split"),
+        2,
+        |i| if i == 0 { RED } else { BLUE },
+    )
 }
 
 /// Sixteen colour bars (eight colours, twice).
@@ -338,7 +359,11 @@ fn window(host: Size<i32, Logical>, at: Rect, colour: Rgba) -> Frame {
     frame.fill(
         (id, 1),
         rect(at.loc.x, at.loc.y, at.size.w, 22),
-        Rgba::rgb(colour.r.saturating_add(0x30), colour.g.saturating_add(0x30), colour.b.saturating_add(0x30)),
+        Rgba::rgb(
+            colour.r.saturating_add(0x30),
+            colour.g.saturating_add(0x30),
+            colour.b.saturating_add(0x30),
+        ),
         [0.0; 4],
     );
     frame
@@ -482,14 +507,7 @@ impl<'a> Rig<'a> {
     }
 
     /// A card at `at` (logical) in `band` of `kind`, with its corners `radius` and a shadow when `shadow`.
-    fn open_card(
-        &mut self,
-        band: Band,
-        kind: PanelKind,
-        at: Rect,
-        radius: f32,
-        shadow: bool,
-    ) -> ShellId {
+    fn open_card(&mut self, band: Band, kind: PanelKind, at: Rect, radius: f32, shadow: bool) -> ShellId {
         let spec = SurfaceSpec {
             kind,
             shadow: shadow.then_some(ShadowStyle::POPUP),
@@ -530,7 +548,11 @@ impl<'a> Rig<'a> {
         let mut shell = self.panel.scene(self.now, false).expect("the host has surfaces");
         shell.begin(&self.output_obj, renderer, &mut self.deco);
         let mut list = Vec::new();
-        for (band, shows) in [(Band::Popup, show.popup), (Band::Toast, show.toast), (Band::Bar, show.bar)] {
+        for (band, shows) in [
+            (Band::Popup, show.popup),
+            (Band::Toast, show.toast),
+            (Band::Bar, show.bar),
+        ] {
             if shows {
                 list.extend(shell.band(
                     band,
@@ -554,12 +576,7 @@ impl<'a> Rig<'a> {
 
     /// Draws the display's frame for `show` as `render_frame` does: the blur's two phases over the
     /// list, then the list through the damage tracker with a texture of `age`.
-    fn present(
-        &mut self,
-        renderer: &mut VulkanRenderer,
-        show: Show,
-        age: usize,
-    ) -> Result<Shown, Box<dyn Error>> {
+    fn present(&mut self, renderer: &mut VulkanRenderer, show: Show, age: usize) -> Result<Shown, Box<dyn Error>> {
         let (list, xray_start) = self.list(renderer, show);
         let jobs = self.context.stats().jobs;
         let at = Instant::now();
@@ -598,11 +615,8 @@ impl<'a> Rig<'a> {
             };
             self.context.execute(&mut gpu, &list, CLEAR, at);
         }
-        self.plain.tracker = OutputDamageTracker::new(
-            self.output.size,
-            Scale::from(self.output.scale),
-            Transform::Normal,
-        );
+        self.plain.tracker =
+            OutputDamageTracker::new(self.output.size, Scale::from(self.output.scale), Transform::Normal);
         let drawn = render(renderer, &mut self.plain.tracker, &mut self.plain.texture, 0, &list);
         self.context = shown;
         drawn?;
@@ -634,7 +648,10 @@ impl<'a> Rig<'a> {
             if !matches!(element, SkarnRenderElement::Backdrop(_)) {
                 continue;
             }
-            let old = since.iter().find(|(id, _)| id == element.id()).map(|(_, commit)| *commit);
+            let old = since
+                .iter()
+                .find(|(id, _)| id == element.id())
+                .map(|(_, commit)| *commit);
             let geometry = element.geometry(scale);
             damage.extend(
                 element
@@ -658,11 +675,7 @@ impl<'a> Rig<'a> {
 
     /// The parameters a surface of `kind` is blurred with.
     fn params(&self, id: ShellId) -> BlurParams {
-        self.panel
-            .host
-            .effects(id)
-            .expect("the surface is resolved")
-            .blur
+        self.panel.host.effects(id).expect("the surface is resolved").blur
     }
 }
 
@@ -969,7 +982,10 @@ fn report_probe(report: &mut Report, name: &str, what: &str, output: &PreviewOut
 
 /// `r` grown by `by` on every side.
 fn grown(r: Rectangle<i32, Physical>, by: i32) -> Rectangle<i32, Physical> {
-    Rectangle::new((r.loc.x - by, r.loc.y - by).into(), (r.size.w + 2 * by, r.size.h + 2 * by).into())
+    Rectangle::new(
+        (r.loc.x - by, r.loc.y - by).into(),
+        (r.size.w + 2 * by, r.size.h + 2 * by).into(),
+    )
 }
 
 /// `(change ⊕ reach) ∩ shape` for each of the shapes: what the backdrops of those shapes must have damaged
@@ -1046,7 +1062,10 @@ fn check_damage(
     let mut want = vec![change];
     want.extend(backdrop.iter().copied());
     let hull = want.iter().copied().reduce(Rectangle::merge).unwrap_or_default();
-    let missing = !empty(Rectangle::subtract_rects_many(want.iter().copied(), shown.damage.iter().copied()));
+    let missing = !empty(Rectangle::subtract_rects_many(
+        want.iter().copied(),
+        shown.damage.iter().copied(),
+    ));
     let beyond = !empty(Rectangle::subtract_rects_many(shown.damage.iter().copied(), [hull]));
     let exact = same_area(own, backdrop);
     let extra = area(&shown.damage) - area(&want);
@@ -1086,7 +1105,12 @@ fn check_damage(
 fn check_golden(report: &mut Report, name: &str, output: &PreviewOutput, crop: &[Rect]) {
     let mut frame = Frame::new(output.logical());
     for (n, rect) in crop.iter().enumerate() {
-        frame.fill((widget_id("fx-preview/crop"), n as u8), *rect, Rgba::rgba(0, 0, 0, 0), [0.0; 4]);
+        frame.fill(
+            (widget_id("fx-preview/crop"), n as u8),
+            *rect,
+            Rgba::rgba(0, 0, 0, 0),
+            [0.0; 4],
+        );
     }
     golden::checked(report, name, output, &[(&frame, (0, 0).into())]);
 }
@@ -1135,7 +1159,12 @@ fn bar_xray(
 ) -> Result<(), Box<dyn Error>> {
     let name = output.name("effects-bar-xray");
     let host = output.logical();
-    let scene = patched(window(host, card_at(520, 560, 240, 130), SAND), 1, card_at(650, 630, 60, 56), Rgba::rgb(0xc0, 0xa0, 0x40));
+    let scene = patched(
+        window(host, card_at(520, 560, 240, 130), SAND),
+        1,
+        card_at(650, 630, 60, 56),
+        Rgba::rgb(0xc0, 0xa0, 0x40),
+    );
     let wall = patched(split(host), 1, card_at(300, 640, 80, 60), Rgba::rgb(0x20, 0xa0, 0xa0));
     let mut rig = Rig::new(
         renderer,
@@ -1172,12 +1201,10 @@ fn bar_xray(
     let found = probe.run(grown(shape, (24.0 * output.scale) as i32));
     report_probe(report, &name, "pixels against the reference blur", output, &found, 500);
     // The window's lower edge is under the bar: the xray backdrop shows the wallpaper there.
-    let under = Point::<i32, Physical>::from(
-        (
-            (640.0 * output.scale) as i32,
-            ((card.loc.y as f64 + 8.0) * output.scale) as i32,
-        ),
-    );
+    let under = Point::<i32, Physical>::from((
+        (640.0 * output.scale) as i32,
+        ((card.loc.y as f64 + 8.0) * output.scale) as i32,
+    ));
     let sand = {
         let conversion = math::conversion(&ImageDescription::SDR_SRGB, &output.color);
         math::convert_pixel(&conversion, SAND.to_color32f().components())
@@ -1249,7 +1276,10 @@ fn bar_xray(
 
 /// `r` grown by `by` logical pixels.
 fn grown_logical(r: Rect, by: i32) -> Rect {
-    Rect::new((r.loc.x - by, r.loc.y - by).into(), (r.size.w + 2 * by, r.size.h + 2 * by).into())
+    Rect::new(
+        (r.loc.x - by, r.loc.y - by).into(),
+        (r.size.w + 2 * by, r.size.h + 2 * by).into(),
+    )
 }
 
 /// A popup over a window over the wallpaper, with the popups' shadow.
@@ -1261,7 +1291,12 @@ fn popup_real(
 ) -> Result<(), Box<dyn Error>> {
     let name = output.name("effects-popup-real");
     let host = output.logical();
-    let scene = patched(window(host, card_at(240, 140, 480, 340), TEAL), 1, card_at(600, 380, 50, 50), Rgba::rgb(0xf0, 0xa0, 0x20));
+    let scene = patched(
+        window(host, card_at(240, 140, 480, 340), TEAL),
+        1,
+        card_at(600, 380, 50, 50),
+        Rgba::rgb(0xf0, 0xa0, 0x20),
+    );
     let mut rig = Rig::new(
         renderer,
         output,
@@ -1343,7 +1378,13 @@ fn stack(
         Frame::new(host),
     )?;
     let lower = rig.open_card(Band::Toast, PanelKind::Toast, card_at(360, 220, 220, 130), 8.0, false);
-    let upper = rig.open_card(Band::Popup, PanelKind::Launcher, card_at(480, 290, 220, 130), 8.0, false);
+    let upper = rig.open_card(
+        Band::Popup,
+        PanelKind::Launcher,
+        card_at(480, 290, 220, 130),
+        8.0,
+        false,
+    );
     let first = rig.present(renderer, Show::ALL, 0)?;
     // The upper card's first picture was made before the lower one's was there to be seen: one more frame
     // makes it again (a finding of this scene; an idle frame after that damages nothing).
@@ -1351,7 +1392,11 @@ fn stack(
     report.check(
         &format!("{name}: the stack settles within one more frame"),
         settle.jobs <= 1,
-        format!("{} jobs and {} px of damage after the first frame", settle.jobs, area(&settle.damage)),
+        format!(
+            "{} jobs and {} px of damage after the first frame",
+            settle.jobs,
+            area(&settle.damage)
+        ),
     );
     let pixels = rig.screen(renderer)?;
     let screen = Pix::decode(output, &pixels);
@@ -1372,7 +1417,8 @@ fn stack(
     );
     let (lower_card, lower_frame) = rig.card(lower);
     let (upper_card, upper_frame) = rig.card(upper);
-    let lower_blur = blurred_surface(&rig, lower, &working_of(output, &wallpaper)).ok_or("the lower card has a backdrop")?;
+    let lower_blur =
+        blurred_surface(&rig, lower, &working_of(output, &wallpaper)).ok_or("the lower card has a backdrop")?;
     // S under the upper card: the lower card (its backdrop, then its translucent fill blended in linear
     // light, as every element is drawn into S) over the wallpaper.
     let fill = rig.source.theme.borrow().popup;
@@ -1409,7 +1455,14 @@ fn stack(
         shadows: Vec::new(),
     };
     let found = first_probe.run(lower_shape);
-    report_probe(report, &name, "the lower card against the reference blur", output, &found, 300);
+    report_probe(
+        report,
+        &name,
+        "the lower card against the reference blur",
+        output,
+        &found,
+        300,
+    );
     let second_probe = Probe {
         output,
         screen: &screen,
@@ -1420,7 +1473,14 @@ fn stack(
         shadows: Vec::new(),
     };
     let found = second_probe.run(upper_shape);
-    report_probe(report, &name, "the upper card against the reference blur of the lower", output, &found, 300);
+    report_probe(
+        report,
+        &name,
+        "the upper card against the reference blur of the lower",
+        output,
+        &found,
+        300,
+    );
     write_screen(dir, &name, output, &pixels)?;
     check_golden(report, &name, output, &[lower_card, upper_card]);
 
@@ -1469,7 +1529,13 @@ fn opacity(
     )?;
     // A card of a strong colour, so that the half of it that shows is plain.
     rig.source.theme.borrow_mut().popup = Rgba::rgb(0x10, 0x14, 0x40);
-    let card = rig.open_card(Band::Popup, PanelKind::Launcher, card_at(480, 260, 260, 150), 8.0, false);
+    let card = rig.open_card(
+        Band::Popup,
+        PanelKind::Launcher,
+        card_at(480, 260, 260, 150),
+        8.0,
+        false,
+    );
     let shown = rig.present(renderer, Show::ALL, 0)?;
     let pixels = rig.screen(renderer)?;
     let screen = Pix::decode(output, &pixels);
@@ -1492,7 +1558,14 @@ fn opacity(
         shadows: Vec::new(),
     };
     let found = probe.run(grown(shape, (16.0 * output.scale) as i32));
-    report_probe(report, &name, "pixels against the blend of the card at 0.5", output, &found, 500);
+    report_probe(
+        report,
+        &name,
+        "pixels against the blend of the card at 0.5",
+        output,
+        &found,
+        500,
+    );
     // The blend is not the card and not the wallpaper: half way.
     let mid = Point::<i32, Physical>::from((shape.loc.x + shape.size.w / 2, shape.loc.y + shape.size.h / 2));
     let (blend, behind) = (screen.at(mid.x, mid.y), beneath.at(mid.x, mid.y));
@@ -1521,7 +1594,12 @@ fn edge(
         renderer,
         output,
         "[blur]\nsize = 24\nnoise = 0\n[panel.effects.popups]\nblur = true\n",
-        patched(checker(host), 1, card_at(200, 100, 100, 80), Rgba::rgb(0xd0, 0xd0, 0x30)),
+        patched(
+            checker(host),
+            1,
+            card_at(200, 100, 100, 80),
+            Rgba::rgb(0xd0, 0xd0, 0x30),
+        ),
         Frame::new(host),
     )?;
     let card = rig.open_card(Band::Popup, PanelKind::Launcher, card_at(0, 0, 240, 150), 8.0, false);
@@ -1542,14 +1620,24 @@ fn edge(
         shadows: Vec::new(),
     };
     let found = probe.run(grown(shape, (16.0 * output.scale) as i32));
-    report_probe(report, &name, "pixels against the reference blur, edge included", output, &found, 500);
+    report_probe(
+        report,
+        &name,
+        "pixels against the reference blur, edge included",
+        output,
+        &found,
+        500,
+    );
     // The corner pixel itself is not black: the card's colour over a blur of what is there.
     let corner = screen.at(shape.loc.x + 1, shape.loc.y + 1);
     let model_corner = probe.blurred[0].backdrop.at(shape.loc.x + 1, shape.loc.y + 1);
     report.check(
         &format!("{name}: no halo at the output's corner"),
         (0..3).any(|c| corner[c] > 0.12) && (0..3).any(|c| model_corner[c] > 0.12),
-        format!("corner pixel {corner:.3?}, the reference {model_corner:.3?}, {} jobs", first.jobs),
+        format!(
+            "corner pixel {corner:.3?}, the reference {model_corner:.3?}, {} jobs",
+            first.jobs
+        ),
     );
     write_screen(dir, &name, output, &pixels)?;
     check_golden(report, &name, output, &[placed]);
@@ -1591,8 +1679,20 @@ fn look(
         bars(host),
         Frame::new(host),
     )?;
-    let left = rig.open_card(Band::Popup, PanelKind::Launcher, card_at(340, 250, 190, 110), 8.0, false);
-    let right = rig.open_card(Band::Popup, PanelKind::Calendar, card_at(570, 250, 190, 110), 8.0, false);
+    let left = rig.open_card(
+        Band::Popup,
+        PanelKind::Launcher,
+        card_at(340, 250, 190, 110),
+        8.0,
+        false,
+    );
+    let right = rig.open_card(
+        Band::Popup,
+        PanelKind::Calendar,
+        card_at(570, 250, 190, 110),
+        8.0,
+        false,
+    );
     rig.present(renderer, Show::ALL, 0)?;
     let pixels = rig.screen(renderer)?;
     let screen = Pix::decode(output, &pixels);
@@ -1602,7 +1702,11 @@ fn look(
         &format!("{name}: the defaults are the Hyprland look, the other card is neutral"),
         look_of(&left_params) != BlurLook::NEUTRAL
             && look_of(&left_params).noise > 0.0
-            && look_of(&right_params) == BlurLook { vibrancy_darkness: look_of(&right_params).vibrancy_darkness, ..BlurLook::NEUTRAL },
+            && look_of(&right_params)
+                == BlurLook {
+                    vibrancy_darkness: look_of(&right_params).vibrancy_darkness,
+                    ..BlurLook::NEUTRAL
+                },
         format!("{:?} and {:?}", look_of(&left_params), look_of(&right_params)),
     );
     for (what, id) in [("the default look", left), ("the neutral look", right)] {
@@ -1619,7 +1723,14 @@ fn look(
             shadows: Vec::new(),
         };
         let found = probe.run(shape);
-        report_probe(report, &name, &format!("{what} against the reference"), output, &found, 300);
+        report_probe(
+            report,
+            &name,
+            &format!("{what} against the reference"),
+            output,
+            &found,
+            300,
+        );
     }
     write_screen(dir, &name, output, &pixels)?;
     check_golden(report, &name, output, &[rig.card(left).0, rig.card(right).0]);
@@ -1643,7 +1754,13 @@ fn rounded(
         checker(host),
         Frame::new(host),
     )?;
-    let card = rig.open_card(Band::Popup, PanelKind::Launcher, card_at(440, 250, 220, 150), 24.0, false);
+    let card = rig.open_card(
+        Band::Popup,
+        PanelKind::Launcher,
+        card_at(440, 250, 220, 150),
+        24.0,
+        false,
+    );
     rig.present(renderer, Show::ALL, 0)?;
     let pixels = rig.screen(renderer)?;
     let screen = Pix::decode(output, &pixels);
@@ -1661,14 +1778,24 @@ fn rounded(
         shadows: Vec::new(),
     };
     let found = probe.run(grown(shape, (12.0 * output.scale) as i32));
-    report_probe(report, &name, "pixels against the reference blur, corners included", output, &found, 500);
+    report_probe(
+        report,
+        &name,
+        "pixels against the reference blur, corners included",
+        output,
+        &found,
+        500,
+    );
     // Just outside the arc of each corner the wallpaper shows as it is.
     let step = (3.0 * output.scale).ceil() as i32;
     let corners = [
         (shape.loc.x + step, shape.loc.y + step),
         (shape.loc.x + shape.size.w - 1 - step, shape.loc.y + step),
         (shape.loc.x + step, shape.loc.y + shape.size.h - 1 - step),
-        (shape.loc.x + shape.size.w - 1 - step, shape.loc.y + shape.size.h - 1 - step),
+        (
+            shape.loc.x + shape.size.w - 1 - step,
+            shape.loc.y + shape.size.h - 1 - step,
+        ),
     ];
     let mut worst = 0.0f32;
     let mut outside = 0;
@@ -1701,12 +1828,19 @@ mod tests {
     #[test]
     fn damage_is_the_change_and_its_reach_inside_the_shape() {
         let shape = rect(0, 100, 200, 50);
-        // A change above the shape, within reach of its top edge.
-        let want = expected_damage(rect(20, 80, 40, 30), 10, &[shape]);
-        assert_eq!(area(&want), 40 * 30 + 60 * 10);
+        // A change above the shape, within reach of its top edge: the backdrop's share is the reach
+        // clipped to the shape.
+        let change = rect(20, 80, 40, 30);
+        let backdrop = expected_backdrop(change, 10, &[shape]);
+        assert_eq!(backdrop, vec![rect(10, 100, 60, 20)]);
         // The change straddles the shape's top: the part inside is covered twice, counted once.
+        let mut want = vec![change];
+        want.extend(backdrop);
+        assert_eq!(area(&want), 40 * 30 + 60 * 20 - 40 * 10);
         assert!(same_area(&want, &[rect(20, 80, 40, 20), rect(10, 100, 60, 20)]));
         assert!(!same_area(&want, &[rect(20, 80, 40, 30)]));
+        // A change too far away has no share.
+        assert!(expected_backdrop(rect(20, 10, 40, 30), 10, &[shape]).is_empty());
     }
 
     #[test]

@@ -113,7 +113,10 @@ fn options(suite: Suite) -> Options {
     let (bless, dir) = OPTIONS.get().cloned().unwrap_or_default();
     // `SKARN_BLESS_SUITE` names the one suite `--bless` is for.
     let only = std::env::var("SKARN_BLESS_SUITE").ok().filter(|only| !only.is_empty());
-    let bless = bless && only.as_deref().map_or(true, |only| only == "all" || only == suite.label());
+    let bless = bless
+        && only
+            .as_deref()
+            .map_or(true, |only| only == "all" || only == suite.label());
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = match (suite, dir) {
         (Suite::Panel, Some(dir)) => dir,
