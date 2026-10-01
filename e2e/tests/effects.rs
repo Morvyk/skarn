@@ -1218,3 +1218,157 @@ scenario! {
         Ok(())
     }
 }
+
+/// A screenshot of `target` (the IPC method's `target`) written to a file of the session; the image.
+fn screenshot(s: &Session, name: &str, target: Value) -> Image {
+    let path = s.dirs().path().join(name);
+    s.ipc()
+        .request("screenshot", json!({ "target": target, "save": { "file": path } }))
+        .unwrap_or_else(|err| panic!("the screenshot {target} failed: {err}"));
+    wait_until("a complete PNG", PATIENCE, || Image::load(&path).ok())
+}
+
+scenario! {
+    /// EF-15 (L5): a screenshot of the output contains the blur (its window area is what the display
+    /// shows, a blurred edge); a screenshot of the window is the client's own pixels, with no blur and
+    /// no rule applied.
+    fn ef15_captures_show_what_the_display_shows() -> Result<(), Skip> {
+        gate()?;
+        let s = session(GLASS_RULE)?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let (_client, window) = glass(&s, "glass", EDGE - 200, &[]);
+        s.park_pointer();
+        let y = window.geometry.y + 100;
+        eventually("the blur", || {
+            settle(&s);
+            match edge_of(&s, y) {
+                Edge::Blurred => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        });
+
+        // The output still: the display's window area, blur included.
+        let still = screenshot(&s, "ef15-output.png", json!({ "output": OUT }));
+        assert_eq!((still.width, still.height), (WIDTH as u32, HEIGHT as u32), "{}", still.describe());
+        let across: Vec<Rgb> = (EDGE - SPAN..EDGE + SPAN).map(|x| still.pixel(x as u32, y as u32)).collect();
+        check_blurred_split(&across, 10..=120).unwrap_or_else(|why| panic!("the output screenshot: {why}"));
+        let g = window.geometry;
+        let area = LogicalRect::new(g.x, g.y, g.width, g.height);
+        let shown = s.readback(OUT, Some(area));
+        let taken = still.crop(g.x as u32, g.y as u32, g.width as u32, g.height as u32);
+        let differing = shown.differences(&taken, 1, |_, _| false);
+        assert!(differing.is_empty(), "{} pixels of the screenshot differ from the display: {:?}", differing.len(), &differing[..differing.len().min(5)]);
+
+        // The window's own screenshot: one flat colour (the client's), no blur from behind.
+        let own = screenshot(&s, "ef15-window.png", json!({ "window": window.id }));
+        assert_eq!((own.width, own.height), (g.width as u32, g.height as u32), "{}", own.describe());
+        let first = own.pixel(0, 0);
+        assert!(own.all_near(first, 1), "the window's screenshot is not one flat colour: {}", own.describe());
+        // And it is not what the display shows there (the display's window area has the edge in it).
+        assert_ne!(own.pixel(own.width / 2 - 1, 100), still.pixel((EDGE - 1) as u32, y as u32), "the window screenshot shows the blur");
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-16: an X11 window matches by `x11_class`: the rule's opacity applies to the one class and not
+    /// to another (a private Xwayland; skipped without one).
+    fn ef16_x11_class_rule_applies_opacity() -> Result<(), Skip> {
+        gate()?;
+        let s = session_with(
+            SessionBuilder::new().xwayland(),
+            "[[window_rule]]\nx11_class = \"fx-x11\"\nopacity = 0.5\n",
+        )?;
+        let _wall = wallpaper(&s, LEFT_COLOUR, LEFT_COLOUR, &[]);
+        let green = [0x00, 0xff, 0x00];
+        let x11 = s.spawn(&["e2e-x11-window", "--class", "fx-x11", "--colour", "00ff00", "--size", "300x200"]);
+        x11.wait_json(|line| line["event"] == "mapped");
+        let w = s.wait_window(|w| w.xwayland && w.app_id == "fx-x11" && w.visible);
+        s.ipc().action(json!({ "move-window": { "id": w.id, "x": 100, "y": 100 } })).expect("move-window failed");
+        let other = s.spawn(&["e2e-x11-window", "--class", "fx-other", "--colour", "00ff00", "--size", "300x200"]);
+        other.wait_json(|line| line["event"] == "mapped");
+        let o = s.wait_window(|w| w.xwayland && w.app_id == "fx-other" && w.visible);
+        s.ipc().action(json!({ "move-window": { "id": o.id, "x": 600, "y": 100 } })).expect("move-window failed");
+        s.park_pointer();
+        let at = |id: &str| {
+            let g = window_by_id(&s, id).geometry;
+            (g.x + g.width / 2, g.y + g.height / 2)
+        };
+        let (xa, ya) = eventually("the windows placed", || {
+            let (ga, go) = (window_by_id(&s, &w.id).geometry, window_by_id(&s, &o.id).geometry);
+            if (ga.x, ga.y) == (100, 100) && (go.x, go.y) == (600, 100) { Ok(at(&w.id)) } else { Err(format!("{ga:?} {go:?}")) }
+        });
+        wait_pixel(&s, "the X11 window at 50 %", xa, ya, blend(green, 0.5, exact(LEFT_COLOUR)), 1.5);
+        let (xo, yo) = at(&o.id);
+        wait_pixel(&s, "the other class untouched", xo, yo, exact(green), 0.0);
+        assert_eq!(window_by_id(&s, &w.id).effects.opacity, 0.5);
+        assert_eq!(window_by_id(&s, &w.id).effects.rules, vec![1]);
+        assert_eq!(window_by_id(&s, &o.id).effects.opacity, 1.0);
+        Ok(())
+    }
+}
+
+/// The window with `id`.
+fn window_by_id(s: &Session, id: &str) -> Window {
+    s.ipc().windows().into_iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no window {id}"))
+}
+
+scenario! {
+    /// EF-17 (L3): on an HDR (PQ) output a 0 / 1000 cd/m² split under a blurred window has the
+    /// linear-light mean at its edge: the blur happens in linear light (the midpoint is near 500 cd/m²,
+    /// where a blur of the PQ codes would give about 90), and the profile is point-symmetric in linear
+    /// light. Skipped when the headless backend does not give an HDR output.
+    fn ef17_blur_is_in_linear_light_on_an_hdr_output() -> Result<(), Skip> {
+        gate()?;
+        let config = format!("{PURE}\n[outputs.{OUT}]\nhdr = \"on\"\n\n{GLASS_RULE}");
+        let s = SessionBuilder::new().no_outputs().hdr_output(OUT, WIDTH, HEIGHT, 60).config(&config).start()?;
+        let pq = s.spawn(&["e2e-pq-window", "--app-id", "hdrwall", "--size", "1000x500", "--nits", "0", "--highlight", "1000"]);
+        let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let wall = s.wait_window(|w| w.app_id == "hdrwall" && w.visible);
+        let (_glass, glass) = {
+            let centre = wall.geometry.x + wall.geometry.width / 2;
+            glass_at(&s, "glass", (centre - 200, wall.geometry.y + 100), &[])
+        };
+        s.park_pointer();
+        s.wait_idle();
+        let edge = wall.geometry.x + wall.geometry.width / 2;
+        let y = glass.geometry.y + 100;
+        let path = s.dirs().path().join("ef17.png");
+        let encoding = s.ctl().readback(OUT, &path, Some(LogicalRect::new(0, 0, 8, 8))).encoding;
+        if encoding != "pq16" {
+            return Err(skarn_e2e::tools::skip(format!("the headless output is {encoding}, not an HDR (PQ) one")));
+        }
+        // PQ code to cd/m² of what is behind the window (its 20 % undone).
+        let nits = |sample: u16| image::pq_to_nits(f64::from(sample) / 65535.0 / GLASS_SHOWS);
+        let take = |s: &Session| {
+            s.ctl().readback(OUT, &path, Some(LogicalRect::new(edge - SPAN, y, 2 * SPAN, 1)));
+            let image = Image::load(&path).unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(image.depth, 16);
+            (0..image.width).map(|x| nits(image.samples(x, 0)[0])).collect::<Vec<f64>>()
+        };
+        let profile = eventually("the blurred HDR edge", || {
+            let fx = settle(&s);
+            if fx.backdrops != 1 {
+                return Err(format!("{} backdrops: {:?}", fx.backdrops, fx.failures));
+            }
+            let p = take(&s);
+            let c = p.len() / 2;
+            // Wait for the blur: the pixels next to the edge are in between.
+            if p[c - 1] > 20.0 && p[c] < 980.0 { Ok(p) } else { Err(format!("{:.1} then {:.1} cd/m2", p[c - 1], p[c])) }
+        });
+        let c = profile.len() / 2;
+        assert!(profile[0] < 15.0, "left end {:.1} cd/m2, not black", profile[0]);
+        assert!((profile[profile.len() - 1] - 1000.0).abs() <= 30.0, "right end {:.1} cd/m2", profile[profile.len() - 1]);
+        let mid = (profile[c - 1] + profile[c]) / 2.0;
+        assert!((mid - 500.0).abs() <= 30.0, "the midpoint is {mid:.1} cd/m2: the linear mean is 500 (a blur of the PQ codes gives about 90)");
+        for d in 0..SPAN as usize {
+            let sum = profile[c + d] + profile[c - 1 - d];
+            assert!((sum - 1000.0).abs() <= 45.0, "d = {d}: {:.1} + {:.1} is not 1000 cd/m2", profile[c - 1 - d], profile[c + d]);
+        }
+        for i in 1..profile.len() {
+            assert!(profile[i] + 8.0 >= profile[i - 1], "the profile falls at {i}: {:.1} then {:.1}", profile[i - 1], profile[i]);
+        }
+        Ok(())
+    }
+}
