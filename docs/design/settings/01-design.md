@@ -744,3 +744,19 @@ separate drain set. Lock, dialog, device removal and VT boundaries cancel captur
 release actions. The config `on` flag accepts press/release; release+repeat and pointer flags are
 rejected. Effective bind metadata now includes pointer defaults, explicit unbinds, origins and
 the built-in value needed for Restore default. User descriptions remain comments (SET.6).
+
+### SET.6 implementation record
+
+The hotkey page shares the core and panel default TOML tables with the compositor. Its single
+59-action form table is checked against both action names and serde's accepted argument fields;
+seed bindings are also fed through Skarn's actual config parser. The unified list includes the
+required exit fallback, switcher ownership, configured unbinds, and read-only application owners.
+Chord capture uses a cancellable dedicated connection; dropping it closes and joins the worker.
+External edits to a row, including a deleted row or a clear operation, require an explicit choice.
+Apply refreshes application shortcuts before validating and saving.
+
+Custom descriptions are namespaced comments keyed by canonical chord, outside the bind values.
+This refines §8's attached-comment proposal: a label survives removing a redundant override or
+restoring a built-in value, without adding unknown TOML keys. Other comments and key spelling stay
+intact, including when a binding is renamed. Completed row edits and draft typing have separate
+undo histories. Config release actions are also cancelled when inhibition changes.

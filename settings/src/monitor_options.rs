@@ -499,6 +499,7 @@ mod tests {
             preferred: true,
         };
         let _ = app.update(Message::LiveSnapshot(Ok(crate::live::Snapshot {
+            binds: vec![],
             config: skarn_ipc::model::ConfigInfo {
                 path: path.to_string_lossy().into_owned(),
                 ..Default::default()

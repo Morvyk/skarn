@@ -57,3 +57,49 @@ fn partial_and_out_of_range_input_is_retained_without_corrupting_the_document() 
         assert_eq!(model.document.text(), "");
     }
 }
+
+#[test]
+fn bindings_are_atomic_during_rebase_and_descriptions_survive_disjoint_edits() {
+    use skarn_settings::document::key_path;
+    let source = "[binds]\n\"Super+T\" = { spawn = \"kitty\" }\n[input]\naccel_speed = 0.1\n";
+    let mut model = Model::new(source).unwrap();
+    model
+        .transaction(|doc| {
+            doc.set(
+                &key_path(&["binds", "Super+T"]),
+                Some("close-window".into()),
+            )?;
+            doc.set_description(&key_path(&["binds", "Super+t"]), "Custom label")
+        })
+        .unwrap();
+    model
+        .rebase(&source.replace("accel_speed = 0.1", "accel_speed = 0.2"))
+        .unwrap();
+    assert!(model.conflicts.is_empty());
+    assert!(model.document.text().contains("accel_speed = 0.2"));
+    assert_eq!(
+        model
+            .document
+            .description(&key_path(&["binds", "Super+t"]))
+            .as_deref(),
+        Some("Custom label")
+    );
+    model.rebase(&source.replace("kitty", "foot")).unwrap();
+    assert!(model.conflicts.contains("binds.Super+T"));
+}
+
+#[test]
+fn a_new_dynamic_draft_detects_an_external_edit_to_the_same_connector_field() {
+    let mut model = Model::new("").unwrap();
+    let mut field = schema::fields()
+        .iter()
+        .find(|f| f.id() == "outputs.{output}.scale")
+        .unwrap()
+        .clone();
+    field.path[1] = "DP.1".into();
+    model.edit(&field, "1.5".into());
+    model.rebase("[outputs.\"DP.1\"]\nscale = 2.0\n").unwrap();
+    assert!(model.conflicts.contains("outputs.DP.1.scale"));
+    model.resolve_conflict(&field, false).unwrap();
+    assert_eq!(model.field_text(&field), "2.0");
+}

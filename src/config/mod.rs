@@ -909,72 +909,14 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
 /// written in the config's own syntax, so the defaults read exactly as a user overrides them.
 /// Media keys, a launcher, a lock screen, special workspaces and `Super+0` are the user's to
 /// add: nothing here may need Quickshell, a sound server or a particular launcher.
-const DEFAULT_BINDS: &str = r#"
-[binds]
-"Super+Shift+E" = "exit"
-"Super+Shift+R" = "reload-config"
-"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
-"Super+Q" = "close-window"
-"Alt+F4" = "close-window"
-"Super+M" = "toggle-maximize"
-"Super+Up" = { maximize-window = "on" }
-"Super+Down" = { maximize-window = "off" }
-"Super+F" = "toggle-fullscreen"
-"Super+N" = "minimize-window"
-"Super+Shift+N" = "restore-window"
-"Super+Tab" = "cycle-window"
-"Super+1" = { focus-workspace = 1 }
-"Super+2" = { focus-workspace = 2 }
-"Super+3" = { focus-workspace = 3 }
-"Super+4" = { focus-workspace = 4 }
-"Super+5" = { focus-workspace = 5 }
-"Super+6" = { focus-workspace = 6 }
-"Super+7" = { focus-workspace = 7 }
-"Super+8" = { focus-workspace = 8 }
-"Super+9" = { focus-workspace = 9 }
-"Super+Shift+1" = { move-window-to-workspace = 1 }
-"Super+Shift+2" = { move-window-to-workspace = 2 }
-"Super+Shift+3" = { move-window-to-workspace = 3 }
-"Super+Shift+4" = { move-window-to-workspace = 4 }
-"Super+Shift+5" = { move-window-to-workspace = 5 }
-"Super+Shift+6" = { move-window-to-workspace = 6 }
-"Super+Shift+7" = { move-window-to-workspace = 7 }
-"Super+Shift+8" = { move-window-to-workspace = 8 }
-"Super+Shift+9" = { move-window-to-workspace = 9 }
-"Super+Page_Up" = { focus-workspace = "-1" }
-"Super+Page_Down" = { focus-workspace = "+1" }
-"Super+Shift+Left" = { move-window-to-output = "left" }
-"Super+Shift+Right" = { move-window-to-output = "right" }
-"Print" = "screenshot"
-"Shift+Print" = { screenshot = "focused-output" }
-"Alt+Print" = { screenshot = "focused-window" }
-"Super+H" = { toggle-hdr = "*" }
-"Super+Escape" = "toggle-shortcuts-inhibit"
-"Super+Shift+Escape" = "stop-sharing"
-"Super+MouseLeft" = "move-window-interactive"
-"Super+MouseRight" = "resize-window-interactive"
-"#;
+const DEFAULT_BINDS: &str = include_str!("../../settings/data/default-binds.toml");
 
 /// The native panel's default key bindings (S2 contract A5, L2), in the same syntax: a second
 /// layer [`compile_binds`] merges after [`DEFAULT_BINDS`] and before `[binds]`, only with
 /// `[general] panel = true` (and `default_binds`). None of S1's defaults is on these chords. The
 /// media keys fire while the session is locked, the volume keys also repeat. `--check-config`
 /// notes a `[binds]` entry on one of these chords ([`panel_default_bind_table`]).
-const PANEL_DEFAULT_BINDS: &str = r#"
-[binds]
-"Super+Space" = { panel-toggle = "launcher" }
-"Super+C" = { panel-toggle = "clipboard" }
-"Super+L" = "lock"
-"Super+W" = { panel-toggle = "wallpaper" }
-"XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
-"XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
-"XF86AudioMute" = { toggle-mute = "output", when-locked = true }
-"XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
-"XF86AudioPlay" = { media = "play-pause", when-locked = true }
-"XF86AudioPause" = { media = "play-pause", when-locked = true }
-"XF86AudioNext" = { media = "next", when-locked = true }
-"XF86AudioPrev" = { media = "previous", when-locked = true }
-"#;
+const PANEL_DEFAULT_BINDS: &str = include_str!("../../settings/data/panel-binds.toml");
 
 /// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
 const EXIT_CHORD: &str = "Super+Shift+E";

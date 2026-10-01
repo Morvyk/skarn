@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug)]
 pub enum Message {
     Page(String),
+    Hotkey(crate::hotkey_view::Edit),
     Search(String),
     Edit(usize, String),
     Reset(usize),
     Apply,
+    BindsChecked(Result<Vec<skarn_ipc::model::Bind>, String>),
     Saved(Result<Saved, SaveError>),
     Undo,
     Redo,
@@ -66,6 +68,8 @@ pub struct Trial {
 
 pub struct App {
     pub model: Model,
+    pub hotkeys: crate::hotkeys::Editor,
+    pub programs: Option<Vec<(String, String)>>,
     pub options: Options,
     pub report: String,
     pub saving: bool,
@@ -84,6 +88,7 @@ pub struct App {
     refreshing: bool,
     refresh_again: bool,
     keep_saving: bool,
+    binds_checked: bool,
     pub hardware: Option<crate::hardware_client::Control>,
     pub hardware_open: bool,
     pub hardware_devices: Vec<skarn_settings::hardware_protocol::Device>,
@@ -106,6 +111,8 @@ impl App {
         let monitors = skarn_settings::monitors::Layout::configured(&model.document);
         Ok(Self {
             model,
+            hotkeys: Default::default(),
+            programs: None,
             options,
             report,
             saving: false,
@@ -124,6 +131,7 @@ impl App {
             refreshing: false,
             refresh_again: false,
             keep_saving: false,
+            binds_checked: false,
             hardware: None,
             hardware_open: false,
             hardware_devices: Vec::new(),
@@ -134,6 +142,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Hotkey(edit) => return crate::hotkey_view::update(self, edit),
             Message::AdvancedHdr => self.advanced_hdr = !self.advanced_hdr,
             Message::OutputPosition(name, axis, value) if !self.saving => {
                 let Some((index, _)) =
@@ -328,6 +337,7 @@ impl App {
                         .alive
                         .store(false, std::sync::atomic::Ordering::Release);
                 }
+                self.hotkeys.capture = None;
                 self.live = None;
                 self.live_monitors.clear();
                 self.connection_notice = format!("Disconnected: {error}");
@@ -431,17 +441,35 @@ impl App {
                 }
             }
             Message::Key(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if modifiers.control()
+                    && self.model.page == "Hotkeys"
+                    && self.hotkeys.draft.is_some()
+                    && key.as_ref() == iced::keyboard::Key::Character("z")
+                {
+                    return self.update(Message::Hotkey(if modifiers.shift() {
+                        crate::hotkey_view::Edit::Redo
+                    } else {
+                        crate::hotkey_view::Edit::Undo
+                    }));
+                }
                 if modifiers.control() && key.as_ref() == iced::keyboard::Key::Character("f") {
                     return iced::widget::operation::focus("search");
                 }
                 if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
+                    if self.hotkeys.capture.is_some() {
+                        self.hotkeys.capture = None;
+                        return Task::none();
+                    }
                     if self.trial.is_some() {
                         return self.update(Message::RevertPreview);
                     }
                     self.model.search.clear();
                 }
             }
-            Message::Page(page) => self.model.page = page,
+            Message::Page(page) => {
+                self.hotkeys.capture = None;
+                self.model.page = page;
+            }
             Message::Search(text) => self.model.search = text,
             Message::Edit(index, text) if !self.saving => {
                 self.model.edit(&schema::fields()[index], text)
@@ -465,11 +493,61 @@ impl App {
                     self.refresh_monitors();
                 }
             }
+            Message::BindsChecked(result) => {
+                self.saving = false;
+                match result {
+                    Ok(binds) => {
+                        if self
+                            .connection
+                            .as_ref()
+                            .is_none_or(|c| !c.alive.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            self.report = "The compositor disconnected while checking shortcuts. Reconnect before applying live changes.".into();
+                            return Task::none();
+                        }
+                        self.hotkeys.conflicts = crate::hotkeys::application_conflicts(
+                            &self.model.document,
+                            &binds,
+                            &self.hotkeys.approved,
+                        );
+                        if let Some(live) = self.live.as_mut() {
+                            live.binds = binds;
+                        }
+                        if !self.hotkeys.conflicts.is_empty() {
+                            self.model.page = "Hotkeys".into();
+                            self.hotkeys.error = "An application shortcut now conflicts with your edits. Confirm which shortcut should take precedence.".into();
+                            return Task::none();
+                        }
+                        self.binds_checked = true;
+                        return self.update(Message::Apply);
+                    }
+                    Err(error) => {
+                        self.report = format!("Could not check shortcut conflicts: {error}");
+                    }
+                }
+            }
             Message::Apply
                 if !self.saving
                     && self.invalid_source.is_none()
                     && self.model.conflicts.is_empty() =>
             {
+                if self.hotkeys.draft.is_some() {
+                    self.report = "Save or cancel the shortcut edit before applying.".into();
+                    return Task::none();
+                }
+                if !std::mem::take(&mut self.binds_checked) {
+                    if let Some(connection) = self.connection.clone() {
+                        self.saving = true;
+                        return Task::perform(
+                            async move {
+                                connection
+                                    .call(&skarn_ipc::request::BindsParams::default())
+                                    .map(|reply| reply.binds)
+                            },
+                            Message::BindsChecked,
+                        );
+                    }
+                }
                 for field in schema::fields() {
                     if self.model.drafts.contains_key(&field.id()) {
                         if let Err(error) = self.model.commit_field(field, false) {
@@ -799,6 +877,15 @@ impl App {
             subscriptions.push(Subscription::run_with(connection.clone(), |connection| {
                 crate::live::events(connection.clone())
             }));
+        }
+        if let (Some(id), Some(connection)) = (self.hotkeys.capture, &self.connection) {
+            subscriptions.push(Subscription::run_with(
+                crate::chord_capture::Request {
+                    path: connection.path.clone(),
+                    id,
+                },
+                crate::chord_capture::events,
+            ));
         }
         if self.hardware_open {
             subscriptions.push(Subscription::run(crate::hardware_client::events));

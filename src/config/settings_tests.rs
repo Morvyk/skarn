@@ -279,3 +279,27 @@ position = [-1920, 0]
     assert_eq!(resolved.brightness, 0.6);
     assert_eq!(resolved.position, Some([-1920, 0]));
 }
+
+
+#[test]
+fn settings_action_form_seeds_are_valid_config_bindings() {
+    fn literal(value: &Value) -> String {
+        match value {
+            Value::Null => "\"\"".into(),
+            Value::String(s) => serde_json::to_string(s).unwrap(),
+            Value::Array(values) => format!("[{}]", values.iter().map(literal).collect::<Vec<_>>().join(", ")),
+            Value::Object(values) => format!("{{ {} }}", values.iter().map(|(key, v)| format!("{} = {}", serde_json::to_string(key).unwrap(), literal(v))).collect::<Vec<_>>().join(", ")),
+            _ => value.to_string(),
+        }
+    }
+    let metadata: Value = serde_json::from_str(include_str!("../../settings/data/actions.json")).unwrap();
+    for spec in metadata.as_array().unwrap() {
+        let name = spec["name"].as_str().unwrap();
+        let action = skarn_ipc::Action::from_value(serde_json::json!({ name: spec["seed"] })).unwrap();
+        if !action.bindable() { continue; }
+        let chord = if action.pointer_only() { "Super+MouseLeft" } else { "Super+Ctrl+Alt+Shift+F10" };
+        let value = skarn_ipc::bind::BindValue::Bind { action, flags: Default::default() }.to_value();
+        let file = format!("[binds]\n\"{chord}\" = {}\n", literal(&value));
+        parse(&file).unwrap_or_else(|error| panic!("{name}: {error}\n{file}"));
+    }
+}

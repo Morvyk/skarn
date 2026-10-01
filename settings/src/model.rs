@@ -10,6 +10,7 @@ pub struct Model {
     pub page: String,
     pub search: String,
     pub drafts: BTreeMap<String, String>,
+    draft_paths: BTreeMap<String, KeyPath>,
     pub error: Option<String>,
     pub conflicts: BTreeSet<String>,
     undo: Vec<Document>,
@@ -40,6 +41,7 @@ impl Model {
             page: "General".into(),
             search: String::new(),
             drafts: BTreeMap::new(),
+            draft_paths: BTreeMap::new(),
             error: None,
             conflicts: BTreeSet::new(),
             undo: vec![],
@@ -77,6 +79,10 @@ impl Model {
     }
 
     pub fn edit(&mut self, field: &Field, text: String) {
+        self.draft_paths.insert(
+            field.id(),
+            field.path.iter().cloned().map(Segment::Key).collect(),
+        );
         self.drafts.insert(field.id(), text);
     }
 
@@ -128,6 +134,7 @@ impl Model {
         self.undo.push(previous);
         self.redo.clear();
         self.drafts.remove(&field.id());
+        self.draft_paths.remove(&field.id());
         Ok(())
     }
 
@@ -155,7 +162,9 @@ impl Model {
         let mut incoming = Document::parse(source)?;
         let mut paths = BTreeSet::new();
         fn leaves(item: &toml_edit::Item, path: &mut KeyPath, found: &mut BTreeSet<KeyPath>) {
-            if let Some(table) = item.as_table_like() {
+            if item.as_value().is_some() {
+                found.insert(path.clone());
+            } else if let Some(table) = item.as_table_like() {
                 for (key, item) in table.iter() {
                     path.push(Segment::Key(key.into()));
                     leaves(item, path, found);
@@ -173,6 +182,12 @@ impl Model {
         }
         leaves(base.parsed_item(), &mut vec![], &mut paths);
         leaves(self.document.parsed_item(), &mut vec![], &mut paths);
+        paths.extend(
+            self.draft_paths
+                .iter()
+                .filter(|(id, _)| self.drafts.contains_key(*id))
+                .map(|(_, path)| path.clone()),
+        );
         for field in crate::schema::fields().iter().filter(|f| !f.dynamic()) {
             if self.drafts.contains_key(&field.id()) {
                 paths.insert(field.path.iter().cloned().map(Segment::Key).collect());
@@ -210,6 +225,25 @@ impl Model {
             }
             incoming.set(&path, local.and_then(|i| i.as_value()).cloned())?;
         }
+        let old_labels = base.descriptions();
+        let local_labels = self.document.descriptions();
+        let file_labels = incoming.descriptions();
+        let labels: BTreeSet<_> = old_labels.keys().chain(local_labels.keys()).collect();
+        for key in labels {
+            let old = old_labels.get(key);
+            let local = local_labels.get(key);
+            let file = file_labels.get(key);
+            if old == local {
+                continue;
+            }
+            if file != old && file != local {
+                self.conflicts.insert(format!("binds.{key}"));
+            }
+            incoming.set_description(
+                &crate::document::key_path(&["binds", key]),
+                local.map(String::as_str).unwrap_or(""),
+            )?;
+        }
         self.document = incoming;
         self.undo.clear();
         self.redo.clear();
@@ -222,7 +256,12 @@ impl Model {
             let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
             self.document
                 .set(&path, disk.value(&path).and_then(|i| i.as_value()).cloned())?;
+            if field.path.first().is_some_and(|p| p == "binds") {
+                self.document
+                    .set_description(&path, &disk.description(&path).unwrap_or_default())?;
+            }
             self.drafts.remove(&field.id());
+            self.draft_paths.remove(&field.id());
         }
         self.conflicts.remove(&field.id());
         Ok(())

@@ -223,3 +223,43 @@ fn prepared_save_keeps_file_unchanged_and_checks_the_lease_at_rename() {
         "# external while previewing\n"
     );
 }
+
+#[test]
+fn renaming_a_quoted_binding_preserves_order_comments_and_mixed_newlines() {
+    use skarn_settings::document::{key_path, Document};
+    let source = "# heading\r\n[binds]\r\n# terminal\r\n'Super+Return' = { spawn = 'kitty' } # note\r\n'Alt+F4' = 'close-window'\n";
+    let mut doc = Document::parse(source).unwrap();
+    doc.rename_key(&key_path(&["binds"]), "Super+Return", "Super+T")
+        .unwrap();
+    let expected = source.replace("'Super+Return'", "\"Super+T\"");
+    assert_eq!(doc.text(), expected);
+    assert!(doc
+        .rename_key(&key_path(&["binds"]), "Super+T", "Alt+F4")
+        .is_err());
+    assert_eq!(doc.text(), expected);
+    doc.set_description(&key_path(&["binds", "Super+t"]), "My terminal")
+        .unwrap();
+    assert_eq!(
+        doc.description(&key_path(&["binds", "Super+t"])).as_deref(),
+        Some("My terminal")
+    );
+    doc.set_description(&key_path(&["binds", "Super+t"]), "")
+        .unwrap();
+    assert_eq!(doc.text(), expected);
+}
+
+#[test]
+fn replacing_an_existing_value_keeps_key_quoting_and_its_leading_comment() {
+    use skarn_settings::document::{key_path, Document};
+    let mut doc =
+        Document::parse("[binds]\n# keep this\n'Super+Q' = 'close-window' # trailing\n").unwrap();
+    doc.set(
+        &key_path(&["binds", "Super+Q"]),
+        Some("toggle-fullscreen".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        doc.text(),
+        "[binds]\n# keep this\n'Super+Q' = \"toggle-fullscreen\" # trailing\n"
+    );
+}

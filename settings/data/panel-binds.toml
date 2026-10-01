@@ -1,0 +1,13 @@
+[binds]
+"Super+Space" = { panel-toggle = "launcher" }
+"Super+C" = { panel-toggle = "clipboard" }
+"Super+L" = "lock"
+"Super+W" = { panel-toggle = "wallpaper" }
+"XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
+"XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
+"XF86AudioMute" = { toggle-mute = "output", when-locked = true }
+"XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
+"XF86AudioPlay" = { media = "play-pause", when-locked = true }
+"XF86AudioPause" = { media = "play-pause", when-locked = true }
+"XF86AudioNext" = { media = "next", when-locked = true }
+"XF86AudioPrev" = { media = "previous", when-locked = true }

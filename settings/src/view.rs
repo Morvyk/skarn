@@ -65,6 +65,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.model.page == "Monitors" && app.model.search.is_empty() {
         content = content.push(crate::monitor_options::view(app));
     }
+    if app.model.page == "Hotkeys" {
+        content = content.push(crate::hotkey_view::view(app));
+    }
     if app.model.page == "Advanced" {
         content = content.push(
             text(

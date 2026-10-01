@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub config: ConfigInfo,
     pub outputs: OutputSettingsReply,
     pub pointer_output: Option<String>,
+    pub binds: Vec<skarn_ipc::model::Bind>,
 }
 
 impl Connection {
@@ -72,6 +73,7 @@ impl Connection {
             config,
             outputs,
             pointer_output: cursor.and_then(|c| c.output),
+            binds: self.call(&BindsParams::default())?.binds,
         })
     }
 }

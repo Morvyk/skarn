@@ -18,7 +18,7 @@ required-features = ["ui"]
 [features]
 default = ["ui", "hardware"]
 hardware = ["dep:serde_json", "dep:rustix"]
-ui = ["dep:iced", "dep:skarn-ipc", "dep:serde_json", "dep:rustix", "dep:tracing", "dep:tracing-subscriber", "dep:chrono", "dep:freedesktop-icons", "dep:sha2"]
+ui = ["dep:xkbcommon", "dep:iced", "dep:skarn-ipc", "dep:serde_json", "dep:rustix", "dep:tracing", "dep:tracing-subscriber", "dep:chrono", "dep:freedesktop-icons", "dep:sha2"]
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
@@ -33,6 +33,8 @@ chrono = { version = "0.4", optional = true, default-features = false, features 
 freedesktop-icons = { version = "0.4", optional = true, default-features = false }
 
 sha2 = { version = "0.10", optional = true, default-features = false, features = ["std"] }
+
+xkbcommon = { version = "0.8", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = { version = "3", default-features = false }

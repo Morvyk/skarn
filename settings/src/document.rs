@@ -136,7 +136,11 @@ impl Document {
                 if let Some(previous) = table.get(key).and_then(Item::as_value) {
                     *value.decor_mut() = previous.decor().clone();
                 }
-                table.insert(key, Item::Value(value));
+                if let Some(previous) = table.get_mut(key) {
+                    *previous = Item::Value(value);
+                } else {
+                    table.insert(key, Item::Value(value));
+                }
             }
             None => {
                 // Keep comments attached to the removed key at the following key (or
@@ -168,6 +172,139 @@ impl Document {
             }
         }
         self.patch_rendered(&before);
+        Ok(())
+    }
+
+    /// Edit a structured item while retaining source text outside its smallest changed span.
+    /// Used for ordered rules and key renames, which cannot be represented as scalar edits.
+    pub fn edit_item(
+        &mut self,
+        path: &[Segment],
+        edit: impl FnOnce(&mut Item) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let old = self.parsed.clone();
+        let before = old.to_string();
+        let result = (|| {
+            let mut item = self.parsed.as_item_mut();
+            for segment in path {
+                item = match segment {
+                    Segment::Key(key) => {
+                        if item.is_none() {
+                            let mut table = Table::new();
+                            table.set_implicit(true);
+                            *item = Item::Table(table);
+                        }
+                        if item.as_table_like().is_none() {
+                            return Err("The parent is not a table".into());
+                        }
+                        &mut item[key.as_str()]
+                    }
+                    Segment::Index(index) => {
+                        item.get_mut(*index).ok_or("The rule no longer exists")?
+                    }
+                };
+            }
+            edit(item)
+        })();
+        if result.is_err() {
+            self.parsed = old;
+        } else {
+            self.patch_rendered(&before);
+        }
+        result
+    }
+
+    /// A renamed key keeps its position, attached comments and the original value formatting.
+    pub fn rename_key(&mut self, parent: &[Segment], old: &str, new: &str) -> Result<(), String> {
+        if old == new {
+            return Ok(());
+        }
+        self.edit_item(parent, |item| {
+            let table = item
+                .as_table_like_mut()
+                .ok_or("The binding table no longer exists")?;
+            if table.contains_key(new) {
+                return Err("The new key already exists".into());
+            }
+            let entries: Vec<_> = table
+                .iter()
+                .map(|(name, item)| {
+                    let previous = table.key(name).expect("existing key");
+                    let mut key = previous.clone();
+                    if name == old {
+                        key = toml_edit::Key::new(new);
+                        *key.leaf_decor_mut() = previous.leaf_decor().clone();
+                    }
+                    (key, item.clone())
+                })
+                .collect();
+            if !table.contains_key(old) {
+                return Err("The original key no longer exists".into());
+            }
+            table.clear();
+            for (key, item) in entries {
+                table.entry_format(&key).or_insert(item);
+            }
+            Ok(())
+        })
+    }
+
+    /// Descriptions are namespaced comments, keyed by the chord's own spelling. Keeping them
+    /// outside bind values allows a default-valued override to disappear without losing its label.
+    pub fn descriptions(&self) -> std::collections::BTreeMap<String, String> {
+        let mut result = std::collections::BTreeMap::new();
+        for line in self.rendered.lines() {
+            let Some(note) = line.trim_start().strip_prefix("# skarn-settings: ") else {
+                continue;
+            };
+            if let Ok(parsed) = note.parse::<DocumentMut>() {
+                for (key, value) in parsed.iter() {
+                    if let Some(label) = value.as_str() {
+                        result.insert(key.into(), label.into());
+                    }
+                }
+            }
+        }
+        result
+    }
+    pub fn description(&self, path: &[Segment]) -> Option<String> {
+        let Segment::Key(key) = path.last()? else {
+            return None;
+        };
+        self.descriptions().remove(key)
+    }
+
+    pub fn set_description(&mut self, path: &[Segment], description: &str) -> Result<(), String> {
+        let Some(Segment::Key(key)) = path.last() else {
+            return Err("A description needs a key".into());
+        };
+        let mut source = String::new();
+        for line in self.rendered.split_inclusive('\n') {
+            let ours = line
+                .trim_start()
+                .strip_prefix("# skarn-settings: ")
+                .and_then(|note| note.parse::<DocumentMut>().ok())
+                .is_some_and(|table| table.contains_key(key));
+            if !ours {
+                source.push_str(line);
+            }
+        }
+        let label: String = description
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if !label.trim().is_empty() {
+            let name = Value::from(key.clone());
+            let label = Value::from(label.trim());
+            let newline = if self.original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            source.insert_str(0, &format!("# skarn-settings: {name} = {label}{newline}"));
+        }
+        self.parsed = source.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        self.rendered = source;
         Ok(())
     }
 

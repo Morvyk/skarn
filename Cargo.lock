@@ -3563,6 +3563,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "xkbcommon",
 ]
 
 [[package]]

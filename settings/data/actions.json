@@ -1,0 +1,1486 @@
+[
+  {
+    "name": "exit",
+    "label": "Exit",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "vt",
+    "label": "Vt",
+    "seed": {
+      "vt": 2
+    },
+    "fields": [
+      {
+        "name": "vt",
+        "kind": "number",
+        "optional": false,
+        "sample": 2,
+        "choices": [],
+        "min": -2147483648,
+        "max": 2147483647
+      }
+    ]
+  },
+  {
+    "name": "reload-config",
+    "label": "Reload config",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "spawn",
+    "label": "Spawn",
+    "seed": {
+      "command": "kitty"
+    },
+    "fields": [
+      {
+        "name": "command",
+        "kind": "union",
+        "optional": false,
+        "sample": "kitty",
+        "choices": []
+      },
+      {
+        "name": "cwd",
+        "kind": "string",
+        "optional": true,
+        "sample": "/tmp",
+        "choices": []
+      },
+      {
+        "name": "env",
+        "kind": "toml",
+        "optional": true,
+        "sample": {
+          "A": "1",
+          "B": ""
+        },
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "emit-event",
+    "label": "Emit event",
+    "seed": {
+      "name": "bar.reload"
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "string",
+        "optional": false,
+        "sample": "bar.reload",
+        "choices": []
+      },
+      {
+        "name": "data",
+        "kind": "toml",
+        "optional": true,
+        "sample": {
+          "level": 40
+        },
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "focus-window",
+    "label": "Focus window",
+    "seed": {
+      "app_id": "firefox",
+      "raise": true,
+      "warp_pointer": false
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "app_id",
+        "kind": "string",
+        "optional": true,
+        "sample": "firefox",
+        "choices": []
+      },
+      {
+        "name": "title",
+        "kind": "string",
+        "optional": true,
+        "sample": "vim",
+        "choices": []
+      },
+      {
+        "name": "raise",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      },
+      {
+        "name": "warp_pointer",
+        "kind": "bool",
+        "optional": false,
+        "sample": false,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "focus-window-direction",
+    "label": "Focus window direction",
+    "seed": {
+      "direction": "left"
+    },
+    "fields": [
+      {
+        "name": "direction",
+        "kind": "enum",
+        "optional": false,
+        "sample": "left",
+        "choices": [
+          "left",
+          "right",
+          "up",
+          "down"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "focus-window-previous",
+    "label": "Focus window previous",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "cycle-window",
+    "label": "Cycle window",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "switch-window",
+    "label": "Switch window",
+    "seed": {
+      "direction": "backward"
+    },
+    "fields": [
+      {
+        "name": "direction",
+        "kind": "enum",
+        "optional": false,
+        "sample": "backward",
+        "choices": [
+          "forward",
+          "backward"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "close-window",
+    "label": "Close window",
+    "seed": {},
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "kill-window",
+    "label": "Kill window",
+    "seed": {
+      "signal": "kill"
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "signal",
+        "kind": "enum",
+        "optional": false,
+        "sample": "kill",
+        "choices": [
+          "kill",
+          "term"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "move-window",
+    "label": "Move window",
+    "seed": {
+      "x": 10,
+      "y": -20,
+      "relative": true
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "x",
+        "kind": "number",
+        "optional": false,
+        "sample": 10,
+        "choices": [],
+        "min": -2147483648,
+        "max": 2147483647
+      },
+      {
+        "name": "y",
+        "kind": "number",
+        "optional": false,
+        "sample": -20,
+        "choices": [],
+        "min": -2147483648,
+        "max": 2147483647
+      },
+      {
+        "name": "relative",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "resize-window",
+    "label": "Resize window",
+    "seed": {
+      "id": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+      "width": 800,
+      "height": "50%"
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "width",
+        "kind": "union",
+        "optional": false,
+        "sample": 800,
+        "choices": []
+      },
+      {
+        "name": "height",
+        "kind": "union",
+        "optional": false,
+        "sample": "50%",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-window-geometry",
+    "label": "Set window geometry",
+    "seed": {
+      "x": 0,
+      "y": 0,
+      "width": 640,
+      "height": 480
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "x",
+        "kind": "number",
+        "optional": false,
+        "sample": 0,
+        "choices": [],
+        "min": -2147483648,
+        "max": 2147483647
+      },
+      {
+        "name": "y",
+        "kind": "number",
+        "optional": false,
+        "sample": 0,
+        "choices": [],
+        "min": -2147483648,
+        "max": 2147483647
+      },
+      {
+        "name": "width",
+        "kind": "number",
+        "optional": false,
+        "sample": 640,
+        "choices": [],
+        "min": 1,
+        "max": 2147483647
+      },
+      {
+        "name": "height",
+        "kind": "number",
+        "optional": false,
+        "sample": 480,
+        "choices": [],
+        "min": 1,
+        "max": 2147483647
+      }
+    ]
+  },
+  {
+    "name": "centre-window",
+    "label": "Centre window",
+    "seed": {},
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "maximize-window",
+    "label": "Maximize window",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "toggle-maximize",
+    "label": "Toggle maximize",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "fullscreen-window",
+    "label": "Fullscreen window",
+    "seed": {
+      "state": "on",
+      "id": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+      "output": "HDMI-A-1"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "on",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": true,
+        "sample": "HDMI-A-1",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "toggle-fullscreen",
+    "label": "Toggle fullscreen",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "minimize-window",
+    "label": "Minimize window",
+    "seed": {
+      "state": "on"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "on",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "restore-window",
+    "label": "Restore window",
+    "seed": {},
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "raise-window",
+    "label": "Raise window",
+    "seed": {
+      "id": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv"
+    },
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "lower-window",
+    "label": "Lower window",
+    "seed": {},
+    "fields": [
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-window-urgent",
+    "label": "Set window urgent",
+    "seed": {
+      "state": "off"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "off",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "tag-window",
+    "label": "Tag window",
+    "seed": {
+      "tag": "term",
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "tag",
+        "kind": "string",
+        "optional": false,
+        "sample": "term",
+        "choices": []
+      },
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-window-opacity",
+    "label": "Set window opacity",
+    "seed": {
+      "opacity": 0.8
+    },
+    "fields": [
+      {
+        "name": "opacity",
+        "kind": "union",
+        "optional": false,
+        "sample": 0.8,
+        "choices": []
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-window-blur",
+    "label": "Set window blur",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle",
+          "reset"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "move-window-to-workspace",
+    "label": "Move window to workspace",
+    "seed": {
+      "workspace": "special:magic",
+      "follow": true
+    },
+    "fields": [
+      {
+        "name": "workspace",
+        "kind": "union",
+        "optional": false,
+        "sample": "special:magic",
+        "choices": []
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "follow",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "move-window-to-output",
+    "label": "Move window to output",
+    "seed": {
+      "output": "left",
+      "follow": true
+    },
+    "fields": [
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "left",
+        "choices": []
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "follow",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "focus-workspace",
+    "label": "Focus workspace",
+    "seed": {
+      "workspace": 3
+    },
+    "fields": [
+      {
+        "name": "workspace",
+        "kind": "union",
+        "optional": false,
+        "sample": 3,
+        "choices": []
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": true,
+        "sample": "focused",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "toggle-special-workspace",
+    "label": "Toggle special workspace",
+    "seed": {
+      "name": "special"
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "string",
+        "optional": false,
+        "sample": "special",
+        "choices": []
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": true,
+        "sample": "DP-1",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "rename-workspace",
+    "label": "Rename workspace",
+    "seed": {
+      "name": "web"
+    },
+    "fields": [
+      {
+        "name": "name",
+        "kind": "string",
+        "optional": true,
+        "sample": "web",
+        "choices": []
+      },
+      {
+        "name": "workspace",
+        "kind": "union",
+        "optional": true,
+        "sample": "name:web",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "move-workspace-to-output",
+    "label": "Move workspace to output",
+    "seed": {
+      "output": "next"
+    },
+    "fields": [
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "next",
+        "choices": []
+      },
+      {
+        "name": "workspace",
+        "kind": "union",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "focus-output",
+    "label": "Focus output",
+    "seed": {
+      "output": "DP-1",
+      "warp_pointer": true
+    },
+    "fields": [
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "DP-1",
+        "choices": []
+      },
+      {
+        "name": "warp_pointer",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-output-power",
+    "label": "Set output power",
+    "seed": {
+      "state": "toggle",
+      "output": "*"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "*",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "configure-output",
+    "label": "Configure output",
+    "seed": {
+      "output": "DP-1",
+      "reset": true
+    },
+    "fields": [
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "DP-1",
+        "choices": []
+      },
+      {
+        "name": "mode",
+        "kind": "string",
+        "optional": true,
+        "sample": "3840x2160@144",
+        "choices": []
+      },
+      {
+        "name": "scale",
+        "kind": "number",
+        "optional": true,
+        "sample": 1.25,
+        "choices": [],
+        "min": 0.5,
+        "max": 8
+      },
+      {
+        "name": "transform",
+        "kind": "enum",
+        "optional": true,
+        "sample": "90",
+        "choices": [
+          "normal",
+          "90",
+          "180",
+          "270",
+          "flipped",
+          "flipped-90",
+          "flipped-180",
+          "flipped-270"
+        ]
+      },
+      {
+        "name": "position",
+        "kind": "union",
+        "optional": true,
+        "sample": [
+          0,
+          0
+        ],
+        "choices": []
+      },
+      {
+        "name": "enabled",
+        "kind": "bool",
+        "optional": true,
+        "sample": true,
+        "choices": []
+      },
+      {
+        "name": "vrr",
+        "kind": "enum",
+        "optional": true,
+        "sample": "auto",
+        "choices": [
+          "off",
+          "on",
+          "auto"
+        ]
+      },
+      {
+        "name": "hdr",
+        "kind": "enum",
+        "optional": true,
+        "sample": "on",
+        "choices": [
+          "off",
+          "on",
+          "auto"
+        ]
+      },
+      {
+        "name": "sdr_white",
+        "kind": "number",
+        "optional": true,
+        "sample": 203.0,
+        "choices": [],
+        "max": null
+      },
+      {
+        "name": "brightness",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "min": 0.05,
+        "max": 1
+      },
+      {
+        "name": "sdr_transfer",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "auto_hdr_timeout",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "min": 0,
+        "max": 3600
+      },
+      {
+        "name": "max_luminance",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "max": null
+      },
+      {
+        "name": "min_luminance",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "min": 0,
+        "max": null
+      },
+      {
+        "name": "max_fall",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "max": null
+      },
+      {
+        "name": "clear",
+        "kind": "toml",
+        "optional": true,
+        "sample": [],
+        "choices": []
+      },
+      {
+        "name": "reset",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "toggle-hdr",
+    "label": "Toggle hdr",
+    "seed": {
+      "output": "*"
+    },
+    "fields": [
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "*",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "inhibit-idle",
+    "label": "Inhibit idle",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "reason",
+        "kind": "string",
+        "optional": true,
+        "sample": "video",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "switch-keyboard-layout",
+    "label": "Switch keyboard layout",
+    "seed": {
+      "layout": 1
+    },
+    "fields": [
+      {
+        "name": "layout",
+        "kind": "union",
+        "optional": false,
+        "sample": 1,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "toggle-shortcuts-inhibit",
+    "label": "Toggle shortcuts inhibit",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "pointer-move",
+    "label": "Pointer move",
+    "seed": {
+      "x": 100.5,
+      "y": 200.0
+    },
+    "fields": [
+      {
+        "name": "x",
+        "kind": "number",
+        "optional": false,
+        "sample": 100.5,
+        "choices": []
+      },
+      {
+        "name": "y",
+        "kind": "number",
+        "optional": false,
+        "sample": 200.0,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "pointer-move-relative",
+    "label": "Pointer move relative",
+    "seed": {
+      "dx": -1.0,
+      "dy": 2.5
+    },
+    "fields": [
+      {
+        "name": "dx",
+        "kind": "number",
+        "optional": false,
+        "sample": -1.0,
+        "choices": []
+      },
+      {
+        "name": "dy",
+        "kind": "number",
+        "optional": false,
+        "sample": 2.5,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "pointer-button",
+    "label": "Pointer button",
+    "seed": {
+      "button": "left",
+      "state": "click"
+    },
+    "fields": [
+      {
+        "name": "button",
+        "kind": "union",
+        "optional": false,
+        "sample": "left",
+        "choices": []
+      },
+      {
+        "name": "state",
+        "kind": "string",
+        "optional": false,
+        "sample": "click",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "pointer-scroll",
+    "label": "Pointer scroll",
+    "seed": {
+      "dx": 0.0,
+      "dy": 1.0,
+      "discrete": true,
+      "source": "wheel"
+    },
+    "fields": [
+      {
+        "name": "dx",
+        "kind": "number",
+        "optional": false,
+        "sample": 0.0,
+        "choices": []
+      },
+      {
+        "name": "dy",
+        "kind": "number",
+        "optional": false,
+        "sample": 1.0,
+        "choices": []
+      },
+      {
+        "name": "discrete",
+        "kind": "bool",
+        "optional": false,
+        "sample": true,
+        "choices": []
+      },
+      {
+        "name": "source",
+        "kind": "string",
+        "optional": false,
+        "sample": "wheel",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "key",
+    "label": "Key",
+    "seed": {
+      "key": "ctrl+shift+t",
+      "state": "tap",
+      "binds": false
+    },
+    "fields": [
+      {
+        "name": "key",
+        "kind": "string",
+        "optional": true,
+        "sample": "ctrl+shift+t",
+        "choices": []
+      },
+      {
+        "name": "code",
+        "kind": "number",
+        "optional": true,
+        "sample": 30,
+        "choices": [],
+        "min": 0,
+        "max": 4294967295
+      },
+      {
+        "name": "state",
+        "kind": "string",
+        "optional": false,
+        "sample": "tap",
+        "choices": []
+      },
+      {
+        "name": "binds",
+        "kind": "bool",
+        "optional": false,
+        "sample": false,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "send-keys",
+    "label": "Send keys",
+    "seed": {
+      "keys": "ctrl+shift+t"
+    },
+    "fields": [
+      {
+        "name": "keys",
+        "kind": "union",
+        "optional": false,
+        "sample": "ctrl+shift+t",
+        "choices": []
+      },
+      {
+        "name": "window",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      },
+      {
+        "name": "delay_ms",
+        "kind": "number",
+        "optional": true,
+        "sample": 5,
+        "choices": [],
+        "min": 0,
+        "max": 4294967295
+      }
+    ]
+  },
+  {
+    "name": "type",
+    "label": "Type",
+    "seed": {
+      "text": "Hello, wörld € 😀"
+    },
+    "fields": [
+      {
+        "name": "text",
+        "kind": "string",
+        "optional": false,
+        "sample": "Hello, wörld € 😀",
+        "choices": []
+      },
+      {
+        "name": "window",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "delay_ms",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "min": 0,
+        "max": 4294967295
+      }
+    ]
+  },
+  {
+    "name": "release-input",
+    "label": "Release input",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "screenshot",
+    "label": "Screenshot",
+    "seed": {
+      "target": "interactive",
+      "edit": false
+    },
+    "fields": [
+      {
+        "name": "target",
+        "kind": "union",
+        "optional": false,
+        "sample": "interactive",
+        "choices": []
+      },
+      {
+        "name": "edit",
+        "kind": "bool",
+        "optional": false,
+        "sample": false,
+        "choices": []
+      },
+      {
+        "name": "cursor",
+        "kind": "bool",
+        "optional": true,
+        "sample": true,
+        "choices": []
+      },
+      {
+        "name": "freeze",
+        "kind": "bool",
+        "optional": true,
+        "sample": false,
+        "choices": []
+      },
+      {
+        "name": "save",
+        "kind": "bool",
+        "optional": true,
+        "sample": true,
+        "choices": []
+      },
+      {
+        "name": "clipboard",
+        "kind": "bool",
+        "optional": true,
+        "sample": false,
+        "choices": []
+      },
+      {
+        "name": "notify",
+        "kind": "bool",
+        "optional": true,
+        "sample": false,
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "stop-sharing",
+    "label": "Stop sharing",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "stop-capture",
+    "label": "Stop capture",
+    "seed": {
+      "session": 7
+    },
+    "fields": [
+      {
+        "name": "session",
+        "kind": "number",
+        "optional": false,
+        "sample": 7,
+        "choices": [],
+        "min": 0,
+        "max": 9007199254740991
+      }
+    ]
+  },
+  {
+    "name": "move-window-interactive",
+    "label": "Move window interactive",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "resize-window-interactive",
+    "label": "Resize window interactive",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "lock",
+    "label": "Lock",
+    "seed": {},
+    "fields": []
+  },
+  {
+    "name": "panel-toggle",
+    "label": "Panel toggle",
+    "seed": {
+      "popup": "launcher",
+      "output": "focused"
+    },
+    "fields": [
+      {
+        "name": "popup",
+        "kind": "enum",
+        "optional": false,
+        "sample": "launcher",
+        "choices": [
+          "launcher",
+          "clipboard",
+          "wallpaper",
+          "mixer",
+          "control-centre",
+          "notifications",
+          "calendar",
+          "power"
+        ]
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": false,
+        "sample": "focused",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "volume",
+    "label": "Volume",
+    "seed": {
+      "change": "+5",
+      "target": "output"
+    },
+    "fields": [
+      {
+        "name": "change",
+        "kind": "string",
+        "optional": false,
+        "sample": "+5",
+        "choices": []
+      },
+      {
+        "name": "target",
+        "kind": "enum",
+        "optional": false,
+        "sample": "output",
+        "choices": [
+          "output",
+          "input"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "toggle-mute",
+    "label": "Toggle mute",
+    "seed": {
+      "target": "input"
+    },
+    "fields": [
+      {
+        "name": "target",
+        "kind": "enum",
+        "optional": false,
+        "sample": "input",
+        "choices": [
+          "output",
+          "input"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "media",
+    "label": "Media",
+    "seed": {
+      "command": "play-pause"
+    },
+    "fields": [
+      {
+        "name": "command",
+        "kind": "enum",
+        "optional": false,
+        "sample": "play-pause",
+        "choices": [
+          "play-pause",
+          "next",
+          "previous",
+          "stop"
+        ]
+      }
+    ]
+  }
+]
