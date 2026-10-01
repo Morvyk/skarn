@@ -1672,3 +1672,36 @@ lead writes them from package reports; a later package follows this section over
   (it is inside the display frame's command buffer), `BackdropInfo.owner` is the `Id`'s debug string (no
   `window:<id>`/`layer:<ns>`/`panel:<kind>` labels yet), no `blur_damage_px`, the `eval` counters are global and
   never reset (tests take a delta), the jobs' scene-paint draws are not counted in `blur`.
+* **L6 (wave 6: EFX.14, EFX.15 merged; verified: 3458 tests, e2e 242, preview 2205 checks, strict).**
+  **EFX.14 (e2e/tests/effects.rs, README 'Effects (EFX)').** EF-1..EF-17 as 18 scenarios (`ef5b` is EF-5's null
+  region), all pass on the real compositor and renderer under `SKARN_E2E_VALIDATION=1` (1280×720, scale 1; EF-16
+  Xwayland and EF-17 HDR ran here and skip only without Xwayland or without a PQ headless output). Pixel
+  expectations are closed forms (flat colours far from an edge; a point-symmetric edge profile with its midpoint at
+  the linear mean; a transition-width check; an alpha window blends to `byte/255`; 0.8·total for the stack; 500
+  cd/m² at the PQ edge). EF-10: 40×40 patch beneath a blurred window = exactly 1 job (reason `beneath`), frame
+  damage exactly (40+2·reach)² = 4356 px; `effects-state.planned_jobs` is a gauge (jobs the last list needed), not a
+  queue; `job_pixels` is the backdrop's whole input area, only the frame damage is exactly patch ⊕ reach; a
+  fullscreen window blends with the black clear colour; `set-window-blur reset` with no change sends no
+  `window-changed`. **Real bug found by EF-6 and fixed:** the `ext-background-effect` capability was only corrected by
+  a reload (the globals are made in `Skarn::new` from `Config::default()` and startup applies the file through
+  `apply_config`): `effects_apply_config` (src/effects/window.rs) now sets the capability from `[blur]` and repaints
+  when it changes. Behaviours to document: a `blur = true` rule ignores the client's region; `blur = "client"` works
+  with `client_requests = false`; the capability is 0 under `enabled = false` or `client_requests = false`; an
+  override survives a reload; no blur under the lock, back after unlock; popup cards stay ≥ 90 % opaque unless some
+  popup table blurs (then ≥ 40 %). Gap: nothing tests moving an xray window inside the shared slot. **EFX.15 (src/
+  panel/preview/effects.rs, tests/golden/effects).** Seven `effects-*` scenes at 1, 1.5, 2 in SDR and PQ
+  (`effects-bar-xray`, `effects-popup-real`, `effects-stack`, `effects-opacity`, `effects-edge`, `effects-look`,
+  `effects-rounded`) through the real panel host, `BlurScene`, `BlurContext` and renderer, surfaces resolved by real
+  `[panel.effects.*]` rules from TOML each scene carries; model error ≤ 1.68/255 SDR and 0.17/255 PQ; an idle second
+  render = 0 damage, 0 jobs; own change/hover = 0 jobs; a change beneath = `(change ⊕ reach) ∩ shape` exactly for the
+  backdrops' own damage (the display's damage is reshaped into stripes by Smithay's shaper: it covers it and stays
+  inside the hull); 21 PNGs + manifest (278 KiB of 1 MiB; manifest = fixture version + tolerances, no font gate:
+  a missing or stale manifest fails even without strict mode); `--golden-dir D` puts them in `D/effects`;
+  `SKARN_BLESS_SUITE=effects|panel|all` limits `--bless` (main.rs's doc text still says "the panel's goldens").
+  Findings: stacked backdrops take one extra frame to settle (the upper's picture is made before the lower's is
+  visible: one more job, ~28 600 px of damage at 1×, then idle); a translucent element beneath a blurred surface
+  blends in linear light inside S (§4.4), so an unmodelled stack differs from a framebuffer readback by up to
+  14/255; backdrops do not cull the elements hidden under them (a change under the bar is redrawn even where the
+  backdrop covers it, with no job). `--ui-preview` reads the user's `[decorations]`: **nine panel goldens
+  (`panel-power-armed-*`, `panel-polkit*`) fail on a machine without that config** (they were blessed under it): not
+  a regression of this work. The scenes use fills (no real toplevels or layers: the EFX.8 seat tests cover those).
