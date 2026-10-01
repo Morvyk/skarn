@@ -12,8 +12,8 @@ library and validation mode remain usable; the GUI itself still needs Wayland.
 
 The user has chosen hardware brightness in this release, launcher/command access only, light and
 dark decoration presets, per-setting wildcard output inheritance, and release-triggered config
-hotkeys. One additional compositor proposal needs an answer before implementation: the
-disconnect-safe monitor preview transaction and its headless backend support (§6).
+hotkeys. The user subsequently approved the entire application, including the disconnect-safe
+monitor preview transaction and its headless backend support (§6).
 
 ## 1. What the current checkout establishes
 
@@ -283,7 +283,7 @@ move/destroy labels on output changes. It works with the panel off. This is smal
 layer-shell/winit integration and a second Wayland event loop to the iced client. Advertise it as
 an IPC feature; old compositors show an unavailable reason.
 
-## 6. Output preview transaction (proposal awaiting approval)
+## 6. Output preview transaction (approved)
 
 An app-owned timer followed by `configure-output {reset:true}` cannot satisfy the brief's failure
 cases: after the app dies or loses IPC it cannot send reset, and reset loses another pre-existing
@@ -339,7 +339,7 @@ Position-only edits may save immediately once validated against the complete lay
 outputs and offline files can be saved without a physical trial and say so. Before applying a
 wildcard change, expand it to every affected connected output using the same inheritance resolver.
 
-The pending proposal includes headless support for the shared output reconfiguration path:
+The approved scope includes headless support for the shared output reconfiguration path:
 position, scale, transform, enabled, mode from a fixture mode list, colour state and brightness.
 The headless backend allocates real offscreen targets and emits real IPC deltas; injected backend
 failures exercise rollback. Hardware-only capabilities remain accurately unsupported. This proves
@@ -376,7 +376,7 @@ Recommendation: follow KDE's visible confirmation behavior and prior-state resto
 Skarn's proposed compositor-owned timer to meet this brief's disconnected-client requirement,
 and save the file only after Keep as the brief specifies. KDE is useful implementation evidence,
 but its current client-owned countdown is not evidence that Q1's recovery guarantee already
-exists elsewhere. The user requested this comparison; Q1 still awaits an answer.
+exists elsewhere. After this comparison the user approved the entire application, including Q1.
 
 ## 7. Brightness
 
@@ -591,7 +591,7 @@ scope adjustment at the end of this note before implementing it.
 | SET.1 | Library/binary boundaries, shell/theme, complete field/action inventory and coverage, file engine. Heavy edit/backup/race/validation tests; offline shell simulator. No placeholder exemption for unimplemented fields in drift tests. |
 | SET.2 | Software brightness config/render/IPC, separate hardware helper commits and fixtures. Linear-light reference/readback, scanout and capture checks; validated renderer self-test. |
 | SET.3 | Canvas and pure geometry, disconnected outputs, keyboard/zoom/pan/hotplug. Deterministic randomized invariants plus actual canvas input simulation. |
-| SET.4 | Approved inheritance migration, output options/identify, complete patches; proposed server lease/headless support only after approval. Real client preview/keep/revert/disconnect scenarios. |
+| SET.4 | Approved inheritance migration, output options/identify, complete patches; approved server lease and headless support. Real client preview/keep/revert/disconnect scenarios. |
 | SET.5 | Capture IPC, effective bind metadata/pointer inventory and approved release-trigger semantics, in separate commits. Input priority, lifetime, pairing, class and lock tests. |
 | SET.6 | Hotkeys page, action forms, conflicts, descriptions, undo/redo. Simulator sessions and real captured Super+L without executing lock. |
 | SET.7 | All remaining generated pages and light/dark presets, previews and worker adapters. Per-page simulator tests and field-boundary validator coverage. |
@@ -676,8 +676,18 @@ behavior and any remaining work; it cannot declare all nine packages complete af
 | 2026-10-01 D8 | Reset means remove the local override. Retain a literal built-in value when needed to override a different inherited value. | Necessary qualification of brief §3.2 for approved inheritance. |
 | 2026-10-01 D9 | Press/release is a new config `on` flag; runtime IPC's existing `both` remains distinct. Custom descriptions use comments. | Avoids writing currently unsupported bind keys; implementation tests/documentation required. |
 | 2026-10-01 D10 | Physical brightness remains device state; software brightness is the persistent compositor setting. Captures remain undimmed. | Proposed implementation semantics, documented in §7. |
-| 2026-10-01 Q1 | Add compositor-owned preview leases with bounded persistence handoff, restore previous overrides, and extend headless reconfiguration. | **Ask before building.** Changes the brief's literal app timer/reset mechanism and expands backend/IPC scope; §6 is the reviewable proposal. |
+| 2026-10-01 Q1 | Add compositor-owned preview leases with bounded persistence handoff, restore previous overrides, and extend headless reconfiguration. | **Approved.** After the KDE comparison the user said “yeah go ahead and make the entire application.” |
 | 2026-10-01 D11 | Install private helper binaries plus a public settings command symlink and icon; use preview PNG tests as the chooser currently does. | Reconciles command/install requirements with actual repository conventions. |
 | 2026-10-01 D12 | Consulted KScreen/KWin 6.7.5 and development sources at the user's request. Adopt the 15-second confirmation UX and prior-state restoration; KDE's timer is client-owned, whereas this brief also requires rollback after disconnection. | Evidence and recommendation added to §6; Q1 remains pending. |
 
-No approval is inferred for Q1. All five user answers above are settled and must not be asked again.
+All questions are settled. Proceed through the package gates without asking for these approvals again.
+
+## Implementation record
+
+2026-10-01, SET.1: added the settings crate, offline shell, selected-file palette/font/icons,
+273 field descriptors and the action-name inventory. Independent compositor tests compare
+accepted serde fields and defaults, exercise samples/choices/range boundaries, and compare the
+action catalogue. The file engine preserves comments and original line endings, validates a
+same-directory temporary file, checks concurrent changes, retains the first backup and watches
+external edits with inotify. Simulator tests cover navigation and editing without a display.
+Dedicated monitor/hotkey/rule editors remain assigned to their later packages.

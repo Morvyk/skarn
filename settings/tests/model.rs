@@ -1,0 +1,59 @@
+use skarn_settings::{model::Model, schema};
+
+fn field(id: &str) -> &'static schema::Field {
+    schema::fields().iter().find(|f| f.id() == id).unwrap()
+}
+
+#[test]
+fn resetting_to_a_default_removes_the_override_and_preserves_comment() {
+    let mut model = Model::new("[input]\naccel_speed = 0.5 # precision\n").unwrap();
+    model.edit(field("input.accel_speed"), "0.0".into());
+    model
+        .commit_field(field("input.accel_speed"), false)
+        .unwrap();
+    assert!(!model.document.text().contains("accel_speed"));
+    assert!(model.document.text().contains("# precision"));
+    model.undo();
+    assert!(model.document.text().contains("0.5"));
+    model.redo();
+    assert!(!model.document.text().contains("accel_speed"));
+}
+
+#[test]
+fn disjoint_external_edits_merge_and_conflicts_need_a_choice() {
+    let mut model =
+        Model::new("# original\n[input]\naccel_speed = 0.1\nvirtual_devices = true\n").unwrap();
+    model.edit(field("input.accel_speed"), "0.2".into());
+    model
+        .commit_field(field("input.accel_speed"), false)
+        .unwrap();
+    model
+        .rebase("# external\n[input]\naccel_speed = 0.1\nvirtual_devices = false\n")
+        .unwrap();
+    assert!(model.conflicts.is_empty());
+    assert!(model.document.text().contains("# external"));
+    assert!(model.document.text().contains("accel_speed = 0.2"));
+    assert!(model.document.text().contains("virtual_devices = false"));
+    model
+        .rebase("# newest\n[input]\naccel_speed = 0.7\nvirtual_devices = false\n")
+        .unwrap();
+    assert!(model.conflicts.contains("input.accel_speed"));
+    model
+        .resolve_conflict(field("input.accel_speed"), false)
+        .unwrap();
+    assert!(model.conflicts.is_empty());
+    assert_eq!(model.field_text(field("input.accel_speed")), "0.7");
+}
+
+#[test]
+fn partial_and_out_of_range_input_is_retained_without_corrupting_the_document() {
+    let mut model = Model::new("").unwrap();
+    for text in ["-", "2.0", "nan"] {
+        model.edit(field("input.accel_speed"), text.into());
+        assert!(model
+            .commit_field(field("input.accel_speed"), false)
+            .is_err());
+        assert_eq!(model.field_text(field("input.accel_speed")), text);
+        assert_eq!(model.document.text(), "");
+    }
+}

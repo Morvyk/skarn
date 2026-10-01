@@ -1,0 +1,213 @@
+//! Draft values and navigation. Views never mutate the parsed document directly.
+
+use crate::document::{same_value, value_text, Document, KeyPath, Segment};
+use crate::schema::Field;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub document: Document,
+    pub page: String,
+    pub search: String,
+    pub drafts: BTreeMap<String, String>,
+    pub error: Option<String>,
+    pub conflicts: BTreeSet<String>,
+    undo: Vec<Document>,
+    redo: Vec<Document>,
+}
+
+impl Model {
+    pub fn new(source: &str) -> Result<Self, String> {
+        Ok(Self {
+            document: Document::parse(source)?,
+            page: "General".into(),
+            search: String::new(),
+            drafts: BTreeMap::new(),
+            error: None,
+            conflicts: BTreeSet::new(),
+            undo: vec![],
+            redo: vec![],
+        })
+    }
+
+    pub fn field_text(&self, field: &Field) -> String {
+        if let Some(text) = self.drafts.get(&field.id()) {
+            return text.clone();
+        }
+        let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+        self.document
+            .value(&path)
+            .and_then(|item| item.as_value())
+            .map(|value| {
+                if let Some(text) = value.as_str() {
+                    text.to_owned()
+                } else {
+                    value_text(value)
+                }
+            })
+            .unwrap_or_else(|| {
+                field
+                    .default
+                    .as_deref()
+                    .and_then(|v| v.parse::<toml_edit::Value>().ok())
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default()
+            })
+    }
+
+    pub fn edit(&mut self, field: &Field, text: String) {
+        self.drafts.insert(field.id(), text);
+    }
+
+    pub fn commit_field(&mut self, field: &Field, reset: bool) -> Result<(), String> {
+        use crate::schema::Kind;
+        let text = self.field_text(field);
+        let value = if reset {
+            None
+        } else {
+            let value = match field.kind {
+                Kind::String
+                | Kind::Color
+                | Kind::Font
+                | Kind::Path
+                | Kind::Chord
+                | Kind::Enum
+                | Kind::Pattern => toml_edit::Value::from(text),
+                _ => text
+                    .parse::<toml_edit::Value>()
+                    .map_err(|err| err.to_string())?,
+            };
+            if let Some(number) = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|n| n as f64))
+            {
+                if !number.is_finite()
+                    || field.min.is_some_and(|min| number < min)
+                    || field.max.is_some_and(|max| number > max)
+                {
+                    return Err(format!(
+                        "Value is outside the allowed range {:?} to {:?}",
+                        field.min, field.max
+                    ));
+                }
+            }
+            let default = field
+                .default
+                .as_deref()
+                .and_then(|v| v.parse::<toml_edit::Value>().ok());
+            if default.as_ref().is_some_and(|v| same_value(v, &value)) {
+                None
+            } else {
+                Some(value)
+            }
+        };
+        let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+        let previous = self.document.clone();
+        self.document.set(&path, value)?;
+        self.undo.push(previous);
+        self.redo.clear();
+        self.drafts.remove(&field.id());
+        Ok(())
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(previous) = self.undo.pop() {
+            self.redo
+                .push(std::mem::replace(&mut self.document, previous));
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.document, next));
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        !self.drafts.is_empty() || self.document.text() != self.document.original()
+    }
+
+    /// Rebase intentional edits over an external file. Conflicting local values remain
+    /// visible, but saving is blocked until the user chooses which version to keep.
+    pub fn rebase(&mut self, source: &str) -> Result<(), String> {
+        let base = Document::parse(self.document.original())?;
+        let mut incoming = Document::parse(source)?;
+        let mut paths = BTreeSet::new();
+        fn leaves(item: &toml_edit::Item, path: &mut KeyPath, found: &mut BTreeSet<KeyPath>) {
+            if let Some(table) = item.as_table_like() {
+                for (key, item) in table.iter() {
+                    path.push(Segment::Key(key.into()));
+                    leaves(item, path, found);
+                    path.pop();
+                }
+            } else if let Some(array) = item.as_array_of_tables() {
+                for (index, table) in array.iter().enumerate() {
+                    path.push(Segment::Index(index));
+                    leaves(&toml_edit::Item::Table(table.clone()), path, found);
+                    path.pop();
+                }
+            } else {
+                found.insert(path.clone());
+            }
+        }
+        leaves(base.parsed_item(), &mut vec![], &mut paths);
+        leaves(self.document.parsed_item(), &mut vec![], &mut paths);
+        for field in crate::schema::fields().iter().filter(|f| !f.dynamic()) {
+            if self.drafts.contains_key(&field.id()) {
+                paths.insert(field.path.iter().cloned().map(Segment::Key).collect());
+            }
+        }
+        let equal = |a: Option<&toml_edit::Item>, b: Option<&toml_edit::Item>| match (
+            a.and_then(|i| i.as_value()),
+            b.and_then(|i| i.as_value()),
+        ) {
+            (Some(a), Some(b)) => same_value(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        for path in paths {
+            let id = path
+                .iter()
+                .map(|p| match p {
+                    Segment::Key(k) => k.clone(),
+                    Segment::Index(i) => i.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            let local = self.document.value(&path);
+            let old = base.value(&path);
+            if equal(local, old) && !self.drafts.contains_key(&id) {
+                continue;
+            }
+            if !equal(incoming.value(&path), old) && !equal(incoming.value(&path), local) {
+                self.conflicts.insert(id.clone());
+            }
+            if path.iter().any(|p| matches!(p, Segment::Index(_))) {
+                // A list's numeric indices are not identities across an external edit.
+                self.conflicts.insert(id);
+                return Err("Rules changed while a local rule draft exists. Reload or export the draft before continuing.".into());
+            }
+            incoming.set(&path, local.and_then(|i| i.as_value()).cloned())?;
+        }
+        self.document = incoming;
+        self.undo.clear();
+        self.redo.clear();
+        Ok(())
+    }
+
+    pub fn resolve_conflict(&mut self, field: &Field, keep_mine: bool) -> Result<(), String> {
+        if !keep_mine {
+            let disk = Document::parse(self.document.original())?;
+            let path: Vec<_> = field.path.iter().cloned().map(Segment::Key).collect();
+            self.document
+                .set(&path, disk.value(&path).and_then(|i| i.as_value()).cloned())?;
+            self.drafts.remove(&field.id());
+        }
+        self.conflicts.remove(&field.id());
+        Ok(())
+    }
+}

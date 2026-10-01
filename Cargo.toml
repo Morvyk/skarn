@@ -78,6 +78,7 @@ skarn-panel-proto = { path = "panel-proto", default-features = false, features =
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
 # instance each.
 [dev-dependencies]
+skarn-settings = { path = "settings", default-features = false }
 wayland-client = { version = "0.31.15", default-features = false }
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
 # The selection harness (src/selection/tests.rs) speaks wlr-data-control as clipboard managers do.
@@ -102,7 +103,7 @@ test = true
 # The root package is a member implicitly. There are no default members: a plain `cargo build`
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
 [workspace]
-members = ["protocols", "portal", "file-chooser", "ipc", "e2e", "panel-proto", "testkit", "panel-helper", "auth"]
+members = ["protocols", "portal", "file-chooser", "ipc", "e2e", "panel-proto", "testkit", "panel-helper", "auth", "settings"]
 resolver = "2"
 
 # Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no

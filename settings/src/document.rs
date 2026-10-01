@@ -1,0 +1,414 @@
+//! Comment-preserving edits and optimistic file transactions.
+//!
+//! Paths are structured: a connector or chord containing a dot is one key, not a
+//! dotted path. File replacement checks the original bytes again after validation;
+//! the validator is supplied by the caller, so pure tests never execute Skarn.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+pub type KeyPath = Vec<Segment>;
+
+pub fn key_path(parts: &[&str]) -> KeyPath {
+    parts
+        .iter()
+        .map(|part| Segment::Key((*part).to_owned()))
+        .collect()
+}
+
+/// Editable value text excludes the source's leading spaces and trailing comment.
+pub fn value_text(value: &Value) -> String {
+    let mut value = value.clone();
+    value.decor_mut().clear();
+    value.to_string()
+}
+
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => a.value() == b.value(),
+        (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
+        (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
+        (Value::Float(a), Value::Float(b)) => a.value() == b.value(),
+        (Value::Integer(a), Value::Float(b)) => *a.value() as f64 == *b.value(),
+        (Value::Float(a), Value::Integer(b)) => *a.value() == *b.value() as f64,
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_value(a, b))
+        }
+        (Value::InlineTable(a), Value::InlineTable(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b)))
+        }
+        _ => value_text(a) == value_text(b),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    original: String,
+    rendered: String,
+    parsed: DocumentMut,
+}
+
+impl Document {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        Ok(Self {
+            original: source.into(),
+            rendered: source.into(),
+            parsed: source
+                .parse::<DocumentMut>()
+                .map_err(|err| err.to_string())?,
+        })
+    }
+
+    pub fn text(&self) -> String {
+        self.rendered.clone()
+    }
+
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    pub(crate) fn parsed_item(&self) -> &Item {
+        self.parsed.as_item()
+    }
+
+    pub fn value(&self, path: &[Segment]) -> Option<&Item> {
+        let mut item = self.parsed.as_item();
+        for segment in path {
+            item = match segment {
+                Segment::Key(key) => item.get(key)?,
+                Segment::Index(index) => item.get(*index)?,
+            };
+        }
+        Some(item)
+    }
+
+    /// None removes the local override. Callers compare against inherited defaults,
+    /// not merely built-ins, before deciding a value should be removed.
+    pub fn set(&mut self, path: &[Segment], value: Option<Value>) -> Result<(), String> {
+        let before = self.parsed.to_string();
+        let (leaf, parents) = path.split_last().ok_or("an edit needs a key")?;
+        let mut item = self.parsed.as_item_mut();
+        for segment in parents {
+            item = match segment {
+                Segment::Key(key) => {
+                    if item.is_none() {
+                        let mut table = Table::new();
+                        table.set_implicit(true);
+                        *item = Item::Table(table);
+                    }
+                    if item.get(key).is_none() && value.is_none() {
+                        return Ok(());
+                    }
+                    if item.as_table_like().is_none() {
+                        return Err("the parent is not a table".into());
+                    }
+                    &mut item[key.as_str()]
+                }
+                Segment::Index(index) => item.get_mut(*index).ok_or("rule no longer exists")?,
+            };
+        }
+        let Segment::Key(key) = leaf else {
+            return Err("edit a rule's field, not its index".into());
+        };
+        if item.is_none() {
+            if value.is_none() {
+                return Ok(());
+            }
+            *item = Item::Table(Table::new());
+        }
+        let table = item
+            .as_table_like_mut()
+            .ok_or("the parent is not a table")?;
+        match value {
+            Some(mut value) => {
+                if let Some(previous) = table.get(key).and_then(Item::as_value) {
+                    *value.decor_mut() = previous.decor().clone();
+                }
+                table.insert(key, Item::Value(value));
+            }
+            None => {
+                // Keep comments attached to the removed key at the following key (or
+                // table suffix). Their text is user content even after Reset.
+                let comments = table.get(key).map(|old| comments_of(table.key(key), old));
+                table.remove(key);
+                if let Some(comments) = comments.filter(|s| !s.is_empty()) {
+                    if !table.is_empty() {
+                        if let Some((mut next, _)) = table.iter_mut().next() {
+                            let prefix = next
+                                .leaf_decor()
+                                .prefix()
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            next.leaf_decor_mut()
+                                .set_prefix(format!("{comments}{prefix}"));
+                        }
+                    } else if let Some(table) = item.as_table_mut() {
+                        let prefix = table
+                            .decor()
+                            .prefix()
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        table.decor_mut().set_prefix(format!("{comments}{prefix}"));
+                    }
+                }
+            }
+        }
+        self.patch_rendered(&before);
+        Ok(())
+    }
+
+    /// toml_edit normalizes CRLF while parsing. Apply its smallest changed span to
+    /// the original spelling so untouched text, including mixed newlines, survives.
+    fn patch_rendered(&mut self, before: &str) {
+        let after = self.parsed.to_string();
+        if before == after {
+            return;
+        }
+        let mut prefix = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        let mut suffix = before[prefix..]
+            .bytes()
+            .rev()
+            .zip(after[prefix..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !before.is_char_boundary(before.len() - suffix)
+            || !after.is_char_boundary(after.len() - suffix)
+        {
+            suffix -= 1;
+        }
+        let offset = |normalized: usize| {
+            let mut seen = 0;
+            for (i, byte) in self.rendered.bytes().enumerate() {
+                if seen == normalized {
+                    return i;
+                }
+                if byte != b'\r' || self.rendered.as_bytes().get(i + 1) != Some(&b'\n') {
+                    seen += 1;
+                }
+            }
+            self.rendered.len()
+        };
+        let start = offset(prefix);
+        let end = offset(before.len() - suffix);
+        let changed = &after[prefix..after.len() - suffix];
+        let changed = if self.original.contains("\r\n") {
+            changed.replace('\n', "\r\n")
+        } else {
+            changed.to_owned()
+        };
+        self.rendered.replace_range(start..end, &changed);
+    }
+}
+
+fn comments_of(key: Option<&toml_edit::Key>, item: &Item) -> String {
+    let prefix = key
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let suffix = item
+        .as_value()
+        .and_then(|v| v.decor().suffix())
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    [prefix, suffix]
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|line| line.find('#').map(|start| format!("{}\n", &line[start..])))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub bytes: Vec<u8>,
+    pub exists: bool,
+    identity: Option<(u64, u64)>,
+}
+
+impl Snapshot {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        match File::open(path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                Ok(Self {
+                    bytes,
+                    exists: true,
+                    identity: Some((metadata.dev(), metadata.ino())),
+                })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                bytes: vec![],
+                exists: false,
+                identity: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    Conflict,
+    Validation(String),
+    Io(String),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub struct SaveSession {
+    path: PathBuf,
+    pub base: Snapshot,
+    backed_up: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Saved {
+    pub report: String,
+    pub durability_warning: Option<String>,
+}
+
+/// Removes only the path this operation created, including during unwinding.
+struct Temporary(PathBuf);
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn temporary(parent: &Path, mode: u32) -> io::Result<(File, Temporary)> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let path = parent.join(format!(
+            ".skarn-settings-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, Temporary(path))),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+impl SaveSession {
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let base = Snapshot::read(&path)?;
+        Ok(Self {
+            path,
+            base,
+            backed_up: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Validation sees the exact candidate that will be renamed. A concurrent edit
+    /// while it runs is a conflict, even when the editor preserves modification time.
+    pub fn save(
+        &mut self,
+        bytes: &[u8],
+        validate: impl FnOnce(&Path) -> Result<String, String>,
+    ) -> Result<Saved, SaveError> {
+        if bytes == self.base.bytes {
+            return Ok(Saved {
+                report: String::new(),
+                durability_warning: None,
+            });
+        }
+        if Snapshot::read(&self.path)? != self.base {
+            return Err(SaveError::Conflict);
+        }
+        let target = if self.path.is_symlink() {
+            fs::canonicalize(&self.path)?
+        } else {
+            self.path.clone()
+        };
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        // Create-new is a cooperative cross-process lock. A stale lock is an explicit
+        // error, never grounds to steal a writer's lock or overwrite its config.
+        let mut lock_name = target.as_os_str().to_owned();
+        lock_name.push(".settings-lock");
+        let lock_path = PathBuf::from(lock_name);
+        let mut lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let _lock = Temporary(lock_path);
+        writeln!(lock, "{}", std::process::id())?;
+        let mode = fs::metadata(&target)
+            .map(|m| m.mode() & 0o777)
+            .unwrap_or(0o600);
+        let (mut file, candidate) = temporary(parent, mode)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let report = validate(&candidate.0).map_err(SaveError::Validation)?;
+        if Snapshot::read(&self.path)? != self.base
+            || (self.path.is_symlink() && fs::canonicalize(&self.path)? != target)
+        {
+            return Err(SaveError::Conflict);
+        }
+        if !self.backed_up {
+            let (mut backup, backup_temp) = temporary(parent, 0o600)?;
+            backup.write_all(&self.base.bytes)?;
+            backup.sync_all()?;
+            let mut name = target.as_os_str().to_owned();
+            name.push(".bak");
+            fs::rename(&backup_temp.0, PathBuf::from(name))?;
+            File::open(parent)?.sync_all()?;
+        }
+        if Snapshot::read(&self.path)? != self.base {
+            return Err(SaveError::Conflict);
+        }
+        fs::rename(&candidate.0, &target)?;
+        self.backed_up = true;
+        let durability_warning = File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .err()
+            .map(|err| err.to_string());
+        self.base = Snapshot::read(&self.path)?;
+        Ok(Saved {
+            report,
+            durability_warning,
+        })
+    }
+}

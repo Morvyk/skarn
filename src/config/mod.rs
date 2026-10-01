@@ -21,6 +21,9 @@ pub mod keyboard;
 pub mod lint;
 pub mod watch;
 
+#[cfg(test)]
+mod settings_tests;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,

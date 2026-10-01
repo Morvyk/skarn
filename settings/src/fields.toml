@@ -1,0 +1,2745 @@
+# The UI field table. Defaults are checked against Skarn serde types, not this example.
+# Paths with {slots} are instantiated by monitor, binding and ordered-rule editors.
+
+[[field]]
+path = ["binds", "{chord}"]
+kind = "union"
+page = "Hotkeys"
+label = "{chord}"
+help = "Bind a chord to an action; use \"none\" to disable an inherited binding."
+sample = "\"close-window\""
+source = "ipc/src/bind.rs"
+
+[[field]]
+path = ["blur", "brightness"]
+kind = "number"
+page = "Effects"
+label = "Brightness"
+help = "A multiplier on the blurred colour (in linear light; HDR highlights are scaled by it too)"
+sample = "0.8172"
+source = "src/effects/config.rs"
+default = "0.8172"
+min = 0
+max = 2
+
+[[field]]
+path = ["blur", "client_requests"]
+kind = "bool"
+page = "Effects"
+label = "Client requests"
+help = "Honour applications that ask for blur behind their windows (ext-background-effect-v1 and KDE's org_kde_kwin_blur). A rule's `blur` still wins over the request."
+sample = "true"
+source = "src/effects/config.rs"
+default = "true"
+
+[[field]]
+path = ["blur", "contrast"]
+kind = "number"
+page = "Effects"
+label = "Contrast"
+help = "Contrast about mid-grey, applied to the SDR range of the blurred colour"
+sample = "0.8916"
+source = "src/effects/config.rs"
+default = "0.8916"
+min = 0
+max = 2
+
+[[field]]
+path = ["blur", "enabled"]
+kind = "bool"
+page = "Effects"
+label = "Enabled"
+help = "The master switch. false builds no blur anywhere and withdraws the protocol's capability; opacity rules are not affected."
+sample = "true"
+source = "src/effects/config.rs"
+default = "true"
+
+[[field]]
+path = ["blur", "noise"]
+kind = "number"
+page = "Effects"
+label = "Noise"
+help = "The look, per blurred surface: grain amplitude (0 ... 0.2, hides banding), a multiplier on the blurred colour (0 ... 2), contrast about mid-grey (0 ... 2), a saturation boost (0 ... 1) and how much of it dark colours get (0 ... 1). For plain blur: noise = 0.0, brightness = 1.0, contrast = 1.0, vibrancy = 0.0."
+sample = "0.0117"
+source = "src/effects/config.rs"
+default = "0.0117"
+min = 0
+max = 0.2
+
+[[field]]
+path = ["blur", "passes"]
+kind = "integer"
+page = "Effects"
+label = "Passes"
+help = "The most down/up levels the chain may use. A ceiling on the cost, not a quality knob: a small size uses fewer levels by itself"
+sample = "3"
+source = "src/effects/config.rs"
+default = "3"
+min = 1
+max = 6
+
+[[field]]
+path = ["blur", "size"]
+kind = "number"
+page = "Effects"
+label = "Size"
+help = "The blur radius in logical pixels (1 ... 128; the same on every scale) and the most down/up levels it may use (1 ... 6): a small size uses fewer levels by itself, so `passes` is a ceiling on the cost, not a quality knob."
+sample = "12.0"
+source = "src/effects/config.rs"
+default = "12.0"
+min = 1
+max = 128
+
+[[field]]
+path = ["blur", "vibrancy"]
+kind = "number"
+page = "Effects"
+label = "Vibrancy"
+help = "A saturation boost"
+sample = "0.1696"
+source = "src/effects/config.rs"
+default = "0.1696"
+min = 0
+max = 1
+
+[[field]]
+path = ["blur", "vibrancy_darkness"]
+kind = "number"
+page = "Effects"
+label = "Vibrancy darkness"
+help = "How much of the boost dark colours get. Global only: no rule overrides it"
+sample = "0.0"
+source = "src/effects/config.rs"
+default = "0.0"
+min = 0
+max = 1
+
+[[field]]
+path = ["blur", "xray"]
+kind = "bool"
+page = "Effects"
+label = "Xray"
+help = "Blur only what is below the windows (the wallpaper and the bottom layers): much cheaper while windows move, but a window behind another one is not seen through."
+sample = "false"
+source = "src/effects/config.rs"
+default = "false"
+
+[[field]]
+path = ["capture", "clients"]
+kind = "enum"
+page = "Capture & screenshots"
+label = "Clients"
+help = "Who may use the capture protocols directly, without the portal and its picker:   \"unsandboxed\"  every client that did not connect through a sandbox's security                  context: grim, wl-screenrec, OBS's wlrobs, ...;   \"portal\"       only xdg-desktop-portal-skarn, so every capture asks first. Sandboxed applications (Flatpak) and X11 applications never see these protocols; the portal always does."
+sample = "\"unsandboxed\""
+source = "src/config/mod.rs"
+default = "\"unsandboxed\""
+choices = ["unsandboxed", "portal"]
+
+[[field]]
+path = ["capture", "indicator"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Indicator"
+help = "Show a small \"Sharing your screen\" pill in the top-right corner of every output while an application captures the screen (a screencast, a recording). It appears once capturing has gone on for half a second, so a screenshot does not flash it, and goes when the last capture ends. It never appears in the capture itself and takes no clicks; the \"stop-sharing\" binding ([binds]) ends every capture. A change applies at once, also while it shows."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["capture", "indicator_previews"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Indicator previews"
+help = "Whether live window previews count as sharing the screen: the hover previews of panels such as Quickshell's (hyprland-toplevel-export). By default they do not: they do not show the pill, and \"stop-sharing\" leaves them be. With true they are treated like any other capture. A change applies to running previews at once."
+sample = "false"
+source = "src/config/mod.rs"
+default = "false"
+
+[[field]]
+path = ["decorations", "accent"]
+kind = "color"
+page = "Appearance"
+label = "Accent"
+help = "The accent of Skarn's dialogs and of the panel: selections, focus rings, primary buttons, switches, progress (DecorationFocus)."
+sample = "\"#3daee9ff\""
+source = "src/decor/mod.rs"
+default = "\"#3daee9ff\""
+
+[[field]]
+path = ["decorations", "active_background"]
+kind = "color"
+page = "Appearance"
+label = "Active background"
+help = "Colours of the focused window's bar and title, and of the other windows' ([WM] activeBackground, activeForeground, inactiveBackground, inactiveForeground)."
+sample = "\"#272c31ff\""
+source = "src/decor/mod.rs"
+default = "\"#272c31ff\""
+
+[[field]]
+path = ["decorations", "active_border"]
+kind = "color"
+page = "Appearance"
+label = "Active border"
+help = "Border colour of the focused window (DecorationFocus) and of the others (the inactive titlebar's). Only borders: the accent below is what Skarn's dialogs and the panel use."
+sample = "\"#3daee9ff\""
+source = "src/decor/mod.rs"
+default = "\"#3daee9ff\""
+
+[[field]]
+path = ["decorations", "active_text"]
+kind = "color"
+page = "Appearance"
+label = "Active text"
+help = "Active text for appearance. Reset removes the local override."
+sample = "\"#fcfcfcff\""
+source = "src/decor/mod.rs"
+default = "\"#fcfcfcff\""
+
+[[field]]
+path = ["decorations", "bold"]
+kind = "bool"
+page = "Appearance"
+label = "Bold"
+help = "Bold for appearance. Reset removes the local override."
+sample = "false"
+source = "src/decor/mod.rs"
+default = "false"
+
+[[field]]
+path = ["decorations", "border_width"]
+kind = "integer"
+page = "Appearance"
+label = "Border width"
+help = "Border width for appearance. Reset removes the local override."
+sample = "4"
+source = "src/decor/mod.rs"
+default = "4"
+
+[[field]]
+path = ["decorations", "button_hover"]
+kind = "color"
+page = "Appearance"
+label = "Button hover"
+help = "Highlight behind the hovered minimize/maximize button, and behind the close button (ForegroundNegative)."
+sample = "\"#ffffff28\""
+source = "src/decor/mod.rs"
+default = "\"#ffffff28\""
+
+[[field]]
+path = ["decorations", "close_hover"]
+kind = "color"
+page = "Appearance"
+label = "Close hover"
+help = "Close hover for appearance. Reset removes the local override."
+sample = "\"#da4453ff\""
+source = "src/decor/mod.rs"
+default = "\"#da4453ff\""
+
+[[field]]
+path = ["decorations", "corner_radius"]
+kind = "integer"
+page = "Appearance"
+label = "Corner radius"
+help = "Radius of the window's outer corners in logical pixels; 0 for square windows. The titlebar's top corners and the client area's bottom corners are rounded with the radius minus the border width, so the border keeps its thickness around the curve. Fullscreen and maximized windows are never rounded, so their buffers can still be put straight on a display plane; a rounded window has to be composited instead."
+sample = "10"
+source = "src/decor/mod.rs"
+default = "10"
+
+[[field]]
+path = ["decorations", "font"]
+kind = "font"
+page = "Appearance"
+label = "Font"
+help = "Title font: a family name (\"\" = the fontconfig sans-serif default), size in logical pixels, bold or not."
+sample = "\"\""
+source = "src/decor/mod.rs"
+default = "\"\""
+
+[[field]]
+path = ["decorations", "font_size"]
+kind = "number"
+page = "Appearance"
+label = "Font size"
+help = "Font size for appearance. Reset removes the local override."
+sample = "13.0"
+source = "src/decor/mod.rs"
+default = "13.0"
+
+[[field]]
+path = ["decorations", "icon_theme"]
+kind = "string"
+page = "Appearance"
+label = "Icon theme"
+help = "Icon theme for windows that give a themed icon name (xdg-toplevel-icon) or none at all (their .desktop file's Icon= is used). \"\" = the GNOME/GTK setting, then hicolor."
+sample = "\"\""
+source = "src/decor/mod.rs"
+default = "\"\""
+
+[[field]]
+path = ["decorations", "inactive_background"]
+kind = "color"
+page = "Appearance"
+label = "Inactive background"
+help = "Inactive background for appearance. Reset removes the local override."
+sample = "\"#202428ff\""
+source = "src/decor/mod.rs"
+default = "\"#202428ff\""
+
+[[field]]
+path = ["decorations", "inactive_border"]
+kind = "color"
+page = "Appearance"
+label = "Inactive border"
+help = "Inactive border for appearance. Reset removes the local override."
+sample = "\"#202428ff\""
+source = "src/decor/mod.rs"
+default = "\"#202428ff\""
+
+[[field]]
+path = ["decorations", "inactive_text"]
+kind = "color"
+page = "Appearance"
+label = "Inactive text"
+help = "Inactive text for appearance. Reset removes the local override."
+sample = "\"#a1a9b1ff\""
+source = "src/decor/mod.rs"
+default = "\"#a1a9b1ff\""
+
+[[field]]
+path = ["decorations", "panel_background"]
+kind = "color"
+page = "Appearance"
+label = "Panel background"
+help = "The panel's colours ([general] panel). Each keeps its alpha, except that popups stay at least 90 % opaque and the desktop colour fully opaque. The bar ([Colors:Window] BackgroundNormal at 94 %), and popups, toasts and menus (96 %)."
+sample = "\"#202326f0\""
+source = "src/decor/mod.rs"
+default = "\"#202326f0\""
+
+[[field]]
+path = ["decorations", "panel_border"]
+kind = "color"
+page = "Appearance"
+label = "Panel border"
+help = "The bar's top line and card edges (white at 8 %), dividers and slider tracks (10 %)."
+sample = "\"#ffffff14\""
+source = "src/decor/mod.rs"
+default = "\"#ffffff14\""
+
+[[field]]
+path = ["decorations", "panel_card"]
+kind = "color"
+page = "Appearance"
+label = "Panel card"
+help = "Cards, tiles and fields (white at 5 %), hovered (10 %) and selected or open (the accent at 25 %)."
+sample = "\"#ffffff0d\""
+source = "src/decor/mod.rs"
+default = "\"#ffffff0d\""
+
+[[field]]
+path = ["decorations", "panel_card_active"]
+kind = "color"
+page = "Appearance"
+label = "Panel card active"
+help = "Panel card active for appearance. Reset removes the local override."
+sample = "\"#3daee940\""
+source = "src/decor/mod.rs"
+default = "\"#3daee940\""
+
+[[field]]
+path = ["decorations", "panel_card_hover"]
+kind = "color"
+page = "Appearance"
+label = "Panel card hover"
+help = "Panel card hover for appearance. Reset removes the local override."
+sample = "\"#ffffff1a\""
+source = "src/decor/mod.rs"
+default = "\"#ffffff1a\""
+
+[[field]]
+path = ["decorations", "panel_desktop"]
+kind = "color"
+page = "Appearance"
+label = "Panel desktop"
+help = "Behind the wallpaper, and the lock screen without one."
+sample = "\"#1b1e20ff\""
+source = "src/decor/mod.rs"
+default = "\"#1b1e20ff\""
+
+[[field]]
+path = ["decorations", "panel_divider"]
+kind = "color"
+page = "Appearance"
+label = "Panel divider"
+help = "Panel divider for appearance. Reset removes the local override."
+sample = "\"#ffffff1a\""
+source = "src/decor/mod.rs"
+default = "\"#ffffff1a\""
+
+[[field]]
+path = ["decorations", "panel_negative"]
+kind = "color"
+page = "Appearance"
+label = "Panel negative"
+help = "Errors and critical notifications, warnings, success (ForegroundNegative, ForegroundNeutral, ForegroundPositive)."
+sample = "\"#da4453ff\""
+source = "src/decor/mod.rs"
+default = "\"#da4453ff\""
+
+[[field]]
+path = ["decorations", "panel_neutral"]
+kind = "color"
+page = "Appearance"
+label = "Panel neutral"
+help = "Panel neutral for appearance. Reset removes the local override."
+sample = "\"#f67400ff\""
+source = "src/decor/mod.rs"
+default = "\"#f67400ff\""
+
+[[field]]
+path = ["decorations", "panel_on_accent"]
+kind = "color"
+page = "Appearance"
+label = "Panel on accent"
+help = "Panel on accent for appearance. Reset removes the local override."
+sample = "\"#1b1e20ff\""
+source = "src/decor/mod.rs"
+default = "\"#1b1e20ff\""
+
+[[field]]
+path = ["decorations", "panel_popup_background"]
+kind = "color"
+page = "Appearance"
+label = "Panel popup background"
+help = "Panel popup background for appearance. Reset removes the local override."
+sample = "\"#202326f5\""
+source = "src/decor/mod.rs"
+default = "\"#202326f5\""
+
+[[field]]
+path = ["decorations", "panel_positive"]
+kind = "color"
+page = "Appearance"
+label = "Panel positive"
+help = "Panel positive for appearance. Reset removes the local override."
+sample = "\"#27ae60ff\""
+source = "src/decor/mod.rs"
+default = "\"#27ae60ff\""
+
+[[field]]
+path = ["decorations", "panel_subtext"]
+kind = "color"
+page = "Appearance"
+label = "Panel subtext"
+help = "Panel subtext for appearance. Reset removes the local override."
+sample = "\"#a1a9b1ff\""
+source = "src/decor/mod.rs"
+default = "\"#a1a9b1ff\""
+
+[[field]]
+path = ["decorations", "panel_text"]
+kind = "color"
+page = "Appearance"
+label = "Panel text"
+help = "Text (ForegroundNormal), secondary text (ForegroundInactive), text on the accent."
+sample = "\"#fcfcfcff\""
+source = "src/decor/mod.rs"
+default = "\"#fcfcfcff\""
+
+[[field]]
+path = ["decorations", "resize_handle_width"]
+kind = "integer"
+page = "Appearance"
+label = "Resize handle width"
+help = "Width of the resize handle around every window in logical pixels: dragging anywhere within this distance of the window's edge resizes it, and a 12 px zone at each end of a side resizes diagonally. The border counts towards it; whatever the border does not cover is an invisible band outside it, so a thin border, or none at all, still leaves something to grab. A border wider than this is all handle. 0 = only the border resizes (nothing at all without one). Maximized and fullscreen windows have no handle, and windows that cannot change size (fixed-size dialogs) no invisible band. The band stops at the edge of the monitors the window is on."
+sample = "8"
+source = "src/decor/mod.rs"
+default = "8"
+
+[[field]]
+path = ["decorations", "titlebar_height"]
+kind = "integer"
+page = "Appearance"
+label = "Titlebar height"
+help = "Titlebar height and border width in logical pixels. The border surrounds the whole frame (above the titlebar too). 0 removes the border; the window stays resizable (see resize_handle_width)."
+sample = "30"
+source = "src/decor/mod.rs"
+default = "30"
+
+[[field]]
+path = ["general", "chromium_prefer_qt6"]
+kind = "bool"
+page = "General"
+label = "Chromium prefer qt6"
+help = "Make Chromium-based browsers try Qt 6 before Qt 5, by adding --qt-version=6 to CHROME_EXTRA_FLAGS, the variable they read extra command-line switches from. Everything Skarn starts gets it, and with export_environment so do the programs D-Bus and systemd start (a browser opening a link from another application). A browser that uses Qt (the Qt appearance in its settings, or --ui-toolkit=qt) loads Qt 5 first everywhere but on KDE Plasma 6, and on Wayland tells it to use Wayland, so without qt5-wayland installed it aborts at startup. Qt 5 is the fallback only when the Qt 6 shim or libraries cannot be loaded: a Qt 6 without its Wayland plugin (Qt older than 6.10 without qt6-wayland) aborts the browser the same way, so install qt6-wayland then or set this to false. Under Plasma 6 this changes nothing: Chromium prefers Qt 6 there anyway. Only browsers that read CHROME_EXTRA_FLAGS are affected: Chrome, Chromium and Helium do, Electron applications do not, and other Qt applications never are. A --qt-version of 5 or 6 already in the CHROME_EXTRA_FLAGS Skarn inherited is kept; Chromium ignores any other value (none, \"--qt-version 6\" with a blank, 7), so Skarn's switch goes after it and wins. One given on a browser's command line is overridden, since Chromium reads the variable after the command line. false (also on reload) gives CHROME_EXTRA_FLAGS back what Skarn inherited, or unsets it; install qt5-wayland then, or put --qt-version=6 in a browser's flags file (Helium's launcher reads ~/.config/helium-browser-flags.conf). Switching this by reload only reaches what starts afterwards: services already running keep the value they started with until they restart, xdg-desktop-portal in particular, which starts the browser for links opened from other applications. Run `systemctl --user restart xdg-desktop-portal` after the reload. After a crash Skarn's value stays in the systemd user environment, and later runs of Skarn leave it as they found it, until the user manager stops (once you have logged out of every session); `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["general", "cursor_size"]
+kind = "integer"
+page = "General"
+label = "Cursor size"
+help = "Cursor size in logical pixels. Unset: XCURSOR_SIZE, or 24."
+sample = "24"
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "cursor_theme"]
+kind = "string"
+page = "General"
+label = "Cursor theme"
+help = "Xcursor theme. Unset: the XCURSOR_THEME environment variable, or \"default\"."
+sample = "\"Adwaita\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "default_binds"]
+kind = "bool"
+page = "General"
+label = "Default binds"
+help = "Start the key bindings from Skarn's default set, which [binds] is merged over (see [binds]). false: only the bindings [binds] lists."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["general", "env"]
+kind = "map"
+page = "General"
+label = "Env"
+help = "Environment variables for every program Skarn starts (startup commands, spawn bindings, the portal), and, with export_environment, for the programs D-Bus and systemd start. A name may not be one Skarn sets itself: WAYLAND_DISPLAY, DISPLAY, XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP, SKARN_SOCKET, SKARN_EXE, XCURSOR_THEME or XCURSOR_SIZE (set the cursor with cursor_theme and cursor_size). A reload applies to programs started afterwards; a variable removed from here gets back the value Skarn inherited in the exported environment. Besides these, every program Skarn starts gets SKARN_SOCKET (the IPC socket, see [ipc]) and SKARN_EXE (the path of Skarn's own executable, to run `skarn msg` with when skarn is not on PATH)."
+sample = "{  }"
+source = "src/config/mod.rs"
+default = "{  }"
+
+[[field]]
+path = ["general", "export_environment"]
+kind = "bool"
+page = "General"
+label = "Export environment"
+help = "Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to D-Bus-activated services and the systemd user manager, and let the portal restart an xdg-desktop-portal that was started for another desktop. Both are shared by every graphical session of your user. When Skarn exits (the exit binding, SIGTERM) it puts back the values it found there, leaving alone any that another session has changed since, and has systemd restart an xdg-desktop-portal still running for Skarn, so that a Plasma session on another VT gets its own portal back (SKARN_PORTAL_NO_XDP_RESTART=1 turns the restart off). A crash cannot put anything back. While Skarn runs, services another desktop of yours starts end up talking to Skarn, so to test Skarn from a TTY next to a running Plasma session without touching it, set this to false before starting Skarn: switched off while it runs, it only stops later exports, and what went out stays until Skarn exits. Without the export, screen sharing and portal dialogs only work in the session whose portal frontend runs. With xwayland = false, DISPLAY is exported unset. The configured cursor (XCURSOR_THEME, XCURSOR_SIZE) and CHROME_EXTRA_FLAGS (see chromium_prefer_qt6) are exported and put back the same way."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["general", "keyboard_layout"]
+kind = "string"
+page = "Input"
+label = "Keyboard layout"
+help = "Keyboard layout (xkb). Unset: taken from the system, in the order a session would - the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf; the first that names a layout is used whole. Setting keyboard_layout here means the others are not taken from the system either, so give the variant and options with it. Several layouts can be listed and switched between with an option:"
+sample = "\"us,se\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "keyboard_model"]
+kind = "string"
+page = "Input"
+label = "Keyboard model"
+help = "Keyboard layout (xkb). Unset: taken from the system, in the order a session would - the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf; the first that names a layout is used whole. Setting keyboard_layout here means the others are not taken from the system either, so give the variant and options with it. Several layouts can be listed and switched between with an option:"
+sample = "\"pc105\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "keyboard_options"]
+kind = "string"
+page = "Input"
+label = "Keyboard options"
+help = "Keyboard layout (xkb). Unset: taken from the system, in the order a session would - the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf; the first that names a layout is used whole. Setting keyboard_layout here means the others are not taken from the system either, so give the variant and options with it. Several layouts can be listed and switched between with an option:"
+sample = "\"grp:alt_shift_toggle\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "keyboard_rules"]
+kind = "string"
+page = "Input"
+label = "Keyboard rules"
+help = "Keyboard layout (xkb). Unset: taken from the system, in the order a session would - the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf; the first that names a layout is used whole. Setting keyboard_layout here means the others are not taken from the system either, so give the variant and options with it. Several layouts can be listed and switched between with an option: The xkb rules file; almost never set (\"evdev\" is what every session uses)."
+sample = "\"evdev\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "keyboard_variant"]
+kind = "string"
+page = "Input"
+label = "Keyboard variant"
+help = "Keyboard layout (xkb). Unset: taken from the system, in the order a session would - the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf; the first that names a layout is used whole. Setting keyboard_layout here means the others are not taken from the system either, so give the variant and options with it. Several layouts can be listed and switched between with an option:"
+sample = "\"nodeadkeys\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["general", "panel"]
+kind = "bool"
+page = "General"
+label = "Panel"
+help = "Draw Skarn's own panel: a bar along the bottom of each output with the launcher, workspaces, open applications, system tray, notifications, volume, the control centre and the clock, plus the lock screen (Super+L, [idle] lock_after), the polkit password dialog, the clipboard history (Super+C) and the wallpaper picker. Two helper programs Skarn starts itself do the talking to D-Bus, PipeWire and the network (skarn-panel-helper) and check passwords (skarn-auth). false: none of it exists, as with a bar of your own (Quickshell, waybar). Switching it on while another panel runs: see docs/PANEL.md. Its settings are [panel] below, its colours are in [decorations]."
+sample = "false"
+source = "src/config/mod.rs"
+default = "false"
+
+[[field]]
+path = ["general", "portal"]
+kind = "bool"
+page = "General"
+label = "Portal"
+help = "Start xdg-desktop-portal-skarn, through which applications (browsers, OBS, Flatpak apps) share the screen, take screenshots, open file dialogs and bind global shortcuts. Skarn starts it itself and restarts it when it crashes; false stops it (and false, then true again, restarts one Skarn gave up on). The portal also exports WAYLAND_DISPLAY, DISPLAY and the desktop variables to D-Bus-activated services; while it is off (or cannot run) Skarn does that with dbus-update-activation-environment. It installs the routing files xdg-desktop-portal needs into ~/.local/share/xdg-desktop-portal unless a system-wide installation provides them. SKARN_PORTAL=/path/to/binary in Skarn's environment overrides the binary. See docs/PORTAL.md."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["general", "repeat_delay"]
+kind = "integer"
+page = "General"
+label = "Repeat delay"
+help = "Keyboard repeat: delay before the first repeat (milliseconds) and repeat rate (Hz)."
+sample = "600"
+source = "src/config/mod.rs"
+default = "600"
+
+[[field]]
+path = ["general", "repeat_rate"]
+kind = "integer"
+page = "General"
+label = "Repeat rate"
+help = "Repeat rate for general. Reset removes the local override."
+sample = "25"
+source = "src/config/mod.rs"
+default = "25"
+
+[[field]]
+path = ["general", "startup"]
+kind = "list"
+page = "General"
+label = "Startup"
+help = "Commands run once when Skarn starts, each through `sh -c`, detached (own process group, no stdin/stdout/stderr, reaped when they exit). They start once the portal is ready (at most 2 s after startup), so they can use it straight away. They inherit WAYLAND_DISPLAY, DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland, XDG_SESSION_DESKTOP=skarn, XDG_CURRENT_DESKTOP=skarn (a value Skarn inherited that lists skarn, like \"skarn:wlroots\", is kept), XCURSOR_THEME / XCURSOR_SIZE when set above and CHROME_EXTRA_FLAGS with --qt-version=6 (see chromium_prefer_qt6). Default: nothing."
+sample = "[]"
+source = "src/config/mod.rs"
+default = "[]"
+
+[[field]]
+path = ["general", "xwayland"]
+kind = "bool"
+page = "General"
+label = "Xwayland"
+help = "Run XWayland so X11 applications work. They are ordinary windows: same titlebar, same key bindings, same rounded corners. X clients are told the output scale as a DPI (a scale of 1.5 becomes 144 dpi) so they render sharp rather than upscaled."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["idle", "lock_after"]
+kind = "integer"
+page = "Idle & lock"
+label = "Lock after"
+help = "With [general] panel = true only: lock the session with the panel's lock screen after this many seconds without a key or the pointer, and turn every output off after screen_off_after seconds. 0 ... 86400; 0 = never. Idle inhibitors (a playing video, skarn msg inhibit-idle) hold both off, and saving the file restarts the count. With the panel off an idle daemon of your own (Quickshell's IdleMonitor, swayidle) does this and these two do nothing."
+sample = "300"
+source = "src/power.rs"
+default = "300"
+min = 0
+max = 86400
+
+[[field]]
+path = ["idle", "screen_off_after"]
+kind = "integer"
+page = "Idle & lock"
+label = "Screen off after"
+help = "Screen off after for idle & lock. Reset removes the local override."
+sample = "600"
+source = "src/power.rs"
+default = "600"
+min = 0
+max = 86400
+
+[[field]]
+path = ["idle", "wake_on_key"]
+kind = "bool"
+page = "Idle & lock"
+label = "Wake on key"
+help = "A key press turns every output that is off back on."
+sample = "true"
+source = "src/power.rs"
+default = "true"
+
+[[field]]
+path = ["idle", "wake_on_pointer"]
+kind = "bool"
+page = "Idle & lock"
+label = "Wake on pointer"
+help = "Moving the pointer, a button or scrolling does too."
+sample = "true"
+source = "src/power.rs"
+default = "true"
+
+[[field]]
+path = ["input", "accel_profile"]
+kind = "enum"
+page = "Input"
+label = "Accel profile"
+help = "Pointer acceleration profile:   \"adaptive\" (libinput's default) - the pointer travels further the faster the              device is moved, so a quick flick crosses the screen;   \"flat\"     - no acceleration at all: the pointer follows the device exactly.              With accel_speed = 0 that is raw 1:1 motion, which is what games              and drawing applications want."
+sample = "\"adaptive\""
+source = "src/config/mod.rs"
+default = "\"adaptive\""
+choices = ["adaptive", "flat"]
+
+[[field]]
+path = ["input", "accel_speed"]
+kind = "number"
+page = "Input"
+label = "Accel speed"
+help = "Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is the only value that leaves flat motion truly 1:1."
+sample = "0.0"
+source = "src/config/mod.rs"
+default = "0.0"
+min = -1
+max = 1
+
+[[field]]
+path = ["input", "focus_follows_mouse"]
+kind = "bool"
+page = "Input"
+label = "Focus follows mouse"
+help = "The keyboard focus follows the pointer onto windows (their contents or their titlebars and borders), without raising them; over the wallpaper or a panel it stays where it was. Not while a button is held, a menu or drag holds the pointer, a launcher or one of Skarn's dialogs has the keyboard, or the session is locked. A click still raises. false: click to focus."
+sample = "false"
+source = "src/config/mod.rs"
+default = "false"
+
+[[field]]
+path = ["input", "shortcuts_inhibit"]
+kind = "bool"
+page = "Input"
+label = "Shortcuts inhibit"
+help = "Let the focused application inhibit Skarn's shortcuts (a virtual machine, a remote desktop): its keys then go to it, except VT switches, bindings marked when-inhibited = true and \"toggle-shortcuts-inhibit\" (Super+Escape by default), which takes the keyboard back. Applied on reload."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["input", "virtual_devices"]
+kind = "bool"
+page = "Input"
+label = "Virtual devices"
+help = "Let unsandboxed programs create virtual keyboards and pointers (wtype, wlrctl, wayvnc, lan-mouse, fcitx5). Never offered to Flatpak apps. Their input never reaches Skarn's own dialogs or the lock screen. Applied on reload."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["ipc", "allow"]
+kind = "list"
+page = "IPC & security"
+label = "Allow"
+help = "What programs of your user may do through it. Classes:   read     windows, workspaces, outputs, layers, keyboard, binds, config, events   cursor   the pointer position and what is under it   window   focus, move, resize, close windows; switch workspaces and layouts   output   turn outputs off and on, change modes and scales at runtime   input    move and click the pointer, press keys, type text   capture  screenshots and the colour picker (also subject to [capture] clients)   binds    key bindings a program registers for itself   exec     start programs, reload this file   session  exit Skarn, switch virtual terminals A program running as your user can edit this file and start programs anyway; a stricter set limits what a misbehaving script can do by accident:"
+sample = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+source = "src/ipc/config.rs"
+default = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+
+[[field]]
+path = ["ipc", "audit"]
+kind = "bool"
+page = "IPC & security"
+label = "Audit"
+help = "Log connections and privileged requests at info level (false: debug)."
+sample = "true"
+source = "src/ipc/config.rs"
+default = "true"
+
+[[field]]
+path = ["ipc", "enable"]
+kind = "bool"
+page = "IPC & security"
+label = "Enable"
+help = "Serve the socket. false closes it (on reload too)."
+sample = "true"
+source = "src/ipc/config.rs"
+default = "true"
+
+[[field]]
+path = ["ipc", "sandboxed_read"]
+kind = "list"
+page = "IPC & security"
+label = "Sandboxed read"
+help = "Flatpak and Snap applications are refused (never grant them xdg-run/skarn). Application ids listed here may use the read class only."
+sample = "[]"
+source = "src/ipc/config.rs"
+default = "[]"
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur"]
+kind = "union"
+page = "Effects"
+label = "Blur"
+help = "true/\"on\": blur the whole window whatever the client asks. false/\"off\": never, and the client's request is refused. \"client\": only where and if the client asks, even when [blur] client_requests = false. Absent: the client's request applies when client_requests is on"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_brightness"]
+kind = "number"
+page = "Effects"
+label = "Blur brightness"
+help = "Multiplier on the blurred colour"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_contrast"]
+kind = "number"
+page = "Effects"
+label = "Blur contrast"
+help = "Contrast about mid-grey"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_noise"]
+kind = "number"
+page = "Effects"
+label = "Blur noise"
+help = "Grain amplitude"
+sample = "0.0117"
+source = "src/effects/config.rs"
+min = 0
+max = 0.2
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_passes"]
+kind = "integer"
+page = "Effects"
+label = "Blur passes"
+help = "The most levels for this window (default: [blur] passes)"
+sample = "3"
+source = "src/effects/config.rs"
+min = 1
+max = 6
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_radius"]
+kind = "number"
+page = "Effects"
+label = "Blur radius"
+help = "Corner radius of the blurred shape in logical pixels. Without it, a server-decorated window's blur follows its decoration's rounded corners and anything else is a rectangle"
+sample = "12.0"
+source = "src/effects/config.rs"
+min = 0
+max = 64
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_size"]
+kind = "number"
+page = "Effects"
+label = "Blur size"
+help = "This window's blur radius in logical pixels (default: [blur] size)"
+sample = "20.0"
+source = "src/effects/config.rs"
+min = 1
+max = 128
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_vibrancy"]
+kind = "number"
+page = "Effects"
+label = "Blur vibrancy"
+help = "Saturation boost"
+sample = "0.0"
+source = "src/effects/config.rs"
+min = 0
+max = 1
+
+[[field]]
+path = ["layer_rule", "{rule}", "blur_xray"]
+kind = "bool"
+page = "Effects"
+label = "Blur xray"
+help = "Blur only what is below the windows"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "exclude", "layer"]
+kind = "union"
+page = "Effects"
+label = "Layer"
+help = "The layer it is on now (a client may move it, and the rule follows at its next commit)"
+sample = "\"overlay\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "exclude", "namespace"]
+kind = "pattern"
+page = "Effects"
+label = "Namespace"
+help = "What the client called the surface: skarn msg layers prints it in quotes (Layer 3 \"rofi\" (overlay))"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "exclude", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "exclude", "program"]
+kind = "pattern"
+page = "Effects"
+label = "Program"
+help = "/proc/<pid>/comm of the client (15 characters at most)"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "layer"]
+kind = "union"
+page = "Effects"
+label = "Layer"
+help = "The layer it is on now (a client may move it, and the rule follows at its next commit)"
+sample = "\"overlay\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "namespace"]
+kind = "pattern"
+page = "Effects"
+label = "Namespace"
+help = "What the client called the surface: skarn msg layers prints it in quotes (Layer 3 \"rofi\" (overlay))"
+sample = "\"rofi\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "opacity"]
+kind = "number"
+page = "Effects"
+label = "Opacity"
+help = "Multiplies the alpha of the window's surface tree. The bound at 0.1 keeps a typo from making a window invisible"
+sample = "0.95"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["layer_rule", "{rule}", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "program"]
+kind = "pattern"
+page = "Effects"
+label = "Program"
+help = "/proc/<pid>/comm of the client (15 characters at most)"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["layer_rule", "{rule}", "unset"]
+kind = "list"
+page = "Effects"
+label = "Unset"
+help = "Give earlier rules' values back"
+sample = "[]"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["lock", "color"]
+kind = "color"
+page = "Idle & lock"
+label = "Color"
+help = "What an output shows while locked before the lock screen has drawn, and for as long as no lock screen is left (\"#rrggbb\")."
+sample = "\"#000000ff\""
+source = "src/lock.rs"
+default = "\"#000000ff\""
+
+[[field]]
+path = ["lock", "lock_on_logind_request"]
+kind = "bool"
+page = "Idle & lock"
+label = "Lock on logind request"
+help = "Lock when logind asks (loginctl lock-session, a lock-on-lid-close setting)."
+sample = "true"
+source = "src/lock.rs"
+default = "true"
+
+[[field]]
+path = ["lock", "lock_on_sleep"]
+kind = "bool"
+page = "Idle & lock"
+label = "Lock on sleep"
+help = "Lock before the machine suspends or hibernates, so it wakes up locked."
+sample = "true"
+source = "src/lock.rs"
+default = "true"
+
+[[field]]
+path = ["lock", "pam_config_dir"]
+kind = "path"
+page = "Idle & lock"
+label = "Pam config dir"
+help = "A PAM directory of your own for that service (an absolute path; ~/ and $HOME work). It and the service's file in it must belong to root or to you and be writable by nobody else, or the lock refuses them (skarn --check-config says so). Unset: the system's PAM directory."
+sample = "\"~/.config/skarn/pam.d\""
+source = "src/lock.rs"
+
+[[field]]
+path = ["lock", "pam_service"]
+kind = "string"
+page = "Idle & lock"
+label = "Pam service"
+help = "The rest is the panel's own lock screen ([general] panel = true: Super+L, the lock action, [idle] lock_after), which checks passwords through PAM. Color and recovery above are for lock screens of your own. The PAM service it checks them with: a file of that name in pam_config_dir, else in /etc/pam.d. skarn-lock (installed by make install) checks the password with pam_unix alone, so typing it wrong never locks the account. 1 ... 64 of A-Z a-z 0-9 . _ -."
+sample = "\"skarn-lock\""
+source = "src/lock.rs"
+default = "\"skarn-lock\""
+
+[[field]]
+path = ["lock", "recovery"]
+kind = "string"
+page = "Idle & lock"
+label = "Recovery"
+help = "A command run once when the lock screen dies while the session is locked (a string runs through sh -c, a list is run as it is). Unset: nothing runs."
+sample = "\"qs -c skarn\""
+source = "src/lock.rs"
+
+[[field]]
+path = ["outputs", "{output}", "auto_hdr_timeout"]
+kind = "number"
+page = "Monitors"
+label = "Auto hdr timeout"
+help = "Seconds to stay in HDR after the last HDR surface disappeared (hdr = \"auto\")."
+sample = "3.0"
+source = "src/config/mod.rs"
+default = "3.0"
+
+[[field]]
+path = ["outputs", "{output}", "enabled"]
+kind = "bool"
+page = "Monitors"
+label = "Enabled"
+help = "false turns the output off."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+
+[[field]]
+path = ["outputs", "{output}", "hdr"]
+kind = "enum"
+page = "Monitors"
+label = "Hdr"
+help = "HDR mode:   \"off\"  always SDR (8/10-bit sRGB framebuffer);   \"on\"   HDR (PQ / BT.2020, FP16 framebuffer) whenever the display supports it;   \"auto\" SDR until an HDR surface is visible on the output, then HDR, and back to SDR          auto_hdr_timeout seconds after the last HDR surface disappeared."
+sample = "\"off\""
+source = "src/config/mod.rs"
+default = "\"off\""
+choices = ["off", "on", "auto"]
+
+[[field]]
+path = ["outputs", "{output}", "max_fall"]
+kind = "integer"
+page = "Monitors"
+label = "Max fall"
+help = "Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset: taken from the EDID."
+sample = "400"
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["outputs", "{output}", "max_luminance"]
+kind = "integer"
+page = "Monitors"
+label = "Max luminance"
+help = "Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset: taken from the EDID."
+sample = "1000"
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["outputs", "{output}", "min_luminance"]
+kind = "number"
+page = "Monitors"
+label = "Min luminance"
+help = "Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset: taken from the EDID."
+sample = "0.0001"
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["outputs", "{output}", "mode"]
+kind = "string"
+page = "Monitors"
+label = "Mode"
+help = "Mode as \"WIDTHxHEIGHT@REFRESH\", \"WIDTHxHEIGHT\" (the highest refresh rate of that size) or \"max\" (the largest size at its highest refresh rate). Unset: the display's preferred mode, which is often not its fastest one."
+sample = "\"max\""
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["outputs", "{output}", "position"]
+kind = "list"
+page = "Monitors"
+label = "Position"
+help = "Logical position [x, y] of the top-left corner. Unset: outputs are laid out left to right in connector order."
+sample = "[0, 0]"
+source = "src/config/mod.rs"
+
+[[field]]
+path = ["outputs", "{output}", "scale"]
+kind = "number"
+page = "Monitors"
+label = "Scale"
+help = "Scale factor, integer or fractional (1, 1.5, 2, ...; 0.5..8). Clients that support wp_fractional_scale_v1 render at exactly this scale, the others at the next integer and are scaled down. The compositor's own titlebars and cursor are rendered at the exact scale. Unset: 1."
+sample = "1.5"
+source = "src/config/mod.rs"
+min = 0.5
+max = 8
+
+[[field]]
+path = ["outputs", "{output}", "sdr_transfer"]
+kind = "enum"
+page = "Monitors"
+label = "Sdr transfer"
+help = "How sRGB-tagged SDR content is decoded in HDR mode: \"gamma22\" reproduces what an SDR display shows; \"srgb\" uses the piecewise sRGB curve."
+sample = "\"gamma22\""
+source = "src/config/mod.rs"
+default = "\"gamma22\""
+choices = ["gamma22", "srgb"]
+
+[[field]]
+path = ["outputs", "{output}", "sdr_white"]
+kind = "number"
+page = "Monitors"
+label = "Sdr white"
+help = "Luminance of SDR reference white in HDR mode, cd/m² (ITU-R BT.2408 says 203)."
+sample = "203.0"
+source = "src/config/mod.rs"
+default = "203.0"
+
+[[field]]
+path = ["outputs", "{output}", "transform"]
+kind = "enum"
+page = "Monitors"
+label = "Transform"
+help = "\"normal\" | \"90\" | \"180\" | \"270\" | \"flipped\" | \"flipped-90\" | \"flipped-180\" | \"flipped-270\". Unset: \"normal\"."
+sample = "\"normal\""
+source = "src/config/mod.rs"
+choices = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+
+[[field]]
+path = ["outputs", "{output}", "vrr"]
+kind = "enum"
+page = "Monitors"
+label = "Vrr"
+help = "Variable refresh rate (adaptive sync / FreeSync / G-Sync), if the display and the connector support it:   \"off\"   fixed refresh rate;   \"on\"    always adaptive;   \"auto\"  adaptive while a window is fullscreen on this output, fixed otherwise. \"auto\" is usually what you want: games and video get adaptive sync while the desktop keeps a steady rate. Booleans (true/false) are accepted as \"on\"/\"off\"."
+sample = "\"off\""
+source = "src/config/mod.rs"
+default = "\"off\""
+choices = ["off", "on", "auto"]
+
+[[field]]
+path = ["panel", "clipboard", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Record what is copied. false records nothing (the history kept on disk stays)."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "clipboard", "history_size"]
+kind = "integer"
+page = "Panel"
+label = "History size"
+help = "How many entries are kept (1 ... 1000), and the largest copy recorded (1 ... 256 MiB)."
+sample = "500"
+source = "src/panel/config.rs"
+default = "500"
+min = 1
+max = 1000
+
+[[field]]
+path = ["panel", "clipboard", "ignore_apps"]
+kind = "list"
+page = "Panel"
+label = "Ignore apps"
+help = "Applications (app ids) whose copies are never recorded. What a password manager marks as secret never is, whatever this says."
+sample = "[\"org.keepassxc.KeePassXC\"]"
+source = "src/panel/config.rs"
+default = "[\"org.keepassxc.KeePassXC\"]"
+
+[[field]]
+path = ["panel", "clipboard", "max_item_mib"]
+kind = "integer"
+page = "Panel"
+label = "Max item mib"
+help = "the largest copy recorded, 1 to 256 MiB"
+sample = "32"
+source = "src/panel/config.rs"
+default = "32"
+min = 1
+max = 256
+
+[[field]]
+path = ["panel", "clipboard", "persist"]
+kind = "bool"
+page = "Panel"
+label = "Persist"
+help = "Keep the history on disk, in $XDG_STATE_HOME/skarn/panel/clipboard/ (not encrypted). false keeps it in memory only."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "clipboard", "record_sandboxed"]
+kind = "bool"
+page = "Panel"
+label = "Record sandboxed"
+help = "Record what sandboxed (Flatpak) applications copy."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "clock_format"]
+kind = "string"
+page = "Panel"
+label = "Clock format"
+help = "The clock on the bar, its tooltip, and the date in the control centre: strftime formats (%H hours, %M minutes, %S seconds, %a weekday, %d/%m/%Y the date; see `man strftime`), at most 64 bytes, on one line. The panel only wakes every second while something it shows has seconds."
+sample = "\"%H:%M\""
+source = "src/panel/config.rs"
+default = "\"%H:%M\""
+
+[[field]]
+path = ["panel", "clock_tooltip_format"]
+kind = "string"
+page = "Panel"
+label = "Clock tooltip format"
+help = "the clock's tooltip"
+sample = "\"%H:%M:%S\""
+source = "src/panel/config.rs"
+default = "\"%H:%M:%S\""
+
+[[field]]
+path = ["panel", "date_format"]
+kind = "string"
+page = "Panel"
+label = "Date format"
+help = "the date in the control centre's clock"
+sample = "\"%d/%m/%Y\""
+source = "src/panel/config.rs"
+default = "\"%d/%m/%Y\""
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur"]
+kind = "union"
+page = "Effects"
+label = "Blur"
+help = "true/\"on\": blur the whole window whatever the client asks. false/\"off\": never, and the client's request is refused. \"client\": only where and if the client asks, even when [blur] client_requests = false. Absent: the client's request applies when client_requests is on"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_brightness"]
+kind = "number"
+page = "Effects"
+label = "Blur brightness"
+help = "Multiplier on the blurred colour"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_contrast"]
+kind = "number"
+page = "Effects"
+label = "Blur contrast"
+help = "Contrast about mid-grey"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_noise"]
+kind = "number"
+page = "Effects"
+label = "Blur noise"
+help = "Grain amplitude"
+sample = "0.0117"
+source = "src/effects/config.rs"
+min = 0
+max = 0.2
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_passes"]
+kind = "integer"
+page = "Effects"
+label = "Blur passes"
+help = "The most levels for this window (default: [blur] passes)"
+sample = "3"
+source = "src/effects/config.rs"
+min = 1
+max = 6
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_size"]
+kind = "number"
+page = "Effects"
+label = "Blur size"
+help = "This window's blur radius in logical pixels (default: [blur] size)"
+sample = "30.0"
+source = "src/effects/config.rs"
+min = 1
+max = 128
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_vibrancy"]
+kind = "number"
+page = "Effects"
+label = "Blur vibrancy"
+help = "Saturation boost"
+sample = "0.0"
+source = "src/effects/config.rs"
+min = 0
+max = 1
+
+[[field]]
+path = ["panel", "effects", "{kind}", "blur_xray"]
+kind = "bool"
+page = "Effects"
+label = "Blur xray"
+help = "Blur only what is below the windows"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel", "effects", "{kind}", "opacity"]
+kind = "number"
+page = "Effects"
+label = "Opacity"
+help = "Multiplies the alpha of the window's surface tree. The bound at 0.1 keeps a typo from making a window invisible"
+sample = "0.9"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["panel", "effects", "{kind}", "unset"]
+kind = "list"
+page = "Effects"
+label = "Unset"
+help = "Give earlier rules' values back"
+sample = "[]"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel", "first_weekday"]
+kind = "enum"
+page = "Panel"
+label = "First weekday"
+help = "The calendar's first column: \"monday\" ... \"sunday\". Accepted and checked, but not honoured yet: the calendar starts on Monday whatever this says. Its week numbers are ISO 8601's."
+sample = "\"monday\""
+source = "src/panel/config.rs"
+default = "\"monday\""
+choices = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+[[field]]
+path = ["panel", "font"]
+kind = "font"
+page = "Panel"
+label = "Font"
+help = "The panel's font: a family name as fc-list shows it (\"\" = fontconfig's monospace font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are Nerd Font glyphs: without a Nerd Font they show as boxes. A family that is not installed is not an error: the panel uses the monospace font (--check-config says so)."
+sample = "\"JetBrainsMono Nerd Font\""
+source = "src/panel/config.rs"
+default = "\"JetBrainsMono Nerd Font\""
+
+[[field]]
+path = ["panel", "font_size"]
+kind = "number"
+page = "Panel"
+label = "Font size"
+help = "in logical pixels, 8 to 32 (13 is 10 pt)"
+sample = "13.0"
+source = "src/panel/config.rs"
+default = "13.0"
+min = 8
+max = 32
+
+[[field]]
+path = ["panel", "height"]
+kind = "integer"
+page = "Panel"
+label = "Height"
+help = "The bar's height in logical pixels, 32 ... 96. Maximized windows fit above it."
+sample = "46"
+source = "src/panel/config.rs"
+default = "46"
+min = 32
+max = 96
+
+[[field]]
+path = ["panel", "launcher", "calculator"]
+kind = "enum"
+page = "Panel"
+label = "Calculator"
+help = "The calculator for what looks like maths or a unit or currency conversion:   \"auto\"     qalc when it is installed, else the built-in one;   \"qalc\"     qalc only (libqalculate);   \"builtin\"  the built-in one only;   \"off\"      no calculator."
+sample = "\"auto\""
+source = "src/panel/config.rs"
+default = "\"auto\""
+choices = ["auto", "qalc", "builtin", "off"]
+
+[[field]]
+path = ["panel", "launcher", "currency_rates"]
+kind = "bool"
+page = "Panel"
+label = "Currency rates"
+help = "Fetch the European Central Bank's exchange rates once a day for currency conversions."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "launcher", "favourites_file"]
+kind = "path"
+page = "Panel"
+label = "Favourites file"
+help = "Where the favourites are kept. \"\" = $XDG_STATE_HOME/skarn/panel/favourites.json. Paths here may start with ~/, $HOME, $XDG_PICTURES_DIR, $XDG_STATE_HOME, $XDG_DATA_HOME or $XDG_CACHE_HOME and must be absolute."
+sample = "\"\""
+source = "src/panel/config.rs"
+default = "\"\""
+
+[[field]]
+path = ["panel", "launcher", "search_url"]
+kind = "string"
+page = "Panel"
+label = "Search url"
+help = "The web search offered for what the launcher does not find: an http:// or https:// URL with %s once, where the query goes (percent-encoded). Opened with xdg-open."
+sample = "\"https://duckduckgo.com/?q=%s\""
+source = "src/panel/config.rs"
+default = "\"https://duckduckgo.com/?q=%s\""
+
+[[field]]
+path = ["panel", "launcher", "terminal"]
+kind = "string"
+page = "Panel"
+label = "Terminal"
+help = "What runs applications that need a terminal (Terminal=true in their .desktop file), as shell words the command follows (\"kitty\", \"foot -e\"). \"\" = xdg-terminal-exec, which finds your preferred terminal."
+sample = "\"\""
+source = "src/panel/config.rs"
+default = "\"\""
+
+[[field]]
+path = ["panel", "mixer", "max_volume"]
+kind = "integer"
+page = "Panel"
+label = "Max volume"
+help = "The top of the volume sliders in percent (100 ... 150; above 100 amplifies), and the step of a wheel notch or a volume key (1 ... 25 percentage points)."
+sample = "100"
+source = "src/panel/config.rs"
+default = "100"
+min = 100
+max = 150
+
+[[field]]
+path = ["panel", "mixer", "step"]
+kind = "integer"
+page = "Panel"
+label = "Step"
+help = "a wheel notch or volume key, 1 to 25 points"
+sample = "5"
+source = "src/panel/config.rs"
+default = "5"
+min = 1
+max = 25
+
+[[field]]
+path = ["panel", "notifications", "critical_in_dnd"]
+kind = "bool"
+page = "Panel"
+label = "Critical in dnd"
+help = "Critical notifications still show while Do Not Disturb is on."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "notifications", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Be the session's notification server (org.freedesktop.Notifications). false leaves that to another one (mako, dunst); the bell then shows nothing."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "notifications", "history_days"]
+kind = "integer"
+page = "Panel"
+label = "History days"
+help = "0 to 365 (0: until the count pushes them out)"
+sample = "7"
+source = "src/panel/config.rs"
+default = "7"
+min = 0
+max = 365
+
+[[field]]
+path = ["panel", "notifications", "history_size"]
+kind = "integer"
+page = "Panel"
+label = "History size"
+help = "The history: how many notifications are kept (0 ... 1000; 0 keeps none, toasts only), and for how many days (0 ... 365; 0 = until the count pushes them out)."
+sample = "200"
+source = "src/panel/config.rs"
+default = "200"
+min = 0
+max = 1000
+
+[[field]]
+path = ["panel", "notifications", "honour_app_timeout"]
+kind = "bool"
+page = "Panel"
+label = "Honour app timeout"
+help = "Let a sender's own timeout lengthen its toast (never shorten it). false ignores it."
+sample = "false"
+source = "src/panel/config.rs"
+default = "false"
+
+[[field]]
+path = ["panel", "notifications", "toast_max_seconds"]
+kind = "number"
+page = "Panel"
+label = "Toast max seconds"
+help = "toast_min_seconds to 300"
+sample = "20.0"
+source = "src/panel/config.rs"
+default = "20.0"
+min = 1
+max = 300
+
+[[field]]
+path = ["panel", "notifications", "toast_min_seconds"]
+kind = "number"
+page = "Panel"
+label = "Toast min seconds"
+help = "How long a toast stays: long enough to read it, clamped to these seconds (the minimum 1 ... 60, the maximum from it to 300). Critical notifications stay until dismissed."
+sample = "4.0"
+source = "src/panel/config.rs"
+default = "4.0"
+min = 1
+max = 60
+
+[[field]]
+path = ["panel", "outputs"]
+kind = "union"
+page = "Panel"
+label = "Outputs"
+help = "The outputs that get a bar: \"all\", or a list of output names (1 ... 16 of them, as `skarn msg outputs` shows them): outputs = [\"DP-1\"]."
+sample = "\"all\""
+source = "src/panel/config.rs"
+default = "\"all\""
+
+[[field]]
+path = ["panel", "polkit_agent"]
+kind = "bool"
+page = "Panel"
+label = "Polkit agent"
+help = "Answer polkit's password requests (an application asking for administrator rights) with the panel's own dialog. false leaves them to another polkit agent."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "position"]
+kind = "enum"
+page = "Panel"
+label = "Position"
+help = "Which edge the bar is on: only \"bottom\" for now."
+sample = "\"bottom\""
+source = "src/panel/config.rs"
+default = "\"bottom\""
+choices = ["bottom"]
+
+[[field]]
+path = ["panel", "sandbox"]
+kind = "bool"
+page = "Panel"
+label = "Sandbox"
+help = "Run skarn-panel-helper, which parses what other programs send (notifications, tray menus, images, the network), in a Landlock sandbox that lets it write only its own state and cache directories."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "system_monitor", "gpu"]
+kind = "enum"
+page = "Panel"
+label = "Gpu"
+help = "Where the GPU's load and memory come from: \"auto\" (NVIDIA's NVML, then AMD's driver), \"nvidia\", \"amd\" or \"none\"."
+sample = "\"auto\""
+source = "src/panel/config.rs"
+default = "\"auto\""
+choices = ["auto", "nvidia", "amd", "none"]
+
+[[field]]
+path = ["panel", "tray", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Be the session's tray (org.kde.StatusNotifierWatcher) and show it. false shows no tray and leaves the name to another program."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "wallpaper", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Draw the wallpaper. false leaves the desktop the panel_desktop colour."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "wallpaper", "fill"]
+kind = "enum"
+page = "Panel"
+label = "Fill"
+help = "How a picture fills an output of another shape: \"cover\" (cut to fill it), \"contain\" (all of it, panel_desktop around it) or \"stretch\"."
+sample = "\"cover\""
+source = "src/panel/config.rs"
+default = "\"cover\""
+choices = ["cover", "contain", "stretch"]
+
+[[field]]
+path = ["panel", "wallpaper", "folder"]
+kind = "path"
+page = "Panel"
+label = "Folder"
+help = "The folder the picker shows, with its subfolders."
+sample = "\"$XDG_PICTURES_DIR/Wallpapers\""
+source = "src/panel/config.rs"
+default = "\"$XDG_PICTURES_DIR/Wallpapers\""
+
+[[field]]
+path = ["panel", "wallpaper", "transition_ms"]
+kind = "integer"
+page = "Panel"
+label = "Transition ms"
+help = "The cross-fade to a new wallpaper, 0 ... 2000 milliseconds."
+sample = "400"
+source = "src/panel/config.rs"
+default = "400"
+min = 0
+max = 2000
+
+[[field]]
+path = ["panel", "weather", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "false: nothing is fetched and the card says the weather is off."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "weather", "ip_location"]
+kind = "bool"
+page = "Panel"
+label = "Ip location"
+help = "with no place and no coordinates, find one from your IP address (ipinfo.io), once"
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "weather", "latitude"]
+kind = "number"
+page = "Panel"
+label = "Latitude"
+help = "-90 to 90; with longitude or not at all; coordinates win over place"
+sample = "59.33"
+source = "src/panel/config.rs"
+min = -90
+max = 90
+
+[[field]]
+path = ["panel", "weather", "longitude"]
+kind = "number"
+page = "Panel"
+label = "Longitude"
+help = "-180 to 180"
+sample = "18.07"
+source = "src/panel/config.rs"
+min = -180
+max = 180
+
+[[field]]
+path = ["panel", "weather", "place"]
+kind = "string"
+page = "Panel"
+label = "Place"
+help = "Where: coordinates (both or neither; they win), else a place name looked up once (\"Stockholm\", at most 128 bytes), else, with ip_location, the place is looked up once from your IP address (ipinfo.io)."
+sample = "\"\""
+source = "src/panel/config.rs"
+default = "\"\""
+
+[[field]]
+path = ["panel", "weather", "refresh_minutes"]
+kind = "integer"
+page = "Panel"
+label = "Refresh minutes"
+help = "5 to 180"
+sample = "15"
+source = "src/panel/config.rs"
+default = "15"
+min = 5
+max = 180
+
+[[field]]
+path = ["panel", "weather", "units"]
+kind = "enum"
+page = "Panel"
+label = "Units"
+help = "\"celsius\" or \"fahrenheit\", and how often the forecast is fetched, 5 ... 180 minutes."
+sample = "\"celsius\""
+source = "src/panel/config.rs"
+default = "\"celsius\""
+choices = ["celsius", "fahrenheit"]
+
+[[field]]
+path = ["panel", "workspace_pills"]
+kind = "bool"
+page = "Panel"
+label = "Workspace pills"
+help = "The workspace pills next to the launcher."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur"]
+kind = "union"
+page = "Effects"
+label = "Blur"
+help = "true/\"on\": blur the whole window whatever the client asks. false/\"off\": never, and the client's request is refused. \"client\": only where and if the client asks, even when [blur] client_requests = false. Absent: the client's request applies when client_requests is on"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_brightness"]
+kind = "number"
+page = "Effects"
+label = "Blur brightness"
+help = "Multiplier on the blurred colour"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_contrast"]
+kind = "number"
+page = "Effects"
+label = "Blur contrast"
+help = "Contrast about mid-grey"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_noise"]
+kind = "number"
+page = "Effects"
+label = "Blur noise"
+help = "Grain amplitude"
+sample = "0.0117"
+source = "src/effects/config.rs"
+min = 0
+max = 0.2
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_passes"]
+kind = "integer"
+page = "Effects"
+label = "Blur passes"
+help = "The most levels for this window (default: [blur] passes)"
+sample = "3"
+source = "src/effects/config.rs"
+min = 1
+max = 6
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_size"]
+kind = "number"
+page = "Effects"
+label = "Blur size"
+help = "This window's blur radius in logical pixels (default: [blur] size)"
+sample = "12.0"
+source = "src/effects/config.rs"
+min = 1
+max = 128
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_vibrancy"]
+kind = "number"
+page = "Effects"
+label = "Blur vibrancy"
+help = "Saturation boost"
+sample = "0.0"
+source = "src/effects/config.rs"
+min = 0
+max = 1
+
+[[field]]
+path = ["panel_rule", "{rule}", "blur_xray"]
+kind = "bool"
+page = "Effects"
+label = "Blur xray"
+help = "Blur only what is below the windows"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "exclude", "kind"]
+kind = "union"
+page = "Effects"
+label = "Kind"
+help = "The surface kind: bar, launcher, calendar, notifications, mixer, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
+sample = "\"bar\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "exclude", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "kind"]
+kind = "union"
+page = "Effects"
+label = "Kind"
+help = "The surface kind: bar, launcher, calendar, notifications, mixer, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
+sample = "[\"toast\", \"tooltip\"]"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "opacity"]
+kind = "number"
+page = "Effects"
+label = "Opacity"
+help = "Multiplies the alpha of the window's surface tree. The bound at 0.1 keeps a typo from making a window invisible"
+sample = "0.9"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["panel_rule", "{rule}", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\"DP-1\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["panel_rule", "{rule}", "unset"]
+kind = "list"
+page = "Effects"
+label = "Unset"
+help = "Give earlier rules' values back"
+sample = "[]"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["screenshot", "clipboard"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Clipboard"
+help = "Clipboard for capture & screenshots. Reset removes the local override."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "colors"]
+kind = "list"
+page = "Capture & screenshots"
+label = "Colors"
+help = "The editor's colours (\"#rrggbb\" or \"#rrggbbaa\", 1 ... 16 of them), stroke widths in logical pixels (1 ... 8 of them, each 0.5 ... 64) and the text size for each width (as many as widths, each 6 ... 200)."
+sample = "[\"#da4453ff\", \"#f67400ff\", \"#fdbc4bff\", \"#27ae60ff\", \"#3daee9ff\", \"#9b59b6ff\", \"#fcfcfcff\", \"#232629ff\"]"
+source = "src/screenshot/config.rs"
+default = "[\"#da4453ff\", \"#f67400ff\", \"#fdbc4bff\", \"#27ae60ff\", \"#3daee9ff\", \"#9b59b6ff\", \"#fcfcfcff\", \"#232629ff\"]"
+
+[[field]]
+path = ["screenshot", "copy_saves"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Copy saves"
+help = "Copy (Ctrl+C) also saves the image, as Enter does."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "cursor"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Cursor"
+help = "Include the pointer."
+sample = "false"
+source = "src/screenshot/config.rs"
+default = "false"
+
+[[field]]
+path = ["screenshot", "dim"]
+kind = "number"
+page = "Capture & screenshots"
+label = "Dim"
+help = "How much the screen outside the selection is darkened, 0 ... 1."
+sample = "0.45"
+source = "src/screenshot/config.rs"
+default = "0.45"
+
+[[field]]
+path = ["screenshot", "freeze"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Freeze"
+help = "Freeze the screen while selecting, so what is selected is what was on screen when the key was pressed."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "notify"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Notify"
+help = "Notify for capture & screenshots. Reset removes the local override."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "ocr_command"]
+kind = "string"
+page = "Capture & screenshots"
+label = "Ocr command"
+help = "The OCR program (looked up on PATH; `skarn --check-config` says whether it is found), its languages (tesseract -l: \"eng\", \"eng+swe\"), and whether reading the text also saves the image (without annotations)."
+sample = "\"tesseract\""
+source = "src/screenshot/config.rs"
+default = "\"tesseract\""
+
+[[field]]
+path = ["screenshot", "ocr_language"]
+kind = "string"
+page = "Capture & screenshots"
+label = "Ocr language"
+help = "Ocr language for capture & screenshots. Reset removes the local override."
+sample = "\"eng\""
+source = "src/screenshot/config.rs"
+default = "\"eng\""
+
+[[field]]
+path = ["screenshot", "ocr_save"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Ocr save"
+help = "Ocr save for capture & screenshots. Reset removes the local override."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "path"]
+kind = "path"
+page = "Capture & screenshots"
+label = "Path"
+help = "Where saved screenshots go: an absolute path ending in .png, with strftime items (%Y year, %m month, %d day, %H%M%S time; %D makes subdirectories). A leading ~/, $HOME and $XDG_PICTURES_DIR (from user-dirs.dirs, else ~/Pictures) are expanded; no other variables are. Directories are made as needed, and an existing file is never overwritten: the next free name \"...-2.png\", \"...-3.png\" is used instead."
+sample = "\"$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png\""
+source = "src/screenshot/config.rs"
+default = "\"$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png\""
+
+[[field]]
+path = ["screenshot", "png_compression"]
+kind = "enum"
+page = "Capture & screenshots"
+label = "Png compression"
+help = "The saved file's compression: \"fast\", \"balanced\" or \"high\" (smaller, slower). The copied image is always compressed fast."
+sample = "\"balanced\""
+source = "src/screenshot/config.rs"
+default = "\"balanced\""
+choices = ["fast", "balanced", "high"]
+
+[[field]]
+path = ["screenshot", "save"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Save"
+help = "What finishing a screenshot does (Enter in the editor, or a bind that captures at once): save the PNG, copy the image, and show a notification."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "text_bold"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Text bold"
+help = "Text bold for capture & screenshots. Reset removes the local override."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "true"
+
+[[field]]
+path = ["screenshot", "text_font"]
+kind = "font"
+page = "Capture & screenshots"
+label = "Text font"
+help = "Font family of text boxes (\"\" = [decorations] font), and whether it is bold."
+sample = "\"\""
+source = "src/screenshot/config.rs"
+default = "\"\""
+
+[[field]]
+path = ["screenshot", "text_sizes"]
+kind = "list"
+page = "Capture & screenshots"
+label = "Text sizes"
+help = "Text sizes for capture & screenshots. Reset removes the local override."
+sample = "[18.0, 24.0, 36.0]"
+source = "src/screenshot/config.rs"
+default = "[18.0, 24.0, 36.0]"
+
+[[field]]
+path = ["screenshot", "tone_mapping"]
+kind = "enum"
+page = "Capture & screenshots"
+label = "Tone mapping"
+help = "HDR content (a PQ video, an HDR game) is brought to SDR for the PNG:   \"rolloff\"  kept as it is up to the knee, then rolled off smoothly so its peak              lands on white: highlights keep their detail;   \"clip\"     everything brighter than SDR white is clipped, as the display and              other capture tools do. SDR content comes out exactly as it is either way."
+sample = "\"rolloff\""
+source = "src/screenshot/config.rs"
+default = "\"rolloff\""
+choices = ["rolloff", "clip"]
+
+[[field]]
+path = ["screenshot", "tone_mapping_knee"]
+kind = "number"
+page = "Capture & screenshots"
+label = "Tone mapping knee"
+help = "Where the roll-off starts, as a fraction of SDR white: 0.5 ... 0.98."
+sample = "0.9"
+source = "src/screenshot/config.rs"
+default = "0.9"
+
+[[field]]
+path = ["screenshot", "tone_mapping_peak"]
+kind = "number"
+page = "Capture & screenshots"
+label = "Tone mapping peak"
+help = "The brightest the HDR content is taken to be, in cd/m²: 0 = the peak of the display the screenshot is of; otherwise 100 ... 10000."
+sample = "0.0"
+source = "src/screenshot/config.rs"
+default = "0.0"
+
+[[field]]
+path = ["screenshot", "widths"]
+kind = "list"
+page = "Capture & screenshots"
+label = "Widths"
+help = "Widths for capture & screenshots. Reset removes the local override."
+sample = "[2.0, 4.0, 8.0]"
+source = "src/screenshot/config.rs"
+default = "[2.0, 4.0, 8.0]"
+
+[[field]]
+path = ["screenshot", "window_snap"]
+kind = "enum"
+page = "Capture & screenshots"
+label = "Window snap"
+help = "Window snap selects a window with Skarn's titlebar and border (\"frame\") or its content only (\"client\")."
+sample = "\"frame\""
+source = "src/screenshot/config.rs"
+default = "\"frame\""
+choices = ["frame", "client"]
+
+[[field]]
+path = ["switcher", "backward"]
+kind = "chord"
+page = "Switcher"
+label = "Backward"
+help = "Backward for switcher. Reset removes the local override."
+sample = "\"Alt+Shift+Tab\""
+source = "src/switcher.rs"
+default = "\"Alt+Shift+Tab\""
+
+[[field]]
+path = ["switcher", "columns_max"]
+kind = "integer"
+page = "Switcher"
+label = "Columns max"
+help = "The most pictures in a row, 1 ... 16; unset: as many as fit the output."
+sample = "5"
+source = "src/switcher.rs"
+
+[[field]]
+path = ["switcher", "delay_ms"]
+kind = "integer"
+page = "Switcher"
+label = "Delay ms"
+help = "Milliseconds the modifier must stay down before the card is drawn; released sooner, the switch happens without it. 0 ... 5000; 0 = draw it at once."
+sample = "150"
+source = "src/switcher.rs"
+default = "150"
+
+[[field]]
+path = ["switcher", "enabled"]
+kind = "bool"
+page = "Switcher"
+label = "Enabled"
+help = "false: no switcher chords, and switch-window does nothing."
+sample = "true"
+source = "src/switcher.rs"
+default = "true"
+
+[[field]]
+path = ["switcher", "forward"]
+kind = "chord"
+page = "Switcher"
+label = "Forward"
+help = "The chords. The modifiers of the chord that opened the card are the ones whose release confirms, so \"Super+Tab\" and \"Super+Shift+Tab\" work as well."
+sample = "\"Alt+Tab\""
+source = "src/switcher.rs"
+default = "\"Alt+Tab\""
+
+[[field]]
+path = ["switcher", "include_minimized"]
+kind = "bool"
+page = "Switcher"
+label = "Include minimized"
+help = "Offer minimized windows, which are restored when chosen."
+sample = "true"
+source = "src/switcher.rs"
+default = "true"
+
+[[field]]
+path = ["switcher", "scope"]
+kind = "enum"
+page = "Switcher"
+label = "Scope"
+help = "Which windows: \"workspace\" (those of the workspaces the focused output shows), \"output\" (those of every workspace on the focused output) or \"all\" (every window; one on a hidden workspace brings its workspace to the focused output)."
+sample = "\"workspace\""
+source = "src/switcher.rs"
+default = "\"workspace\""
+choices = ["workspace", "output", "all"]
+
+[[field]]
+path = ["switcher", "show_titles"]
+kind = "bool"
+page = "Switcher"
+label = "Show titles"
+help = "Each picture's title and application icon under it."
+sample = "true"
+source = "src/switcher.rs"
+default = "true"
+
+[[field]]
+path = ["window_rule", "{rule}", "app_id"]
+kind = "pattern"
+page = "Effects"
+label = "App id"
+help = "The application id (the X11 class for an X window): skarn msg windows prints it as App:"
+sample = "\"kitty\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "blur"]
+kind = "union"
+page = "Effects"
+label = "Blur"
+help = "true/\"on\": blur the whole window whatever the client asks. false/\"off\": never, and the client's request is refused. \"client\": only where and if the client asks, even when [blur] client_requests = false. Absent: the client's request applies when client_requests is on"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_brightness"]
+kind = "number"
+page = "Effects"
+label = "Blur brightness"
+help = "Multiplier on the blurred colour"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_contrast"]
+kind = "number"
+page = "Effects"
+label = "Blur contrast"
+help = "Contrast about mid-grey"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0
+max = 2
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_noise"]
+kind = "number"
+page = "Effects"
+label = "Blur noise"
+help = "Grain amplitude"
+sample = "0.0117"
+source = "src/effects/config.rs"
+min = 0
+max = 0.2
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_passes"]
+kind = "integer"
+page = "Effects"
+label = "Blur passes"
+help = "The most levels for this window (default: [blur] passes)"
+sample = "3"
+source = "src/effects/config.rs"
+min = 1
+max = 6
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_radius"]
+kind = "number"
+page = "Effects"
+label = "Blur radius"
+help = "Corner radius of the blurred shape in logical pixels. Without it, a server-decorated window's blur follows its decoration's rounded corners and anything else is a rectangle"
+sample = "10.0"
+source = "src/effects/config.rs"
+min = 0
+max = 64
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_size"]
+kind = "number"
+page = "Effects"
+label = "Blur size"
+help = "This window's blur radius in logical pixels (default: [blur] size)"
+sample = "6.0"
+source = "src/effects/config.rs"
+min = 1
+max = 128
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_vibrancy"]
+kind = "number"
+page = "Effects"
+label = "Blur vibrancy"
+help = "Saturation boost"
+sample = "0.0"
+source = "src/effects/config.rs"
+min = 0
+max = 1
+
+[[field]]
+path = ["window_rule", "{rule}", "blur_xray"]
+kind = "bool"
+page = "Effects"
+label = "Blur xray"
+help = "Blur only what is below the windows"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "dialog"]
+kind = "bool"
+page = "Effects"
+label = "Dialog"
+help = "Whether it has a transient parent"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "app_id"]
+kind = "pattern"
+page = "Effects"
+label = "App id"
+help = "The application id (the X11 class for an X window): skarn msg windows prints it as App:"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "dialog"]
+kind = "bool"
+page = "Effects"
+label = "Dialog"
+help = "Whether it has a transient parent"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "floating"]
+kind = "bool"
+page = "Effects"
+label = "Floating"
+help = "Always true in Skarn; accepted so that rules can be shared with other compositors"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "focused"]
+kind = "bool"
+page = "Effects"
+label = "Focused"
+help = "Whether it has the keyboard focus"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "fullscreen"]
+kind = "bool"
+page = "Effects"
+label = "Fullscreen"
+help = "Whether it is fullscreen"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "maximized"]
+kind = "bool"
+page = "Effects"
+label = "Maximized"
+help = "Whether it is maximised"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "minimized"]
+kind = "bool"
+page = "Effects"
+label = "Minimized"
+help = "Whether it is minimised"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "modal"]
+kind = "bool"
+page = "Effects"
+label = "Modal"
+help = "Whether it is a modal dialog"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "program"]
+kind = "pattern"
+page = "Effects"
+label = "Program"
+help = "/proc/<pid>/comm of the client (15 characters at most)"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "sandbox_app_id"]
+kind = "pattern"
+page = "Effects"
+label = "Sandbox app id"
+help = "The Flatpak application id of a client that connected through a security context"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "server_decorated"]
+kind = "bool"
+page = "Effects"
+label = "Server decorated"
+help = "Whether Skarn draws its titlebar and border"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "tag"]
+kind = "pattern"
+page = "Effects"
+label = "Tag"
+help = "Any of its tag-window tags"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "title"]
+kind = "pattern"
+page = "Effects"
+label = "Title"
+help = "The current title. A rule that reads the title is re-evaluated whenever the title changes; one that does not costs nothing on a retitle"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "urgent"]
+kind = "bool"
+page = "Effects"
+label = "Urgent"
+help = "Whether it has asked for attention"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "workspace"]
+kind = "pattern"
+page = "Effects"
+label = "Workspace"
+help = "The workspace it is on, as the IPC names it (\"3\", \"special:magic\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "x11_class"]
+kind = "pattern"
+page = "Effects"
+label = "X11 class"
+help = "WM_CLASS class. Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "x11_instance"]
+kind = "pattern"
+page = "Effects"
+label = "X11 instance"
+help = "WM_CLASS instance. Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "x11_type"]
+kind = "pattern"
+page = "Effects"
+label = "X11 type"
+help = "The window type word of an X11 window (normal, dialog, dropdown_menu, tooltip, ...; one word). Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "exclude", "xwayland"]
+kind = "bool"
+page = "Effects"
+label = "Xwayland"
+help = "Whether it is an X11 window"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "floating"]
+kind = "bool"
+page = "Effects"
+label = "Floating"
+help = "Always true in Skarn; accepted so that rules can be shared with other compositors"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "focused"]
+kind = "bool"
+page = "Effects"
+label = "Focused"
+help = "Whether it has the keyboard focus"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "fullscreen"]
+kind = "bool"
+page = "Effects"
+label = "Fullscreen"
+help = "Whether it is fullscreen"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "maximized"]
+kind = "bool"
+page = "Effects"
+label = "Maximized"
+help = "Whether it is maximised"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "minimized"]
+kind = "bool"
+page = "Effects"
+label = "Minimized"
+help = "Whether it is minimised"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "modal"]
+kind = "bool"
+page = "Effects"
+label = "Modal"
+help = "Whether it is a modal dialog"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "opacity"]
+kind = "number"
+page = "Effects"
+label = "Opacity"
+help = "Multiplies the alpha of the window's surface tree. The bound at 0.1 keeps a typo from making a window invisible"
+sample = "0.92"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["window_rule", "{rule}", "opacity_fullscreen"]
+kind = "number"
+page = "Effects"
+label = "Opacity fullscreen"
+help = "Used instead of both while the window is fullscreen"
+sample = "1.0"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["window_rule", "{rule}", "opacity_inactive"]
+kind = "number"
+page = "Effects"
+label = "Opacity inactive"
+help = "Used instead of opacity while the window has no focus. Alone, it leaves the focused window opaque"
+sample = "0.85"
+source = "src/effects/config.rs"
+min = 0.1
+max = 1
+
+[[field]]
+path = ["window_rule", "{rule}", "output"]
+kind = "pattern"
+page = "Effects"
+label = "Output"
+help = "The output of its workspace (\"DP-1\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "program"]
+kind = "pattern"
+page = "Effects"
+label = "Program"
+help = "/proc/<pid>/comm of the client (15 characters at most)"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "sandbox_app_id"]
+kind = "pattern"
+page = "Effects"
+label = "Sandbox app id"
+help = "The Flatpak application id of a client that connected through a security context"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "server_decorated"]
+kind = "bool"
+page = "Effects"
+label = "Server decorated"
+help = "Whether Skarn draws its titlebar and border"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "tag"]
+kind = "pattern"
+page = "Effects"
+label = "Tag"
+help = "Any of its tag-window tags"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "title"]
+kind = "pattern"
+page = "Effects"
+label = "Title"
+help = "The current title. A rule that reads the title is re-evaluated whenever the title changes; one that does not costs nothing on a retitle"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "unset"]
+kind = "list"
+page = "Effects"
+label = "Unset"
+help = "Give earlier rules' values back"
+sample = "[\"opacity_inactive\"]"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "urgent"]
+kind = "bool"
+page = "Effects"
+label = "Urgent"
+help = "Whether it has asked for attention"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "workspace"]
+kind = "pattern"
+page = "Effects"
+label = "Workspace"
+help = "The workspace it is on, as the IPC names it (\"3\", \"special:magic\")"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "x11_class"]
+kind = "pattern"
+page = "Effects"
+label = "X11 class"
+help = "WM_CLASS class. Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "x11_instance"]
+kind = "pattern"
+page = "Effects"
+label = "X11 instance"
+help = "WM_CLASS instance. Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "x11_type"]
+kind = "pattern"
+page = "Effects"
+label = "X11 type"
+help = "The window type word of an X11 window (normal, dialog, dropdown_menu, tooltip, ...; one word). Never matches a Wayland window"
+sample = "\".*\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "xwayland"]
+kind = "bool"
+page = "Effects"
+label = "Xwayland"
+help = "Whether it is an X11 window"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["workspaces", "back_and_forth"]
+kind = "bool"
+page = "Workspaces"
+label = "Back and forth"
+help = "Focusing the workspace already shown (by number or name) goes back to the one shown before it."
+sample = "false"
+source = "src/workspace/config.rs"
+default = "false"
+
+[[field]]
+path = ["workspaces", "focus_follows_pointer"]
+kind = "bool"
+page = "Workspaces"
+label = "Focus follows pointer"
+help = "The output the pointer moves onto becomes the focused output: where workspace actions act and new windows open."
+sample = "true"
+source = "src/workspace/config.rs"
+default = "true"
+
+[[field]]
+path = ["workspaces", "hide_special_on_switch"]
+kind = "bool"
+page = "Workspaces"
+label = "Hide special on switch"
+help = "Switching an output's workspace hides the special workspace shown over it."
+sample = "true"
+source = "src/workspace/config.rs"
+default = "true"
+
+[[field]]
+path = ["workspaces", "on_other_output"]
+kind = "enum"
+page = "Workspaces"
+label = "On other output"
+help = "Focusing a workspace another output shows:   \"swap\"  bring it here; the other output shows what this one showed;   \"pull\"  bring it here; the other output goes back to its previous workspace           (or another hidden one, or a new empty one);   \"jump\"  move the focus to the other output instead."
+sample = "\"swap\""
+source = "src/workspace/config.rs"
+default = "\"swap\""
+choices = ["swap", "pull", "jump"]
+
+[[field]]
+path = ["workspaces", "rules", "{workspace}", "name"]
+kind = "string"
+page = "Workspaces"
+label = "Name"
+help = "Name for workspaces. Reset removes the local override."
+sample = "\".*\""
+source = "src/workspace/config.rs"
+
+[[field]]
+path = ["workspaces", "rules", "{workspace}", "output"]
+kind = "string"
+page = "Workspaces"
+label = "Output"
+help = "Output for workspaces. Reset removes the local override."
+sample = "\".*\""
+source = "src/workspace/config.rs"
+
+[[field]]
+path = ["workspaces", "rules", "{workspace}", "persistent"]
+kind = "bool"
+page = "Workspaces"
+label = "Persistent"
+help = "Persistent for workspaces. Reset removes the local override."
+sample = "false"
+source = "src/workspace/config.rs"
+default = "false"
+
+[[field]]
+path = ["workspaces", "suspend_hidden"]
+kind = "bool"
+page = "Workspaces"
+label = "Suspend hidden"
+help = "Windows of hidden workspaces are told they are suspended (they may stop drawing) while nothing captures them."
+sample = "true"
+source = "src/workspace/config.rs"
+default = "true"
+
+[[field]]
+path = ["workspaces", "wrap"]
+kind = "bool"
+page = "Workspaces"
+label = "Wrap"
+help = "\"+1\" and \"-1\" (the output's next and previous workspace) wrap around at the ends."
+sample = "true"
+source = "src/workspace/config.rs"
+default = "true"
