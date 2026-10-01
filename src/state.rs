@@ -1301,9 +1301,25 @@ impl CompositorHandler for Skarn {
                             .buffer_delta
                             .take()
                     });
-                    if let Some(offset) = buffer_offset {
+                    // A zero offset (Qt sends one with its frames) moves nothing; and a real one
+                    // must not raise the window: `map_window` puts it on top of the stack, so a
+                    // window behind others that repainted (a hover highlight) was drawn in front
+                    // of them without being activated.
+                    if let Some(offset) = buffer_offset.filter(|offset| *offset != Point::default()) {
                         if let Some(location) = self.space.element_location(&window) {
+                            let stack: Vec<Window> = self.space.elements().cloned().collect();
+                            let above: Vec<Window> = stack
+                                .iter()
+                                .skip_while(|other| **other != window)
+                                .skip(1)
+                                .cloned()
+                                .collect();
                             self.map_window(&window, location + offset, false);
+                            // Back where it was in the stack: what was above it is raised again,
+                            // in order.
+                            for other in &above {
+                                self.space.raise_element(other, false);
+                            }
                             // An X client has to be told where it ended up.
                             self.configure_x11_from_space(&window);
                         }
