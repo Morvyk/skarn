@@ -1088,3 +1088,58 @@ fn backdrops_are_in_the_list_only_where_they_can_show() {
     assert_eq!(backdrops_in(&list), 0, "a fullscreen output has no backdrop");
     assert_eq!(content.xray_start, None);
 }
+
+/// A fullscreen window that covers its output is the only window in the list; once another
+/// window has the focus the list is the composited scene again, with that window in front of it
+/// (the list is front to back), and the output no longer reports a covering window (what turns
+/// off `vrr = "auto"` and direct scanout). Focusing it again brings the short list back.
+#[test]
+fn a_fullscreen_window_that_lost_the_focus_is_in_the_list_behind_the_focused_one() {
+    use smithay::{
+        backend::renderer::element::{Element, Id},
+        wayland::seat::WaylandFocus,
+    };
+
+    let Some((mut world, _parked)) = world(1.0) else {
+        return;
+    };
+    let c = world.c.clone();
+    let windows: Vec<Window> = world.harness.state.space.elements().cloned().collect();
+    let a = windows.iter().find(|window| **window != c).unwrap().clone();
+    let mut context = super::context::BlurContext::default();
+    let position = |list: &[crate::backend::render_elements::SkarnRenderElement], window: &Window| {
+        let own = Id::from_wayland_resource(&*window.wl_surface().unwrap());
+        list.iter().position(|element| *element.id() == own)
+    };
+
+    world.harness.state.fullscreen_window_request(&a, None);
+    world.app.sync(&mut world.harness);
+    pump_for(&mut world.harness, Duration::from_millis(150));
+    world
+        .harness
+        .state
+        .activate_window(&a, crate::workspace::ActivationSource::Bind);
+    let (covering, content) = list_with_blur(&mut world, &mut context);
+    assert!(content.fullscreen_window);
+    assert!(position(&covering, &a).is_some());
+    assert!(position(&covering, &c).is_none(), "nothing else is drawn while it covers");
+
+    world
+        .harness
+        .state
+        .activate_window(&c, crate::workspace::ActivationSource::Bind);
+    let (uncovered, content) = list_with_blur(&mut world, &mut context);
+    assert!(!content.fullscreen_window, "no covering window: no VRR, no direct scanout");
+    let (at_c, at_a) = (position(&uncovered, &c).unwrap(), position(&uncovered, &a).unwrap());
+    assert!(at_c < at_a, "the window that took the focus is in front of the fullscreen one");
+    assert!(uncovered.len() > covering.len());
+
+    world
+        .harness
+        .state
+        .activate_window(&a, crate::workspace::ActivationSource::Bind);
+    let (again, content) = list_with_blur(&mut world, &mut context);
+    assert!(content.fullscreen_window);
+    assert_eq!(again.len(), covering.len(), "the short list is back");
+    assert!(position(&again, &c).is_none());
+}
