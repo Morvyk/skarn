@@ -39,6 +39,29 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut content = column![text(app.model.page.clone()).size(28)]
         .spacing(18)
         .padding(20);
+    if app.model.page == "Monitors" && app.model.search.is_empty() {
+        use crate::monitor_canvas::{Canvas, Edit};
+        content = content.push(iced::widget::canvas(Canvas { layout: &app.monitors }).width(Fill).height(330))
+            .push(row![button("Fit displays").on_press(Message::Monitor(Edit::Fit)), button("Arrange displays").on_press(Message::Monitor(Edit::Arrange))].spacing(8))
+            .push(text("Drag displays to connect their edges. Arrows move by 1 pixel; Shift moves by 10. Scroll to zoom, middle-drag to pan.").size(13));
+        if !app.monitors.valid() {
+            content = content.push(text("The current layout has overlaps or disconnected groups. Arrange displays to preview a connected layout."));
+        }
+        if let Some(monitor) = app.monitors.selected() {
+            content = content.push(
+                text(format!(
+                    "Selected: {}{}",
+                    monitor.name,
+                    if monitor.connected {
+                        ""
+                    } else {
+                        " (disconnected)"
+                    }
+                ))
+                .size(18),
+            );
+        }
+    }
     if app.model.page == "Advanced" {
         content = content.push(
             text(

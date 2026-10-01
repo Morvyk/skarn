@@ -703,3 +703,13 @@ real device ranges, device identity checks, bounded subprocesses and explicit er
 Hardware controls will be connected to the Monitors page in SET.4. No host hardware
 was queried or modified. Also fixed post-save reconciliation when an editor changes
 the file while the save worker is busy; the validated candidate is checked for changes.
+
+2026-10-01, SET.3: added the pure logical geometry solver, selected-connector model
+and iced monitor canvas. Shared-edge connectivity excludes corner-only contact;
+placements preserve stationary monitors, reject impossible bridges and support
+negative coordinates and fractional/rotated sizes. Canvas input covers drag ghosts,
+alignment guides, arrows/Shift, cursor-anchored zoom, middle-button pan and Fit.
+Configured disconnected outputs remain visible without invented modes. Geometry
+checks include 2,000 deterministic randomized placements and idempotence; an actual
+iced canvas simulator exercises drag and keyboard input, with separate hotplug and
+viewport tests. Live IPC snapshots and output controls are connected in SET.4.

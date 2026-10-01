@@ -24,6 +24,7 @@ pub enum Message {
     Help(usize),
     Key(iced::keyboard::Event),
     Icons(Vec<Option<iced::widget::svg::Handle>>),
+    Monitor(crate::monitor_canvas::Edit),
 }
 
 pub struct App {
@@ -34,6 +35,8 @@ pub struct App {
     pub invalid_source: Option<String>,
     pub expanded_help: BTreeSet<usize>,
     pub icons: Vec<Option<iced::widget::svg::Handle>>,
+    pub monitors: skarn_settings::monitors::Layout,
+    pub live_monitors: Vec<skarn_settings::monitors::Monitor>,
     session: Arc<Mutex<SaveSession>>,
 }
 
@@ -49,6 +52,7 @@ impl App {
                 (model, Some(source), error)
             }
         };
+        let monitors = skarn_settings::monitors::Layout::configured(&model.document);
         Ok(Self {
             model,
             options,
@@ -57,12 +61,24 @@ impl App {
             invalid_source,
             expanded_help: BTreeSet::new(),
             icons: Vec::new(),
+            monitors,
+            live_monitors: Vec::new(),
             session: Arc::new(Mutex::new(session)),
         })
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Monitor(edit) if !self.saving => {
+                use crate::monitor_canvas::Edit;
+                match edit {
+                    Edit::Select(name) => self.monitors.selected = Some(name),
+                    Edit::Fit => self.monitors.fit_revision += 1,
+                    Edit::Rejected => self.report = "That position would separate or overlap enabled displays. Their edges must stay connected.".into(),
+                    Edit::Move(name, position) => self.move_monitors(vec![(name, position)]),
+                    Edit::Arrange => self.move_monitors(self.monitors.arranged()),
+                }
+            }
             Message::Icons(icons) => self.icons = icons,
             Message::Help(index) => {
                 if !self.expanded_help.remove(&index) {
@@ -87,11 +103,18 @@ impl App {
                     self.report = error;
                 }
             }
-            Message::Undo if !self.saving => self.model.undo(),
-            Message::Redo if !self.saving => self.model.redo(),
+            Message::Undo if !self.saving => {
+                self.model.undo();
+                self.refresh_monitors();
+            }
+            Message::Redo if !self.saving => {
+                self.model.redo();
+                self.refresh_monitors();
+            }
             Message::Discard if !self.saving => {
                 if let Ok(model) = Model::new(self.model.document.original()) {
                     self.model = model;
+                    self.refresh_monitors();
                 }
             }
             Message::Apply
@@ -149,6 +172,7 @@ impl App {
                     {
                         Ok(()) => {
                             self.invalid_source = None;
+                            self.refresh_monitors();
                             self.session.lock().unwrap().base = snapshot;
                             self.report = if self.model.conflicts.is_empty() {
                                 "Reloaded an external edit; your other changes were retained."
@@ -176,6 +200,55 @@ impl App {
 
     pub fn view(&self) -> Element<'_, Message> {
         view::view(self)
+    }
+
+    fn refresh_monitors(&mut self) {
+        let mut live = self.live_monitors.clone();
+        let base = skarn_settings::document::Document::parse(self.model.document.original()).ok();
+        for monitor in &mut live {
+            let path = skarn_settings::document::key_path(&["outputs", &monitor.name, "position"]);
+            let value = self.model.document.value(&path).and_then(|v| v.as_value());
+            let previous = base
+                .as_ref()
+                .and_then(|base| base.value(&path))
+                .and_then(|v| v.as_value());
+            if value.map(toml_edit::Value::to_string) != previous.map(toml_edit::Value::to_string) {
+                if let (Some(rect), Some(array)) =
+                    (&mut monitor.rect, value.and_then(|v| v.as_array()))
+                {
+                    if let (Some(x), Some(y)) = (
+                        array.get(0).and_then(|v| v.as_integer()),
+                        array.get(1).and_then(|v| v.as_integer()),
+                    ) {
+                        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                            rect.x = x;
+                            rect.y = y;
+                        }
+                    }
+                }
+            }
+        }
+        self.monitors.reconcile(&self.model.document, live);
+    }
+
+    fn move_monitors(&mut self, positions: Vec<(String, [i32; 2])>) {
+        let result = self.model.transaction(|doc| {
+            for (name, position) in &positions {
+                let array: toml_edit::Array = position.iter().map(|n| i64::from(*n)).collect();
+                doc.set(
+                    &skarn_settings::document::key_path(&["outputs", name, "position"]),
+                    Some(array.into()),
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.report = error;
+            return;
+        }
+        for (name, position) in positions {
+            self.monitors.move_to(&name, position);
+        }
     }
     pub fn theme(&self) -> Theme {
         theme::from_document(&self.model.document)
