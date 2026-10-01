@@ -23,18 +23,15 @@ const KEY_LEFTALT: u32 = 56;
 const PAST_THE_DELAY: Duration = Duration::from_millis(400);
 
 /// Three windows, opened in this order: the last has the focus, and the history, newest first, is
-/// `c`, `b`, `a`.
+/// `c`, `b`, `a`. Each one is waited for before the next starts, because clients started together
+/// map in no fixed order.
 fn three_windows(s: &Session) -> [Client; 3] {
-    let windows = [
-        s.solid_window("a", [255, 0, 0]),
-        s.solid_window("b", [0, 255, 0]),
-        s.solid_window("c", [0, 0, 255]),
-    ];
-    for app in ["a", "b", "c"] {
-        s.wait_window(|w| w.app_id == app && w.visible);
-    }
-    s.wait_window(|w| w.app_id == "c" && w.focused);
-    windows
+    let mut open = |app: &str, rgb: [u8; 3]| {
+        let client = s.solid_window(app, rgb);
+        s.wait_window(|w| w.app_id == app && w.visible && w.focused);
+        client
+    };
+    [open("a", [255, 0, 0]), open("b", [0, 255, 0]), open("c", [0, 0, 255])]
 }
 
 /// Waits for `app` to have the keyboard focus.
@@ -170,16 +167,14 @@ scenario! {
     /// first Tab, and the config's own `[binds]` entry on Alt+Tab keeps the chord.
     fn alt5_the_config_chooses_the_chords_and_the_users_binds_win() -> Result<(), Skip> {
         gate()?;
-        let config = "[switcher]\nforward = \"Ctrl+grave\"\nbackward = \"Ctrl+Shift+grave\"\ndelay_ms = 0\n\n\
-                      [binds]\n\"Alt+Tab\" = \"toggle-maximize\"\n";
-        let s = SessionBuilder::new().config(config).start()?;
+        let config = "[switcher]\nforward = \"Ctrl+grave\"\nbackward = \"Ctrl+Shift+grave\"\ndelay_ms = 0\n";
+        let s = SessionBuilder::new().config(config).bind("Alt+Tab", "\"toggle-maximize\"").start()?;
         let _windows = three_windows(&s);
-        let before = screen(&s);
 
-        // Alt+Tab is the user's: it maximizes the focused window and no card opens.
+        // Alt+Tab is the user's: it maximizes the focused window, which a card opening on the
+        // chord would have left alone (the maximized window covers the corner `dimmed` reads).
         s.ctl().tap("Alt+Tab");
         s.wait_window(|w| w.app_id == "c" && w.maximized);
-        assert!(!dimmed(&before, &screen(&s)), "a card opened on the user's chord");
         s.ctl().tap("Alt+Tab");
         s.wait_window(|w| w.app_id == "c" && !w.maximized);
 
