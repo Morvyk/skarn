@@ -345,6 +345,39 @@ The headless backend allocates real offscreen targets and emits real IPC deltas;
 failures exercise rollback. Hardware-only capabilities remain accurately unsupported. This proves
 the application transaction without asserting that a headless result proves real DRM modesetting.
 
+### KDE comparison requested by the user
+
+Checked KDE's Plasma 6.7.5 sources and the corresponding development code on 2026-10-01. KScreen
+uses the same visible interaction proposed here: apply the change, show Keep/Revert for 15 seconds,
+and revert automatically if the countdown finishes. Revert initially has keyboard focus; Escape
+rejects, and incidental clicks cannot accept the dialog. The countdown is a QML timer **in the
+settings client**. [KScreen confirmation UI](https://github.com/KDE/kscreen/blob/v6.7.5/kcm/ui/main.qml)
+
+The client keeps a previous configuration snapshot. Its revert function selects that snapshot and
+calls the normal save/apply operation again. Keep closes the dialog and stops the countdown; it
+does not confirm a compositor-owned lease. [KScreen apply/revert](https://github.com/KDE/kscreen/blob/v6.7.5/kcm/kcm.cpp),
+[snapshot](https://github.com/KDE/kscreen/blob/v6.7.5/kcm/config_handler.h).
+
+KWin applies the request and returns success/failure; destruction of the Wayland configuration
+resource deletes the request object without restoring the old configuration. Its normal apply
+path updates the output configuration store before the settings client's Keep decision.
+[KWin output management](https://github.com/KDE/kwin/blob/v6.7.5/src/wayland/outputmanagement_v2.cpp),
+[configuration application](https://github.com/KDE/kwin/blob/v6.7.5/src/workspace.cpp).
+Consequently, this inspected confirmation path does not itself guarantee rollback if the settings
+process crashes: that is an inference from ownership/lifetime, not a crash test run against KDE.
+Backend rejection/recovery is a separate mechanism from the human confirmation countdown.
+
+KWin also has integration tests using its virtual output backend, including disabling, moving,
+scaling and restoring outputs. This supports the proposed testing direction, without establishing
+that KDE tests this exact client-death scenario.
+[Output-change integration tests](https://github.com/KDE/kwin/blob/v6.7.5/autotests/integration/outputchanges_test.cpp).
+
+Recommendation: follow KDE's visible confirmation behavior and prior-state restoration. Keep
+Skarn's proposed compositor-owned timer to meet this brief's disconnected-client requirement,
+and save the file only after Keep as the brief specifies. KDE is useful implementation evidence,
+but its current client-owned countdown is not evidence that Q1's recovery guarantee already
+exists elsewhere. The user requested this comparison; Q1 still awaits an answer.
+
 ## 7. Brightness
 
 ### Software brightness (mandatory)
@@ -645,5 +678,6 @@ behavior and any remaining work; it cannot declare all nine packages complete af
 | 2026-10-01 D10 | Physical brightness remains device state; software brightness is the persistent compositor setting. Captures remain undimmed. | Proposed implementation semantics, documented in §7. |
 | 2026-10-01 Q1 | Add compositor-owned preview leases with bounded persistence handoff, restore previous overrides, and extend headless reconfiguration. | **Ask before building.** Changes the brief's literal app timer/reset mechanism and expands backend/IPC scope; §6 is the reviewable proposal. |
 | 2026-10-01 D11 | Install private helper binaries plus a public settings command symlink and icon; use preview PNG tests as the chooser currently does. | Reconciles command/install requirements with actual repository conventions. |
+| 2026-10-01 D12 | Consulted KScreen/KWin 6.7.5 and development sources at the user's request. Adopt the 15-second confirmation UX and prior-state restoration; KDE's timer is client-owned, whereas this brief also requires rollback after disconnection. | Evidence and recommendation added to §6; Q1 remains pending. |
 
 No approval is inferred for Q1. All five user answers above are settled and must not be asked again.
