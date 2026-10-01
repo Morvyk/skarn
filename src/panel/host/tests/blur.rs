@@ -368,6 +368,7 @@ fn pixel(image: &Image, x: i32, y: i32) -> [f32; 3] {
 
 /// The largest channel difference between `screen` and the CPU reference of the backdrop of
 /// `region`, from `beneath`, over a grid inside the region inset by `inset` pixels.
+#[allow(clippy::too_many_arguments)]
 fn error_against_reference(
     world: &World,
     screen: &Image,
@@ -415,8 +416,8 @@ fn error_against_reference(
                     style.radii.map(|r| r * f),
                     style.blur * f,
                 );
-                for k in 0..3 {
-                    expected[k] *= 1.0 - coverage * f32::from(style.color.a) / 255.0;
+                for value in &mut expected {
+                    *value *= 1.0 - coverage * f32::from(style.color.a) / 255.0;
                 }
             }
             if let Some((colour, alpha)) = over {
