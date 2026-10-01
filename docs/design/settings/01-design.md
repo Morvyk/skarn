@@ -691,3 +691,15 @@ action catalogue. The file engine preserves comments and original line endings, 
 same-directory temporary file, checks concurrent changes, retains the first backup and watches
 external edits with inotify. Simulator tests cover navigation and editing without a display.
 Dedicated monitor/hotkey/rule editors remain assigned to their later packages.
+
+2026-10-01, SET.2: added validated per-output software brightness (default 1.0),
+IPC reporting/patches, a damage-tracked FP16 scene and a final SDR/PQ linear-light
+resolve. At 1.0 no extra composition is allocated; dimmed outputs clear every scanout
+flag. Vulkan validation ran 329 renderer checks with no failures or validation hazards,
+including final brightness and undimmed source readbacks. A real isolated headless
+scenario confirmed dimmed display pixels and an undimmed native screenshot.
+The unprivileged hardware helper has fixture-tested DDC/CI/backlight discovery,
+real device ranges, device identity checks, bounded subprocesses and explicit errors.
+Hardware controls will be connected to the Monitors page in SET.4. No host hardware
+was queried or modified. Also fixed post-save reconciliation when an editor changes
+the file while the save worker is busy; the validated candidate is checked for changes.

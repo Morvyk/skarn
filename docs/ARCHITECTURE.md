@@ -1732,3 +1732,21 @@ Remaining from before: pinned or sticky and always-on-top windows; wheel binding
 workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file beside the SDR screenshot;
 animations; a window switcher; keyboard-driven window placement; linear-light compositing (blending
 currently happens in the encoded space; only the blur is linear); multi-GPU.
+
+### Software display brightness
+
+`[outputs.NAME] brightness` is a final presentation multiplier in the range 0.05–1.0,
+with default 1.0. It is validated by the config parser and runtime output patch parser,
+reported in IPC outputs, and advertised by the `software-brightness` feature.
+At 1.0 the existing scene/scanout path is unchanged. Otherwise every scene element,
+including the cursor and overlays, is composed into a damage-tracked FP16 texture;
+one final resolve decodes the output transfer curve, multiplies linear light and
+re-encodes it. All scanout flags are cleared. The original element states still own
+presentation feedback. Brightness does not change preferred image descriptions,
+HDR metadata, SDR reference white or the scenes used by screenshots and recording.
+
+The private `skarn-settings-hardware` process provides DDC/CI and laptop backlight
+controls separately. It uses existing permissions, fixed VCP 10 operations with
+explicit I2C buses, real current/maximum values, device tokens, stale-identity checks,
+bounded subprocesses, and no idle polling. Sysfs and ddcutil fixtures exercise it
+without querying the host's hardware. The protocol is in `settings/src/hardware_protocol.rs`.

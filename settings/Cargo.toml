@@ -16,7 +16,8 @@ path = "src/main.rs"
 required-features = ["ui"]
 
 [features]
-default = ["ui"]
+default = ["ui", "hardware"]
+hardware = ["dep:serde_json", "dep:rustix"]
 ui = ["dep:iced", "dep:skarn-ipc", "dep:serde_json", "dep:rustix", "dep:tracing", "dep:tracing-subscriber", "dep:chrono", "dep:freedesktop-icons"]
 
 [dependencies]
@@ -34,3 +35,8 @@ freedesktop-icons = { version = "0.4", optional = true, default-features = false
 [dev-dependencies]
 tempfile = { version = "3", default-features = false }
 iced_test = { version = "0.14", default-features = false }
+
+[[bin]]
+name = "skarn-settings-hardware"
+path = "src/hardware/main.rs"
+required-features = ["hardware"]
