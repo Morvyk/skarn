@@ -365,6 +365,43 @@ scenario! {
 }
 
 scenario! {
+    /// A Windows scRGB client (`create_windows_scrgb`, extended linear sRGB, 1.0 = 80 cd/m²) on an
+    /// HDR output reads back at the luminances it painted: 8-bit codes are linear light there, so
+    /// grey 40 cd/m² on its left and 80 cd/m² (code 255) on its right.
+    fn hl7_scrgb_client_on_an_hdr_output() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .hdr_output("HEADLESS-1", 1920, 1080, 60)
+            .config("[outputs.HEADLESS-1]\nhdr = \"on\"\n")
+            .start()?;
+        let scrgb = s.spawn(&[
+            "e2e-pq-window", "--scrgb", "--app-id", "scrgb", "--size", "1200x600", "--nits", "40", "--highlight", "80",
+        ]);
+        let ready = scrgb.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        assert_eq!(ready["scrgb"], true, "{ready}");
+        let window = s.wait_window(|w| w.app_id == "scrgb" && w.visible);
+        let outputs = s.ipc().outputs();
+        let out = output(&outputs, "HEADLESS-1");
+        s.park_pointer();
+        s.wait_idle();
+        let (encoded, _) = readback_encoded(&s, "HEADLESS-1", Some(LogicalRect::new(0, 0, 8, 8)));
+        assert_eq!(encoded, "pq16");
+        let geometry = window.geometry;
+        let strip = |x: i32| {
+            LogicalRect::new(geometry.x - out.logical.x + x, geometry.y - out.logical.y + 20, 150, geometry.height - 40)
+        };
+        // Code 127 of 255 is 39.8 cd/m².
+        let (_, left) = readback_encoded(&s, "HEADLESS-1", Some(strip(20)));
+        assert_pq_grey(&left, 40.0, 4.0, "the scRGB client at 40 cd/m²");
+        let (_, right) = readback_encoded(&s, "HEADLESS-1", Some(strip(geometry.width - 170)));
+        assert_pq_grey(&right, 80.0, 4.0, "the scRGB client at 80 cd/m²");
+        Ok(())
+    }
+}
+
+scenario! {
     /// HL-7 with `hdr = "auto"`: the output is SDR until a PQ client shows, HDR while it does, and
     /// SDR again `auto_hdr_timeout` after it went; an output without `,hdr` stays SDR.
     fn hl7_auto_hdr_follows_a_pq_client() -> Result<(), Skip> {

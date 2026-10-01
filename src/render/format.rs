@@ -269,6 +269,12 @@ mod tests {
             assert_eq!(advertised.contains(format), !rgb10, "{format:?}");
             assert!(support.supports_texture(*format), "withheld formats remain importable");
         }
+        // Windows scRGB clients (Wine's swapchain) need the FP16 formats (AB4H / XB4H).
+        for code in [Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f] {
+            for modifier in [Modifier::Linear, Modifier::from(0x0300_0000_00e0_8014)] {
+                assert!(advertised.contains(&Format { code, modifier }), "{code:?} {modifier:?}");
+            }
+        }
         for driver in [vk::DriverId::MESA_RADV, vk::DriverId::INTEL_OPEN_SOURCE_MESA, vk::DriverId::MESA_NVK] {
             assert!(client_dmabuf_formats(&formats, driver).iter().eq(formats.iter()));
         }
