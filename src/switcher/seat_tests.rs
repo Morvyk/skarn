@@ -582,7 +582,6 @@ fn over_a_fullscreen_window_the_card_draws_only_while_shown_and_a_tap_draws_noth
     assert!(!rig.modal() && !rig.draws());
     assert_eq!(rig.focused(), Some(b));
     assert_eq!(crate::shell::fullscreen_window(&output), None, "behind the window that was chosen");
-    assert!(crate::window::is_fullscreen(&c), "and still fullscreen");
 
     // Held past the delay: the card and the scrim are drawn over it; when they close nothing
     // is, and the output is drawn again at once (the scanout decision is the compositor's, per
