@@ -31,7 +31,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use skarn_e2e::testctl::{OutputEffects, Press};
+use skarn_e2e::testctl::OutputEffects;
 use skarn_e2e::*;
 
 const OUT: &str = "HEADLESS-1";
@@ -61,9 +61,16 @@ fn session(config: &str) -> Result<Session, Skip> {
 
 fn session_with(builder: SessionBuilder, config: &str) -> Result<Session, Skip> {
     // A scenario's own `[blur]` table keeps the pure look and adds its keys.
-    let text =
-        if config.contains("[blur]\n") { config.replacen("[blur]\n", PURE, 1) } else { format!("{PURE}\n{config}") };
-    builder.no_outputs().output(OUT, WIDTH as i32, HEIGHT as i32, 60).config(&text).start()
+    let text = if config.contains("[blur]\n") {
+        config.replacen("[blur]\n", PURE, 1)
+    } else {
+        format!("{PURE}\n{config}")
+    };
+    builder
+        .no_outputs()
+        .output(OUT, WIDTH, HEIGHT, 60)
+        .config(&text)
+        .start()
 }
 
 /// Polls `check` until it gives `Ok`, for `PATIENCE`; panics with the last complaint.
@@ -139,30 +146,24 @@ fn blend(colour: [u8; 3], a: f64, behind: [f64; 3]) -> [f64; 3] {
     out
 }
 
-/// The alpha an `--alpha A` buffer really has: the byte over 255.
-fn byte_alpha(a: f32) -> f64 {
-    f64::from((a * 255.0).round()) / 255.0
-}
-
-/// The premultiplied colour byte of an `--alpha` window (`round(c * a / 255)`) over 255.
-fn premultiplied(colour: [u8; 3], a: f32) -> [f64; 3] {
-    let byte = f64::from((a * 255.0).round());
-    colour.map(|c| (f64::from(c) * byte / 255.0).round())
-}
-
-/// A translucent window over `behind`: the exact blend of a premultiplied `--alpha` window.
-fn translucent(colour: [u8; 3], a: f32, behind: [f64; 3]) -> [f64; 3] {
-    let pm = premultiplied(colour, a);
-    let alpha = byte_alpha(a);
-    [0, 1, 2].map(|n| pm[n] + behind[n] * (1.0 - alpha))
-}
-
 /// The wallpaper: a `--split` background layer (`extra` adds probe options), painted on the output
 /// once this returns.
 fn wallpaper(s: &Session, left: [u8; 3], right: [u8; 3], extra: &[&str]) -> Client {
-    let (l, r) = (Rgb(left[0], left[1], left[2]).hex(), Rgb(right[0], right[1], right[2]).hex());
-    let mut args =
-        vec!["e2e-probe", "layer", "--output", OUT, "--background", "--fill", "--namespace", WALLPAPER, "--split"];
+    let (l, r) = (
+        Rgb(left[0], left[1], left[2]).hex(),
+        Rgb(right[0], right[1], right[2]).hex(),
+    );
+    let mut args = vec![
+        "e2e-probe",
+        "layer",
+        "--output",
+        OUT,
+        "--background",
+        "--fill",
+        "--namespace",
+        WALLPAPER,
+        "--split",
+    ];
     args.extend([l.as_str(), r.as_str()]);
     args.extend_from_slice(extra);
     let client = s.spawn(&args);
@@ -174,7 +175,14 @@ fn wallpaper(s: &Session, left: [u8; 3], right: [u8; 3], extra: &[&str]) -> Clie
 
 /// A window of `app_id` of `size` at `(x, y)` (its client area), mapped and placed; `options` go to
 /// the probe.
-fn place(s: &Session, app_id: &str, rgb: [u8; 3], at: (i32, i32), size: (i32, i32), options: &[&str]) -> (Client, Window) {
+fn place(
+    s: &Session,
+    app_id: &str,
+    rgb: [u8; 3],
+    at: (i32, i32),
+    size: (i32, i32),
+    options: &[&str],
+) -> (Client, Window) {
     let text = format!("{}x{}", size.0, size.1);
     let mut args = vec!["--size", text.as_str()];
     args.extend_from_slice(options);
@@ -228,14 +236,6 @@ fn effects_of(s: &Session, app_id: &str) -> skarn_ipc::model::Effects {
 fn reload(s: &Session, text: &str) -> Result<Value, String> {
     std::fs::write(s.config_path(), text).expect("cannot write the config");
     s.ipc().action(json!("reload-config")).map_err(|err| err.to_string())
-}
-
-/// The session's own config text (what the harness generated) with `extra` appended.
-fn config_with(s: &Session, extra: &str) -> String {
-    let mut text = std::fs::read_to_string(s.config_path()).expect("the session's config");
-    text.push('\n');
-    text.push_str(extra);
-    text
 }
 
 /// The client area of `window`, `margin` pixels in from every edge, as the rectangle to read.
@@ -494,15 +494,20 @@ fn check_profile(p: &[Rgb], shows: f64, width: std::ops::RangeInclusive<usize>) 
     let behind = |q: Rgb| f64::from(q.0) / shows;
     macro_rules! ensure {
         ($cond:expr, $($why:tt)*) => {
-            if !$cond {
-                return Err(format!($($why)*));
+            match $cond {
+                true => {}
+                false => return Err(format!($($why)*)),
             }
         };
     }
     let (a, b) = (f64::from(LEFT[0]), f64::from(RIGHT[0]));
     let shown = |v: f64| v * shows;
     let far = 2.5;
-    ensure!((f64::from(p[0].0) - shown(a)).abs() <= far, "left end {} is not the flat {a}", p[0].hex());
+    ensure!(
+        (f64::from(p[0].0) - shown(a)).abs() <= far,
+        "left end {} is not the flat {a}",
+        p[0].hex()
+    );
     ensure!(
         (f64::from(p[p.len() - 1].0) - shown(b)).abs() <= far,
         "right end {} is not the flat {b}",
@@ -511,11 +516,20 @@ fn check_profile(p: &[Rgb], shows: f64, width: std::ops::RangeInclusive<usize>) 
     let centre = p.len() / 2;
     // Grey stays grey.
     for (i, q) in p.iter().enumerate() {
-        ensure!(q.0.abs_diff(q.1) <= 1 && q.0.abs_diff(q.2) <= 1, "pixel {i} is not grey: {}", q.hex());
+        ensure!(
+            q.0.abs_diff(q.1) <= 1 && q.0.abs_diff(q.2) <= 1,
+            "pixel {i} is not grey: {}",
+            q.hex()
+        );
     }
     // Monotonic, up to a level of quantisation noise.
     for i in 1..p.len() {
-        ensure!(p[i].0 + 1 >= p[i - 1].0, "the profile falls at {i}: {} then {}", p[i - 1].hex(), p[i].hex());
+        ensure!(
+            p[i].0 + 1 >= p[i - 1].0,
+            "the profile falls at {i}: {} then {}",
+            p[i - 1].hex(),
+            p[i].hex()
+        );
     }
     // Point-symmetric in linear light: lin(p[c + d]) + lin(p[c - 1 - d]) = lin(a) + lin(b).
     let total = linear(a) + linear(b);
@@ -531,11 +545,20 @@ fn check_profile(p: &[Rgb], shows: f64, width: std::ops::RangeInclusive<usize>) 
     // The midpoint is the mean in linear light.
     let mid = encode((linear(a) + linear(b)) / 2.0);
     let have = (behind(p[centre - 1]) + behind(p[centre])) / 2.0;
-    ensure!((have - mid).abs() <= 4.0, "the midpoint is {have:.1}, the linear mean {mid:.1}");
+    ensure!(
+        (have - mid).abs() <= 4.0,
+        "the midpoint is {have:.1}, the linear mean {mid:.1}"
+    );
     // A real blur: intermediate pixels near the edge, a transition of a sensible width.
-    let (lo, hi) = (shown(a) + 0.1 * (shown(b) - shown(a)), shown(a) + 0.9 * (shown(b) - shown(a)));
+    let (lo, hi) = (
+        shown(a) + 0.1 * (shown(b) - shown(a)),
+        shown(a) + 0.9 * (shown(b) - shown(a)),
+    );
     let inside = p.iter().filter(|q| f64::from(q.0) > lo && f64::from(q.0) < hi).count();
-    ensure!(width.contains(&inside), "{inside} pixels between 10 % and 90 % (expected {width:?})");
+    ensure!(
+        width.contains(&inside),
+        "{inside} pixels between 10 % and 90 % (expected {width:?})"
+    );
     Ok(())
 }
 
@@ -660,7 +683,14 @@ fn edge_of(s: &Session, y: i32) -> Edge {
 /// Waits until the glass window shows (its left interior is the flat colour behind it at 80 %).
 fn wait_glass(s: &Session, window: &Window) {
     let shown = [f64::from(LEFT[0]) * GLASS_SHOWS; 3];
-    wait_pixel(s, "the glass window", window.geometry.x + 10, window.geometry.y + 100, shown, 2.0);
+    wait_pixel(
+        s,
+        "the glass window",
+        window.geometry.x + 10,
+        window.geometry.y + 100,
+        shown,
+        2.0,
+    );
 }
 
 /// One row of EF-6: a session with `config`, the wallpaper, and a glass window `case` over the edge
@@ -668,7 +698,11 @@ fn wait_glass(s: &Session, window: &Window) {
 fn case(config: &str, region: &str) -> Result<(Session, Client, Window, Client), Skip> {
     let s = session(config)?;
     let wall = wallpaper(&s, LEFT, RIGHT, &[]);
-    let extra: Vec<&str> = if region.is_empty() { vec![] } else { vec!["--bg-effect", region] };
+    let extra: Vec<&str> = if region.is_empty() {
+        vec![]
+    } else {
+        vec!["--bg-effect", region]
+    };
     let (client, window) = glass(&s, "case", EDGE - 200, &extra);
     s.park_pointer();
     wait_glass(&s, &window);
@@ -677,7 +711,11 @@ fn case(config: &str, region: &str) -> Result<(Session, Client, Window, Client),
 }
 
 fn covered(fx: &OutputEffects) -> i64 {
-    fx.list[0].shape.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum()
+    fx.list[0]
+        .shape
+        .iter()
+        .map(|r| i64::from(r.width) * i64::from(r.height))
+        .sum()
 }
 
 scenario! {
@@ -1111,7 +1149,9 @@ scenario! {
 fn act_and_hear(s: &Session, id: impl serde::Serialize, action: Value) -> Value {
     let id = json!(id);
     let mark = s.ipc().mark();
-    s.ipc().action(action.clone()).unwrap_or_else(|err| panic!("{action} failed: {err}"));
+    s.ipc()
+        .action(action.clone())
+        .unwrap_or_else(|err| panic!("{action} failed: {err}"));
     s.ipc().wait_for_after(
         mark,
         |e| {
@@ -1310,7 +1350,11 @@ scenario! {
 
 /// The window with `id`.
 fn window_by_id(s: &Session, id: &str) -> Window {
-    s.ipc().windows().into_iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no window {id}"))
+    s.ipc()
+        .windows()
+        .into_iter()
+        .find(|w| w.id == id)
+        .unwrap_or_else(|| panic!("no window {id}"))
 }
 
 scenario! {
@@ -1369,6 +1413,160 @@ scenario! {
         for i in 1..profile.len() {
             assert!(profile[i] + 8.0 >= profile[i - 1], "the profile falls at {i}: {:.1} then {:.1}", profile[i - 1], profile[i]);
         }
+        Ok(())
+    }
+}
+
+/// The panel session of EF-14: a translucent bar over the wallpaper, blurred by `effects`.
+/// The session's config with `from` replaced by `to`.
+fn on_text(s: &Session, from: &str, to: &str) -> String {
+    let text = std::fs::read_to_string(s.config_path()).expect("the session's config");
+    assert!(text.contains(from), "the config has no {from:?}:\n{text}");
+    text.replace(from, to)
+}
+
+const PANEL_GLASS: &str = r##"
+[decorations]
+panel_background = "#00000033"
+panel_border = "#00000000"
+panel_card = "#00000000"
+panel_popup_background = "#00000033"
+
+[panel.wallpaper]
+enable = false
+"##;
+
+/// How sharp the step across a row of pixels is: the largest difference of two neighbours over the
+/// whole difference between the two ends (1 for an edge, a small fraction for a blurred one).
+fn sharpness(p: &[Rgb]) -> f64 {
+    let total = (f64::from(p[p.len() - 1].0) - f64::from(p[0].0)).abs();
+    let step = p
+        .windows(2)
+        .map(|w| (f64::from(w[1].0) - f64::from(w[0].0)).abs())
+        .fold(0.0, f64::max);
+    if total == 0.0 { 0.0 } else { step / total }
+}
+
+scenario! {
+    /// EF-14: the panel. With `[panel.effects.bar] blur = true` and a translucent `panel_background`
+    /// the bar's pixels over the split wallpaper are the closed form of the blur (the bar shares one
+    /// xray backdrop); with the rule off the same row is a sharp edge. Opening the launcher with
+    /// `[panel.effects.launcher] blur = true` over a window with an edge blurs that window under the
+    /// card; with it off the edge shows sharp.
+    fn ef14_the_panel_blurs_its_bar_and_launcher() -> Result<(), Skip> {
+        gate()?;
+        // `mixer` blurs only to lift the popups' colour clamp (an opaque card would hide the window
+        // whatever the launcher does: popups are at least 90 % opaque unless a popup table blurs), so that the
+        // launcher's own switch is the only difference between the two states.
+        let start = format!(
+            "{PANEL_GLASS}\n[panel.effects.bar]\nblur = true\n\n[panel.effects.mixer]\nblur = true\n\n\
+             [panel.effects.launcher]\nblur = false\n"
+        );
+        let s = session_with(SessionBuilder::new().panel(), &start)?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        s.park_pointer();
+        let bar = eventually("the bar", || s.panel_layout(OUT).bar.ok_or_else(|| "no bar".to_owned()));
+        let y = bar.y + 10;
+        // No widget of the bar is within 80 px of the wallpaper's edge, so the row is the backdrop alone.
+        let layout = s.panel_layout(OUT);
+        assert!(
+            layout.anchors.iter().all(|a| a.rect.x + a.rect.width < EDGE - SPAN || a.rect.x > EDGE + SPAN),
+            "a widget in the way of the bar's profile: {:?}",
+            layout.anchors
+        );
+        eventually("the bar's blur", || {
+            let fx = settle(&s);
+            if fx.backdrops != 1 {
+                return Err(format!("{} backdrops", fx.backdrops));
+            }
+            check_profile(&profile(&s, y), GLASS_SHOWS, 10..=120)
+        });
+        let fx = state(&s);
+        // One backdrop over the bar's rectangle, xray (the bar's default): below every window.
+        assert_eq!(fx.list[0].shape, vec![bar], "{:?}", fx.list[0]);
+        assert!(fx.list[0].xray, "the bar's backdrop is not xray: {:?}", fx.list[0]);
+        // The same at the top and the bottom of the bar.
+        for dy in [2, bar.height - 3] {
+            let rows = profile(&s, bar.y + dy);
+            check_profile(&rows, GLASS_SHOWS, 10..=120).unwrap_or_else(|why| panic!("row {dy} of the bar: {why}"));
+        }
+
+        // The launcher over a window that has an edge in it (the launcher's blur is off in the file
+        // the session started with: first the sharp rows, then the blur turned on by a reload).
+        let (mut under, wu) = place(&s, "under", LEFT, (100, 80), (700, 590), &[]);
+        under.send_line("patch 348 0 352x590 d0d0d0");
+        let edge = wu.geometry.x + 348;
+        s.ctl().tap("Super+space");
+        s.anchor(OUT, "launcher:search");
+        let popup = eventually("the launcher's card", || {
+            s.panel_layout(OUT).popup("launcher").map(|p| p.rect).ok_or_else(|| "no launcher popup".to_owned())
+        });
+        // The rows of the card where the window's edge shows through (the rest is the card's text and
+        // controls): every fourth row of the card's part over the window.
+        let (y0, y1) = (popup.y.max(wu.geometry.y + 4), (popup.y + popup.height).min(wu.geometry.y + 586));
+        let strip = LogicalRect::new(edge - 60, y0, 120, y1 - y0);
+        let sharp_rows = eventually("the window's edge through the card", || {
+            s.wait_idle();
+            let image = s.readback(OUT, Some(strip));
+            let rows: Vec<i32> = (0..image.height as i32)
+                .step_by(4)
+                .filter(|&y| {
+                    let p: Vec<Rgb> = (0..image.width).map(|x| image.pixel(x, y as u32)).collect();
+                    let (first, last) = (f64::from(p[0].0), f64::from(p[p.len() - 1].0));
+                    // A clean step: flat on both sides (no text of the card in the row) and big.
+                    let flat = |part: &[Rgb], level: f64| part.iter().all(|q| (f64::from(q.0) - level).abs() <= 2.0);
+                    let quarter = p.len() / 4;
+                    sharpness(&p) >= 0.6
+                        && (last - first).abs() >= 30.0
+                        && flat(&p[..quarter], first)
+                        && flat(&p[p.len() - quarter..], last)
+                })
+                .collect();
+            if rows.len() >= 5 { Ok(rows) } else { Err(format!("only {} rows show a sharp edge", rows.len())) }
+        });
+        assert_eq!(state(&s).backdrops, 1, "the launcher is not blurred yet: only the bar's backdrop");
+
+        // The launcher's blur on: the same rows are soft, and a second backdrop covers the card.
+        let blurred = on_text(&s, "[panel.effects.launcher]\nblur = false", "[panel.effects.launcher]\nblur = true");
+        reload(&s, &blurred).expect("reload-config failed");
+        if s.panel_layout(OUT).popup("launcher").is_none() {
+            s.ctl().tap("Super+space");
+        }
+        eventually("the launcher over the window, blurred", || {
+            let fx = settle(&s);
+            if fx.backdrops != 2 {
+                return Err(format!("{} backdrops", fx.backdrops));
+            }
+            let image = s.readback(OUT, Some(strip));
+            let mut worst = 0.0f64;
+            for &y in &sharp_rows {
+                let p: Vec<Rgb> = (0..image.width).map(|x| image.pixel(x, y as u32)).collect();
+                worst = worst.max(sharpness(&p));
+            }
+            if worst <= 0.25 { Ok(()) } else { Err(format!("the edge under the card is still sharp ({worst:.2})")) }
+        });
+        let fx = state(&s);
+        let card = fx.list.iter().find(|b| b.shape != vec![bar]).expect("the launcher's backdrop");
+        let (x0, y0) = (card.shape.iter().map(|r| r.x).min().unwrap(), card.shape.iter().map(|r| r.y).min().unwrap());
+        assert_eq!((x0, y0), (popup.x, popup.y), "the backdrop is not the launcher's card: {card:?}");
+        assert!(!card.xray, "a popup's backdrop sees the windows: {card:?}");
+
+        // The launcher closed (its shadow would darken the bar), the bar's rule off: the bar's edge is
+        // sharp and no backdrop is left.
+        s.ctl().tap("Escape");
+        eventually("the launcher closed", || {
+            if s.panel_layout(OUT).popup("launcher").is_none() { Ok(()) } else { Err("still open".to_owned()) }
+        });
+        let bar_off = on_text(&s, "[panel.effects.bar]\nblur = true", "[panel.effects.bar]\nblur = false");
+        reload(&s, &bar_off).expect("reload-config failed");
+        eventually("the bar without blur", || {
+            let fx = settle(&s);
+            if fx.backdrops != 0 {
+                return Err(format!("{} backdrops", fx.backdrops));
+            }
+            close(sample(&s, EDGE - 1, y), [f64::from(LEFT[0]) * GLASS_SHOWS; 3], 1.5)?;
+            close(sample(&s, EDGE, y), [f64::from(RIGHT[0]) * GLASS_SHOWS; 3], 1.5)
+        });
         Ok(())
     }
 }
