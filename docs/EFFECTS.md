@@ -711,7 +711,7 @@ the headless output, so a real run is no slower):
 |------|------|
 | A window or layer surface with no rule | nothing |
 | An opacity rule | a little compositing; it is never put on a plane |
-| A blur chain over the whole screen, 1 to 6 levels | 0.04 to 0.10 ms of GPU time, only when something behind it changed |
+| A blur chain over the whole screen | 0.04 ms (1 level), 0.09 ms (3 levels) up to 0.18 ms (6 levels) of GPU time, only when something behind it changed; the default at your scale is 2 levels |
 | The composite of a full-screen backdrop | about 0.05 ms per frame it is drawn |
 | A bar-sized blur | a few microseconds |
 | Typing in a blurred terminal, hovering, moving the pointer | no job, no backdrop damage |
