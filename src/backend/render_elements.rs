@@ -1458,4 +1458,23 @@ mod tests {
         let hdr = ColorManaged::new(solid(Kind::Unspecified), ImageDescription::HDR_PQ_BT2020, &OutputColorState::SDR);
         assert!(!hdr.is_passthrough());
     }
+
+    #[test]
+    fn windows_scrgb_is_composited_never_scanned_out() {
+        let hdr_output = OutputColorState::hdr(None, None, None, 203.0, crate::color::SdrTransfer::Gamma22);
+        for output in [OutputColorState::SDR, hdr_output] {
+            let element = SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::from_size((24, 24).into()),
+                CommitCounter::default(),
+                Color32F::new(1.0, 1.0, 1.0, 1.0),
+                Kind::Cursor,
+            );
+            let scrgb = ColorManaged::new(element, ImageDescription::WINDOWS_SCRGB, &output);
+            // Not on a plane (FP16 linear is no framebuffer encoding), and a cursor is no cursor-plane
+            // image either.
+            assert!(!scrgb.is_passthrough());
+            assert_eq!(scrgb.kind(), Kind::Unspecified);
+        }
+    }
 }

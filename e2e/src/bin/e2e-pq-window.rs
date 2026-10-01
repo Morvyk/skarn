@@ -2,7 +2,7 @@
 //! given luminance, for the HDR end-to-end tests (04 §4.5, HL-7, SH-5).
 //!
 //! ```text
-//! e2e-pq-window [--app-id ID] [--size WxH] [--nits N] [--highlight N]
+//! e2e-pq-window [--app-id ID] [--size WxH] [--nits N] [--highlight N] [--scrgb]
 //! ```
 //!
 //! The window is grey at `--nits` cd/m² (default 203, SDR white on an HDR output), PQ-encoded;
@@ -11,6 +11,10 @@
 //! (10-bit PQ steps are fine enough to aim at a luminance), else Xrgb8888. It prints
 //! `{"event":"ready","format":…}` once the image description is ready and the first buffer
 //! committed, then runs until killed or closed.
+//!
+//! With `--scrgb` the window is tagged Windows scRGB (`create_windows_scrgb`: extended linear
+//! sRGB, 1.0 = 80 cd/m²) instead. The buffer is Xrgb8888 (the harness has no FP16 client), whose
+//! codes are linear light there, so grey `--nits` N is the code N / 80 and N is at most 80.
 
 use std::process::ExitCode;
 
@@ -38,6 +42,7 @@ use wayland_protocols::xdg::shell::client::{
 #[derive(Default)]
 struct State {
     shm_formats: Vec<wl_shm::Format>,
+    scrgb_supported: bool,
     description_ready: bool,
     description_failed: Option<String>,
     configured: Option<u32>,
@@ -94,10 +99,18 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     queue.roundtrip(&mut state).map_err(|err| err.to_string())?;
 
-    let creator = manager.create_parametric_creator(&qh, ());
-    creator.set_tf_named(wp_color_manager_v1::TransferFunction::St2084Pq);
-    creator.set_primaries_named(wp_color_manager_v1::Primaries::Bt2020);
-    let description = creator.create(&qh, ());
+    let scrgb = args.iter().any(|arg| arg == "--scrgb");
+    if scrgb && !state.scrgb_supported {
+        return Err("the compositor does not advertise windows_scrgb".into());
+    }
+    let description = if scrgb {
+        manager.create_windows_scrgb(&qh, ())
+    } else {
+        let creator = manager.create_parametric_creator(&qh, ());
+        creator.set_tf_named(wp_color_manager_v1::TransferFunction::St2084Pq);
+        creator.set_primaries_named(wp_color_manager_v1::Primaries::Bt2020);
+        creator.create(&qh, ())
+    };
     while !state.description_ready && state.description_failed.is_none() {
         queue.blocking_dispatch(&mut state).map_err(|err| err.to_string())?;
     }
@@ -114,7 +127,9 @@ fn run(args: &[String]) -> Result<(), String> {
     toplevel.set_title(app_id.into());
     surface.commit();
 
-    let (format, bits) = if state.shm_formats.contains(&wl_shm::Format::Xrgb2101010) {
+    let (format, bits) = if scrgb {
+        (wl_shm::Format::Xrgb8888, 8)
+    } else if state.shm_formats.contains(&wl_shm::Format::Xrgb2101010) {
         (wl_shm::Format::Xrgb2101010, 10)
     } else {
         (wl_shm::Format::Xrgb8888, 8)
@@ -127,10 +142,17 @@ fn run(args: &[String]) -> Result<(), String> {
             xdg_surface.ack_configure(serial);
             if shown.is_none() {
                 let (w, h) = state.size;
-                let base = pq_code(nits, bits);
-                let mut pixels = wl::solid(format, w, h, [base; 3]);
+                // The PQ code of a luminance, or its linear scRGB code (1.0 = 80 cd/m²).
+                let code = |nits: f64| {
+                    if scrgb {
+                        (nits / 80.0 * 255.0).round().clamp(0.0, 255.0) as u16
+                    } else {
+                        pq_code(nits, bits)
+                    }
+                };
+                let mut pixels = wl::solid(format, w, h, [code(nits); 3]);
                 if let Some(highlight) = highlight {
-                    let bright = wl::solid(format, 1, 1, [pq_code(highlight, bits); 3]);
+                    let bright = wl::solid(format, 1, 1, [code(highlight); 3]);
                     for row in pixels.chunks_exact_mut(w as usize * 4) {
                         for px in row[(w as usize / 2) * 4..].chunks_exact_mut(4) {
                             px.copy_from_slice(&bright);
@@ -143,7 +165,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 surface.commit();
                 shown = Some(buffer);
                 emit(
-                    json!({ "event": "ready", "format": format!("{format:?}"), "nits": nits, "highlight": highlight }),
+                    json!({ "event": "ready", "format": format!("{format:?}"), "nits": nits, "highlight": highlight, "scrgb": scrgb }),
                 );
             } else {
                 surface.commit();
@@ -221,6 +243,24 @@ impl Dispatch<XdgToplevel, ()> for State {
     }
 }
 
+impl Dispatch<WpColorManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpColorManagerV1,
+        event: wp_color_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_color_manager_v1::Event::SupportedFeature {
+            feature: WEnum::Value(wp_color_manager_v1::Feature::WindowsScrgb),
+        } = event
+        {
+            state.scrgb_supported = true;
+        }
+    }
+}
+
 impl Dispatch<WpImageDescriptionV1, ()> for State {
     fn event(
         state: &mut Self,
@@ -244,6 +284,5 @@ delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlBuffer);
-delegate_noop!(State: ignore WpColorManagerV1);
 delegate_noop!(State: ignore WpColorManagementSurfaceV1);
 delegate_noop!(State: ignore WpImageDescriptionCreatorParamsV1);

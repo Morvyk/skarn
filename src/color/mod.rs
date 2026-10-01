@@ -194,6 +194,28 @@ impl ImageDescription {
         max_fall: None,
     };
 
+    /// Windows scRGB (`wp_color_manager_v1.create_windows_scrgb`): extended linear light in sRGB
+    /// primaries, nominal 1.0 = 80 cd/m² (`luminance.max`; 125.0 is 10 000 cd/m²), negative and
+    /// greater-than-1.0 values meaningful.
+    ///
+    /// The protocol leaves the reference white unknown and says to assume R=G=B=2.5375, which is
+    /// 203 cd/m² of ITU-R BT.2408, when the compositor has to: that is `reference_white`. The
+    /// ordinary conversion then puts it on the output's SDR white ([`math::sdr_range_scale`] is
+    /// 80 / 203), which is exactly the absolute 80 cd/m² per unit at the default `sdr_white` of
+    /// 203, and on an SDR output white lands on 2.5375.
+    pub const WINDOWS_SCRGB: ImageDescription = ImageDescription {
+        transfer: TransferFunction::ExtLinear,
+        primaries: Primaries::SRGB,
+        luminance: Luminance {
+            min: 0.0,
+            max: 80.0,
+            reference_white: 203.0,
+        },
+        mastering: None,
+        max_cll: None,
+        max_fall: None,
+    };
+
     /// Whether this description can carry more than SDR reference white.
     pub fn is_hdr(&self) -> bool {
         self.transfer.is_hdr() || self.luminance.max > self.luminance.reference_white * 1.01

@@ -236,7 +236,8 @@ log when retesting a game.
 The renderer retains the standard DRM-to-Vulkan mapping and full import/render
 support for all four 10-bit formats. Other drivers, including NVK, keep their advertised
 formats. The swapchain recreation loop observed alongside DOOM's swapped colours
-has not yet been established to have the same cause.
+has not been established to have the same cause; the likelier one is the missing
+`windows_scrgb` feature (see "Windows scRGB" below), which only a run of the game can confirm.
 
 ## wp_color_management_v1
 
@@ -250,8 +251,8 @@ DCI-P3, Display-P3, Adobe RGB, CIE XYZ) and custom chromaticities; luminances,
 mastering display primaries/luminance, max CLL/FALL; render intents perceptual and
 relative (both treated as relative colorimetric, which is what the passthrough/clip
 pipeline does); output image descriptions; surface feedback with
-`preferred_changed`. ICC profiles and Windows scRGB are not supported and are not
-advertised.
+`preferred_changed`; Windows scRGB (`create_windows_scrgb`, below). ICC profiles are
+not supported and are not advertised.
 
 The surface image description is real double-buffered state, kept in smithay's
 cached surface state and applied when the commit's transaction applies (after
@@ -264,6 +265,60 @@ descriptions fail with `unsupported`. `preferred_changed` is only sent to a feed
 object when the identity differs from the one its client last learned about, and a
 surface that is momentarily occluded (no primary scanout output) keeps reporting the
 description of the output it was last shown on.
+
+### Windows scRGB (what Wine and Proton need)
+
+Windows HDR games present scRGB: FP16, linear light, BT.709 primaries, 1.0 = 80 cd/m²,
+negative values for colours outside BT.709, 125.0 = 10 000 cd/m². Wine's Wayland driver maps
+such a swapchain to `wp_color_manager_v1.create_windows_scrgb` and, when the compositor does
+not advertise the `windows_scrgb` feature, prints "Wayland compositor doesn't expose
+windows_scrgb image description (HDR may look broken)!"; DXVK then enables HDR for a swapchain
+the driver cannot back and recreates it over and over until it falls back to SDR. Skarn
+advertises the feature and answers `create_windows_scrgb` with a description that is ready
+at once (no `failed`, no `get_information`, as the protocol says: only the output's and the
+surface's preferred descriptions allow it).
+
+The description is `ImageDescription::WINDOWS_SCRGB`: extended-linear transfer function, sRGB
+primaries and white point, luminances min 0 / max 80 (the luminance of 1.0) / reference 203.
+The protocol calls the reference white unknown and says to assume R=G=B=2.5375, which is 203
+cd/m², when the compositor must. It is the same description a client gets by creating
+a parametric one with `ext_linear`, sRGB primaries and those luminances (same identity number),
+so there is one pipeline: `math::conversion` decodes it linearly (no clamp, negatives
+included), scales by `sdr_white * max / reference`, applies the BT.709 to output-primaries
+matrix on the unclamped values and encodes. In practice:
+
+* **HDR output (PQ/BT.2020)**: absolute at the default `sdr_white` of 203: 1.0 is 80
+  cd/m², 2.5375 is 203, 125.0 is PQ 1.0 (10 000 cd/m²); chromaticity is kept. A colour with a
+  negative component reaches the matrix with it (outside BT.709 is valid BT.2020) and only
+  what is still negative afterwards is clipped, by the PQ encode. With another `sdr_white`
+  the content scales with it (203 cd/m² of scRGB lands on the output's SDR white, as every
+  reference white does).
+* **SDR output**: the assumed reference white, 2.5375, is white; brighter clips (the plain
+  clip, also for captures and thumbnails). A game in scRGB on an SDR output is dark rather than
+  blown out. The screenshot's roll-off sees a peak at or below reference white and clips too.
+* **Never scanned out**: extended linear in sRGB primaries is not the framebuffer's encoding, so
+  `is_passthrough` is false on both output kinds and the surface is always composited by the
+  shader, FP16 dma-buf or not. Opacity, rounded corners and the blur's working state use the
+  same conversion (the working state's round trip is tested with scRGB as a source).
+* **Buffers**: FP16 (`AB4H` / `XB4H`) is in the dma-buf feedback of every driver, the NVIDIA
+  withholding of XR30/AR30 does not touch it (pinned by a test); the scanout tranche only has
+  it where the planes do.
+* **Preferred description**: unchanged. An HDR output still prefers PQ/BT.2020; choosing scRGB
+  for the swapchain is accepted and changes no preferred identity. `hdr = "auto"` counts an
+  scRGB surface as HDR content, so the output goes to HDR while it is visible. scRGB carries no
+  mastering metadata, so it never changes the output's HDR metadata.
+
+`preferred_changed` is only sent when the output's colour state really changes (a feedback
+object's tracker holds the identity its client last learned, and identities are stable: the
+same description always has the same number). A regression test has a client set, unset and
+query descriptions 40 times, with the backend re-announcing the unchanged output each time,
+and expects no event; a real SDR/HDR change gives exactly one however often it is repeated.
+
+The checks: `src/color/math.rs` (the CPU reference), `src/color/protocol/scrgb_tests.rs` (a real
+client in process), `skarn --test-renderer` (FP16 scRGB on PQ and SDR targets against the
+reference), and the `hl7_scrgb_client_on_an_hdr_output` e2e scenario (an 8-bit scRGB client:
+codes are linear, so at most 80 cd/m²; the harness has no FP16 client).
+`docs/S1-TTY-CHECKLIST.md` T35 is the manual check with a real game.
 
 ## Configuration
 

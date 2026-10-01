@@ -223,8 +223,15 @@ where
                     },
                 );
             }
-            Request::CreateWindowsScrgb { .. } => {
-                resource.post_error(Error::UnsupportedFeature, "Windows scRGB is not supported");
+            Request::CreateWindowsScrgb { image_description } => {
+                // Pre-defined, so ready at once; the protocol does not allow `get_information`.
+                init_description(
+                    state,
+                    data_init,
+                    image_description,
+                    Outcome::Ready(ImageDescription::WINDOWS_SCRGB),
+                    false,
+                );
             }
             // Version 2+ requests; the global is advertised at version 1.
             _ => {

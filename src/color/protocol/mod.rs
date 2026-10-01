@@ -32,12 +32,14 @@
 //!
 //! # What is supported
 //!
-//! Parametric image descriptions only (see [`params`] for the exact rules): the named
+//! Parametric image descriptions (see [`params`] for the exact rules): the named
 //! transfer functions sRGB, extended sRGB, gamma 2.2/2.8, BT.1886, extended linear, PQ and
 //! HLG, power curves, the named primaries sRGB, BT.2020, DCI-P3, Display-P3, Adobe RGB and
 //! CIE XYZ, custom chromaticities, luminances, mastering display metadata and CLL/FALL.
 //! Render intents perceptual and relative (both handled as relative colorimetric by the
-//! pipeline). ICC profiles and Windows scRGB are rejected with `unsupported_feature`.
+//! pipeline), and Windows scRGB (`create_windows_scrgb`: [`ImageDescription::WINDOWS_SCRGB`],
+//! ready at once and, as the protocol says, without `get_information`). ICC profiles are
+//! rejected with `unsupported_feature`.
 //!
 //! Image descriptions get identity numbers from a table of distinct descriptions
 //! ([`IdentityTable`]); the table holds at most [`MAX_IDENTITIES`] entries, beyond which new
@@ -45,6 +47,8 @@
 
 mod dispatch;
 pub mod params;
+#[cfg(test)]
+mod scrgb_tests;
 
 use std::{
     collections::HashMap,
@@ -86,13 +90,14 @@ pub const VERSION: u32 = 1;
 pub const SUPPORTED_INTENTS: [RenderIntent; 2] = [RenderIntent::Perceptual, RenderIntent::Relative];
 
 /// Features advertised with `supported_feature`.
-pub const SUPPORTED_FEATURES: [Feature; 6] = [
+pub const SUPPORTED_FEATURES: [Feature; 7] = [
     Feature::Parametric,
     Feature::SetPrimaries,
     Feature::SetTfPower,
     Feature::SetLuminances,
     Feature::SetMasteringDisplayPrimaries,
     Feature::ExtendedTargetVolume,
+    Feature::WindowsScrgb,
 ];
 
 /// Most distinct image descriptions that get an identity number; further new descriptions
