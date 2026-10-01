@@ -2,7 +2,10 @@
 //! harness): what covers the output is read back from the fullscreen cache after the focus moves
 //! the ways a user moves it. On a machine without a DRM render node the tests print why and pass.
 
-use smithay::{desktop::Window, output::Output, reexports::wayland_server::Resource, wayland::seat::WaylandFocus};
+use smithay::{
+    desktop::Window, output::Output, reexports::wayland_server::Resource,
+    wayland::seat::WaylandFocus,
+};
 
 use crate::{
     config::FullscreenUnfocus,
@@ -58,7 +61,8 @@ impl Rig {
     }
 
     fn focus(&mut self, window: &Window) {
-        self.state().activate_window(window, crate::workspace::ActivationSource::Bind);
+        self.state()
+            .activate_window(window, crate::workspace::ActivationSource::Bind);
     }
 
     /// The stack position of `window` (0 = bottom).
@@ -102,9 +106,16 @@ fn the_focus_moving_to_another_window_lowers_the_fullscreen_window_and_refocusin
     // The switcher, a bind or the task list focuses `b`.
     rig.focus(&b);
     assert_eq!(rig.covering("A"), None, "the fullscreen window is behind");
-    assert!(rig.level(&b) > rig.level(&a), "and what was chosen is in front of it");
     assert!(
-        rig.harness.state.workspaces.set.get(rig.harness.state.workspaces.set.workspace_of(&a).unwrap())
+        rig.level(&b) > rig.level(&a),
+        "and what was chosen is in front of it"
+    );
+    assert!(
+        rig.harness
+            .state
+            .workspaces
+            .set
+            .get(rig.harness.state.workspaces.set.workspace_of(&a).unwrap())
             .unwrap()
             .fullscreen
             .as_ref()
@@ -131,7 +142,10 @@ fn a_focus_without_a_raise_still_puts_the_chosen_window_above() {
     rig.state()
         .activate_window_no_raise(&b, crate::workspace::ActivationSource::Bind);
     assert_eq!(rig.covering("A"), None);
-    assert!(rig.level(&b) > rig.level(&a), "never hidden behind what it was chosen over");
+    assert!(
+        rig.level(&b) > rig.level(&a),
+        "never hidden behind what it was chosen over"
+    );
 }
 
 #[test]
@@ -161,12 +175,19 @@ fn minimize_hides_the_fullscreen_window_and_restoring_it_makes_it_fullscreen_aga
 
     rig.focus(&b);
     rig.harness.dispatch();
-    assert!(rig.state().is_minimized(&a), "minimized for the window that took the focus");
+    assert!(
+        rig.state().is_minimized(&a),
+        "minimized for the window that took the focus"
+    );
     assert_eq!(rig.covering("A"), None);
 
     rig.state().restore_window(&a);
     assert!(!rig.state().is_minimized(&a));
-    assert_eq!(rig.covering("A"), Some(a.clone()), "fullscreen and covering again");
+    assert_eq!(
+        rig.covering("A"),
+        Some(a.clone()),
+        "fullscreen and covering again"
+    );
     assert_eq!(rig.harness.state.focused_window(), Some(a));
 }
 
@@ -187,7 +208,11 @@ fn a_window_on_another_output_does_not_uncover() {
     ));
     let (c, _tc) = rig.open();
     assert_eq!(rig.harness.state.focused_window(), Some(c));
-    assert_eq!(rig.covering("A"), Some(a), "the other monitor is just in use");
+    assert_eq!(
+        rig.covering("A"),
+        Some(a),
+        "the other monitor is just in use"
+    );
     assert_eq!(rig.covering("B"), None);
 }
 
@@ -219,7 +244,11 @@ fn a_window_nothing_focused_and_no_focus_at_all_do_not_uncover() {
     rig.focus(&a);
     // A layer surface or a panel popup holds the keyboard: nothing of the windows' is stamped.
     let keyboard = rig.harness.state.seat.get_keyboard().unwrap();
-    keyboard.set_focus(rig.state(), None, smithay::utils::SERIAL_COUNTER.next_serial());
+    keyboard.set_focus(
+        rig.state(),
+        None,
+        smithay::utils::SERIAL_COUNTER.next_serial(),
+    );
     rig.state().on_focus_changed(None);
     assert_eq!(rig.covering("A"), Some(a));
 }
