@@ -520,4 +520,94 @@ mod tests {
         let origins = stack.layout(&[size(380, 700), size(380, 90)], small, Some(bar));
         assert_eq!(origins.len(), 1);
     }
+
+    /// A floating bar of 46 px with the default 8 px gap and 14 px corners.
+    const FLOATING: BarShape = BarShape {
+        height: 46,
+        margin: 8,
+        radius: 14,
+        floating: true,
+    };
+
+    #[test]
+    fn a_floating_bar_reserves_its_gap_and_its_card_is_inset_in_the_strip() {
+        assert_eq!(FLOATING.reserved(), 54);
+        let strip = place(&Place::BarStrip, size(2560, 54), output(), None);
+        assert_eq!(strip, rect(0, 1386, 2560, 54));
+        let card = FLOATING.card(strip);
+        assert_eq!(card, rect(8, 1386, 2544, 46));
+        // The gap is what is left of the strip: the sides and the 8 px under the card.
+        assert_eq!(card.loc.y + card.size.h + FLOATING.margin, 1440);
+        // Docked: the card is the strip.
+        let docked = BarShape {
+            margin: 0,
+            radius: 0,
+            floating: false,
+            ..FLOATING
+        };
+        let strip = place(&Place::BarStrip, size(2560, docked.reserved()), output(), None);
+        assert_eq!(docked.card(strip), strip);
+        assert_eq!(docked.corner(strip), 0.0);
+        // A margin of 0 floats flush: the zone is the height.
+        let flush = BarShape { margin: 0, ..FLOATING };
+        assert_eq!(flush.reserved(), 46);
+    }
+
+    #[test]
+    fn the_card_is_never_negative_and_the_corners_are_a_pill_at_most() {
+        // An output narrower than twice the margin has a card of no width, not a negative one.
+        let narrow = rect(0, 0, 10, 54);
+        assert!(FLOATING.card(narrow).size.w >= 0);
+        assert_eq!(FLOATING.card(rect(0, 0, 0, 0)).size, size(0, 0));
+        let card = rect(8, 0, 400, 46);
+        assert_eq!(FLOATING.corner(card), 14.0);
+        let round = BarShape { radius: 64, ..FLOATING };
+        assert_eq!(round.corner(card), 23.0);
+        let square = BarShape { radius: 0, ..FLOATING };
+        assert_eq!(square.corner(card), 0.0);
+    }
+
+    #[test]
+    fn popups_and_toasts_keep_off_the_whole_strip_of_a_floating_bar() {
+        let strip = place(&Place::BarStrip, size(2560, 54), output(), None);
+        // A popup anchored on the card's launcher button, 5 px above it, as high as asked and
+        // slid to the output's margin.
+        let button = rect(12, 1386, 46, 46);
+        let card = place(&above(button), size(300, 200), output(), Some(strip));
+        assert_eq!(card, rect(MARGIN, 1386 - 5 - 200, 300, 200));
+        // A centred one is kept off the strip and the margin above it.
+        let centred = place(&Place::Centred, size(300, 4000), output(), Some(strip));
+        assert_eq!(centred.loc.y + centred.size.h, 1386 - MARGIN);
+        // The toasts sit 5 px above the card's top.
+        let origins = ToastStack::default().layout(&[size(380, 90)], output(), Some(strip));
+        assert_eq!(origins, vec![Point::from((2560 - 10 - 380, 1386 - 5 - 90))]);
+    }
+
+    #[test]
+    fn the_card_and_its_corners_land_on_whole_physical_pixels_at_every_scale() {
+        use crate::decor::physical_rect;
+        use smithay::utils::Scale;
+        for (scale, w, h) in [(1.0, 1920, 1080), (1.5, 1707, 960), (2.0, 1920, 1080)] {
+            let bounds = rect(0, 0, w, h);
+            let strip = place(&Place::BarStrip, size(w, 54), bounds, None);
+            let card = FLOATING.card(strip);
+            let physical = physical_rect((0, 0).into(), card, Scale::from(scale));
+            // The gap under the card and at its sides, in physical pixels, matches on both sides
+            // to within the pixel the rounding of an odd logical width can move.
+            let output = physical_rect((0, 0).into(), bounds, Scale::from(scale));
+            let (left, right) = (physical.loc.x, output.size.w - physical.loc.x - physical.size.w);
+            let below = output.size.h - physical.loc.y - physical.size.h;
+            assert!((left - right).abs() <= 1, "{scale}: {left} {right}");
+            assert_eq!(left, (8.0 * scale).round() as i32, "{scale}");
+            assert_eq!(
+                below,
+                (h as f64 * scale).round() as i32 - (((h - 8) as f64) * scale).round() as i32,
+                "{scale}"
+            );
+            // Its corner radius is a whole number of physical pixels at the scales that are
+            // whole and the nearest half at 1.5: 21 px.
+            let radius = FLOATING.corner(card) * scale as f32;
+            assert!(radius.fract() == 0.0, "{scale}: {radius}");
+        }
+    }
 }

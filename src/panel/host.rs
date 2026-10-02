@@ -1260,7 +1260,12 @@ fn float_backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Rgba, radi
     let mut back = Frame::new(frame.size);
     let bounds = frame.bounds();
     back.fill((id, 0), bounds, edge, [radius; 4]);
-    back.fill((id, 1), crate::ui::kit::inset(bounds, 1), color, [(radius - 1.0).max(0.0); 4]);
+    back.fill(
+        (id, 1),
+        crate::ui::kit::inset(bounds, 1),
+        color,
+        [(radius - 1.0).max(0.0); 4],
+    );
     back.prims.append(&mut frame.prims);
     frame.prims = back.prims;
 }

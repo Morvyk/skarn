@@ -305,10 +305,9 @@ struct Placed {
 /// the floating bar's margins.
 fn bar_card(cx: &Cx<'_>) -> Rect {
     let shape = cx.theme.bar_shape();
-    let (w, h) = cx
-        .desk
-        .output(cx.output)
-        .map_or((0, shape.reserved()), |output| (output.logical.size.w, output.logical.size.h));
+    let (w, h) = cx.desk.output(cx.output).map_or((0, shape.reserved()), |output| {
+        (output.logical.size.w, output.logical.size.h)
+    });
     let reserved = shape.reserved().min(h);
     shape.card(rect(0, h - reserved, w, reserved))
 }
