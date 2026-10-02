@@ -284,7 +284,6 @@ pub fn set_blocked(path: &Path, kind: Kind, blocked: bool) -> io::Result<()> {
     };
     // Appends on a regular file (the seam), a plain write on the device.
     let mut file = OpenOptions::new()
-        .write(true)
         .append(true)
         .custom_flags(rustix::fs::OFlags::CLOEXEC.bits() as i32)
         .open(path)?;
@@ -314,7 +313,7 @@ mod tests {
     }
 
     fn write_events(path: &Path, events: &[Event]) {
-        let bytes: Vec<u8> = events.iter().flat_map(|event| encode(event)).collect();
+        let bytes: Vec<u8> = events.iter().flat_map(encode).collect();
         std::fs::write(path, bytes).unwrap();
     }
 

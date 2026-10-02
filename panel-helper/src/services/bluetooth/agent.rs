@@ -44,6 +44,6 @@ mod tests {
 
     #[test]
     fn the_prompt_timeout_is_inside_bluezs() {
-        assert!(PROMPT_TIMEOUT_S < 60);
+        const { assert!(PROMPT_TIMEOUT_S < 60) };
     }
 }

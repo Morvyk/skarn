@@ -195,10 +195,7 @@ fn the_popup_scans_only_while_it_is_open() {
     h.click("network");
     assert!(next_watch(&mut h).contains(WatchSet::NETWORK), "opening asks for scans");
     h.click("network");
-    assert!(
-        !next_watch(&mut h).contains(WatchSet::NETWORK),
-        "closing stops them"
-    );
+    assert!(!next_watch(&mut h).contains(WatchSet::NETWORK), "closing stops them");
 }
 
 #[test]
@@ -232,7 +229,10 @@ fn a_middle_click_switches_the_wifi_radio_when_it_can() {
     assert_eq!(body, Req::NetSetWifi { on: true }, "off: on");
 
     // A hardware switch cannot be undone from here: nothing is sent.
-    send_network(&mut h, vec![Object::NetStatus(fixtures_net::status_wifi_hardware_off())]);
+    send_network(
+        &mut h,
+        vec![Object::NetStatus(fixtures_net::status_wifi_hardware_off())],
+    );
     let at = h.anchor_point("network");
     h.click_at(at, MouseButton::Middle);
     h.turn();
@@ -242,9 +242,7 @@ fn a_middle_click_switches_the_wifi_radio_when_it_can() {
 #[test]
 fn faces_and_tooltips_follow_the_status() {
     let mut world = world();
-    world
-        .services
-        .insert(Service::Network, ServiceState::Ready);
+    world.services.insert(Service::Network, ServiceState::Ready);
     world.changed = DomainSet::NETWORK;
     let mut network = Network::default();
     let cx = |world: &World| {
@@ -258,9 +256,8 @@ fn faces_and_tooltips_follow_the_status() {
 
     network.model_changed(&fixtures_net::model(), &world);
     assert_eq!(network.face(&world), Face::Wifi);
-    let tooltip = |network: &Network, world: &World| {
-        network.tooltip(&world.cx(fixtures::OUTPUT, None), NETWORK).unwrap()
-    };
+    let tooltip =
+        |network: &Network, world: &World| network.tooltip(&world.cx(fixtures::OUTPUT, None), NETWORK).unwrap();
     assert_eq!(tooltip(&network, &world), "Network\nMiddle-click: turn Wi-Fi off/on");
 
     // A hardware switch: no hint, nothing to toggle.

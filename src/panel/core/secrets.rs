@@ -43,7 +43,9 @@ impl SecretOutbox {
 
     /// A hidden network to join; `secret` is `None` exactly for [`HiddenSecurity::Open`].
     pub fn net_connect_hidden(&self, ssid: Vec<u8>, security: HiddenSecurity, secret: Option<Secret>) {
-        self.0.borrow_mut().push(ToHelper::NetConnectHidden { ssid, security, secret });
+        self.0
+            .borrow_mut()
+            .push(ToHelper::NetConnectHidden { ssid, security, secret });
     }
 
     /// The typed answer (a password, a PIN, a passkey) to `prompt`.
@@ -87,7 +89,10 @@ impl Skarn {
             message,
             ToHelper::NetConnectSecret { .. } | ToHelper::NetConnectHidden { .. } | ToHelper::PromptSecret { .. }
         ) {
-            warn!(kind = message.kind(), "a message that carries no secret was sent as one; dropped");
+            warn!(
+                kind = message.kind(),
+                "a message that carries no secret was sent as one; dropped"
+            );
             return false;
         }
         if !self.panel.enabled || !self.panel.core.connected() {
@@ -95,7 +100,10 @@ impl Skarn {
             return false;
         }
         if let Err(err) = message.validate() {
-            warn!(kind = message.kind(), "a secret message breaks a bound, not sent: {err}");
+            warn!(
+                kind = message.kind(),
+                "a secret message breaks a bound, not sent: {err}"
+            );
             return false;
         }
         self.panel_queue(message);

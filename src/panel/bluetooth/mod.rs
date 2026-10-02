@@ -42,8 +42,7 @@ use crate::{
     ui::kit::{
         layout::LayoutCx,
         measure::TextMeasure,
-        rect,
-        widget_id,
+        rect, widget_id,
         widgets::row::{ButtonContent, Label},
         Frame, WidgetId,
     },

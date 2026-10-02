@@ -32,8 +32,10 @@ use crate::wire::{FdCount, WireMessage};
 // The envelopes (01 §6.2)
 // ---------------------------------------------------------------------------------------------
 
-/// Helper → Skarn.
+/// Helper → Skarn. (`Upsert` carries an `Object`, whose largest variants are the network and
+/// Bluetooth rows: one message, built and moved once, so it is not boxed.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum ToSkarn {
     Hello(HelperHello),
     Status {

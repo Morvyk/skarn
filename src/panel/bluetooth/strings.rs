@@ -67,9 +67,7 @@ pub fn unavailable(state: Option<&ServiceState>) -> Option<Message> {
         Some(ServiceState::Unavailable { reason, detail }) => match reason {
             Unavailable::NotInstalled => message(
                 "Bluetooth is not installed",
-                &format!(
-                    "Install BlueZ (the bluez and bluez-utils packages), then run {ENABLE_COMMAND}."
-                ),
+                &format!("Install BlueZ (the bluez and bluez-utils packages), then run {ENABLE_COMMAND}."),
                 true,
             ),
             Unavailable::NotRunning => message(
@@ -94,7 +92,11 @@ pub fn unavailable(state: Option<&ServiceState>) -> Option<Message> {
 /// The card of a service that is ready but has nothing to list yet: BT.2 replaces it with the
 /// device lists.
 pub fn nothing_yet() -> Message {
-    message("Nothing to show yet", "The device list is not part of this build yet.", false)
+    message(
+        "Nothing to show yet",
+        "The device list is not part of this build yet.",
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -120,7 +122,10 @@ mod tests {
         assert!(!reason(Unavailable::NoSystemBus).copy);
         assert_eq!(reason(Unavailable::Failed).line, "boom");
         assert!(unavailable(None).unwrap().headline.contains("Looking"));
-        assert!(unavailable(Some(&ServiceState::Disabled)).unwrap().line.contains("[panel.bluetooth]"));
+        assert!(unavailable(Some(&ServiceState::Disabled))
+            .unwrap()
+            .line
+            .contains("[panel.bluetooth]"));
     }
 
     #[test]

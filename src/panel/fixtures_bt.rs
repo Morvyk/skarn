@@ -12,8 +12,8 @@
 use skarn_panel_proto::{
     common::Unavailable,
     panel::{
-        AgentState, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtKind, BtOp, BtProfiles, BtRfkill, BtStatus,
-        Domain, Object, ServiceState,
+        AgentState, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtKind, BtOp, BtProfiles, BtRfkill, BtStatus, Domain,
+        Object, ServiceState,
     },
 };
 
@@ -105,7 +105,9 @@ pub fn model() -> PanelModel {
         .stage(Staged::Snapshot(Domain::Bluetooth))
         .expect("the fixture stays within the bounds");
     for object in objects() {
-        model.stage(Staged::Upsert(object)).expect("the fixture stays within the bounds");
+        model
+            .stage(Staged::Upsert(object))
+            .expect("the fixture stays within the bounds");
     }
     model.apply_done().expect("the fixture applies");
     model

@@ -64,7 +64,10 @@ mod tests {
         model.stage(Staged::Upsert(Object::NetRow(net_row(1, "Cafe")))).unwrap();
         model.apply_done().unwrap();
         let view = NetView::of(&model);
-        assert_eq!(view.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Cafe", "Home"]);
+        assert_eq!(
+            view.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["Cafe", "Home"]
+        );
         assert!(view.synced && !view.stale && view.status.is_none());
 
         model.mark_stale();

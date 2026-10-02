@@ -172,6 +172,7 @@ impl Replica {
 
 /// What the helper sent since the last `Done`, in order.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Staged {
     Snapshot(Domain),
     Upsert(Object),

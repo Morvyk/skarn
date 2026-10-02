@@ -11,7 +11,10 @@ use crate::panel::{
     config::ShowInBar,
     network::{self, NETWORK},
 };
-use skarn_panel_proto::{common::Unavailable, panel::{Service, ServiceState}};
+use skarn_panel_proto::{
+    common::Unavailable,
+    panel::{Service, ServiceState},
+};
 
 /// Both scenes at `output`.
 pub(crate) fn preview_net(

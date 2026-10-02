@@ -73,10 +73,15 @@ mod tests {
         let mut buds = bt_device(2, "Buds");
         buds.connected = true;
         model.stage(Staged::Upsert(Object::BtDevice(buds))).unwrap();
-        model.stage(Staged::Upsert(Object::BtDevice(bt_device(1, "Speaker")))).unwrap();
+        model
+            .stage(Staged::Upsert(Object::BtDevice(bt_device(1, "Speaker"))))
+            .unwrap();
         model.apply_done().unwrap();
         let view = BtView::of(&model);
-        assert_eq!(view.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Speaker", "Buds"]);
+        assert_eq!(
+            view.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["Speaker", "Buds"]
+        );
         assert_eq!(view.connected(), 1);
         assert!(!view.powered() && view.synced && !view.stale);
 

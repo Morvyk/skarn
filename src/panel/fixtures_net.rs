@@ -13,8 +13,7 @@ use skarn_panel_proto::{
     common::Unavailable,
     panel::{
         ActiveInfo, AgentState, ConnState, Connectivity, DeviceKind, DeviceState, Domain, KnownProfile, NetDevice,
-        NetDeviceId, NetRow, NetRowId, NetStatus, Object, PrimaryLink, RowKind, ServiceState, WifiRadio,
-        WifiSecurity,
+        NetDeviceId, NetRow, NetRowId, NetStatus, Object, PrimaryLink, RowKind, ServiceState, WifiRadio, WifiSecurity,
     },
 };
 
@@ -172,7 +171,9 @@ pub fn model() -> PanelModel {
         .stage(Staged::Snapshot(Domain::Network))
         .expect("the fixture stays within the bounds");
     for object in objects() {
-        model.stage(Staged::Upsert(object)).expect("the fixture stays within the bounds");
+        model
+            .stage(Staged::Upsert(object))
+            .expect("the fixture stays within the bounds");
     }
     model.apply_done().expect("the fixture applies");
     model

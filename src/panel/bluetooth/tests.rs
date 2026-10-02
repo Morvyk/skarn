@@ -69,29 +69,49 @@ fn auto_shows_the_button_only_where_there_is_bluetooth() {
     let Some(mut h) = harness("") else { return };
     let _watchdog = Watchdog::new("the bluetooth button");
     assert!(!has(&mut h, "bluetooth"), "no status: no hardware known");
-    send_bluetooth(&mut h, vec![Object::BtStatus(BtStatus { hardware: false, rfkill: BtRfkill::Unknown, ..fixtures_bt::status() })]);
+    send_bluetooth(
+        &mut h,
+        vec![Object::BtStatus(BtStatus {
+            hardware: false,
+            rfkill: BtRfkill::Unknown,
+            ..fixtures_bt::status()
+        })],
+    );
     assert!(!has(&mut h, "bluetooth"), "a desktop without Bluetooth has no icon");
     send_bluetooth(&mut h, fixtures_bt::objects());
     assert_eq!(h.anchor("bluetooth").1.label.as_deref(), Some("connected"));
     // An rfkill switch alone is enough.
-    send_bluetooth(&mut h, vec![Object::BtStatus(BtStatus { hardware: false, ..fixtures_bt::status() })]);
+    send_bluetooth(
+        &mut h,
+        vec![Object::BtStatus(BtStatus {
+            hardware: false,
+            ..fixtures_bt::status()
+        })],
+    );
     assert!(has(&mut h, "bluetooth"));
 }
 
 #[test]
 fn show_in_bar_and_enable_decide_the_button() {
-    for config in ["[panel.bluetooth]\nshow_in_bar = \"never\"\n", "[panel.bluetooth]\nenable = false\n"] {
+    for config in [
+        "[panel.bluetooth]\nshow_in_bar = \"never\"\n",
+        "[panel.bluetooth]\nenable = false\n",
+    ] {
         let Some(mut h) = harness(config) else { return };
         send_bluetooth(&mut h, fixtures_bt::objects());
         assert!(!has(&mut h, "bluetooth"), "{config}");
     }
-    let Some(mut h) = harness("[panel.bluetooth]\nshow_in_bar = \"always\"\n") else { return };
+    let Some(mut h) = harness("[panel.bluetooth]\nshow_in_bar = \"always\"\n") else {
+        return;
+    };
     assert_eq!(h.anchor("bluetooth").1.label.as_deref(), Some("unavailable"));
 }
 
 #[test]
 fn the_popup_says_why_it_cannot_help_scans_only_while_open() {
-    let Some(mut h) = harness("[panel.bluetooth]\nshow_in_bar = \"always\"\n") else { return };
+    let Some(mut h) = harness("[panel.bluetooth]\nshow_in_bar = \"always\"\n") else {
+        return;
+    };
     let _watchdog = Watchdog::new("the bluetooth popup");
     h.helper.status(Service::Bluetooth, fixtures_bt::not_running());
     h.helper.done();
@@ -124,13 +144,22 @@ fn a_middle_click_powers_the_adapters_unless_a_switch_forbids_it() {
 
     let mut off = fixtures_bt::adapter();
     off.powered = false;
-    send_bluetooth(&mut h, vec![Object::BtStatus(fixtures_bt::status()), Object::BtAdapter(off)]);
+    send_bluetooth(
+        &mut h,
+        vec![Object::BtStatus(fixtures_bt::status()), Object::BtAdapter(off)],
+    );
     let at = h.anchor_point("bluetooth");
     h.click_at(at, MouseButton::Middle);
     assert_eq!(h.helper_request().1, Req::BtSetPowered { on: true });
 
-    let hard = BtStatus { rfkill: BtRfkill::HardBlocked, ..fixtures_bt::status() };
-    send_bluetooth(&mut h, vec![Object::BtStatus(hard), Object::BtAdapter(fixtures_bt::adapter())]);
+    let hard = BtStatus {
+        rfkill: BtRfkill::HardBlocked,
+        ..fixtures_bt::status()
+    };
+    send_bluetooth(
+        &mut h,
+        vec![Object::BtStatus(hard), Object::BtAdapter(fixtures_bt::adapter())],
+    );
     let at = h.anchor_point("bluetooth");
     h.click_at(at, MouseButton::Middle);
     h.turn();
@@ -160,7 +189,10 @@ fn faces_and_tooltips_follow_the_status() {
     assert_eq!(bluetooth.face(&world), Face::On);
     assert!(tooltip(&bluetooth, &world).contains("No connected devices"));
 
-    let blocked = BtStatus { rfkill: BtRfkill::SoftBlocked, ..fixtures_bt::status() };
+    let blocked = BtStatus {
+        rfkill: BtRfkill::SoftBlocked,
+        ..fixtures_bt::status()
+    };
     bluetooth.model_changed(&model_of(vec![Object::BtStatus(blocked)]), &world);
     assert_eq!(bluetooth.face(&world), Face::Off);
     assert!(tooltip(&bluetooth, &world).contains("No adapter"));

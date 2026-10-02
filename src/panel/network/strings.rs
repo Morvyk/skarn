@@ -111,6 +111,9 @@ mod tests {
         let failed = reason(Unavailable::Failed);
         assert_eq!(failed.line, "boom", "the helper's own words when it has some");
         assert!(unavailable(None).unwrap().headline.contains("Looking"));
-        assert!(unavailable(Some(&ServiceState::Disabled)).unwrap().line.contains("[panel.network]"));
+        assert!(unavailable(Some(&ServiceState::Disabled))
+            .unwrap()
+            .line
+            .contains("[panel.network]"));
     }
 }

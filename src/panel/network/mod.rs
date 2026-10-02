@@ -47,8 +47,7 @@ use crate::{
     ui::kit::{
         layout::LayoutCx,
         measure::TextMeasure,
-        rect,
-        widget_id,
+        rect, widget_id,
         widgets::row::{ButtonContent, Label},
         Frame, WidgetId,
     },
@@ -118,7 +117,10 @@ impl Face {
 
     /// Whether the button is drawn in the dimmed colour.
     fn dim(self) -> bool {
-        matches!(self, Face::Unavailable | Face::WifiOff | Face::Airplane | Face::Disconnected)
+        matches!(
+            self,
+            Face::Unavailable | Face::WifiOff | Face::Airplane | Face::Disconnected
+        )
     }
 }
 
@@ -152,8 +154,7 @@ impl Network {
             ShowInBar::Never => false,
             ShowInBar::Always => true,
             ShowInBar::Auto => {
-                self.view.status.is_some()
-                    || !matches!(self.service(cx.world), None | Some(ServiceState::Disabled))
+                self.view.status.is_some() || !matches!(self.service(cx.world), None | Some(ServiceState::Disabled))
             }
         }
     }
@@ -233,12 +234,14 @@ impl Component for Network {
 
     fn bar_anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
         let face = self.face(cx.world);
-        vec![AnchorSpec::widget("network", NETWORK).label(face.name()).state(AnchorState {
-            open: cx.open == Some(NETWORK),
-            disabled: face == Face::Unavailable,
-            stale: self.view.stale,
-            ..AnchorState::default()
-        })]
+        vec![AnchorSpec::widget("network", NETWORK)
+            .label(face.name())
+            .state(AnchorState {
+                open: cx.open == Some(NETWORK),
+                disabled: face == Face::Unavailable,
+                stale: self.view.stale,
+                ..AnchorState::default()
+            })]
     }
 
     fn owns(&self, widget: WidgetId) -> bool {

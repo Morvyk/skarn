@@ -13,10 +13,7 @@ use std::sync::Arc;
 
 use smithay::utils::{Logical, Size};
 
-use super::{
-    component::Cx,
-    theme::PanelText,
-};
+use super::{component::Cx, theme::PanelText};
 use crate::ui::kit::{
     layout::LayoutCx,
     rect,
@@ -117,7 +114,14 @@ impl Placeholder {
         let mut y = area.loc.y + PADDING;
         let glyph = Self::glyph_font(cx);
         let glyph_line = Self::line_height(glyph);
-        frame.text((id, 0), rect(x, y, width, glyph_line), self.glyph, glyph, theme.subtext, Align::Centre);
+        frame.text(
+            (id, 0),
+            rect(x, y, width, glyph_line),
+            self.glyph,
+            glyph,
+            theme.subtext,
+            Align::Centre,
+        );
         y += glyph_line + GAP;
         let strong = theme.font(PanelText::Strong);
         let strong_line = theme.line(PanelText::Strong);
@@ -145,7 +149,12 @@ impl Placeholder {
         y += paragraph.height;
         let label = self.action.as_deref()?;
         y += GAP;
-        let button_rect = rect(area.loc.x + (area.size.w - BUTTON_WIDTH) / 2, y, BUTTON_WIDTH, BUTTON_HEIGHT);
+        let button_rect = rect(
+            area.loc.x + (area.size.w - BUTTON_WIDTH) / 2,
+            y,
+            BUTTON_WIDTH,
+            BUTTON_HEIGHT,
+        );
         let ctx = Ctx {
             theme: lcx.theme,
             state: lcx.state,
