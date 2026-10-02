@@ -241,7 +241,7 @@ The tables that exist (a table name that is not in this list is an unknown field
 | `popups` | the group: `launcher`, `calendar`, `notifications`, `mixer`, `control_centre`, `task_preview`, `task_overflow`, `clipboard` (and any popup nothing names) |
 | `menus` | the group: `task_menu`, `tray_menu` |
 | `covers` | the group: `wallpaper_picker`, `power_grid`, the surfaces that cover a whole output |
-| `bar` | the bar along the bottom of each output |
+| `bar` | the bar along the bottom of each output (the floating card, whose corners the blur follows) |
 | `launcher` | the launcher popup |
 | `calendar` | the clock's calendar popup |
 | `notifications` | the notification history popup |

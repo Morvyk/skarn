@@ -1672,7 +1672,7 @@ the scene: the wallpaper band (below the background layer), the bar, toasts and 
 **secure band**, which holds the whole lock screen and which captures never contain (the lock branch
 of the scene draws only the lock colour). The clipboard manager, the power grid and the wallpaper
 picker are popups (captured); the polkit dialog is one of S1's modal dialogs (overlay: never
-captured). The bar reserves its strip through `Skarn::work_area`; a layer-shell bar anchored to the
+captured). The bar reserves its strip (its height and, floating, the gap under it) through `Skarn::work_area`; a layer-shell bar anchored to the
 bottom overlaps it and both zones come out of the windows' area. The wall clock (`WallClock`,
 `src/ui/kit/time.rs`) is a `timerfd` on `CLOCK_REALTIME` with `TFD_TIMER_CANCEL_ON_SET`, armed at the
 next minute, or second while something visible shows seconds: an idle desktop has no timer wake-ups
