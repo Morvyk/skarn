@@ -2408,6 +2408,8 @@ fn every_popup_id_names_its_kind() {
         (PopupId::Calendar, PanelKind::Calendar),
         (PopupId::Notifications, PanelKind::Notifications),
         (PopupId::Mixer, PanelKind::Mixer),
+        (PopupId::Network, PanelKind::Network),
+        (PopupId::Bluetooth, PanelKind::Bluetooth),
         (PopupId::ControlCentre, PanelKind::ControlCentre),
         (PopupId::TaskPreview("a".into()), PanelKind::TaskPreview),
         (PopupId::TaskMenu("a".into()), PanelKind::TaskMenu),
@@ -2430,7 +2432,7 @@ fn every_popup_id_names_its_kind() {
         assert_eq!(ids.iter().any(|(_, named)| *named == kind), opener, "{kind:?}");
     }
     // What a menu is, by its opener.
-    assert_eq!(ids[7].0.menu_kind(), PanelKind::TrayMenu);
+    assert_eq!(ids[9].0.menu_kind(), PanelKind::TrayMenu);
     assert_eq!(PopupId::Launcher.menu_kind(), PanelKind::TaskMenu);
 }
 

@@ -1971,7 +1971,7 @@ mod tests {
         // Always a string: a bare number could be read as either a step or a level.
         assert!(serde_json::from_str::<VolumeChange>("5").is_err());
 
-        assert_eq!(PanelPopupName::ALL.len(), 8);
+        assert_eq!(PanelPopupName::ALL.len(), 10);
         assert_eq!(
             "control-centre".parse::<PanelPopupName>().unwrap(),
             PanelPopupName::ControlCentre
