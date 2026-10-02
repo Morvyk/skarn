@@ -70,7 +70,7 @@ mod glyph {
     /// `nf-md-wifi`, `nf-md-wifi_off`, `nf-md-wifi_alert`.
     pub const WIFI: &str = "\u{f05a9}";
     pub const WIFI_OFF: &str = "\u{f05aa}";
-    pub const WIFI_ALERT: &str = "\u{f05a6}";
+    pub const WIFI_ALERT: &str = "\u{f05aa}";
     /// `nf-md-ethernet`, `nf-md-lan_disconnect`.
     pub const ETHERNET: &str = "\u{f0200}";
     pub const DISCONNECTED: &str = "\u{f0319}";
