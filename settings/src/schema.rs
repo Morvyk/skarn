@@ -106,6 +106,8 @@ pub const PANEL_KINDS: &[&str] = &[
     "calendar",
     "notifications",
     "mixer",
+    "network",
+    "bluetooth",
     "control_centre",
     "task_preview",
     "task_overflow",

@@ -130,6 +130,8 @@ fn panel_kind_matches(name: &str, kind: &str) -> bool {
                 "calendar",
                 "notifications",
                 "mixer",
+                "network",
+                "bluetooth",
                 "control_centre",
                 "task_preview",
                 "task_overflow",

@@ -53,7 +53,23 @@ pub struct Facts {
     pub pam: PamFile,
     /// Why skarn-auth will refuse `[lock] pam_config_dir`, when it will.
     pub pam_config_dir_problem: Option<String>,
+    /// Whether NetworkManager and BlueZ are installed, from their D-Bus service files (never a
+    /// call to the bus, never a start: whether the daemons *run* is the popups' to say, 05 §3).
+    pub network_manager: Installed,
+    pub bluez: Installed,
+    /// An adapter exists in `/sys/class/bluetooth`.
+    pub bluetooth_adapter: bool,
 }
+
+/// Whether a daemon the panel talks to is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    Yes,
+    No,
+}
+
+/// Where the system keeps the D-Bus service files of the daemons that own a system bus name.
+pub const SYSTEM_SERVICE_DIRS: [&str; 2] = ["/usr/share/dbus-1/system-services", "/etc/dbus-1/system-services"];
 
 /// Whether `[panel] font` is installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +122,19 @@ impl Facts {
             auth_helper,
             pam: pam_file(&cfg.lock, &system_dirs, auth_exe.as_deref(), user),
             pam_config_dir_problem: cfg.lock.pam_config_dir_problem(),
+            network_manager: installed(&SYSTEM_SERVICE_DIRS.map(Path::new), "org.freedesktop.NetworkManager"),
+            bluez: installed(&SYSTEM_SERVICE_DIRS.map(Path::new), "org.bluez"),
+            bluetooth_adapter: std::fs::read_dir("/sys/class/bluetooth").is_ok_and(|mut dir| dir.next().is_some()),
         }
+    }
+}
+
+/// Whether one of `dirs` holds the D-Bus service file of bus name `name`.
+fn installed(dirs: &[&Path], name: &str) -> Installed {
+    if dirs.iter().any(|dir| dir.join(format!("{name}.service")).exists()) {
+        Installed::Yes
+    } else {
+        Installed::No
     }
 }
 
@@ -389,6 +417,25 @@ fn panel_lines(cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<String> {
         } else if line.starts_with("panel.wallpaper: ") {
             let needle = format!("folder={}", panel.wallpaper.folder.expand(env).display());
             *line = annotate(line, &needle, folder);
+        } else if line.starts_with("panel.network: ") && panel.network.enable {
+            // A daemon that is installed but not running is the popup's message, not a finding:
+            // the check never asks the bus (05 §3).
+            if facts.network_manager == Installed::No {
+                *line = annotate(
+                    line,
+                    "enable=true",
+                    "NetworkManager is not installed: the popup says so and offers the command",
+                );
+            }
+        } else if line.starts_with("panel.bluetooth: ") && panel.bluetooth.enable {
+            let note = match (facts.bluez, facts.bluetooth_adapter) {
+                (Installed::No, _) => Some("BlueZ is not installed: the popup says so and offers the command"),
+                (Installed::Yes, false) => Some("no Bluetooth adapter found: show_in_bar = \"auto\" hides the button"),
+                (Installed::Yes, true) => None,
+            };
+            if let Some(note) = note {
+                *line = annotate(line, "enable=true", note);
+            }
         }
     }
     lines
@@ -812,6 +859,9 @@ mod tests {
             auth_helper: None,
             pam: PamFile::Found("/etc/pam.d/skarn-lock".into()),
             pam_config_dir_problem: None,
+            network_manager: Installed::Yes,
+            bluez: Installed::Yes,
+            bluetooth_adapter: true,
         }
     }
 
@@ -1050,6 +1100,60 @@ mod tests {
         let builtin = panel_on("[panel.launcher]\ncalculator = \"builtin\"\n");
         let lines = report(Path::new("c"), &builtin, &env(), &facts);
         assert!(line(&lines, "panel.launcher").contains("calculator=builtin currency_rates"));
+    }
+
+    /// `--check-config` says what the system lacks for the two network widgets, as a note on the
+    /// table's line and never an error; a daemon that is merely not running is not looked for.
+    #[test]
+    fn the_network_and_bluetooth_lines_say_what_is_missing() {
+        let config = panel_on("");
+        let line = |lines: &[String], table: &str| {
+            let prefix = format!("  {table}: ");
+            lines.iter().find(|line| line.starts_with(&prefix)).unwrap().clone()
+        };
+        let lines = report(Path::new("c"), &config, &env(), &facts());
+        assert_eq!(
+            line(&lines, "panel.network"),
+            "  panel.network: enable=true show_in_bar=auto scan_seconds=10 agent=true settings_command=\"\""
+        );
+        assert!(line(&lines, "panel.bluetooth").starts_with("  panel.bluetooth: enable=true show_in_bar=auto agent=true"));
+        assert!(!line(&lines, "panel.bluetooth").contains("not installed"));
+
+        let bare = Facts {
+            network_manager: Installed::No,
+            bluez: Installed::No,
+            bluetooth_adapter: false,
+            ..facts()
+        };
+        let lines = report(Path::new("c"), &config, &env(), &bare);
+        assert!(line(&lines, "panel.network").contains("enable=true (NetworkManager is not installed"));
+        assert!(line(&lines, "panel.bluetooth").contains("enable=true (BlueZ is not installed"));
+        let no_adapter = Facts {
+            bluetooth_adapter: false,
+            ..facts()
+        };
+        let lines = report(Path::new("c"), &config, &env(), &no_adapter);
+        assert!(line(&lines, "panel.bluetooth").contains("(no Bluetooth adapter found"));
+
+        // Switched off: nothing is looked for, nothing said.
+        let off = panel_on("[panel.network]\nenable = false\n[panel.bluetooth]\nenable = false\n");
+        let lines = report(Path::new("c"), &off, &env(), &bare);
+        assert!(!line(&lines, "panel.network").contains("not installed"));
+        assert!(!line(&lines, "panel.bluetooth").contains("not installed"));
+    }
+
+    #[test]
+    fn a_daemon_is_installed_when_one_of_the_service_directories_has_its_file() {
+        let dir = temp("services");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = temp("services-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(dir.join("org.bluez.service"), "[D-BUS Service]\n").unwrap();
+        assert_eq!(installed(&[empty.as_path(), dir.as_path()], "org.bluez"), Installed::Yes);
+        assert_eq!(installed(&[empty.as_path(), dir.as_path()], "org.freedesktop.NetworkManager"), Installed::No);
+        assert_eq!(installed(&[], "org.bluez"), Installed::No);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&empty).unwrap();
     }
 
     #[test]

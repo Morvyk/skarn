@@ -22,6 +22,8 @@ pub mod clock;
 pub mod component;
 pub mod desk;
 pub mod fixtures;
+pub mod fixtures_bt;
+pub mod fixtures_net;
 pub mod preview;
 pub mod strings;
 pub mod tooltip;

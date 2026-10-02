@@ -50,7 +50,8 @@ use skarn_panel_proto::{
         Service, ServiceState, SkarnHello, ToHelper, ToSkarn,
     },
     testing::{sealed_memfd, Peer, PeerError, DEFAULT_TIMEOUT},
-    wire, BUILD_ID,
+    wire::{self, WireMessage},
+    BUILD_ID,
 };
 use smithay::{
     backend::input::{ButtonState, KeyState},

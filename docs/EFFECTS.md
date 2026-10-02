@@ -190,7 +190,7 @@ an error here, and so is `blur = true` on a rule that names `lock`.
 
 | Key | Type | Matches |
 |-----|------|---------|
-| `kind` | kind, group or a list of them | The surface kind: `bar`, `launcher`, `calendar`, `notifications`, `mixer`, `control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`, `task_menu`, `tray_menu`, `tooltip`, `toast`, `lock`, or the groups `popups`, `menus`, `covers`, `all`. Absent: every kind |
+| `kind` | kind, group or a list of them | The surface kind: `bar`, `launcher`, `calendar`, `notifications`, `mixer`, `network`, `bluetooth`, `control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`, `task_menu`, `tray_menu`, `tooltip`, `toast`, `lock`, or the groups `popups`, `menus`, `covers`, `all`. Absent: every kind |
 | `output` | pattern or list | The output the surface is on |
 | `exclude` | table | The same match fields, negated |
 
@@ -238,7 +238,7 @@ The tables that exist (a table name that is not in this list is an unknown field
 | Table | Surfaces |
 |-------|----------|
 | `all` | every kind below, the lock screen included (which takes opacity only) |
-| `popups` | the group: `launcher`, `calendar`, `notifications`, `mixer`, `control_centre`, `task_preview`, `task_overflow`, `clipboard` (and any popup nothing names) |
+| `popups` | the group: `launcher`, `calendar`, `notifications`, `mixer`, `network`, `bluetooth`, `control_centre`, `task_preview`, `task_overflow`, `clipboard` (and any popup nothing names) |
 | `menus` | the group: `task_menu`, `tray_menu` |
 | `covers` | the group: `wallpaper_picker`, `power_grid`, the surfaces that cover a whole output |
 | `bar` | the bar along the bottom of each output (the floating card, whose corners the blur follows) |
@@ -246,6 +246,8 @@ The tables that exist (a table name that is not in this list is an unknown field
 | `calendar` | the clock's calendar popup |
 | `notifications` | the notification history popup |
 | `mixer` | the volume mixer popup |
+| `network` | the Wi-Fi and Ethernet popup |
+| `bluetooth` | the Bluetooth popup |
 | `control_centre` | the control centre popup |
 | `task_preview` | the live preview popup over a task button |
 | `task_overflow` | the popup of the tasks that did not fit in the bar |
@@ -471,8 +473,8 @@ Each refusal is logged once per surface: `a surface is drawn without blur: <why>
 ## The panel
 
 The native panel (`docs/PANEL.md`) draws its own surfaces, and each one has a **kind**: the `bar`,
-ten popups that have a name of their own (`launcher`, `calendar`, `notifications`, `mixer`,
-`control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`),
+twelve popups that have a name of their own (`launcher`, `calendar`, `notifications`, `mixer`,
+`network`, `bluetooth`, `control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`),
 the two menus `task_menu` and `tray_menu`, `tooltip`, `toast` and `lock`. The groups `popups`,
 `menus`, `covers` (the two surfaces that cover an output) and `all` stand for several. The wallpaper
 and the S1 modal dialogs (polkit, the pickers, the screenshot editor) have no kind and take no

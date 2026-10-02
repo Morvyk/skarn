@@ -1614,6 +1614,8 @@ mod tests {
             "calendar",
             "notifications",
             "mixer",
+            "network",
+            "bluetooth",
             "control_centre",
             "task_preview",
             "task_overflow",
@@ -1648,6 +1650,10 @@ mod tests {
                               "transition_ms": 400},
                 "mixer": {"max_volume": 100, "step": 5},
                 "tray": {"enable": true},
+                "network": {"enable": true, "show_in_bar": "auto", "scan_seconds": 10, "agent": true,
+                            "settings_command": ""},
+                "bluetooth": {"enable": true, "show_in_bar": "auto", "agent": true, "scan_timeout_seconds": 600,
+                              "hide_unnamed": false},
                 "system_monitor": {"gpu": "auto"},
                 "effects": effects
             })
@@ -1690,6 +1696,8 @@ mod tests {
             ("panel.wallpaper", "transition_ms", "0", "2000", "-1", "2001"),
             ("panel.mixer", "max_volume", "100", "150", "99", "151"),
             ("panel.mixer", "step", "1", "25", "0", "26"),
+            ("panel.network", "scan_seconds", "10", "120", "9", "121"),
+            ("panel.bluetooth", "scan_timeout_seconds", "30", "3600", "29", "3601"),
             ("panel.weather", "latitude", "-90.0", "90.0", "-90.1", "90.1"),
             ("panel.weather", "longitude", "-180.0", "180.0", "-180.1", "180.1"),
         ];
@@ -1722,6 +1730,60 @@ mod tests {
             err.contains("toast_max_seconds 5 is less than toast_min_seconds 10"),
             "{err}"
         );
+    }
+
+    /// `[panel.network]` and `[panel.bluetooth]` (05 §3): the defaults, 0 as "off" for the two
+    /// timings and nothing between it and the lowest value, `show_in_bar`'s three words, and the
+    /// settings command as shell words.
+    #[test]
+    fn the_network_and_bluetooth_tables() {
+        let config = PanelConfig::default();
+        assert!(config.network.enable && config.network.agent && config.network.scan_seconds == 10);
+        assert_eq!(config.network.show_in_bar, ShowInBar::Auto);
+        assert_eq!(config.network.settings_command.argv(), ["nm-connection-editor"]);
+        assert!(!config.network.settings_command.is_custom());
+        assert!(config.bluetooth.enable && config.bluetooth.agent && !config.bluetooth.hide_unnamed);
+        assert_eq!(config.bluetooth.scan_timeout_seconds, 600);
+
+        for good in ["0", "10", "120"] {
+            assert!(panel(&format!("[panel.network]\nscan_seconds = {good}\n")).is_ok(), "{good}");
+        }
+        for bad in ["1", "9", "121", "-1", "\"10\""] {
+            let err = error(&format!("[panel.network]\nscan_seconds = {bad}\n"));
+            assert!(err.starts_with("line 2, column 16"), "{bad}: {err}");
+        }
+        assert!(error("[panel.network]\nscan_seconds = 5\n").contains("scan_seconds 5 is neither 0 nor within 10 ..= 120"));
+        for good in ["0", "30", "3600"] {
+            assert!(
+                panel(&format!("[panel.bluetooth]\nscan_timeout_seconds = {good}\n")).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in ["1", "29", "3601"] {
+            let err = error(&format!("[panel.bluetooth]\nscan_timeout_seconds = {bad}\n"));
+            assert!(err.contains("scan_timeout_seconds"), "{bad}: {err}");
+        }
+        for (word, value) in [
+            ("auto", ShowInBar::Auto),
+            ("always", ShowInBar::Always),
+            ("never", ShowInBar::Never),
+        ] {
+            let text = format!("[panel.network]\nshow_in_bar = {word:?}\n[panel.bluetooth]\nshow_in_bar = {word:?}\n");
+            let config = panel(&text).unwrap();
+            assert_eq!((config.network.show_in_bar, config.bluetooth.show_in_bar), (value, value));
+            assert_eq!(value.as_str(), word);
+        }
+        assert!(error("[panel.network]\nshow_in_bar = \"sometimes\"\n").starts_with("line 2, column 15"));
+        assert!(error("[panel.bluetooth]\nshow_in_bar = true\n").starts_with("line 2"));
+
+        let custom = panel("[panel.network]\nsettings_command = \"kcmshell6 'kcm networkmanagement'\"\n").unwrap();
+        assert_eq!(custom.network.settings_command.argv(), ["kcmshell6", "kcm networkmanagement"]);
+        assert!(custom.network.settings_command.is_custom());
+        assert!(error("[panel.network]\nsettings_command = \"'open\"\n").contains("settings_command"));
+        // Only blanks: the default.
+        let blank = panel("[panel.network]\nsettings_command = \"  \"\n").unwrap();
+        assert_eq!(blank.network.settings_command.argv(), ["nm-connection-editor"]);
+        assert!(!blank.network.settings_command.is_custom());
     }
 
     #[test]
@@ -1911,6 +1973,8 @@ mod tests {
             "panel.wallpaper",
             "panel.mixer",
             "panel.tray",
+            "panel.network",
+            "panel.bluetooth",
             "panel.system_monitor",
         ] {
             let err = error(&format!("[{table}]\nbogus = 1\n"));
@@ -1988,6 +2052,20 @@ step = 1
 [panel.tray]
 enable = false
 
+[panel.network]
+enable = false
+show_in_bar = "always"
+scan_seconds = 0
+agent = false
+settings_command = "kcmshell6 kcm_networkmanagement"
+
+[panel.bluetooth]
+enable = false
+show_in_bar = "never"
+agent = false
+scan_timeout_seconds = 3600
+hide_unnamed = true
+
 [panel.system_monitor]
 gpu = "nvidia"
 "#;
@@ -2000,6 +2078,9 @@ gpu = "nvidia"
         assert_eq!(json["panel"]["outputs"], json!(["DP-1"]));
         assert_eq!(json["panel"]["weather"]["latitude"], 59.33);
         assert_eq!(json["panel"]["wallpaper"]["fill"], "contain");
+        assert_eq!(json["panel"]["network"]["show_in_bar"], "always");
+        assert_eq!(json["panel"]["network"]["settings_command"], "kcmshell6 kcm_networkmanagement");
+        assert_eq!(json["panel"]["bluetooth"]["scan_timeout_seconds"], 3600);
 
         // One line per table, in the file's order, naming every key of it.
         let lines = config.panel.describe(true, &env());
@@ -2013,6 +2094,8 @@ gpu = "nvidia"
             "wallpaper",
             "mixer",
             "tray",
+            "network",
+            "bluetooth",
             "system_monitor",
         ];
         assert_eq!(lines.len(), tables.len());
@@ -2108,6 +2191,14 @@ gpu = "nvidia"
                 icon_theme: String::new(),
                 lock_on_sleep: true,
                 lock_on_logind_request: true,
+                network: Some(proto::NetworkSettings {
+                    scan_seconds: 10,
+                    agent: true,
+                }),
+                bluetooth: Some(proto::BluetoothSettings {
+                    agent: true,
+                    scan_timeout_seconds: 600,
+                }),
             }
         );
         assert_eq!(
@@ -2166,6 +2257,14 @@ folder = "/mnt/HDD/Pictures/Wallpapers"
 [panel.tray]
 enable = false
 
+[panel.network]
+scan_seconds = 30
+agent = false
+
+[panel.bluetooth]
+agent = false
+scan_timeout_seconds = 0
+
 [panel.system_monitor]
 gpu = "nvidia"
 "#,
@@ -2213,6 +2312,20 @@ gpu = "nvidia"
         assert_eq!(helper.icon_theme, "Papirus-Dark");
         assert!(!helper.lock_on_sleep && !helper.lock_on_logind_request);
         assert_eq!(
+            helper.network,
+            Some(proto::NetworkSettings {
+                scan_seconds: 30,
+                agent: false,
+            })
+        );
+        assert_eq!(
+            helper.bluetooth,
+            Some(proto::BluetoothSettings {
+                agent: false,
+                scan_timeout_seconds: 0,
+            })
+        );
+        assert_eq!(
             config.panel.auth_config(&config.lock, &env()),
             proto::AuthHelperConfig {
                 pam_service: "login".into(),
@@ -2224,7 +2337,8 @@ gpu = "nvidia"
         // A service switched off is `None`, and the other calculators map one to one.
         let off = parse(
             "[panel.weather]\nenable = false\n[panel.notifications]\nenable = false\n\
-             [panel.clipboard]\nenable = false\n",
+             [panel.clipboard]\nenable = false\n[panel.network]\nenable = false\n\
+             [panel.bluetooth]\nenable = false\n",
         )
         .unwrap();
         let helper = off.panel.helper_config(&off.lock, &off.decorations, &env());
@@ -2232,6 +2346,7 @@ gpu = "nvidia"
             (helper.weather, helper.notifications, helper.clipboard),
             (None, None, None)
         );
+        assert_eq!((helper.network, helper.bluetooth), (None, None), "enable = false starts nothing");
         for (calculator, mode) in [
             (Calculator::Auto, proto::CalcMode::Auto),
             (Calculator::Qalc, proto::CalcMode::Qalc),
@@ -2364,6 +2479,18 @@ gpu = "nvidia"
             (&[("panel.wallpaper.folder", json!("/w"))], "helper"),
             (&[("panel.tray.enable", json!(false))], "helper"),
             (&[("panel.system_monitor.gpu", json!("amd"))], "helper"),
+            // The two buttons come and go with the bar's items, and the helper stops or starts the
+            // service: `enable` is two classes.
+            (&[("panel.network.enable", json!(false))], "layout+helper"),
+            (&[("panel.network.show_in_bar", json!("never"))], "layout"),
+            (&[("panel.network.scan_seconds", json!(30))], "helper"),
+            (&[("panel.network.agent", json!(false))], "helper"),
+            (&[("panel.network.settings_command", json!("nm-connection-editor --type=wifi"))], "components"),
+            (&[("panel.bluetooth.enable", json!(false))], "layout+helper"),
+            (&[("panel.bluetooth.show_in_bar", json!("always"))], "layout"),
+            (&[("panel.bluetooth.agent", json!(false))], "helper"),
+            (&[("panel.bluetooth.scan_timeout_seconds", json!(120))], "helper"),
+            (&[("panel.bluetooth.hide_unnamed", json!(true))], "components"),
             (&[("decorations.icon_theme", json!("Papirus"))], "helper"),
             (&[("lock.lock_on_sleep", json!(false))], "helper"),
             (&[("lock.lock_on_logind_request", json!(false))], "helper"),
@@ -2373,7 +2500,7 @@ gpu = "nvidia"
         ];
         for (changes, class) in cases {
             let diff = PanelConfigDiff::between(&base, &changed(&base, changes), &env());
-            assert_eq!(diff.names(), [*class], "{changes:?}");
+            assert_eq!(diff.names().join("+"), *class, "{changes:?}");
         }
 
         // Every key of `[panel]` is one of the cases (so a new key needs a class).
