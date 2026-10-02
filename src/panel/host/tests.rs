@@ -390,7 +390,7 @@ impl Fixture {
             host,
             source: TestSource::default(),
             deco: Decorations::new(&Default::default()),
-            theme: PanelTheme::default(),
+            theme: PanelTheme::docked(),
             stats: PanelStats::default(),
         }
     }
@@ -755,10 +755,12 @@ fn a_displayed_frame_counts_with_its_panel_damage_in_logical_pixels() {
  * The whole compositor, without a GPU
  */
 
-/// `config` with the panel on (or off).
+/// `config` with the panel on (or off) and its bar docked, so the tests that count the strip's
+/// pixels need not know the gap.
 fn panel(on: bool, config: &Config) -> Config {
     let mut config = config.clone();
     config.general.panel = on;
+    config.panel.floating = false;
     config
 }
 

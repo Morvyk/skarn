@@ -1530,9 +1530,9 @@ mod tests {
         assert_eq!(toasts(&h), [7]);
         let (output, toast) = h.anchor("toast:7");
         assert_eq!(output, OUT);
-        // 10 px from the right edge, 5 px above the 46 px bar (03 §6.6.4).
+        // 10 px from the right edge, 5 px above the 46 px bar and the 8 px gap under it (03 §6.6.4).
         assert_eq!(toast.rect.loc.x + toast.rect.size.w, 1280 - 10);
-        assert_eq!(toast.rect.loc.y + toast.rect.size.h, 720 - 46 - 5);
+        assert_eq!(toast.rect.loc.y + toast.rect.size.h, 720 - 8 - 46 - 5);
         assert_eq!(toast.rect.size.w, 380);
         assert_eq!(h.anchor("toast:7:age").1.label.as_deref(), Some("0s"));
         // The bell counts it.
@@ -1582,7 +1582,7 @@ mod tests {
         h.click("toast:2:close");
         assert_eq!(toasts(&h), [1]);
         // The older one moves down to the bar.
-        assert_eq!(h.anchor("toast:1").1.rect.loc.y + older.size.h, 720 - 46 - 5);
+        assert_eq!(h.anchor("toast:1").1.rect.loc.y + older.size.h, 720 - 8 - 46 - 5);
         // Nothing went to the helper: it is still in the history.
         assert_eq!(h.anchor("notifications").1.label.as_deref(), Some("2"));
         // The helper removes the other (its sender closed it): its toast goes.

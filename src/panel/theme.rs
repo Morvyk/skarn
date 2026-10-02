@@ -155,6 +155,17 @@ impl PanelTheme {
         }
     }
 
+    /// The default theme with the bar docked: the tests that count the strip's pixels.
+    #[cfg(test)]
+    pub fn docked() -> PanelTheme {
+        PanelTheme {
+            bar_floating: false,
+            bar_margin: 0,
+            bar_radius: 0,
+            ..PanelTheme::default()
+        }
+    }
+
     /// The bar's shape: where its strip and card are on an output.
     pub fn bar_shape(&self) -> BarShape {
         BarShape {

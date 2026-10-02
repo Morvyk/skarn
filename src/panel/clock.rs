@@ -293,8 +293,9 @@ mod tests {
         assert_eq!(h.anchor("clock").1.label.as_deref(), Some("09:05"));
         h.hover("clock", TOOLTIP_DELAY);
         assert_eq!(h.anchor("tooltip").1.label.as_deref(), Some("09:05:00"));
-        // The clock is the bar's last item, at its far right.
+        // The clock is the bar's last item, at its far right: the floating card's edge (8 px in)
+        // less the bar's own.
         let (_, clock) = h.anchor("clock");
-        assert_eq!(clock.rect.loc.x + clock.rect.size.w, 1280 - bar::EDGE);
+        assert_eq!(clock.rect.loc.x + clock.rect.size.w, 1280 - 8 - bar::EDGE);
     }
 }
