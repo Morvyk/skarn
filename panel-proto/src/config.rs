@@ -52,6 +52,12 @@ mod panel {
         pub lock_on_sleep: bool,
         /// `[lock] lock_on_logind_request`: pass logind's `Lock` on as `LockRequested`.
         pub lock_on_logind_request: bool,
+        /// `None`: `[panel.network] enable = false`, NetworkManager is not contacted and no
+        /// agent is registered.
+        pub network: Option<NetworkSettings>,
+        /// `None`: `[panel.bluetooth] enable = false`, BlueZ is not contacted and no agent is
+        /// registered.
+        pub bluetooth: Option<BluetoothSettings>,
     }
 
     /// `[panel.launcher] calculator` (01's semantics, contract A3).
@@ -120,6 +126,24 @@ mod panel {
         pub record_sandboxed: bool,
     }
 
+    /// `[panel.network]`: what the helper needs. `show_in_bar` and `settings_command` stay in Skarn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct NetworkSettings {
+        /// How often an open popup asks for a Wi-Fi scan; 0: only on open and on request.
+        pub scan_seconds: u32,
+        /// Register as NetworkManager's secret agent.
+        pub agent: bool,
+    }
+
+    /// `[panel.bluetooth]`: what the helper needs. `show_in_bar` and `hide_unnamed` stay in Skarn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct BluetoothSettings {
+        /// Register the pairing agent and ask to be the default one.
+        pub agent: bool,
+        /// The most one open popup scans for devices; 0: until it closes.
+        pub scan_timeout_seconds: u32,
+    }
+
     fn path(what: &'static str, path: &Path) -> Result<(), BoundError> {
         text(what, path.to_str().unwrap_or(""), bounds::PATH)
     }
@@ -131,7 +155,9 @@ mod panel {
             text("icon theme", &self.icon_theme, bounds::STRING)?;
             self.weather.validate()?;
             self.notifications.validate()?;
-            self.clipboard.validate()
+            self.clipboard.validate()?;
+            self.network.validate()?;
+            self.bluetooth.validate()
         }
     }
 
@@ -158,6 +184,28 @@ mod panel {
                 self.history_size as usize,
                 bounds::NOTIFICATIONS,
             )
+        }
+    }
+
+    impl Validate for NetworkSettings {
+        fn validate(&self) -> Result<(), BoundError> {
+            if self.scan_seconds != 0 && !(10..=120).contains(&self.scan_seconds) {
+                return Err(BoundError::OutOfRange {
+                    what: "network scan seconds",
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl Validate for BluetoothSettings {
+        fn validate(&self) -> Result<(), BoundError> {
+            if self.scan_timeout_seconds != 0 && !(30..=3600).contains(&self.scan_timeout_seconds) {
+                return Err(BoundError::OutOfRange {
+                    what: "bluetooth scan timeout",
+                });
+            }
+            Ok(())
         }
     }
 
