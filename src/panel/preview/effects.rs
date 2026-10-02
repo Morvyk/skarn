@@ -458,7 +458,7 @@ impl<'a> Rig<'a> {
         wall: Frame,
         window: Frame,
     ) -> Result<Rig<'a>, Box<dyn Error>> {
-        let config = crate::config::parse(&format!("[decorations]\n{DECORATIONS}\n{toml}"))
+        let config = crate::config::parse(&format!("[panel]\nfloating = false\n[decorations]\n{DECORATIONS}\n{toml}"))
             .map_err(|err| format!("the scene's config does not parse: {err}"))?;
         let theme = PanelTheme::from_config(&config.decorations, &config.panel, 1);
         let effects = Effects::new(&config);

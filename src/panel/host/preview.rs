@@ -18,6 +18,10 @@
 //!   to the next minute (an override, as `set-wall-clock` sets it, which lays out every visible
 //!   surface again) damages the clock only; the progress line reaching its next pixel, at the
 //!   instant the source named ([`ShellSource::next_change`]), damages the line only.
+//! * **`host-bar-floating`**: the default bar, a card 8 px in from the sides and the bottom with
+//!   its border, its shadow and rounded corners: the shadow is the last element, the gap takes no
+//!   pointer, the pixels match the model (the desktop in the gap, the shadow over it, the fill
+//!   inside); an idle repaint damages nothing.
 //! * **`host-popup`**: a popup with the popups' shadow above a bar button, faded in. Opening it
 //!   damages the whole output once (every element behind it, the desktop's included, moves down
 //!   the damage tracker's stack); the card is checked against the model, the shadow against
@@ -303,12 +307,27 @@ impl Painted {
 }
 
 impl HostScene {
-    /// A bar on `output`, the clock showing `clock`, the progress line started at `line_start`
-    /// (the scene starts at 10 s).
+    /// A docked bar on `output`, the clock showing `clock`, the progress line started at
+    /// `line_start` (the scene starts at 10 s).
     fn new(decorations: &DecorationsConfig, output: &PreviewOutput, clock: String, line_start: Duration) -> HostScene {
+        let docked = PanelConfig {
+            floating: false,
+            ..PanelConfig::default()
+        };
+        HostScene::with_config(decorations, &docked, output, clock, line_start)
+    }
+
+    /// [`HostScene::new`] with the bar of `config`.
+    fn with_config(
+        decorations: &DecorationsConfig,
+        config: &PanelConfig,
+        output: &PreviewOutput,
+        clock: String,
+        line_start: Duration,
+    ) -> HostScene {
         let now = Duration::from_secs(10);
         let mut panel = Panel {
-            theme: PanelTheme::from_config(decorations, &PanelConfig::default(), 1),
+            theme: PanelTheme::from_config(decorations, config, 1),
             ..Panel::default()
         };
         let sample = Rc::new(Sample::new(clock, line_start));
@@ -585,6 +604,7 @@ pub(crate) fn run(
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
     preview_bar(renderer, decorations, output, dir, report)?;
+    preview_floating_bar(renderer, decorations, output, dir, report)?;
     preview_popup(renderer, decorations, output, dir, report)?;
     preview_toasts(renderer, decorations, output, dir, report)?;
     preview_fullscreen(renderer, decorations, output, dir, report)?;
@@ -793,6 +813,87 @@ fn check_strip(name: &str, output: &PreviewOutput, pixels: &[u8], behind: &Frame
         failures.is_empty(),
         format!("{} rows wrong", failures.len()),
     );
+}
+
+/// `host-bar-floating` (see the module documentation).
+fn preview_floating_bar(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("host-bar-floating");
+    let mut deco = loaded(decorations);
+    let mut wall = WallClock::new();
+    let first = Duration::from_secs(10);
+    let text = clock_text(&mut wall, WALL_MS, first);
+    let mut scene = HostScene::with_config(
+        decorations,
+        &PanelConfig::default(),
+        output,
+        text,
+        first - Duration::from_secs(1),
+    );
+    let behind = backdrop(scene.size);
+    let mut behind_painter = Painter::new();
+    let mut target = Target::new(renderer, output)?;
+    scene.layout(&mut deco);
+    let painted = scene.paint(renderer, &mut deco, output);
+    let (frame, origin) = scene.layer(scene.bar);
+    let card = Rectangle::new(origin, frame.size);
+    report.check(
+        &format!("{name}: the card, 8 px in from the sides and the bottom"),
+        card == rect(8, scene.size.h - 8 - 46, scene.size.w - 16, 46),
+        format!("{card:?} on {:?}", scene.size),
+    );
+    let style = ShadowStyle::bar(14.0);
+    report.check(
+        &format!("{name}: one element per primitive and the shadow"),
+        painted.bar.len() == frame.prims.len() + 1 && matches!(painted.bar.last(), Some(SkarnRenderElement::Shadow(_))),
+        format!("{} elements for {} primitives", painted.bar.len(), frame.prims.len()),
+    );
+    // The reserved strip is the card and the gap; only the card takes the pointer.
+    let host = &scene.panel.host;
+    let strip = host.rect(scene.bar).map(|rect| rect.loc.y + rect.size.h + 8);
+    let hit = |x: f64, y: f64| host.hit(Band::Bar, OUTPUT, (x, y).into()).is_some();
+    let (w, h) = (f64::from(scene.size.w), f64::from(scene.size.h));
+    report.check(
+        &format!("{name}: the gap takes no pointer"),
+        strip == Some(scene.size.h)
+            && hit(w / 2.0, h - 8.0 - 20.0)
+            && !hit(w / 2.0, h - 4.0)
+            && !hit(4.0, h - 30.0)
+            && !hit(w - 4.0, h - 30.0),
+        format!("strip ends at {strip:?}"),
+    );
+    let elements = painted.over(paint_behind(&mut behind_painter, &behind, renderer, &mut deco, output));
+    target.render(renderer, 0, &elements)?;
+    let pixels = target.write(renderer, output, dir, &name)?;
+    let modelled = with_shadow(frame, style);
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&modelled, origin)],
+        &Pictures::none(),
+        report,
+    );
+    // Painted again with nothing changed: no damage.
+    let elements = scene.paint(renderer, &mut deco, output).over(paint_behind(
+        &mut behind_painter,
+        &behind,
+        renderer,
+        &mut deco,
+        output,
+    ));
+    let damage = target.render(renderer, 1, &elements)?;
+    report.check(
+        &format!("{name}: an idle repaint"),
+        damage.is_empty(),
+        format!("damage {damage:?}"),
+    );
+    Ok(())
 }
 
 /// `host-popup` (see the module documentation).
