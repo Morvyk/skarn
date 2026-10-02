@@ -613,7 +613,8 @@ bluetoothd                helper (bluetooth/agent.rs)             Skarn (core, U
   (`[panel.bluetooth] agent = false` skips both and leaves it to another program). `Release()`
   (bluetoothd unregistered us) re-registers after the next `NameOwnerChanged`.
 * **NetworkManager secrets.** Registered with `RegisterWithCapabilities(id, 0)` (id
-  `org.skarn.panel.secret-agent`: NM requires `[a-z0-9._-]` with a dot; no VPN hints), at
+  `org.skarn.panel.secret-agent`: D-Bus-name rules without `:`, characters `[A-Za-z0-9_.-]`, 3 to 255
+  long, one agent per user session per identifier; no VPN hints), at
   `/org/freedesktop/NetworkManager/SecretAgent`. `GetSecrets` decision, from the flags (N10):
   without `ALLOW_INTERACTION` and without `REQUEST_NEW` -> error `NoSecrets` (NM tries other
   agents, then fails the activation without a prompt: autoconnect never asks); `802-11-wireless-security`
@@ -734,25 +735,23 @@ glyph, no caption.
 #### 2.8.2 The Network popup (400 px wide, up to 560 px high, above its button)
 
 ```
- ┌───────────────────────────────────────────────────────────┐
- │ [Wi-Fi  ●─]   [✈ Airplane]                [↻ rescan] [⚙] │   header, 44 px: Wi-Fi switch + caption,
- ├───────────────────────────────────────────────────────────┤   airplane toggle (hidden without /dev/rfkill),
- │ ⚠ You need to log in to this network       [ Log in ]     │   rescan (spinner while scanning), settings
- │ Connected                                                 │   (opens the editor; hidden if unavailable)
- │ ▣ Wired connection 1   Connected · 1 Gbit/s   [Disconnect]│   connectivity bar only for Portal/Limited
- │ ▂▄▆█🔒 HomeNet          Connected · 866 Mbit/s [Disconnect]│
- │    ┌ details ───────────────────────────────────────────┐ │   an expanded row: key/value list (copy on
- │    │ IPv4 192.168.1.23/24   Gateway 192.168.1.1          │ │   right click), "Connect automatically"
- │    │ DNS 192.168.1.1  Speed 866 Mbit/s  5 GHz ch 36      │ │   switch, Forget button (confirm inline)
- │    │ [●─ Connect automatically]            [ Forget ]    │ │
- │    └─────────────────────────────────────────────────────┘ │
- │ Available                                                 │
- │ ▂▄▆_🔒 Cafe            Last used yesterday    [Connect]   │   known networks first (N4), then unknown
- │ ▂▄__🔒 Neighbour       WPA2                   [Connect]   │   by signal; lock = secured
- │ ▂___   Guest           Open                   [Connect]   │
- ├───────────────────────────────────────────────────────────┤
- │ Connect to hidden network…    Saved networks…             │   footer links (small buttons)
- └───────────────────────────────────────────────────────────┘
++-----------------------------------------------------------+
+| [Wi-Fi (o-)]  [Airplane]                  [rescan] [settings] |  header, 44 px
++-----------------------------------------------------------+
+| ! You need to log in to this network            [ Log in ]  |  only for Portal / Limited
+| Connected                                                   |
+| [eth] Wired connection 1   Connected, 1 Gbit/s  [Disconnect]|
+| [|||#] HomeNet             Connected, 866 Mbit/s [Disconnect]|
+|     IPv4 192.168.1.23/24      Gateway 192.168.1.1           |  expanded details
+|     DNS 192.168.1.1   Speed 866 Mbit/s   5 GHz, channel 36  |
+|     [o- Connect automatically]               [ Forget ]     |
+| Available                                                   |
+| [||_#] Cafe          Last used yesterday        [Connect]   |  known first (N4)
+| [|__#] Neighbour     WPA2                       [Connect]   |  then unknown by signal
+| [|___] Guest         Open                       [Connect]   |  # = lock (secured)
++-----------------------------------------------------------+
+| Connect to hidden network...        Saved networks...       |  footer
++-----------------------------------------------------------+
 ```
 
 * **Row** (the kit's `list_row`, 52 px): icon (signal glyph, lock overlay), title, subtitle, the
@@ -802,19 +801,19 @@ glyph, no caption.
 #### 2.8.3 The Bluetooth popup (400 px wide, up to 560 px high)
 
 ```
- ┌───────────────────────────────────────────────────────────┐
- │ [Bluetooth ●─]                       [⟳ Scanning…] [⚙]   │   header: power switch; scan status or [Scan again]
- ├───────────────────────────────────────────────────────────┤
- │ Connected                                                 │
- │ 🎧 WH-1000XM5     Headphones · 80% battery     [Disconnect]│
- │ Paired                                                    │
- │ ⌨ MX Keys         Keyboard · 100% battery      [Connect]   │
- │ Nearby devices                                            │   live; only while the popup is open
- │ 🔊 JBL Flip 6     Speaker · -62 dBm               [Pair]   │   named, strongest first
- │ 📱 Pixel 8        Phone · -71 dBm                 [Pair]   │
- │ ── Unnamed devices (3) ───────────────────────────────── │   MAC-only devices below, own divider
- │ ?  4C:1A:3D:00:11:22  Unknown · -80 dBm           [Pair]   │
- └───────────────────────────────────────────────────────────┘
++-----------------------------------------------------------+
+| [Bluetooth (o-)]                      [Scanning...] [settings]|  header
++-----------------------------------------------------------+
+| Connected                                                   |
+| (hp) WH-1000XM5   Headphones, 80% battery      [Disconnect] |
+| Paired                                                      |
+| (kb) MX Keys      Keyboard, 100% battery          [Connect] |
+| Nearby devices                                              |  live: only while open
+| (sp) JBL Flip 6   Speaker, -62 dBm                   [Pair] |  named, strongest first
+| (ph) Pixel 8      Phone, -71 dBm                     [Pair] |
+| ---- Unnamed devices (3) -------------------------------- |  MAC-only devices below
+| (?)  4C:1A:3D:00:11:22   Unknown, -80 dBm            [Pair] |
++-----------------------------------------------------------+
 ```
 
 * **Rows** are the same widget as the network's: type glyph (Headset, Headphones, Audio, Keyboard,
