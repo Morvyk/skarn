@@ -1720,6 +1720,39 @@ fn an_on_open_popup_takes_the_keyboard_and_gives_it_back_when_it_closes() {
     );
 }
 
+/// NB.0's spike (05 §6, risk 3): a popup nobody clicked, opened by the panel itself (a Bluetooth
+/// pairing request, a Wi-Fi password prompt) with `KeyboardMode::OnClick`, leaves the keyboard
+/// with the window that has it, so keys typed meanwhile still reach that window; the popup takes
+/// the keyboard only once it is clicked, and gives it back when it closes.
+#[test]
+fn an_on_click_popup_opened_by_the_panel_leaves_the_keyboard_alone_until_it_is_clicked() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a popup opened without the keyboard");
+    let (mut app, _toplevel, window, _, away) = client_window(&mut harness);
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnClick);
+    assert!(window_focused(&harness, &window), "opening it took nothing");
+    assert!(!shell_focused(&harness, popup));
+    assert!(client_events(&mut app, &mut harness, "keyboard.leave").is_empty());
+
+    // Typing goes to the window, not to the popup.
+    tap(&mut harness, KEY_A);
+    assert!(panel_keys(&mut harness).is_empty());
+    assert_eq!(
+        client_events(&mut app, &mut harness, "keyboard.key"),
+        [format!("keyboard.key {} pressed", KEY_A - 8), format!("keyboard.key {} released", KEY_A - 8)]
+    );
+
+    // A click on it takes the keyboard; closing it gives it back.
+    let field = centre_of(away, rect(12, 12, 276, 32)).into();
+    click(&mut harness, field);
+    assert!(shell_focused(&harness, popup));
+    harness.state.panel.host.close(popup);
+    harness.dispatch();
+    assert!(window_focused(&harness, &window));
+}
+
 #[test]
 fn binds_fire_over_a_popup_and_a_letter_goes_to_its_field() {
     let Some((mut harness, source)) = panel_harness() else {
