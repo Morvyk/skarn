@@ -436,6 +436,10 @@ impl SessionBuilder {
             skarn_env.insert("SKARN_PORTAL".into(), portal.into());
         }
         if let Some(panel) = &panel {
+            // The stand-ins for `/dev/rfkill` and `/sys/class/bluetooth` exist before the helper
+            // starts: its sandbox allows writing a file that exists, and nothing else.
+            fs::write(dirs.run.join(RFKILL_SEAM), b"").unwrap();
+            fs::create_dir_all(dirs.run.join(BT_SYSFS_SEAM)).unwrap();
             for (name, value) in panel_seams(&panel.helpers, &dirs.run, panel.dirs.proc.as_deref()) {
                 skarn_env.insert(name.into(), value);
             }
@@ -763,9 +767,18 @@ pub struct PanelHelpers {
     pub auth: PathBuf,
 }
 
+/// The file in the session's run directory that stands in for `/dev/rfkill` (`SKARN_PANEL_RFKILL`).
+pub const RFKILL_SEAM: &str = "rfkill";
+
+/// The directory in it that stands in for `/sys/class/bluetooth` (`SKARN_PANEL_BT_SYSFS`).
+pub const BT_SYSFS_SEAM: &str = "bt-sysfs";
+
 /// The variables Skarn gets in a panel session, which its helpers inherit (04 §2.2, 00 §1.7):
 /// this build's helpers, no network, the fixture forecast, fixed GPU readings, the session's fake
-/// `/proc` when there is one ([`PanelDirs::proc`]), and the fake polkit agent-helper socket.
+/// `/proc` when there is one ([`PanelDirs::proc`]), the fake polkit agent-helper socket, the
+/// stand-ins for `/dev/rfkill` and `/sys/class/bluetooth` (so no test reaches the machine's), and
+/// `SKARN_PANEL_DUMPABLE=1`: the helper is non-dumpable by default (05 §4.2) and the suite reads
+/// its `/proc/<pid>/environ` (PN-50, PN-55).
 fn panel_seams(helpers: &PanelHelpers, run: &Path, proc: Option<&Path>) -> Vec<(&'static str, OsString)> {
     let mut weather = OsString::from("file://");
     weather.push(quickshell::weather_fixture());
@@ -776,6 +789,9 @@ fn panel_seams(helpers: &PanelHelpers, run: &Path, proc: Option<&Path>) -> Vec<(
         ("SKARN_PANEL_WEATHER_URL", weather),
         ("SKARN_PANEL_GPU_STATS", dirs::PANEL_GPU_STATS.into()),
         ("SKARN_AUTH_POLKIT_SOCKET", run.join(AGENT_HELPER_SOCKET).into()),
+        ("SKARN_PANEL_RFKILL", run.join(RFKILL_SEAM).into()),
+        ("SKARN_PANEL_BT_SYSFS", run.join(BT_SYSFS_SEAM).into()),
+        ("SKARN_PANEL_DUMPABLE", "1".into()),
     ];
     // Without the fixture the helper reads the machine's `/proc` (read only).
     if let Some(proc) = proc {
@@ -2065,6 +2081,9 @@ mod tests {
             Some("/tmp/s/run/polkit-agent-helper.socket")
         );
         assert_eq!(get("SKARN_PANEL_PROC").as_deref(), Some("/tmp/s/proc"));
+        assert_eq!(get("SKARN_PANEL_RFKILL").as_deref(), Some("/tmp/s/run/rfkill"));
+        assert_eq!(get("SKARN_PANEL_BT_SYSFS").as_deref(), Some("/tmp/s/run/bt-sysfs"));
+        assert_eq!(get("SKARN_PANEL_DUMPABLE").as_deref(), Some("1"));
         let seams = panel_seams(&helpers, Path::new("/tmp/s/run"), None);
         assert!(!seams.iter().any(|(key, _)| *key == "SKARN_PANEL_PROC"));
     }

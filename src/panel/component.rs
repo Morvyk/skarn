@@ -35,7 +35,7 @@ pub use super::host::ShellActivation as PanelActivation;
 use super::{
     bar::{self, BarItem, Slot, SlotPlace},
     config::PanelConfig,
-    core::{model::PanelModel, ControlKey, ControlValue, PanelEvent, ReplyTarget},
+    core::{model::PanelModel, ControlKey, ControlValue, PanelEvent, ReplyTarget, SecretOutbox},
     desk::DeskView,
     host::{AnchorSpec, KeyboardMode, Place, ShellHost, ShellId, ShellSource, WallWants},
     lock_screen::LockScreen,
@@ -70,6 +70,10 @@ pub enum PopupId {
     Calendar,
     Notifications,
     Mixer,
+    /// The Network button's popup (05 §2.8.2).
+    Network,
+    /// The Bluetooth button's popup (05 §2.8.3).
+    Bluetooth,
     ControlCentre,
     /// A task group's hover preview and context menu, by the group's key (03 §6.4.1).
     TaskPreview(String),
@@ -98,6 +102,8 @@ impl PopupId {
             PopupId::Calendar => PanelKind::Calendar,
             PopupId::Notifications => PanelKind::Notifications,
             PopupId::Mixer => PanelKind::Mixer,
+            PopupId::Network => PanelKind::Network,
+            PopupId::Bluetooth => PanelKind::Bluetooth,
             PopupId::ControlCentre => PanelKind::ControlCentre,
             PopupId::TaskPreview(_) => PanelKind::TaskPreview,
             PopupId::TaskMenu(_) => PanelKind::TaskMenu,
@@ -140,6 +146,9 @@ pub struct World {
     /// Where the pointer was, on the output a popup opens on, when the popup opens: for the ones
     /// that open at the pointer (the clipboard manager, CMP.12). Output-local logical pixels.
     pub pointer: Point<i32, Logical>,
+    /// Where a popup leaves a password, a PIN or a passkey for the helper (05 §4.2): never an
+    /// [`Intent`], which is cloned and recorded. Sent at the end of the input event that made it.
+    pub secrets: SecretOutbox,
 }
 
 impl World {
@@ -159,6 +168,7 @@ impl World {
             changed: DomainSet::all(),
             controls: BTreeMap::new(),
             pointer: Point::default(),
+            secrets: SecretOutbox::default(),
         }
     }
 

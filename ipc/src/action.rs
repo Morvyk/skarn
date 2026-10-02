@@ -192,6 +192,8 @@ keyword_enum! {
         Notifications = "notifications",
         Mixer = "mixer",
         ControlCentre = "control-centre",
+        Network = "network",
+        Bluetooth = "bluetooth",
         Clipboard = "clipboard",
         Wallpaper = "wallpaper",
         Power = "power",

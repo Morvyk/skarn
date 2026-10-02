@@ -62,6 +62,26 @@ bounded!(transition_ms, u32, "transition_ms", 0, 2000);
 bounded!(max_volume, u32, "max_volume", 100, 150);
 bounded!(step, u32, "step", 1, 25);
 
+/// A key that is 0 ("off") or within `min ..= max`, as a `deserialize_with` function.
+macro_rules! zero_or_bounded {
+    ($name:ident, $key:literal, $min:expr, $max:expr) => {
+        fn $name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+            let value = u32::deserialize(deserializer)?;
+            if value == 0 || ($min..=$max).contains(&value) {
+                Ok(value)
+            } else {
+                Err(de::Error::custom(format!(
+                    concat!($key, " {} is neither 0 nor within {} ..= {}"),
+                    value, $min, $max
+                )))
+            }
+        }
+    };
+}
+
+zero_or_bounded!(scan_seconds, "scan_seconds", 10, 120);
+zero_or_bounded!(scan_timeout_seconds, "scan_timeout_seconds", 30, 3600);
+
 /// `[panel]` (04 §1.2 with contract A3).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -115,6 +135,8 @@ pub struct PanelConfig {
     pub wallpaper: WallpaperConfig,
     pub mixer: MixerConfig,
     pub tray: TrayConfig,
+    pub network: NetworkConfig,
+    pub bluetooth: BluetoothConfig,
     pub system_monitor: SystemMonitorConfig,
     /// `[panel.effects.<kind|group>]`: opacity and blur per panel surface kind, under
     /// `[[panel_rule]]` (effects contract §2.7). A table of the lock screen may not switch blur on.
@@ -155,6 +177,8 @@ impl Default for PanelConfig {
             wallpaper: WallpaperConfig::default(),
             mixer: MixerConfig::default(),
             tray: TrayConfig::default(),
+            network: NetworkConfig::default(),
+            bluetooth: BluetoothConfig::default(),
             system_monitor: SystemMonitorConfig::default(),
             effects: PanelEffects::default(),
         }
@@ -257,6 +281,22 @@ impl PanelConfig {
                 self.mixer.max_volume, self.mixer.step
             ),
             format!("panel.tray: enable={}", self.tray.enable),
+            format!(
+                "panel.network: enable={} show_in_bar={} scan_seconds={} agent={} settings_command={:?}",
+                self.network.enable,
+                self.network.show_in_bar.as_str(),
+                self.network.scan_seconds,
+                self.network.agent,
+                self.network.settings_command.as_str()
+            ),
+            format!(
+                "panel.bluetooth: enable={} show_in_bar={} agent={} scan_timeout_seconds={} hide_unnamed={}",
+                self.bluetooth.enable,
+                self.bluetooth.show_in_bar.as_str(),
+                self.bluetooth.agent,
+                self.bluetooth.scan_timeout_seconds,
+                self.bluetooth.hide_unnamed
+            ),
             format!("panel.system_monitor: gpu={}", self.system_monitor.gpu.as_str()),
         ]
     }
@@ -304,6 +344,14 @@ impl PanelConfig {
             icon_theme: decorations.icon_theme.trim().to_owned(),
             lock_on_sleep: lock.lock_on_sleep,
             lock_on_logind_request: lock.lock_on_logind_request,
+            network: self.network.enable.then_some(proto::NetworkSettings {
+                scan_seconds: self.network.scan_seconds,
+                agent: self.network.agent,
+            }),
+            bluetooth: self.bluetooth.enable.then_some(proto::BluetoothSettings {
+                agent: self.bluetooth.agent,
+                scan_timeout_seconds: self.bluetooth.scan_timeout_seconds,
+            }),
         }
     }
 
@@ -1113,6 +1161,138 @@ impl Default for TrayConfig {
     }
 }
 
+/// `[panel.network] show_in_bar` and `[panel.bluetooth] show_in_bar` (05 §3).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ShowInBar {
+    /// The button shows when there is something for it to show: the Network button whenever
+    /// `enable` is on (its popup carries the "NetworkManager is not running" message), the
+    /// Bluetooth button when BlueZ is on the bus, an adapter exists in sysfs or rfkill lists a
+    /// Bluetooth switch.
+    #[default]
+    Auto,
+    /// The button shows while `enable` is on.
+    Always,
+    /// No button; `panel-toggle network` and `panel-toggle bluetooth` still open the popup.
+    Never,
+}
+
+impl ShowInBar {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShowInBar::Auto => "auto",
+            ShowInBar::Always => "always",
+            ShowInBar::Never => "never",
+        }
+    }
+}
+
+/// `[panel.network]` (05 §3.1): the Network button and popup, and NetworkManager's client and
+/// secret agent in the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Be NetworkManager's client and secret agent and show the button; false shows no button,
+    /// makes no D-Bus call and registers no agent. Applies on reload.
+    pub enable: bool,
+    pub show_in_bar: ShowInBar,
+    /// How often the open popup asks for a Wi-Fi scan, 10 ..= 120, or 0: only when it opens and on
+    /// the rescan button.
+    #[serde(deserialize_with = "scan_seconds")]
+    pub scan_seconds: u32,
+    /// Register as NetworkManager's secret agent (the prompts for wrong or missing secrets);
+    /// false leaves it to nm-applet or another agent. Applies on reload.
+    pub agent: bool,
+    /// The "Network settings" button's command as shell words; `""` is `nm-connection-editor`
+    /// when it is installed (the button is hidden when it is not).
+    pub settings_command: SettingsCommand,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        NetworkConfig {
+            enable: true,
+            show_in_bar: ShowInBar::Auto,
+            scan_seconds: 10,
+            agent: true,
+            settings_command: SettingsCommand::default(),
+        }
+    }
+}
+
+/// `[panel.bluetooth]` (05 §3.2): the Bluetooth button and popup, and BlueZ's client and pairing
+/// agent in the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BluetoothConfig {
+    /// Be BlueZ's client and pairing agent and show the button; false: nothing is called or
+    /// registered. Applies on reload.
+    pub enable: bool,
+    pub show_in_bar: ShowInBar,
+    /// Register the pairing agent and ask to be the default one; false leaves it to another
+    /// program. Applies on reload.
+    pub agent: bool,
+    /// The most one open popup scans for devices, 30 ..= 3600, or 0: until it closes.
+    #[serde(deserialize_with = "scan_timeout_seconds")]
+    pub scan_timeout_seconds: u32,
+    /// Hide devices BlueZ knows only by their address (KDE's behaviour) instead of listing them
+    /// below the named ones.
+    pub hide_unnamed: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        BluetoothConfig {
+            enable: true,
+            show_in_bar: ShowInBar::Auto,
+            agent: true,
+            scan_timeout_seconds: 600,
+            hide_unnamed: false,
+        }
+    }
+}
+
+/// `[panel.network] settings_command`: shell words (`"nm-connection-editor"`,
+/// `"kcmshell6 kcm_networkmanagement"`), split as [`shell_words`] does with nothing expanded; `""`
+/// is the default, [`DEFAULT_SETTINGS_COMMAND`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct SettingsCommand(String);
+
+/// What the "Network settings" button runs when `settings_command` is empty.
+pub const DEFAULT_SETTINGS_COMMAND: &str = "nm-connection-editor";
+
+impl SettingsCommand {
+    /// The command as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The program and its arguments; [`DEFAULT_SETTINGS_COMMAND`] when none is configured.
+    pub fn argv(&self) -> Vec<String> {
+        match shell_words(&self.0) {
+            Ok(words) if !words.is_empty() => words,
+            _ => vec![DEFAULT_SETTINGS_COMMAND.to_owned()],
+        }
+    }
+
+    /// Whether the user named a command (the button is then shown without looking for the
+    /// default program).
+    pub fn is_custom(&self) -> bool {
+        !self.0.trim().is_empty()
+    }
+}
+
+impl TryFrom<String> for SettingsCommand {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        shell_words(&text).map_err(|err| format!("settings_command {text:?}: {err}"))?;
+        Ok(SettingsCommand(text))
+    }
+}
+
 /// `[panel.system_monitor]`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -1205,7 +1385,8 @@ pub struct PanelConfigDiff {
     /// the panel's default binds come or go (CORE.2, KIT.7, CMP.1; `compile_binds` reads it).
     pub enabled: Option<bool>,
     /// The surfaces and their layout: `[panel] position`, `height`, `floating`, `margin`,
-    /// `radius`, `font`, `font_size`, `outputs`, `workspace_pills` and `[panel.wallpaper] enable`
+    /// `radius`, `font`, `font_size`, `outputs`, `workspace_pills`, `[panel.wallpaper] enable` and
+    /// the `enable` and `show_in_bar` of `[panel.network]` and `[panel.bluetooth]`
     /// (relaid out at the next frame; a new height, `floating` or `margin` moves the zone; `outputs` and the wallpaper open or close surfaces). KIT.7.
     pub layout: bool,
     /// The clocks: `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday` (the
@@ -1222,8 +1403,9 @@ pub struct PanelConfigDiff {
     pub launcher: bool,
     /// What the components read when they next need it: the toasts' timing
     /// (`toast_min_seconds`, `toast_max_seconds`, `honour_app_timeout`, `critical_in_dnd`),
-    /// `[panel.mixer]`, `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard]
-    /// ignore_apps` (Skarn filters offers before the helper sees them, A21).
+    /// `[panel.mixer]`, `[panel.network] settings_command`, `[panel.bluetooth] hide_unnamed`,
+    /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
+    /// filters offers before the helper sees them, A21).
     pub components: bool,
     /// `[idle] lock_after` and `screen_off_after`: re-armed, counting from now (L5).
     pub idle: bool,
@@ -1297,6 +1479,9 @@ fn layout_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
         &panel.outputs,
         panel.workspace_pills,
         panel.wallpaper.enable,
+        // The two buttons come and go with the bar's items.
+        (panel.network.enable, panel.network.show_in_bar),
+        (panel.bluetooth.enable, panel.bluetooth.show_in_bar),
     )
 }
 
@@ -1344,6 +1529,8 @@ fn component_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
             notifications.critical_in_dnd,
         ),
         &panel.mixer,
+        &panel.network.settings_command,
+        panel.bluetooth.hide_unnamed,
         panel.wallpaper.fill,
         panel.wallpaper.transition_ms,
         &panel.clipboard.ignore_apps,

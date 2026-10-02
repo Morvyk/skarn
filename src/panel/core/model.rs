@@ -16,9 +16,10 @@ use std::collections::BTreeMap;
 use skarn_panel_proto::{
     common::DomainSet,
     panel::{
-        App, AppId, AudioDefaults, AudioDevice, AudioNode, ClipEntry, ClipId, DeviceId, Domain, Event, Favourites,
-        ItemId, NodeId, NotifId, Notification, Object, ObjectRef, Player, PlayerId, PowerCaps, Prefs, Stats, TrayItem,
-        WallpaperFolder, WallpaperId, WallpaperItem, Weather,
+        App, AppId, AudioDefaults, AudioDevice, AudioNode, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtPrompt,
+        BtStatus, ClipEntry, ClipId, DeviceId, Domain, Event, Favourites, ItemId, NetDevice, NetDeviceId, NetPrompt,
+        NetRow, NetRowId, NetStatus, NodeId, NotifId, Notification, Object, ObjectRef, Player, PlayerId, PowerCaps,
+        Prefs, PromptId, Stats, TrayItem, WallpaperFolder, WallpaperId, WallpaperItem, Weather,
     },
 };
 
@@ -45,10 +46,18 @@ pub enum ObjectKey {
     WallpaperFolder,
     Wallpaper(WallpaperId),
     PowerCaps,
+    NetStatus,
+    NetDevice(NetDeviceId),
+    NetRow(NetRowId),
+    NetPrompt(PromptId),
+    BtStatus,
+    BtAdapter(BtAdapterId),
+    BtDevice(BtDeviceId),
+    BtPrompt(PromptId),
 }
 
 /// How many kinds of object there are ([`ObjectKey::kind`]).
-const KINDS: usize = 15;
+const KINDS: usize = 23;
 
 impl ObjectKey {
     /// The key of `object`.
@@ -69,6 +78,14 @@ impl ObjectKey {
             Object::WallpaperFolder(_) => ObjectKey::WallpaperFolder,
             Object::Wallpaper(item) => ObjectKey::Wallpaper(item.id),
             Object::PowerCaps(_) => ObjectKey::PowerCaps,
+            Object::NetStatus(_) => ObjectKey::NetStatus,
+            Object::NetDevice(device) => ObjectKey::NetDevice(device.id),
+            Object::NetRow(row) => ObjectKey::NetRow(row.id),
+            Object::NetPrompt(prompt) => ObjectKey::NetPrompt(prompt.id),
+            Object::BtStatus(_) => ObjectKey::BtStatus,
+            Object::BtAdapter(adapter) => ObjectKey::BtAdapter(adapter.id),
+            Object::BtDevice(device) => ObjectKey::BtDevice(device.id),
+            Object::BtPrompt(prompt) => ObjectKey::BtPrompt(prompt.id),
         }
     }
 
@@ -83,6 +100,12 @@ impl ObjectKey {
             ObjectRef::Player(id) => ObjectKey::Player(*id),
             ObjectRef::ClipEntry(id) => ObjectKey::ClipEntry(*id),
             ObjectRef::Wallpaper(id) => ObjectKey::Wallpaper(*id),
+            ObjectRef::NetDevice(id) => ObjectKey::NetDevice(*id),
+            ObjectRef::NetRow(id) => ObjectKey::NetRow(*id),
+            ObjectRef::NetPrompt(id) => ObjectKey::NetPrompt(*id),
+            ObjectRef::BtAdapter(id) => ObjectKey::BtAdapter(*id),
+            ObjectRef::BtDevice(id) => ObjectKey::BtDevice(*id),
+            ObjectRef::BtPrompt(id) => ObjectKey::BtPrompt(*id),
         }
     }
 
@@ -104,6 +127,14 @@ impl ObjectKey {
             ObjectKey::WallpaperFolder => 12,
             ObjectKey::Wallpaper(_) => 13,
             ObjectKey::PowerCaps => 14,
+            ObjectKey::NetStatus => 15,
+            ObjectKey::NetDevice(_) => 16,
+            ObjectKey::NetRow(_) => 17,
+            ObjectKey::NetPrompt(_) => 18,
+            ObjectKey::BtStatus => 19,
+            ObjectKey::BtAdapter(_) => 20,
+            ObjectKey::BtDevice(_) => 21,
+            ObjectKey::BtPrompt(_) => 22,
         }
     }
 }
@@ -178,11 +209,11 @@ pub struct Applied {
     pub events: Vec<Event>,
 }
 
-/// The replicas of the helper's twelve domains (01 §5.2), and what is staged for the next
+/// The replicas of the helper's fourteen domains (01 §5.2), and what is staged for the next
 /// `Done`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelModel {
-    domains: [Replica; 12],
+    domains: [Replica; 14],
     /// Objects per [`ObjectKey::kind`], for the bounds.
     counts: [usize; KINDS],
     staged: Vec<Staged>,
@@ -251,6 +282,16 @@ impl PanelModel {
     singleton!(weather, Weather, Weather, Weather);
     singleton!(wallpaper_folder, Wallpapers, WallpaperFolder, WallpaperFolder);
     singleton!(power_caps, Power, PowerCaps, PowerCaps);
+    // The network and Bluetooth domains (05 §2.2): the components copy what they draw from these
+    // in `model_changed`.
+    singleton!(net_status, Network, NetStatus, NetStatus);
+    listed!(net_devices, net_device, Network, NetDevice, NetDeviceId, NetDevice);
+    listed!(net_rows, net_row, Network, NetRow, NetRowId, NetRow);
+    listed!(net_prompts, net_prompt, Network, NetPrompt, PromptId, NetPrompt);
+    singleton!(bt_status, Bluetooth, BtStatus, BtStatus);
+    listed!(bt_adapters, bt_adapter, Bluetooth, BtAdapter, BtAdapterId, BtAdapter);
+    listed!(bt_devices, bt_device, Bluetooth, BtDevice, BtDeviceId, BtDevice);
+    listed!(bt_prompts, bt_prompt, Bluetooth, BtPrompt, PromptId, BtPrompt);
 
     /// Stages `op` for the next `Done`.
     pub fn stage(&mut self, op: Staged) -> Result<(), ModelError> {
@@ -364,7 +405,10 @@ impl PanelModel {
 /// What the tests of the core build objects and randomness with.
 #[cfg(test)]
 pub(crate) mod tests_support {
-    use skarn_panel_proto::panel::{App, AppId, GpuStats, IconRef, Launch, MainCategories, Stats};
+    use skarn_panel_proto::panel::{
+        App, AppId, BtAdapterId, BtDevice, BtDeviceId, BtKind, BtOp, BtProfiles, ConnState, GpuStats, IconRef, Launch,
+        MainCategories, NetDeviceId, NetRow, NetRowId, RowKind, Stats, WifiSecurity,
+    };
 
     /// A small deterministic generator (xorshift64*): the tests need no crate for randomness,
     /// and a failure replays from its seed.
@@ -404,6 +448,44 @@ pub(crate) mod tests_support {
             },
             actions: Vec::new(),
             path: format!("/usr/share/applications/{id}.desktop"),
+        }
+    }
+
+    pub(crate) fn net_row(id: u64, name: &str) -> NetRow {
+        NetRow {
+            id: NetRowId(id),
+            device: NetDeviceId(1),
+            kind: RowKind::Wifi,
+            name: name.into(),
+            ssid: name.as_bytes().to_vec(),
+            signal: 70,
+            security: WifiSecurity::Wpa2Psk,
+            in_range: true,
+            hidden: false,
+            known: None,
+            conn: ConnState::Idle,
+            failure: None,
+            active: None,
+        }
+    }
+
+    pub(crate) fn bt_device(id: u64, name: &str) -> BtDevice {
+        BtDevice {
+            id: BtDeviceId(id),
+            adapter: BtAdapterId(1),
+            address: format!("AA:BB:CC:DD:EE:{id:02X}"),
+            name: name.into(),
+            named: true,
+            kind: BtKind::Headphones,
+            paired: false,
+            trusted: false,
+            blocked: false,
+            connected: false,
+            rssi: Some(-60),
+            battery: None,
+            profiles: BtProfiles::AUDIO,
+            op: BtOp::Idle,
+            failure: None,
         }
     }
 
@@ -488,6 +570,49 @@ mod tests {
         );
     }
 
+    /// The two new domains replicate like the others: their objects are listed by id, their
+    /// singletons by kind, the bounds hold per kind, and a stale domain keeps what it shows.
+    #[test]
+    fn the_network_and_bluetooth_domains_replicate() {
+        use skarn_panel_proto::panel::PromptId;
+        let mut model = PanelModel::default();
+        model.stage(Staged::Snapshot(Domain::Network)).unwrap();
+        model.stage(Staged::Snapshot(Domain::Bluetooth)).unwrap();
+        model.stage(Staged::Upsert(Object::NetRow(net_row(2, "Home")))).unwrap();
+        model.stage(Staged::Upsert(Object::NetRow(net_row(1, "Cafe")))).unwrap();
+        model.stage(Staged::Upsert(Object::BtDevice(bt_device(3, "Buds")))).unwrap();
+        assert!(model.net_rows().next().is_none(), "nothing before the Done");
+        let applied = model.apply_done().unwrap();
+        assert_eq!(applied.changed, DomainSet::NETWORK | DomainSet::BLUETOOTH);
+        let rows: Vec<_> = model.net_rows().map(|row| row.name.as_str()).collect();
+        assert_eq!(rows, ["Cafe", "Home"], "in id order");
+        assert_eq!(model.net_row(&NetRowId(2)).unwrap().name, "Home");
+        assert_eq!(model.bt_devices().count(), 1);
+        assert!(model.net_status().is_none() && model.bt_status().is_none());
+        assert!(model.domain(Domain::Network).synced && !model.domain(Domain::Network).stale);
+
+        model.stage(Staged::Remove(ObjectRef::NetRow(NetRowId(2)))).unwrap();
+        model.stage(Staged::Remove(ObjectRef::BtPrompt(PromptId(9)))).unwrap();
+        assert_eq!(model.apply_done().unwrap().changed, DomainSet::NETWORK);
+        assert_eq!(model.mark_stale(), DomainSet::NETWORK | DomainSet::BLUETOOTH);
+        assert_eq!(model.net_rows().count(), 1, "stale keeps what it shows");
+        assert_eq!(model.clear(), DomainSet::NETWORK | DomainSet::BLUETOOTH);
+    }
+
+    #[test]
+    fn the_new_bounds_hold_per_kind() {
+        let mut model = PanelModel::default();
+        let max = skarn_panel_proto::common::bounds::NET_ROWS as u64;
+        for id in 0..max {
+            model.stage(Staged::Upsert(Object::NetRow(net_row(id, "n")))).unwrap();
+        }
+        model.apply_done().unwrap();
+        model.stage(Staged::Upsert(Object::NetRow(net_row(0, "same id")))).unwrap();
+        model.apply_done().unwrap();
+        model.stage(Staged::Upsert(Object::NetRow(net_row(max, "one too many")))).unwrap();
+        assert_eq!(model.apply_done(), Err(ModelError::TooMany(Domain::Network)));
+    }
+
     #[test]
     fn stale_keeps_the_objects_until_the_next_snapshot_replaces_them() {
         let mut model = PanelModel::default();
@@ -523,7 +648,7 @@ mod tests {
             }
             for step in 0..10_000u64 {
                 let id = rng.below(40);
-                let op = match rng.below(10) {
+                let op = match rng.below(14) {
                     0..=3 => Staged::Upsert(Object::App(app(&format!("app{id}"), &format!("v{step}")))),
                     4 | 5 => Staged::Remove(ObjectRef::App(AppId(format!("app{id}")))),
                     6 => Staged::Upsert(Object::Stats(stats(step))),
@@ -532,7 +657,10 @@ mod tests {
                         wallpaper: None,
                     })),
                     8 => Staged::Remove(ObjectRef::ClipEntry(ClipId(id))),
-                    _ => Staged::Remove(ObjectRef::Notification(NotifId(id as u32))),
+                    9 => Staged::Remove(ObjectRef::Notification(NotifId(id as u32))),
+                    10 | 11 => Staged::Upsert(Object::NetRow(net_row(id, &format!("v{step}")))),
+                    12 => Staged::Remove(ObjectRef::NetRow(NetRowId(id))),
+                    _ => Staged::Upsert(Object::BtDevice(bt_device(id, &format!("v{step}")))),
                 };
                 match &op {
                     Staged::Upsert(object) => {

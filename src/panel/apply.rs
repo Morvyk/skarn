@@ -168,6 +168,8 @@ impl Skarn {
             .iter()
             .fold(ui.watch, |watch, component| watch | component.watch());
         self.panel_set_watch(watch);
+        // The passwords and PINs the popups typed this turn go out now, and nowhere else.
+        self.panel_secrets_drain();
         self.panel.ui.applying = false;
     }
 
@@ -510,6 +512,10 @@ impl Skarn {
             PanelPopupName::Notifications => PopupId::Notifications,
             PanelPopupName::Mixer => PopupId::Mixer,
             PanelPopupName::ControlCentre => PopupId::ControlCentre,
+            // The Network and Bluetooth popups (05 §2.8): their buttons open them above the bar,
+            // this opens them the same way, whether or not the button shows.
+            PanelPopupName::Network => PopupId::Network,
+            PanelPopupName::Bluetooth => PopupId::Bluetooth,
             // The wallpaper picker is a popup over the whole output (CMP.13).
             PanelPopupName::Wallpaper => PopupId::WallpaperPicker,
             // The power grid is a popup over the whole output (CMP.11), as the picker is.

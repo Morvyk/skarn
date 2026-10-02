@@ -2,13 +2,13 @@
 //! items in the user's order.
 //!
 //! ```text
-//! |4|[launcher 46]|8|[pills …]|8|[divider 1×20]|8|[task 40]|2|[task 40]…   …[tray 32]…|4|[div]|4|[notif]|4|[mixer]|4|[cc]|4|[clock]|4|
+//! |4|[launcher 46]|8|[pills …]|8|[divider 1×20]|8|[task 40]|2|[task 40]…   …[tray 32]…|4|[div]|4|[notif]|4|[net]|4|[bt]|4|[mixer]|4|[cc]|4|[clock]|4|
 //! ```
 //!
 //! The left group runs from x = 4, 8 apart: the launcher, the workspace pills, a divider, then the
 //! opened apps 2 apart. The right group ends at W − 4, 4 apart: the tray and its divider (both take
-//! no room without tray items), the notifications, the mixer, the control centre and the clock
-//! at the far right. The opened apps get the room between the left divider and the right group
+//! no room without tray items), the notifications, the network and Bluetooth buttons (each
+//! absent when hidden, 05 §2.8.1), the mixer, the control centre and the clock at the far right. The opened apps get the room between the left divider and the right group
 //! less 16; when their cells do not fit, the last slot that does becomes a `…` cell whose popup
 //! holds the rest. Empty space is inert.
 //!
@@ -59,6 +59,9 @@ pub const LAUNCHER_WIDTH: i32 = 46;
 pub const TASK_WIDTH: i32 = 40;
 pub const TRAY_WIDTH: i32 = 32;
 pub const CONTROL_CENTRE_WIDTH: i32 = 46;
+/// The Network and Bluetooth buttons: a glyph, no caption (05 §2.8.1).
+pub const NETWORK_WIDTH: i32 = 46;
+pub const BLUETOOTH_WIDTH: i32 = 46;
 /// A text button's room either side of its text.
 pub const TEXT_PADDING: i32 = 12;
 
@@ -70,6 +73,8 @@ pub enum Slot {
     Tasks,
     Tray,
     Notifications,
+    Network,
+    Bluetooth,
     Mixer,
     ControlCentre,
     Clock,
@@ -376,6 +381,9 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(super::notifications::Notifications::default()),
         Box::new(super::tray::Tray::default()),
         Box::new(super::tasks::Tasks::default()),
+        // The Network and Bluetooth buttons, left of the volume button (05 §2.8.1).
+        Box::new(super::network::Network::default()),
+        Box::new(super::bluetooth::Bluetooth::default()),
         Box::new(super::mixer::Mixer::default()),
         // The control centre and, with it, the power grid (CMP.11).
         Box::new(super::control_centre::ControlCentre::default()),
