@@ -48,6 +48,8 @@ macro_rules! bounded {
 }
 
 bounded!(height, u32, "height", 32, 96);
+bounded!(margin, u32, "margin", 0, 64);
+bounded!(radius, u32, "radius", 0, 64);
 bounded!(font_size, f32, "font_size", 8.0, 32.0);
 bounded!(refresh_minutes, u32, "refresh_minutes", 5, 180);
 bounded!(notification_history_size, u32, "history_size", 0, 1000);
@@ -70,6 +72,17 @@ pub struct PanelConfig {
     /// reserved zone follows it.
     #[serde(deserialize_with = "height")]
     pub height: u32,
+    /// Whether the bar floats: a rounded card `margin` away from the output's edges, with the
+    /// desktop around it. `false` is the docked strip along the whole edge.
+    pub floating: bool,
+    /// The gap between a floating bar and the output's sides and bottom edge, in logical
+    /// pixels, 0 ..= 64. The windows' zone is `height + margin`. Ignored while docked.
+    #[serde(deserialize_with = "margin")]
+    pub margin: u32,
+    /// The corner radius of a floating bar in logical pixels, 0 ..= 64 (cut to half the height
+    /// when drawn). Ignored while docked.
+    #[serde(deserialize_with = "radius")]
+    pub radius: u32,
     /// The font family of the panel's text and Nerd Font glyphs (`""`: fontconfig's monospace).
     /// A family that is not installed is not an error: the panel falls back and logs once.
     pub font: String,
@@ -122,6 +135,9 @@ impl Default for PanelConfig {
         PanelConfig {
             position: PanelPosition::Bottom,
             height: 46,
+            floating: true,
+            margin: 8,
+            radius: 14,
             font: "JetBrainsMono Nerd Font".into(),
             font_size: 13.0,
             outputs: PanelOutputs::All,
@@ -171,11 +187,14 @@ impl PanelConfig {
         };
         vec![
             format!(
-                "panel: {off}position={} height={} font={:?} font_size={} outputs={} workspace_pills={} \
+                "panel: {off}position={} height={} floating={} margin={} radius={} font={:?} font_size={} outputs={} workspace_pills={} \
                  clock_format={:?} clock_tooltip_format={:?} date_format={:?} first_weekday={} polkit_agent={} \
                  sandbox={}",
                 self.position.as_str(),
                 self.height,
+                self.floating,
+                self.margin,
+                self.radius,
                 self.font,
                 self.font_size,
                 self.outputs,
@@ -1185,9 +1204,9 @@ pub struct PanelConfigDiff {
     /// `[general] panel`, when it changed: the helpers start or stop, the surfaces open or close,
     /// the panel's default binds come or go (CORE.2, KIT.7, CMP.1; `compile_binds` reads it).
     pub enabled: Option<bool>,
-    /// The surfaces and their layout: `[panel] position`, `height`, `font`, `font_size`,
-    /// `outputs`, `workspace_pills` and `[panel.wallpaper] enable` (relaid out at the next frame;
-    /// a new height moves the zone; `outputs` and the wallpaper open or close surfaces). KIT.7.
+    /// The surfaces and their layout: `[panel] position`, `height`, `floating`, `margin`,
+    /// `radius`, `font`, `font_size`, `outputs`, `workspace_pills` and `[panel.wallpaper] enable`
+    /// (relaid out at the next frame; a new height, `floating` or `margin` moves the zone; `outputs` and the wallpaper open or close surfaces). KIT.7.
     pub layout: bool,
     /// The clocks: `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday` (the
     /// next tick; the wall clock re-arms, a format gaining seconds ticks every second).
@@ -1270,6 +1289,9 @@ fn layout_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
     (
         panel.position,
         panel.height,
+        panel.floating,
+        panel.margin,
+        panel.radius,
         &panel.font,
         panel.font_size,
         &panel.outputs,
@@ -1422,7 +1444,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
             json!({
-                "position": "bottom", "height": 46, "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
+                "position": "bottom", "height": 46, "floating": true, "margin": 8, "radius": 14, "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
                 "outputs": "all", "workspace_pills": true, "clock_format": "%H:%M",
                 "clock_tooltip_format": "%H:%M:%S", "date_format": "%d/%m/%Y", "first_weekday": "monday",
                 "polkit_agent": true, "sandbox": true,
@@ -1461,6 +1483,8 @@ mod tests {
         // (table, key, lowest, highest, below, above)
         let bounds = [
             ("panel", "height", "32", "96", "31", "97"),
+            ("panel", "margin", "0", "64", "-1", "65"),
+            ("panel", "radius", "0", "64", "-1", "65"),
             ("panel", "font_size", "8.0", "32.0", "7.9", "32.1"),
             ("panel.weather", "refresh_minutes", "5", "180", "4", "181"),
             ("panel.notifications", "history_size", "0", "1000", "-1", "1001"),
@@ -1824,7 +1848,7 @@ gpu = "nvidia"
             }
         }
         assert!(
-            lines[0].starts_with("panel: position=bottom height=40 font=\"Inter\""),
+            lines[0].starts_with("panel: position=bottom height=40 floating=true margin=8 radius=14 font=\"Inter\""),
             "{}",
             lines[0]
         );
@@ -2096,6 +2120,9 @@ gpu = "nvidia"
         let cases: &[(&[(&str, serde_json::Value)], &str)] = &[
             (&[("general.panel", json!(true))], "enabled"),
             (&[("panel.height", json!(40))], "layout"),
+            (&[("panel.floating", json!(false))], "layout"),
+            (&[("panel.margin", json!(12))], "layout"),
+            (&[("panel.radius", json!(6))], "layout"),
             (&[("panel.font", json!("Inter"))], "layout"),
             (&[("panel.font_size", json!(12.0))], "layout"),
             (&[("panel.outputs", json!(["DP-1"]))], "layout"),

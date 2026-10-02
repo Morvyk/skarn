@@ -407,9 +407,9 @@ impl Toasts {
         };
         let (w, h) = (facts.logical.size.w, facts.logical.size.h);
         let bounds = rect(0, 0, w, h);
-        // The bar's strip where the output has a bar: the bottom `height` of it (`Place::BarStrip`),
-        // known before the bar was first laid out.
-        let height = world.theme.bar_height.clamp(0, h);
+        // The bar's strip where the output has a bar: the bottom `reserved` rows of it
+        // (`Place::BarStrip`), known before the bar was first laid out.
+        let height = world.theme.bar_shape().reserved().clamp(0, h);
         let bar = host.bar(output).map(|_| rect(0, h - height, w, height));
         let placed = self.stack(deco, world, bounds, bar);
         // The oldest that do not fit hide (03 §6.6.4's cap).

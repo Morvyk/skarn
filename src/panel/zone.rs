@@ -108,7 +108,7 @@ impl Skarn {
         let mut moved = Vec::new();
         for (output, name) in outputs.iter().zip(&names) {
             let shows = self.panel.enabled && self.panel.config.outputs.includes(name);
-            let height = if shows { self.panel.theme.bar_height } else { 0 };
+            let height = if shows { self.panel.theme.bar_shape().reserved() } else { 0 };
             if self.panel.zone.set(name, height) {
                 moved.push(output);
             }

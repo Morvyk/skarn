@@ -19,10 +19,57 @@ pub const MARGIN: i32 = 8;
 #[allow(dead_code)]
 pub const SUBMENU_OVERLAP: i32 = 4;
 
+/// The bar's shape on an output: how tall it is and, when it floats, how far from the output's
+/// sides and bottom edge and how round (the `[panel]` keys, through the theme).
+///
+/// The *strip* is what the bar reserves: the output's bottom rows, full width, `reserved` tall
+/// (the card and the gap under it). It is the windows' exclusive zone and what popups and toasts
+/// keep off ([`Place::BarStrip`]). The *card* is what is drawn and takes the pointer: the strip
+/// itself while docked, inset by the margin on both sides and at the bottom while floating, so
+/// the gap belongs to whatever is below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarShape {
+    /// The card's height.
+    pub height: i32,
+    /// The gap between the card and the output's sides and bottom edge; 0 while docked.
+    pub margin: i32,
+    /// The card's corner radius, before it is cut to half the height; 0 while docked.
+    pub radius: i32,
+    /// Whether it floats: a rounded card with a border and a shadow, not the docked strip with
+    /// its line along the top.
+    pub floating: bool,
+}
+
+impl BarShape {
+    /// The strip's height: the card and the gap below it.
+    pub fn reserved(self) -> i32 {
+        self.height + self.margin
+    }
+
+    /// The card inside `strip` (output-local, what [`Place::BarStrip`] placed): inset at the
+    /// sides and the bottom by the margin, never less than empty.
+    pub fn card(self, strip: Rect) -> Rect {
+        let side = self.margin.clamp(0, (strip.size.w / 2).max(0));
+        let below = self.margin.clamp(0, strip.size.h.max(0));
+        rect(
+            strip.loc.x + side,
+            strip.loc.y,
+            strip.size.w - 2 * side,
+            strip.size.h - below,
+        )
+    }
+
+    /// The card's corner radius (logical): at most half its height, which is a pill.
+    pub fn corner(self, card: Rect) -> f32 {
+        self.radius.clamp(0, card.size.h / 2) as f32
+    }
+}
+
 /// Where a surface is placed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// The bar: the output's bottom strip, full width, as tall as the card asks.
+    /// The bar's strip: the output's bottom rows, full width, as tall as the card asks (the
+    /// bar's [`BarShape::reserved`] height; its card is [`BarShape::card`] inside it).
     BarStrip,
     /// Anchored to a rectangle (a button's rectangle in the bar, a menu row), on `edge`'s side of
     /// it, `gap` away (negative: overlapping), aligned with it across as `align` says.
