@@ -75,7 +75,8 @@ fn reference() -> BTreeMap<String, Value> {
         "launcher" => LauncherConfig, "weather" => WeatherConfig,
         "notifications" => NotificationsConfig, "clipboard" => ClipboardConfig,
         "wallpaper" => WallpaperConfig, "mixer" => MixerConfig,
-        "tray" => TrayConfig, "system_monitor" => SystemMonitorConfig,
+        "tray" => TrayConfig, "network" => NetworkConfig, "bluetooth" => BluetoothConfig,
+        "system_monitor" => SystemMonitorConfig,
     }
     out.remove("panel.effects");
     add::<PanelEffectFields>(&mut out, "panel.effects.{kind}");

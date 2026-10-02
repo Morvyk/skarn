@@ -10,13 +10,14 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use skarn_panel_helper::services::{MAX_RESTARTS, RESTART_DELAY};
+use skarn_panel_helper::services::{MAX_RESTARTS, RESTART_DELAY, bluetooth, network};
 use skarn_panel_helper::{BusAddresses, Dirs, Environment, Exit, Seams, ServiceSpec, serve};
 use skarn_panel_proto::BUILD_ID;
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{
-    Answer, Domain, Failure, ImageId, ImageSizes, Object, PanelHelperConfig, Req, ReqId, Service, ServiceState,
-    SkarnHello, ToHelper, ToSkarn, WallpaperId, WallpaperItem, WatchSet,
+    Answer, BluetoothSettings, Domain, Failure, HiddenSecurity, ImageId, ImageSizes, NetRowId, NetworkSettings, Object,
+    PanelHelperConfig, PromptId, PromptRef, Req, ReqId, Secret, Service, ServiceState, SkarnHello, ToHelper, ToSkarn,
+    WallpaperId, WallpaperItem, WatchSet,
 };
 use skarn_panel_proto::testing::{Peer, PeerError};
 
@@ -35,6 +36,8 @@ fn config(dir: &std::path::Path) -> PanelHelperConfig {
         icon_theme: "breeze".into(),
         lock_on_sleep: false,
         lock_on_logind_request: false,
+        network: None,
+        bluetooth: None,
     }
 }
 
@@ -59,6 +62,11 @@ struct Helper {
 
 impl Helper {
     fn start(specs: Vec<ServiceSpec>, paused: bool) -> Helper {
+        Helper::start_configured(specs, paused, |_| {})
+    }
+
+    /// Like [`Helper::start`], with `change` applied to the `Hello`'s configuration.
+    fn start_configured(specs: Vec<ServiceSpec>, paused: bool, change: impl FnOnce(&mut PanelHelperConfig)) -> Helper {
         let dir = tempfile::tempdir().unwrap();
         let (peer, theirs) = Peer::pair().unwrap();
         let root = dir.path().to_owned();
@@ -75,7 +83,8 @@ impl Helper {
             .into(),
             buses: BusAddresses::default(),
         };
-        let hello = hello(dir.path());
+        let mut hello = hello(dir.path());
+        change(&mut hello.config);
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -425,6 +434,143 @@ fn skarn_state_reaches_the_services() {
     helper.send(ToHelper::Config(config));
     seen.recv_timeout(Duration::from_secs(10))
         .expect("the service saw all three");
+    helper.send(ToHelper::Shutdown);
+    assert_eq!(helper.finish(), Exit::Normal);
+}
+
+/// NB.0's stubs (05 §6): the two services are registered, publish an empty domain and a state that
+/// says "not implemented" while `enable` is on and `Disabled` while it is off, answer every
+/// request `Unavailable`, swallow the secret messages, and follow a reload of `enable`. Neither
+/// touches a bus (this helper has none).
+#[test]
+fn the_network_and_bluetooth_stubs_publish_their_state() {
+    let specs = vec![network::spec(), bluetooth::spec()];
+    let on = |config: &mut PanelHelperConfig| {
+        config.network = Some(NetworkSettings {
+            scan_seconds: 10,
+            agent: true,
+        });
+        config.bluetooth = Some(BluetoothSettings {
+            agent: true,
+            scan_timeout_seconds: 600,
+        });
+    };
+    let mut helper = Helper::start_configured(specs, false, on);
+    let ToSkarn::Hello(hello) = helper.recv() else {
+        panic!("the Hello comes first");
+    };
+    assert!(hello.services.contains(&Service::Network) && hello.services.contains(&Service::Bluetooth));
+
+    // Collect everything up to the batch that carries both services' snapshots.
+    let (mut states, mut snapshots) = (Vec::new(), Vec::new());
+    while snapshots.len() < 2 {
+        match helper.recv() {
+            ToSkarn::Status {
+                service: service @ (Service::Network | Service::Bluetooth),
+                state,
+            } => states.push((service, state)),
+            ToSkarn::Snapshot { domain } => snapshots.push(domain),
+            _ => {}
+        }
+    }
+    snapshots.sort();
+    assert_eq!(snapshots, [Domain::Network, Domain::Bluetooth]);
+    for service in [Service::Network, Service::Bluetooth] {
+        let state = states
+            .iter()
+            .find(|(candidate, _)| *candidate == service)
+            .map(|(_, state)| state);
+        let Some(ServiceState::Unavailable { reason, detail }) = state else {
+            panic!("{service:?}: {states:?}");
+        };
+        assert_eq!(*reason, Unavailable::Failed);
+        assert!(detail.contains("not implemented"), "{detail}");
+    }
+
+    // Requests are answered Unavailable; a password or a PIN nobody waits for is dropped.
+    let secret = |text: &str| Secret::from_bytes(text.as_bytes()).unwrap();
+    helper.send(ToHelper::NetConnectSecret {
+        row: NetRowId(1),
+        secret: secret("skarn-test-password"),
+    });
+    helper.send(ToHelper::NetConnectHidden {
+        ssid: b"x".to_vec(),
+        security: HiddenSecurity::Sae,
+        secret: Some(secret("skarn-test-password")),
+    });
+    helper.send(ToHelper::PromptSecret {
+        prompt: PromptRef::Bt(PromptId(1)),
+        secret: secret("1234"),
+    });
+    for (req, body, service) in [
+        (ReqId(1), Req::NetScan, Service::Network),
+        (ReqId(2), Req::BtScan { on: true }, Service::Bluetooth),
+    ] {
+        helper.send(ToHelper::Request { req, body });
+        let reply = loop {
+            match helper.recv() {
+                ToSkarn::Done { .. } => {}
+                other => break other,
+            }
+        };
+        assert_eq!(
+            reply,
+            ToSkarn::Reply {
+                req,
+                result: Err(Failure::Unavailable(service))
+            }
+        );
+    }
+
+    // `enable = false` on a reload: `Disabled`; back on: unavailable again.
+    let mut config = config(&PathBuf::from("/tmp"));
+    helper.send(ToHelper::Config(config.clone()));
+    let mut disabled = 0;
+    while disabled < 2 {
+        if let ToSkarn::Status {
+            service: service @ (Service::Network | Service::Bluetooth),
+            state,
+        } = helper.recv()
+        {
+            assert_eq!(state, ServiceState::Disabled, "{service:?}");
+            disabled += 1;
+        }
+    }
+    on(&mut config);
+    helper.send(ToHelper::Config(config));
+    let mut again = 0;
+    while again < 2 {
+        if let ToSkarn::Status {
+            service: Service::Network | Service::Bluetooth,
+            state: ServiceState::Unavailable { .. },
+        } = helper.recv()
+        {
+            again += 1;
+        }
+    }
+    helper.send(ToHelper::Shutdown);
+    assert_eq!(helper.finish(), Exit::Normal);
+}
+
+/// With both tables off, the two services are `Disabled` from the first batch and make no D-Bus
+/// call: there is no bus to make one on.
+#[test]
+fn the_stubs_are_disabled_when_the_tables_are_off() {
+    let mut helper = Helper::start(vec![network::spec(), bluetooth::spec()], false);
+    let ToSkarn::Hello(_) = helper.recv() else {
+        panic!("the Hello comes first");
+    };
+    let mut disabled = 0;
+    while disabled < 2 {
+        if let ToSkarn::Status {
+            service: Service::Network | Service::Bluetooth,
+            state,
+        } = helper.recv()
+        {
+            assert_eq!(state, ServiceState::Disabled);
+            disabled += 1;
+        }
+    }
     helper.send(ToHelper::Shutdown);
     assert_eq!(helper.finish(), Exit::Normal);
 }

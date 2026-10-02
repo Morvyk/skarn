@@ -39,6 +39,8 @@ fn config(dir: &Path, sandbox: bool) -> PanelHelperConfig {
         icon_theme: "breeze".into(),
         lock_on_sleep: false,
         lock_on_logind_request: false,
+        network: None,
+        bluetooth: None,
     }
 }
 
@@ -213,6 +215,69 @@ fn the_handshake_runs_sandboxed_and_the_link_end_exits_0() {
 
     drop(peer);
     assert_eq!(exit_code(&mut child, Duration::from_secs(10)), Some(0));
+}
+
+/// The core limit of process `pid`: the soft value of `Max core file size` in its `limits`.
+fn core_limit(pid: u32) -> String {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find(|line| line.starts_with("Max core file size"))
+        .expect("a core limit");
+    line.split_whitespace().rev().nth(2).unwrap().to_owned()
+}
+
+/// 05 §4.2: the helper holds Wi-Fi passwords and Bluetooth PINs, so it is non-dumpable and
+/// writes no core file (as skarn-auth is): another process of the user cannot read its
+/// environment, memory or descriptors through `/proc`, while `comm`, `stat`, `status` and
+/// `cmdline` stay readable, which is all Skarn and the tools around it use. The
+/// `SKARN_PANEL_DUMPABLE` seam keeps it dumpable for the headless suite's reads of its
+/// environment; the core limit is then left alone too.
+#[test]
+fn the_helper_is_not_dumpable_unless_the_seam_says_so() {
+    if rustix::process::geteuid().is_root() {
+        println!("SKIP: a root test process can read every /proc entry");
+        return;
+    }
+    for dumpable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut peer, theirs) = Peer::pair().unwrap();
+        peer.send(&ToHelper::Hello(hello(BUILD_ID, config(dir.path(), false))), Vec::new())
+            .unwrap();
+        let mut run = command(dir.path(), None);
+        if dumpable {
+            run.env("SKARN_PANEL_DUMPABLE", "1");
+        }
+        let mut child = spawn(run, theirs);
+        let ToSkarn::Hello(answer) = peer.recv::<ToSkarn>().unwrap().0 else {
+            panic!("the helper answers with its Hello");
+        };
+        // Past the Hello, `main` is long past its hardening.
+        let pid = answer.pid;
+        let environ = std::fs::read(format!("/proc/{pid}/environ"));
+        if dumpable {
+            let environ = environ.expect("a dumpable helper's environment is readable");
+            assert!(
+                String::from_utf8_lossy(&environ).contains("SKARN_PANEL_DUMPABLE=1"),
+                "the seam is in the environment"
+            );
+            assert_ne!(core_limit(pid), "0");
+        } else {
+            let err = environ.expect_err("a non-dumpable helper's environment is hidden");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+            assert_eq!(core_limit(pid), "0");
+        }
+        for file in ["comm", "stat", "status", "cmdline"] {
+            std::fs::read(format!("/proc/{pid}/{file}"))
+                .unwrap_or_else(|err| panic!("/proc/{pid}/{file} must stay readable: {err}"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().trim_end(),
+            "skarn-panel-hel"
+        );
+        drop(peer);
+        assert_eq!(exit_code(&mut child, Duration::from_secs(10)), Some(0));
+    }
 }
 
 /// Contract A16: the names are claimed with `DoNotQueue` before anything else, and the claim is

@@ -28,6 +28,7 @@ pub mod launch;
 pub mod link;
 pub mod model;
 pub mod requests;
+pub mod secrets;
 
 #[cfg(test)]
 mod tests;
@@ -43,8 +44,9 @@ use rustix::{io::Errno, net::AddressFamily, net::SocketFlags, net::SocketType};
 use skarn_panel_proto::{
     common::DomainSet,
     panel::{
-        BoundError, Domain, Event, Failure as ReqFailure, HelperHello, ItemId, MenuTree, NotifId, PanelHelperConfig,
-        Req, ReqId, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, Validate, WatchSet, MAX_VOLUME,
+        BoundError, BtFailure, BtOp, Domain, Event, Failure as ReqFailure, HelperHello, ItemId, MenuTree, NetFailure,
+        NotifId, PanelHelperConfig, Req, ReqId, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, Validate,
+        WatchSet, MAX_VOLUME,
     },
     wire::{self, WireError, WireMessage},
     BuildId, BUILD_ID,
@@ -58,6 +60,7 @@ use tracing::{debug, error, info, warn};
 
 pub use self::auth::{AuthState, AuthStatus, PolkitEvent, UnlockEvent};
 pub use self::requests::{ControlKey, ControlValue, ReplyTarget};
+pub use self::secrets::SecretOutbox;
 use self::{
     link::{Link, LinkEnd, QueueError},
     model::{ModelError, PanelModel, Staged},
@@ -117,6 +120,15 @@ pub enum PanelEvent {
     Unlock(UnlockEvent),
     /// The polkit dialog's requests (CORE.5).
     Polkit(PolkitEvent),
+    /// An attempt to connect to a network failed (05 §2.3): once per attempt, for the failure
+    /// notification the Network component raises while its popup is closed.
+    NetAttemptFailed { name: String, failure: NetFailure },
+    /// An attempt on a Bluetooth device failed (05 §2.4).
+    BtAttemptFailed {
+        name: String,
+        op: BtOp,
+        failure: BtFailure,
+    },
 }
 
 /// A request made while no helper is connected: it was not sent.
@@ -1242,6 +1254,10 @@ impl Skarn {
                             PanelEvent::MenuChanged { item, generation, tree }
                         }
                         Event::LockRequested => PanelEvent::LockRequested,
+                        Event::NetAttemptFailed { name, failure } => PanelEvent::NetAttemptFailed { name, failure },
+                        Event::BtAttemptFailed { name, op, failure } => {
+                            PanelEvent::BtAttemptFailed { name, op, failure }
+                        }
                         // The auth glue records it (its 4 s patience) and passes it on.
                         Event::SleepImminent { cookie } => {
                             sleeps.push(cookie);

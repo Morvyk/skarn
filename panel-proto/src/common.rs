@@ -48,6 +48,9 @@ pub enum Service {
     // skarn-auth
     Pam,
     Polkit,
+    // skarn-panel-helper, appended by the Network and Bluetooth widgets
+    Network,
+    Bluetooth,
 }
 
 /// Where a service stands.
@@ -81,6 +84,9 @@ pub enum Unavailable {
     NotInSession,
     Denied,
     Failed,
+    /// Installed, but its daemon is not on the bus (NetworkManager, bluetoothd); the helper never
+    /// starts it.
+    NotRunning,
 }
 
 /// Pixels the helper decoded, named by content: the first 16 bytes of SHA-256 over the format,
@@ -125,11 +131,13 @@ pub enum Domain {
     Clipboard,
     Wallpapers,
     Power,
+    Network,
+    Bluetooth,
 }
 
 impl Domain {
     /// Every domain, in wire order.
-    pub const ALL: [Domain; 12] = [
+    pub const ALL: [Domain; 14] = [
         Domain::Apps,
         Domain::Favourites,
         Domain::Tray,
@@ -142,6 +150,8 @@ impl Domain {
         Domain::Clipboard,
         Domain::Wallpapers,
         Domain::Power,
+        Domain::Network,
+        Domain::Bluetooth,
     ];
 
     /// This domain's bit in a [`DomainSet`].
@@ -166,6 +176,8 @@ bitflags! {
         const CLIPBOARD = 1 << 9;
         const WALLPAPERS = 1 << 10;
         const POWER = 1 << 11;
+        const NETWORK = 1 << 12;
+        const BLUETOOTH = 1 << 13;
     }
 }
 
@@ -180,6 +192,10 @@ bitflags! {
         const CLIPBOARD = 1 << 3;
         const WALLPAPERS = 1 << 4;
         const TRAY_TOOLTIPS = 1 << 5;
+        /// The Network popup is open: Wi-Fi scans run (and, in the helper, only now).
+        const NETWORK = 1 << 6;
+        /// The Bluetooth popup is open: device discovery runs (and, in the helper, only now).
+        const BLUETOOTH = 1 << 7;
     }
 }
 
@@ -283,6 +299,20 @@ pub mod bounds {
     pub const POLKIT_DETAILS: usize = 16;
     pub const POLKIT_DETAIL: usize = 256;
     pub const POLKIT_IDENTITIES: usize = 64;
+    /// Network devices (ethernet and Wi-Fi) and connectable rows (a Wi-Fi network or a wired
+    /// profile) the Network domain publishes, and the prompts of either new domain (05 §2.2.2).
+    pub const NET_DEVICES: usize = 16;
+    pub const NET_ROWS: usize = 256;
+    pub const PROMPTS: usize = 8;
+    /// Bluetooth adapters and devices.
+    pub const BT_ADAPTERS: usize = 8;
+    pub const BT_DEVICES: usize = 256;
+    /// An SSID, in bytes (802.11).
+    pub const SSID: usize = 32;
+    /// The addresses and the DNS servers of one active connection.
+    pub const NET_ADDRESSES: usize = 8;
+    /// An error text a row shows (`NetFailure::Rejected`).
+    pub const NET_ERROR: usize = 256;
     /// The largest side of a wallpaper decode (01 §5.6's `Wallpaper` usage).
     pub const WALLPAPER_SIDE: u32 = 8192;
 }
@@ -607,6 +637,9 @@ mod tests {
         assert_eq!(&encode(&Service::Polkit).unwrap()[..], &[16]);
         assert_eq!(&encode(&Unavailable::Failed).unwrap()[..], &[9]);
         assert_eq!(&encode(&Domain::Power).unwrap()[..], &[11]);
+        assert_eq!(&encode(&Domain::Bluetooth).unwrap()[..], &[13]);
+        assert_eq!(&encode(&Service::Bluetooth).unwrap()[..], &[18]);
+        assert_eq!(&encode(&Unavailable::NotRunning).unwrap()[..], &[10]);
         assert_eq!(&encode(&IconRef::Image(ImageId([1; 16]))).unwrap()[..3], &[2, 1, 1]);
         assert_eq!(&encode(&ReqId(300)).unwrap()[..], &[0xac, 0x02]);
         assert_eq!(&encode(&DomainSet::POWER).unwrap()[..], &[0x80, 0x10]);
@@ -619,6 +652,7 @@ mod tests {
             .fold(DomainSet::empty(), |set, domain| set | domain.set());
         assert_eq!(all, DomainSet::all());
         assert_eq!(Domain::Weather.set(), DomainSet::WEATHER);
+        assert_eq!(Domain::Bluetooth.set(), DomainSet::BLUETOOTH);
     }
 
     #[test]
@@ -626,7 +660,7 @@ mod tests {
         let bytes = encode(&0x8000u16).unwrap();
         assert!(matches!(decode::<DomainSet>(&bytes), Err(WireError::Decode(_))));
         assert!(matches!(
-            decode::<WatchSet>(&encode(&0x40u16).unwrap()),
+            decode::<WatchSet>(&encode(&0x100u16).unwrap()),
             Err(WireError::Decode(_))
         ));
     }

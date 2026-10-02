@@ -34,6 +34,8 @@ pub fn deadline(req: &Req) -> Duration {
         Req::WallpaperDecode { .. } => Duration::from_secs(20),
         Req::WallpaperThumbs { .. } => Duration::from_secs(30),
         Req::Power { .. } => Duration::from_secs(120),
+        // Airplane mode is one write to rfkill (05 §2.2.3).
+        Req::NetSetAirplane { .. } => Duration::from_secs(2),
         Req::DbusActivate { .. } => Duration::from_secs(10),
         _ => DEFAULT_DEADLINE,
     }
@@ -66,6 +68,11 @@ pub enum ReplyTarget {
         app: AppId,
         action: Option<String>,
     },
+    /// A request of the Network component (05 §2.2.3): its refusal (`Denied`, `Busy`, `Gone`) is
+    /// reported to it as a [`PanelEvent::Reply`](super::PanelEvent).
+    Network,
+    /// A request of the Bluetooth component.
+    Bluetooth,
 }
 
 /// A request waiting for its reply.

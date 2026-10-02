@@ -2,13 +2,13 @@
 //! items in the user's order.
 //!
 //! ```text
-//! |4|[launcher 46]|8|[pills …]|8|[divider 1×20]|8|[task 40]|2|[task 40]…   …[tray 32]…|4|[div]|4|[notif]|4|[mixer]|4|[cc]|4|[clock]|4|
+//! |4|[launcher 46]|8|[pills …]|8|[divider 1×20]|8|[task 40]|2|[task 40]…   …[tray 32]…|4|[div]|4|[notif]|4|[net]|4|[bt]|4|[mixer]|4|[cc]|4|[clock]|4|
 //! ```
 //!
 //! The left group runs from x = 4, 8 apart: the launcher, the workspace pills, a divider, then the
 //! opened apps 2 apart. The right group ends at W − 4, 4 apart: the tray and its divider (both take
-//! no room without tray items), the notifications, the mixer, the control centre and the clock
-//! at the far right. The opened apps get the room between the left divider and the right group
+//! no room without tray items), the notifications, the network and Bluetooth buttons (each
+//! absent when hidden, 05 §2.8.1), the mixer, the control centre and the clock at the far right. The opened apps get the room between the left divider and the right group
 //! less 16; when their cells do not fit, the last slot that does becomes a `…` cell whose popup
 //! holds the rest. Empty space is inert.
 //!
@@ -59,6 +59,9 @@ pub const LAUNCHER_WIDTH: i32 = 46;
 pub const TASK_WIDTH: i32 = 40;
 pub const TRAY_WIDTH: i32 = 32;
 pub const CONTROL_CENTRE_WIDTH: i32 = 46;
+/// The Network and Bluetooth buttons: a glyph, no caption (05 §2.8.1).
+pub const NETWORK_WIDTH: i32 = 46;
+pub const BLUETOOTH_WIDTH: i32 = 46;
 /// A text button's room either side of its text.
 pub const TEXT_PADDING: i32 = 12;
 
@@ -70,6 +73,8 @@ pub enum Slot {
     Tasks,
     Tray,
     Notifications,
+    Network,
+    Bluetooth,
     Mixer,
     ControlCentre,
     Clock,
@@ -376,6 +381,9 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(super::notifications::Notifications::default()),
         Box::new(super::tray::Tray::default()),
         Box::new(super::tasks::Tasks::default()),
+        // The Network and Bluetooth buttons, left of the volume button (05 §2.8.1).
+        Box::new(super::network::Network::default()),
+        Box::new(super::bluetooth::Bluetooth::default()),
         Box::new(super::mixer::Mixer::default()),
         // The control centre and, with it, the power grid (CMP.11).
         Box::new(super::control_centre::ControlCentre::default()),
@@ -422,6 +430,8 @@ mod tests {
                 },
             ),
             (Slot::Notifications, BarItem::Fixed(60)),
+            (Slot::Network, BarItem::Fixed(NETWORK_WIDTH)),
+            (Slot::Bluetooth, BarItem::Fixed(BLUETOOTH_WIDTH)),
             (Slot::Mixer, BarItem::Fixed(80)),
             (Slot::ControlCentre, BarItem::Fixed(CONTROL_CENTRE_WIDTH)),
             (Slot::Clock, BarItem::Fixed(64)),
@@ -442,8 +452,8 @@ mod tests {
 
     #[test]
     fn bar_order_matches_decision() {
-        // U3: launcher, pills, divider, opened apps | tray, divider, notifications, mixer,
-        // control centre, clock.
+        // U3: launcher, pills, divider, opened apps | tray, divider, notifications, network,
+        // bluetooth, mixer, control centre, clock.
         let laid = layout(&all(3, 2, true), BAR.into());
         let left = laid.left_divider.unwrap().loc.x;
         let right = laid.right_divider.unwrap().loc.x;
@@ -455,6 +465,8 @@ mod tests {
             x_of(&laid, Slot::Tray),
             right,
             x_of(&laid, Slot::Notifications),
+            x_of(&laid, Slot::Network),
+            x_of(&laid, Slot::Bluetooth),
             x_of(&laid, Slot::Mixer),
             x_of(&laid, Slot::ControlCentre),
             x_of(&laid, Slot::Clock),
@@ -483,13 +495,83 @@ mod tests {
         let notifications = bare.place(Slot::Notifications).unwrap().rect;
         assert_eq!(
             notifications.loc.x + notifications.size.w + RIGHT_GAP,
-            x_of(&bare, Slot::Mixer)
+            x_of(&bare, Slot::Network)
         );
 
         // Pills off: the divider follows the launcher.
         let plain = layout(&all(3, 2, false), BAR.into());
         assert!(plain.place(Slot::Pills).is_none());
         assert_eq!(plain.left_divider.unwrap().loc.x, EDGE + LAUNCHER_WIDTH + LEFT_GAP);
+    }
+
+    /// A hidden button takes no room and no gap (05 §2.8.1).
+    #[test]
+    fn hidden_network_buttons_take_no_room() {
+        let mut items = all(3, 2, true);
+        items.retain(|(slot, _)| !matches!(slot, Slot::Network | Slot::Bluetooth));
+        let bare = layout(&items, BAR.into());
+        let full = layout(&all(3, 2, true), BAR.into());
+        assert!(bare.place(Slot::Network).is_none() && bare.place(Slot::Bluetooth).is_none());
+        assert_eq!(
+            x_of(&bare, Slot::Mixer) - x_of(&full, Slot::Mixer),
+            0,
+            "the buttons are left of the mixer: it does not move"
+        );
+        assert_eq!(
+            x_of(&bare, Slot::Notifications) - x_of(&full, Slot::Notifications),
+            NETWORK_WIDTH + BLUETOOTH_WIDTH + 2 * RIGHT_GAP
+        );
+    }
+
+    /// Both buttons sit between the bell and the volume button, inside the bar, one after the
+    /// other without overlap and clickable, at every scale, on the docked bar and the floating one.
+    #[test]
+    fn the_network_and_bluetooth_buttons_fit_every_scale_and_both_bar_shapes() {
+        use crate::{
+            config::parse,
+            input::seat_tests::Watchdog,
+            panel::testkit::{Options, PanelHarness, TestOutput, OUT},
+        };
+        use skarn_panel_proto::panel::Service;
+
+        for floating in [false, true] {
+            for scale in [1.0, 1.5, 2.0] {
+                let mut services = Options::default().services;
+                services.extend([Service::Network, Service::Bluetooth]);
+                let config = parse(&format!(
+                    "[panel]\nfloating = {floating}\n[panel.network]\nshow_in_bar = \"always\"\n[panel.bluetooth]\nshow_in_bar = \"always\"\n"
+                ))
+                .unwrap();
+                let Some(mut h) = PanelHarness::with(Options {
+                    outputs: vec![TestOutput::new(OUT, (1280, 720), scale)],
+                    config,
+                    services,
+                    ..Options::default()
+                }) else {
+                    return;
+                };
+                let _watchdog = Watchdog::new("the bar's new buttons");
+                let what = format!("floating={floating} scale={scale}");
+                let rects: Vec<_> = ["notifications", "network", "bluetooth", "mixer"]
+                    .iter()
+                    .map(|key| h.anchor(key).1.rect)
+                    .collect();
+                for pair in rects.windows(2) {
+                    assert!(pair[0].loc.x + pair[0].size.w <= pair[1].loc.x, "{what}: {rects:?}");
+                }
+                assert_eq!(rects[1].size.w, NETWORK_WIDTH, "{what}");
+                assert_eq!(rects[2].size.w, BLUETOOTH_WIDTH, "{what}");
+                let bar = h.anchor("launcher").1.rect;
+                for r in &rects {
+                    assert_eq!((r.loc.y, r.size.h), (bar.loc.y, bar.size.h), "{what}: the bar's height");
+                    assert!(r.loc.x >= 0 && r.loc.x + r.size.w <= 1280, "{what}: inside the output");
+                }
+                h.click("network");
+                assert!(h.anchors().iter().any(|(_, a)| a.key == "network:popup"), "{what}");
+                h.click("bluetooth");
+                assert!(h.anchors().iter().any(|(_, a)| a.key == "bluetooth:popup"), "{what}");
+            }
+        }
     }
 
     #[test]

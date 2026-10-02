@@ -23,6 +23,13 @@ pub mod mpris;
 pub mod power;
 pub mod stats;
 pub mod clipboard;
+pub mod bluetooth;
+pub mod network;
+
+/// What the network and Bluetooth services share: the daemon's object cache and presence, and
+/// rfkill (05 §2.1).
+pub mod dbus_objects;
+pub mod rfkill;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -33,8 +40,8 @@ use std::time::Duration;
 
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{
-    Answer, ClipSource, Domain, Failure, ImageSizes, PanelHelperConfig, Req, ReqId, Service, ServiceState, SkarnHello,
-    WatchSet,
+    Answer, ClipSource, Domain, Failure, HiddenSecurity, ImageSizes, NetRowId, PanelHelperConfig, PromptRef, Req,
+    ReqId, Secret, Service, ServiceState, SkarnHello, WatchSet,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
@@ -83,6 +90,8 @@ pub fn registry() -> Vec<ServiceSpec> {
         calc::spec(),
         clipboard::spec(),
         wallpapers::spec(),
+        network::spec(),
+        bluetooth::spec(),
     ]
 }
 
@@ -251,6 +260,23 @@ pub enum Notice {
     SleepLockReady {
         cookie: u64,
     },
+    /// The password of a first connection to a secured network (to [`Service::Network`]). The
+    /// secret's page is zeroed when the notice is dropped; `Debug` prints no content.
+    NetConnectSecret {
+        row: NetRowId,
+        secret: Secret,
+    },
+    /// A hidden network to join (to [`Service::Network`]).
+    NetConnectHidden {
+        ssid: Vec<u8>,
+        security: HiddenSecurity,
+        secret: Option<Secret>,
+    },
+    /// The answer to a prompt that needs typed text (to the prompt's own service).
+    PromptSecret {
+        prompt: PromptRef,
+        secret: Secret,
+    },
 }
 
 impl Notice {
@@ -261,6 +287,15 @@ impl Notice {
                 Service::Clipboard
             }
             Notice::SleepLockReady { .. } => Service::SleepLock,
+            Notice::NetConnectSecret { .. } | Notice::NetConnectHidden { .. } => Service::Network,
+            Notice::PromptSecret {
+                prompt: PromptRef::Net(_),
+                ..
+            } => Service::Network,
+            Notice::PromptSecret {
+                prompt: PromptRef::Bt(_),
+                ..
+            } => Service::Bluetooth,
         }
     }
 }
@@ -286,6 +321,29 @@ pub fn route(req: &Req) -> Service {
             Service::Wallpapers
         }
         Req::Power { .. } => Service::Power,
+        Req::NetSetWifi { .. }
+        | Req::NetScan
+        | Req::NetSetAirplane { .. }
+        | Req::NetActivate { .. }
+        | Req::NetDisconnect { .. }
+        | Req::NetForget { .. }
+        | Req::NetSetAutoconnect { .. } => Service::Network,
+        Req::BtSetPowered { .. }
+        | Req::BtScan { .. }
+        | Req::BtConnect { .. }
+        | Req::BtDisconnect { .. }
+        | Req::BtPair { .. }
+        | Req::BtCancelPairing { .. }
+        | Req::BtForget { .. }
+        | Req::BtSetTrusted { .. } => Service::Bluetooth,
+        Req::PromptDecision {
+            prompt: PromptRef::Net(_),
+            ..
+        } => Service::Network,
+        Req::PromptDecision {
+            prompt: PromptRef::Bt(_),
+            ..
+        } => Service::Bluetooth,
     }
 }
 
@@ -644,7 +702,7 @@ fn comm(pid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use skarn_panel_proto::panel::{MprisCmd, PlayerId, PowerAction, WallpaperFill};
+    use skarn_panel_proto::panel::{MprisCmd, PlayerId, PowerAction, PromptId, WallpaperFill};
 
     use super::*;
 
@@ -668,6 +726,24 @@ mod tests {
             }),
             Service::Mpris
         );
+        assert_eq!(route(&Req::NetScan), Service::Network);
+        assert_eq!(route(&Req::BtScan { on: true }), Service::Bluetooth);
+        assert_eq!(
+            route(&Req::PromptDecision {
+                prompt: PromptRef::Bt(PromptId(1)),
+                accept: true,
+                trust: false
+            }),
+            Service::Bluetooth
+        );
+        assert_eq!(
+            route(&Req::PromptDecision {
+                prompt: PromptRef::Net(PromptId(1)),
+                accept: false,
+                trust: false
+            }),
+            Service::Network
+        );
         assert_eq!(
             route(&Req::WallpaperDecode {
                 path: "/w.png".into(),
@@ -678,6 +754,24 @@ mod tests {
             }),
             Service::Wallpapers
         );
+    }
+
+    /// A secret notice goes to the service its prompt belongs to, and prints no content.
+    #[test]
+    fn secret_notices_name_their_service() {
+        let secret = Secret::from_bytes(b"x").unwrap();
+        let notice = Notice::PromptSecret {
+            prompt: PromptRef::Bt(PromptId(1)),
+            secret,
+        };
+        assert_eq!(notice.service(), Service::Bluetooth);
+        assert!(format!("{notice:?}").contains("redacted"), "{notice:?}");
+        let hidden = Notice::NetConnectHidden {
+            ssid: b"h".to_vec(),
+            security: HiddenSecurity::Open,
+            secret: None,
+        };
+        assert_eq!(hidden.service(), Service::Network);
     }
 
     #[test]

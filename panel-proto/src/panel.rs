@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::BuildId;
 pub use crate::common::{
-    BoundError, Domain, Failure, HelperHello, IconRef, ImageDef, ImageId, ImageSizes, ImageUse, ReqId, Service,
+    BoundError, Domain, Failure, HelperHello, IconRef, ImageDef, ImageId, ImageSizes, ImageUse, ReqId, Service, Secret,
     ServiceState, Validate, WatchSet,
 };
 use crate::common::{bits_serde, bounds, count, each, text, texts, within};
 pub use crate::config::{
-    CalcMode, ClipboardSettings, GpuSource, NotificationSettings, PanelHelperConfig, TemperatureUnits, WeatherSettings,
+    BluetoothSettings, CalcMode, ClipboardSettings, GpuSource, NetworkSettings, NotificationSettings,
+    PanelHelperConfig, TemperatureUnits, WeatherSettings,
 };
 use crate::wire::{FdCount, WireMessage};
 
@@ -31,8 +32,10 @@ use crate::wire::{FdCount, WireMessage};
 // The envelopes (01 §6.2)
 // ---------------------------------------------------------------------------------------------
 
-/// Helper → Skarn.
+/// Helper → Skarn. (`Upsert` carries an `Object`, whose largest variants are the network and
+/// Bluetooth rows: one message, built and moved once, so it is not boxed.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum ToSkarn {
     Hello(HelperHello),
     Status {
@@ -67,8 +70,9 @@ pub enum ToSkarn {
     },
 }
 
-/// Skarn → helper.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Skarn → helper. Not `Clone`: three variants carry a [`Secret`] (the auth link's `ToAuth` is
+/// the precedent), and `Secret`'s `Debug` prints no content.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToHelper {
     Hello(SkarnHello),
     /// The configuration after a reload.
@@ -107,6 +111,23 @@ pub enum ToHelper {
         cookie: u64,
     },
     Shutdown,
+    /// The password of a first connection to a secured network (05 §2.2.3, ND5). Not a request:
+    /// the outcome is the row's state.
+    NetConnectSecret {
+        row: NetRowId,
+        secret: Secret,
+    },
+    NetConnectHidden {
+        ssid: Vec<u8>,
+        security: HiddenSecurity,
+        /// `None` exactly for [`HiddenSecurity::Open`].
+        secret: Option<Secret>,
+    },
+    /// The answer to a prompt that needs typed text (a password, a PIN or a passkey).
+    PromptSecret {
+        prompt: PromptRef,
+        secret: Secret,
+    },
 }
 
 /// Skarn's `Hello` on the panel link (01 §5.1), written right after the spawn.
@@ -142,6 +163,14 @@ pub enum Object {
     WallpaperFolder(WallpaperFolder),
     Wallpaper(WallpaperItem),
     PowerCaps(PowerCaps),
+    NetStatus(NetStatus),
+    NetDevice(NetDevice),
+    NetRow(NetRow),
+    NetPrompt(NetPrompt),
+    BtStatus(BtStatus),
+    BtAdapter(BtAdapter),
+    BtDevice(BtDevice),
+    BtPrompt(BtPrompt),
 }
 
 impl Object {
@@ -160,6 +189,8 @@ impl Object {
             Object::ClipEntry(_) => Domain::Clipboard,
             Object::WallpaperFolder(_) | Object::Wallpaper(_) => Domain::Wallpapers,
             Object::PowerCaps(_) => Domain::Power,
+            Object::NetStatus(_) | Object::NetDevice(_) | Object::NetRow(_) | Object::NetPrompt(_) => Domain::Network,
+            Object::BtStatus(_) | Object::BtAdapter(_) | Object::BtDevice(_) | Object::BtPrompt(_) => Domain::Bluetooth,
         }
     }
 
@@ -175,13 +206,20 @@ impl Object {
             Object::Player(_) => Some(bounds::PLAYERS),
             Object::ClipEntry(_) => Some(bounds::CLIP_ENTRIES),
             Object::Wallpaper(_) => Some(bounds::WALLPAPERS),
+            Object::NetDevice(_) => Some(bounds::NET_DEVICES),
+            Object::NetRow(_) => Some(bounds::NET_ROWS),
+            Object::NetPrompt(_) | Object::BtPrompt(_) => Some(bounds::PROMPTS),
+            Object::BtAdapter(_) => Some(bounds::BT_ADAPTERS),
+            Object::BtDevice(_) => Some(bounds::BT_DEVICES),
             Object::Favourites(_)
             | Object::Prefs(_)
             | Object::AudioDefaults(_)
             | Object::Stats(_)
             | Object::Weather(_)
             | Object::WallpaperFolder(_)
-            | Object::PowerCaps(_) => None,
+            | Object::PowerCaps(_)
+            | Object::NetStatus(_)
+            | Object::BtStatus(_) => None,
         }
     }
 }
@@ -197,6 +235,12 @@ pub enum ObjectRef {
     Player(PlayerId),
     ClipEntry(ClipId),
     Wallpaper(WallpaperId),
+    NetDevice(NetDeviceId),
+    NetRow(NetRowId),
+    NetPrompt(PromptId),
+    BtAdapter(BtAdapterId),
+    BtDevice(BtDeviceId),
+    BtPrompt(PromptId),
 }
 
 impl ObjectRef {
@@ -210,6 +254,8 @@ impl ObjectRef {
             ObjectRef::Player(_) => Domain::Players,
             ObjectRef::ClipEntry(_) => Domain::Clipboard,
             ObjectRef::Wallpaper(_) => Domain::Wallpapers,
+            ObjectRef::NetDevice(_) | ObjectRef::NetRow(_) | ObjectRef::NetPrompt(_) => Domain::Network,
+            ObjectRef::BtAdapter(_) | ObjectRef::BtDevice(_) | ObjectRef::BtPrompt(_) => Domain::Bluetooth,
         }
     }
 }
@@ -218,7 +264,10 @@ impl ObjectRef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Sent after the notification's `Upsert` in the same batch.
-    NotificationArrived { id: NotifId, replaced: bool },
+    NotificationArrived {
+        id: NotifId,
+        replaced: bool,
+    },
     MenuChanged {
         item: ItemId,
         generation: u32,
@@ -227,7 +276,19 @@ pub enum Event {
     /// logind asked the session to lock.
     LockRequested,
     /// logind announced a sleep; answer `SleepLockReady { cookie }`.
-    SleepImminent { cookie: u64 },
+    SleepImminent {
+        cookie: u64,
+    },
+    /// An attempt to connect failed; raised once per attempt (05 §2.3).
+    NetAttemptFailed {
+        name: String,
+        failure: NetFailure,
+    },
+    BtAttemptFailed {
+        name: String,
+        op: BtOp,
+        failure: BtFailure,
+    },
 }
 
 /// A request (01 §5.3); the deadlines are Skarn's.
@@ -351,6 +412,61 @@ pub enum Req {
     Power {
         action: PowerAction,
     },
+    // network (05 §2.2.3)
+    NetSetWifi {
+        on: bool,
+    },
+    NetScan,
+    NetSetAirplane {
+        on: bool,
+    },
+    /// A known profile, or an open network.
+    NetActivate {
+        row: NetRowId,
+    },
+    NetDisconnect {
+        row: NetRowId,
+    },
+    NetForget {
+        row: NetRowId,
+    },
+    NetSetAutoconnect {
+        row: NetRowId,
+        on: bool,
+    },
+    // bluetooth (05 §2.2.3)
+    BtSetPowered {
+        on: bool,
+    },
+    /// `on`: "Scan again" after the cap.
+    BtScan {
+        on: bool,
+    },
+    BtConnect {
+        device: BtDeviceId,
+    },
+    BtDisconnect {
+        device: BtDeviceId,
+    },
+    BtPair {
+        device: BtDeviceId,
+    },
+    BtCancelPairing {
+        device: BtDeviceId,
+    },
+    BtForget {
+        device: BtDeviceId,
+    },
+    BtSetTrusted {
+        device: BtDeviceId,
+        trusted: bool,
+    },
+    /// Answers a prompt that needs no text: confirm, authorize, or cancel any prompt.
+    PromptDecision {
+        prompt: PromptRef,
+        accept: bool,
+        trust: bool,
+    },
 }
 
 /// A successful reply.
@@ -420,6 +536,9 @@ impl WireMessage for ToHelper {
             ToHelper::ClipboardCleared => "clipboard-cleared",
             ToHelper::SleepLockReady { .. } => "sleep-lock-ready",
             ToHelper::Shutdown => "shutdown",
+            ToHelper::NetConnectSecret { .. } => "net-connect-secret",
+            ToHelper::NetConnectHidden { .. } => "net-connect-hidden",
+            ToHelper::PromptSecret { .. } => "prompt-secret",
         }
     }
 }
@@ -1160,11 +1279,470 @@ pub enum PowerAction {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Network and Bluetooth (docs/design/panel/05-network-bluetooth.md §2.2)
+// ---------------------------------------------------------------------------------------------
+
+/// A network device the helper numbered. Ids are handed out per D-Bus object path and never
+/// reused; they are stable across property changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NetDeviceId(pub u64);
+
+/// A connectable thing: a Wi-Fi network and/or its saved profile, or a wired profile or device.
+/// Stable for a (device, SSID) pair, or a wired profile, for as long as the row exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NetRowId(pub u64);
+
+/// A prompt an agent holds a D-Bus call open for. A [`PromptRef`] names the service too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PromptId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BtAdapterId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BtDeviceId(pub u64);
+
+/// Which service a prompt belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptRef {
+    Net(PromptId),
+    Bt(PromptId),
+}
+
+/// The Wi-Fi radio as NetworkManager reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WifiRadio {
+    /// No Wi-Fi device.
+    Absent,
+    Present {
+        enabled: bool,
+        /// `false`: a hardware switch has it off.
+        hardware_enabled: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Connectivity {
+    Unknown,
+    None,
+    /// Behind a captive portal.
+    Portal,
+    Limited,
+    Full,
+}
+
+/// What the bar's Network icon draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrimaryLink {
+    None,
+    Wired,
+    Wifi,
+    Other,
+}
+
+/// Whether the helper's agent (NetworkManager's secret agent, BlueZ's `Agent1`) is registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    Registered,
+    NotRegistered(AgentWhy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentWhy {
+    /// `agent = false`.
+    Disabled,
+    /// Another agent has the identifier, or the daemon refused.
+    Refused,
+    /// NetworkManager only takes an agent from a process in a logind session.
+    NoSession,
+}
+
+/// The state of airplane mode, derived from rfkill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Airplane {
+    /// Every radio is soft-blocked.
+    pub all_soft_blocked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetStatus {
+    /// `NetworkManager.NetworkingEnabled`.
+    pub networking: bool,
+    pub wifi: WifiRadio,
+    pub connectivity: Connectivity,
+    /// `ConnectivityCheckUri`, only with `Portal`, and only an `http(s)` URL.
+    pub portal_url: Option<String>,
+    pub primary: PrimaryLink,
+    /// A scan of ours is in flight (until `LastScan` changes).
+    pub scanning: bool,
+    pub agent: AgentState,
+    /// `None`: `/dev/rfkill` cannot be read.
+    pub rfkill: Option<Airplane>,
+    /// `nm-connection-editor` (or the configured command) is installed.
+    pub editor_available: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceKind {
+    Ethernet,
+    Wifi,
+}
+
+/// NetworkManager's `NMDeviceState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceState {
+    Unmanaged,
+    Unavailable,
+    Disconnected,
+    Preparing,
+    Configuring,
+    NeedAuth,
+    IpConfig,
+    IpCheck,
+    Secondaries,
+    Activated,
+    Deactivating,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetDevice {
+    pub id: NetDeviceId,
+    pub kind: DeviceKind,
+    /// `eno1`, `wlp10s0`.
+    pub iface: String,
+    pub state: DeviceState,
+    /// The raw state reason, for the log and the tests.
+    pub reason: u32,
+    /// Ethernet only.
+    pub carrier: Option<bool>,
+    /// Ethernet `Speed`, or Wi-Fi `Bitrate` / 1000.
+    pub speed_mbps: Option<u32>,
+    pub hw_address: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RowKind {
+    Wifi,
+    Wired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WifiSecurity {
+    None,
+    Owe,
+    Wep,
+    WpaPsk,
+    Wpa2Psk,
+    Sae,
+    WpaEap,
+    Wpa2Eap,
+    Wpa3Eap,
+    Unsupported,
+}
+
+/// The state of the row's active connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConnState {
+    Idle,
+    Activating,
+    Activated,
+    Deactivating,
+}
+
+/// Why an attempt failed: derived from the device's `Failed` state reason and the helper's own
+/// errors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetFailure {
+    /// `NoSecrets` or a supplicant failure after a password was supplied.
+    WrongPassword,
+    /// The user cancelled, or the prompt timed out.
+    NoSecrets,
+    SsidNotFound,
+    Dhcp,
+    Config,
+    Timeout,
+    CableUnplugged,
+    /// polkit refused.
+    Denied,
+    /// An EAP profile the panel cannot prompt for.
+    Unsupported,
+    /// The raw state reason.
+    Other(u32),
+    /// A D-Bus error's text, sanitised, at most [`bounds::NET_ERROR`] bytes.
+    Rejected(String),
+}
+
+/// A saved NetworkManager profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownProfile {
+    pub uuid: String,
+    pub id: String,
+    pub autoconnect: bool,
+    /// `connection.timestamp`, Unix seconds.
+    pub last_used: Option<u64>,
+    /// The secret is system-owned and exists. Never the secret itself.
+    pub secrets_stored: bool,
+}
+
+/// What an activated row shows under "details".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveInfo {
+    /// `192.168.1.5/24`.
+    pub ipv4: Vec<String>,
+    pub gateway4: Option<String>,
+    pub dns: Vec<String>,
+    pub ipv6: Vec<String>,
+    pub gateway6: Option<String>,
+    pub link_mbps: Option<u32>,
+    pub bssid: Option<String>,
+    pub frequency_mhz: Option<u32>,
+    pub channel: Option<u32>,
+    pub iface: String,
+    pub hw_address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetRow {
+    pub id: NetRowId,
+    pub device: NetDeviceId,
+    pub kind: RowKind,
+    /// The SSID (lossy UTF-8, sanitised) or the profile's id.
+    pub name: String,
+    /// Raw, at most 32 bytes; empty for a wired row.
+    pub ssid: Vec<u8>,
+    /// 0..=100, the reference access point's strength; 0 when none is visible.
+    pub signal: u8,
+    pub security: WifiSecurity,
+    /// An access point is visible (a hidden-SSID profile is not in range).
+    pub in_range: bool,
+    /// The profile says `802-11-wireless.hidden`.
+    pub hidden: bool,
+    pub known: Option<KnownProfile>,
+    pub conn: ConnState,
+    /// The last attempt failed; cleared by the next attempt or by `Activated`.
+    pub failure: Option<NetFailure>,
+    /// Only while `Activated`.
+    pub active: Option<ActiveInfo>,
+}
+
+/// What a NetworkManager secret request is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecretKind {
+    WifiPsk,
+    WifiWep,
+    Eap {
+        identity: bool,
+        password: bool,
+        key_password: bool,
+    },
+}
+
+/// A secret NetworkManager is waiting for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetPrompt {
+    pub id: PromptId,
+    pub row: Option<NetRowId>,
+    /// The profile's id.
+    pub name: String,
+    pub kind: SecretKind,
+    /// The stored secret was wrong: ask again.
+    pub retry: bool,
+    /// How long the helper holds the call.
+    pub expires_in_s: u16,
+}
+
+/// How a hidden network is secured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HiddenSecurity {
+    Open,
+    WpaPsk,
+    Sae,
+}
+
+/// Whether the Bluetooth radio is blocked by rfkill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BtRfkill {
+    Unknown,
+    Unblocked,
+    SoftBlocked,
+    HardBlocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtStatus {
+    pub rfkill: BtRfkill,
+    /// An adapter exists in BlueZ or in `/sys/class/bluetooth` (the daemon may be down).
+    pub hardware: bool,
+    pub agent: AgentState,
+    /// The helper holds a discovery session.
+    pub discovering: bool,
+    /// The scan cap ended the session: "Scan again" restarts it.
+    pub scan_capped: bool,
+    pub airplane: Option<Airplane>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtAdapter {
+    pub id: BtAdapterId,
+    pub name: String,
+    pub address: String,
+    /// `hci0`.
+    pub hci: String,
+    pub powered: bool,
+    pub discovering: bool,
+    pub pairable: bool,
+    pub discoverable: bool,
+}
+
+/// A device's kind, from its class of device or its appearance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BtKind {
+    Computer,
+    Phone,
+    Modem,
+    Network,
+    Headset,
+    Headphones,
+    AudioVideo,
+    Keyboard,
+    Mouse,
+    Joypad,
+    Tablet,
+    Peripheral,
+    Camera,
+    Printer,
+    Imaging,
+    Wearable,
+    Toy,
+    Health,
+    Unknown,
+}
+
+bitflags! {
+    /// What a device offers, from its UUID list.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct BtProfiles: u8 {
+        const AUDIO = 1 << 0;
+        const HID = 1 << 1;
+        const NETWORK = 1 << 2;
+        const FILE_TRANSFER = 1 << 3;
+        const SEND_FILE = 1 << 4;
+    }
+}
+
+bits_serde!(BtProfiles, u8, "profile");
+
+/// What the helper is doing to a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BtOp {
+    Idle,
+    Connecting,
+    Disconnecting,
+    Pairing,
+    Forgetting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BtFailure {
+    HostDown,
+    NotReady,
+    AuthFailed,
+    AuthRejected,
+    AuthTimeout,
+    AuthCanceled,
+    ConnectionFailed,
+    InProgress,
+    ProfileUnavailable,
+    /// A D-Bus error's text, sanitised, at most [`bounds::NET_ERROR`] bytes.
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtDevice {
+    pub id: BtDeviceId,
+    pub adapter: BtAdapterId,
+    pub address: String,
+    /// BlueZ's `Alias`, which falls back to `Name`, then to the dashed address.
+    pub name: String,
+    /// The helper's rule (05 §2.6.3): not just the address.
+    pub named: bool,
+    pub kind: BtKind,
+    pub paired: bool,
+    pub trusted: bool,
+    pub blocked: bool,
+    pub connected: bool,
+    pub rssi: Option<i16>,
+    /// Percent, only when BlueZ reports a `Battery1`.
+    pub battery: Option<u8>,
+    pub profiles: BtProfiles,
+    pub op: BtOp,
+    pub failure: Option<BtFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BtPromptKind {
+    /// Six digits, zero padded.
+    Confirm {
+        passkey: String,
+    },
+    /// Numeric, 1 to 6 digits.
+    EnterPasskey,
+    /// Alphanumeric, 1 to 16 characters.
+    EnterPin,
+    DisplayPasskey {
+        passkey: String,
+        entered: u16,
+    },
+    DisplayPin {
+        pin: String,
+    },
+    /// An incoming just-works pairing.
+    Authorize,
+    /// A friendly name for the UUID, else the UUID.
+    AuthorizeService {
+        service: String,
+    },
+}
+
+/// A request bluetoothd is waiting for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtPrompt {
+    pub id: PromptId,
+    pub device: BtDeviceId,
+    pub name: String,
+    pub kind: BtPromptKind,
+    /// We started this pairing.
+    pub local: bool,
+    pub expires_in_s: u16,
+}
+
+// ---------------------------------------------------------------------------------------------
 // Bounds (01 §5.7)
 // ---------------------------------------------------------------------------------------------
 
 fn pids(what: &'static str, pids: &[u32]) -> Result<(), BoundError> {
     count(what, pids.len(), bounds::PIDS)
+}
+
+/// A secret holds no NUL: it goes into a D-Bus string (and a PSK or a PIN has none).
+fn secret(secret: &Secret) -> Result<(), BoundError> {
+    if secret.expose().contains(&0) {
+        return Err(BoundError::Invalid { what: "secret" });
+    }
+    Ok(())
+}
+
+/// An SSID is 1 to 32 bytes.
+fn ssid_bytes(ssid: &[u8]) -> Result<(), BoundError> {
+    if ssid.is_empty() {
+        return Err(BoundError::TooFew {
+            what: "ssid",
+            count: 0,
+            min: 1,
+        });
+    }
+    count("ssid", ssid.len(), bounds::SSID)
 }
 
 fn opt_text(what: &'static str, s: &Option<String>, max: usize) -> Result<(), BoundError> {
@@ -1208,6 +1786,21 @@ impl Validate for ToHelper {
                 source.validate()
             }
             ToHelper::ClipboardData { mime_type, .. } => text("mime type", mime_type, bounds::STRING),
+            ToHelper::NetConnectSecret { secret: s, .. } | ToHelper::PromptSecret { secret: s, .. } => secret(s),
+            ToHelper::NetConnectHidden {
+                ssid,
+                security,
+                secret: s,
+            } => {
+                ssid_bytes(ssid)?;
+                match (security, s) {
+                    (HiddenSecurity::Open, None) => Ok(()),
+                    (HiddenSecurity::Open, Some(_)) | (_, None) => Err(BoundError::Invalid {
+                        what: "hidden network secret",
+                    }),
+                    (_, Some(s)) => secret(s),
+                }
+            }
         }
     }
 }
@@ -1231,6 +1824,14 @@ impl Validate for Object {
             Object::AudioNode(node) => node.validate(),
             Object::AudioDevice(device) => device.validate(),
             Object::AudioDefaults(_) | Object::PowerCaps(_) => Ok(()),
+            Object::NetStatus(status) => status.validate(),
+            Object::NetDevice(device) => device.validate(),
+            Object::NetRow(row) => row.validate(),
+            Object::NetPrompt(prompt) => text("prompt name", &prompt.name, bounds::STRING),
+            Object::BtStatus(_) => Ok(()),
+            Object::BtAdapter(adapter) => adapter.validate(),
+            Object::BtDevice(device) => device.validate(),
+            Object::BtPrompt(prompt) => prompt.validate(),
             Object::Player(player) => player.validate(),
             Object::Stats(stats) => stats.validate(),
             Object::Weather(weather) => weather.validate(),
@@ -1246,6 +1847,14 @@ impl Validate for Event {
         match self {
             Event::MenuChanged { tree, .. } => tree.validate(),
             Event::NotificationArrived { .. } | Event::LockRequested | Event::SleepImminent { .. } => Ok(()),
+            Event::NetAttemptFailed { name, failure } => {
+                text("network name", name, bounds::STRING)?;
+                failure.validate()
+            }
+            Event::BtAttemptFailed { name, failure, .. } => {
+                text("device name", name, bounds::STRING)?;
+                failure.validate()
+            }
         }
     }
 }
@@ -1295,7 +1904,23 @@ impl Validate for Req {
             | Req::ClipboardWipe
             | Req::WallpaperScan
             | Req::WallpaperSet { .. }
-            | Req::Power { .. } => Ok(()),
+            | Req::Power { .. }
+            | Req::NetSetWifi { .. }
+            | Req::NetScan
+            | Req::NetSetAirplane { .. }
+            | Req::NetActivate { .. }
+            | Req::NetDisconnect { .. }
+            | Req::NetForget { .. }
+            | Req::NetSetAutoconnect { .. }
+            | Req::BtSetPowered { .. }
+            | Req::BtScan { .. }
+            | Req::BtConnect { .. }
+            | Req::BtDisconnect { .. }
+            | Req::BtPair { .. }
+            | Req::BtCancelPairing { .. }
+            | Req::BtForget { .. }
+            | Req::BtSetTrusted { .. }
+            | Req::PromptDecision { .. } => Ok(()),
         }
     }
 }
@@ -1319,6 +1944,102 @@ impl Validate for Answer {
                     .iter()
                     .try_for_each(|mimes| texts("content mime types", mimes, bounds::MIME_TYPES, bounds::STRING))
             }
+        }
+    }
+}
+
+impl Validate for NetStatus {
+    fn validate(&self) -> Result<(), BoundError> {
+        opt_text("portal url", &self.portal_url, bounds::PATH)
+    }
+}
+
+impl Validate for NetDevice {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("interface", &self.iface, bounds::STRING)?;
+        text("hardware address", &self.hw_address, bounds::STRING)
+    }
+}
+
+impl Validate for NetFailure {
+    fn validate(&self) -> Result<(), BoundError> {
+        match self {
+            NetFailure::Rejected(error) => text("network error", error, bounds::NET_ERROR),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Validate for NetRow {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("network name", &self.name, bounds::STRING)?;
+        if self.ssid.len() > bounds::SSID {
+            return Err(BoundError::TooLong {
+                what: "ssid",
+                len: self.ssid.len(),
+                max: bounds::SSID,
+            });
+        }
+        if self.signal > 100 {
+            return Err(BoundError::OutOfRange { what: "signal" });
+        }
+        if let Some(known) = &self.known {
+            text("profile uuid", &known.uuid, bounds::STRING)?;
+            text("profile id", &known.id, bounds::STRING)?;
+        }
+        self.failure.validate()?;
+        if let Some(active) = &self.active {
+            texts("addresses", &active.ipv4, bounds::NET_ADDRESSES, bounds::STRING)?;
+            texts("dns servers", &active.dns, bounds::NET_ADDRESSES, bounds::STRING)?;
+            texts("addresses", &active.ipv6, bounds::NET_ADDRESSES, bounds::STRING)?;
+            opt_text("gateway", &active.gateway4, bounds::STRING)?;
+            opt_text("gateway", &active.gateway6, bounds::STRING)?;
+            opt_text("bssid", &active.bssid, bounds::STRING)?;
+            text("interface", &active.iface, bounds::STRING)?;
+            text("hardware address", &active.hw_address, bounds::STRING)?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for BtAdapter {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("adapter name", &self.name, bounds::STRING)?;
+        text("adapter address", &self.address, bounds::STRING)?;
+        text("adapter hci", &self.hci, bounds::STRING)
+    }
+}
+
+impl Validate for BtFailure {
+    fn validate(&self) -> Result<(), BoundError> {
+        match self {
+            BtFailure::Other(error) => text("bluetooth error", error, bounds::NET_ERROR),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Validate for BtDevice {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("device address", &self.address, bounds::STRING)?;
+        text("device name", &self.name, bounds::STRING)?;
+        if self.battery.is_some_and(|battery| battery > 100) {
+            return Err(BoundError::OutOfRange { what: "battery" });
+        }
+        self.failure.validate()
+    }
+}
+
+impl Validate for BtPrompt {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("device name", &self.name, bounds::STRING)?;
+        match &self.kind {
+            BtPromptKind::Confirm { passkey } | BtPromptKind::DisplayPasskey { passkey, .. } => {
+                text("passkey", passkey, bounds::STRING)
+            }
+            BtPromptKind::DisplayPin { pin } => text("pin", pin, bounds::STRING),
+            BtPromptKind::AuthorizeService { service } => text("service", service, bounds::STRING),
+            BtPromptKind::EnterPasskey | BtPromptKind::EnterPin | BtPromptKind::Authorize => Ok(()),
         }
     }
 }
@@ -1608,6 +2329,14 @@ pub(crate) mod samples {
             icon_theme: "breeze".into(),
             lock_on_sleep: true,
             lock_on_logind_request: false,
+            network: Some(NetworkSettings {
+                scan_seconds: 10,
+                agent: true,
+            }),
+            bluetooth: Some(BluetoothSettings {
+                agent: false,
+                scan_timeout_seconds: 600,
+            }),
         }
     }
 
@@ -1883,7 +2612,198 @@ pub(crate) mod samples {
                 reboot: Can::Challenge,
                 power_off: Can::No,
             }),
+            Object::NetStatus(net_status()),
+            Object::NetDevice(NetDevice {
+                id: NetDeviceId(1),
+                kind: DeviceKind::Wifi,
+                iface: "wlp10s0".into(),
+                state: DeviceState::NeedAuth,
+                reason: 7,
+                carrier: None,
+                speed_mbps: Some(866),
+                hw_address: "00:11:22:33:44:55".into(),
+            }),
+            Object::NetRow(net_row()),
+            Object::NetPrompt(NetPrompt {
+                id: PromptId(4),
+                row: Some(NetRowId(2)),
+                name: "HomeNet".into(),
+                kind: SecretKind::Eap {
+                    identity: true,
+                    password: true,
+                    key_password: false,
+                },
+                retry: true,
+                expires_in_s: 100,
+            }),
+            Object::BtStatus(BtStatus {
+                rfkill: BtRfkill::SoftBlocked,
+                hardware: true,
+                agent: AgentState::Registered,
+                discovering: true,
+                scan_capped: false,
+                airplane: Some(Airplane {
+                    all_soft_blocked: false,
+                }),
+            }),
+            Object::BtAdapter(BtAdapter {
+                id: BtAdapterId(1),
+                name: "skarn".into(),
+                address: "00:AA:BB:CC:DD:EE".into(),
+                hci: "hci0".into(),
+                powered: true,
+                discovering: true,
+                pairable: true,
+                discoverable: false,
+            }),
+            Object::BtDevice(bt_device()),
+            Object::BtPrompt(bt_prompt()),
         ]
+    }
+
+    pub fn net_status() -> NetStatus {
+        NetStatus {
+            networking: true,
+            wifi: WifiRadio::Present {
+                enabled: true,
+                hardware_enabled: false,
+            },
+            connectivity: Connectivity::Portal,
+            portal_url: Some("http://portal.example/".into()),
+            primary: PrimaryLink::Wifi,
+            scanning: true,
+            agent: AgentState::NotRegistered(AgentWhy::Refused),
+            rfkill: Some(Airplane {
+                all_soft_blocked: false,
+            }),
+            editor_available: true,
+        }
+    }
+
+    pub fn net_row() -> NetRow {
+        NetRow {
+            id: NetRowId(2),
+            device: NetDeviceId(1),
+            kind: RowKind::Wifi,
+            name: "HomeNet".into(),
+            ssid: b"HomeNet".to_vec(),
+            signal: 86,
+            security: WifiSecurity::Wpa2Psk,
+            in_range: true,
+            hidden: false,
+            known: Some(KnownProfile {
+                uuid: "6f1f0c84-0a6b-4e53-8d57-000000000001".into(),
+                id: "HomeNet".into(),
+                autoconnect: true,
+                last_used: Some(1_700_000_000),
+                secrets_stored: true,
+            }),
+            conn: ConnState::Activated,
+            failure: Some(NetFailure::Rejected("no".into())),
+            active: Some(ActiveInfo {
+                ipv4: vec!["192.168.1.5/24".into()],
+                gateway4: Some("192.168.1.1".into()),
+                dns: vec!["192.168.1.1".into()],
+                ipv6: Vec::new(),
+                gateway6: None,
+                link_mbps: Some(866),
+                bssid: Some("00:11:22:33:44:66".into()),
+                frequency_mhz: Some(5180),
+                channel: Some(36),
+                iface: "wlp10s0".into(),
+                hw_address: "00:11:22:33:44:55".into(),
+            }),
+        }
+    }
+
+    pub fn bt_device() -> BtDevice {
+        BtDevice {
+            id: BtDeviceId(3),
+            adapter: BtAdapterId(1),
+            address: "AA:BB:CC:DD:EE:01".into(),
+            name: "Phone".into(),
+            named: true,
+            kind: BtKind::Phone,
+            paired: true,
+            trusted: false,
+            blocked: false,
+            connected: true,
+            rssi: Some(-62),
+            battery: Some(80),
+            profiles: BtProfiles::AUDIO | BtProfiles::SEND_FILE,
+            op: BtOp::Connecting,
+            failure: Some(BtFailure::HostDown),
+        }
+    }
+
+    pub fn bt_prompt() -> BtPrompt {
+        BtPrompt {
+            id: PromptId(7),
+            device: BtDeviceId(3),
+            name: "Phone".into(),
+            kind: BtPromptKind::Confirm {
+                passkey: "012345".into(),
+            },
+            local: true,
+            expires_in_s: 55,
+        }
+    }
+
+    /// Every kind of Bluetooth prompt.
+    pub fn bt_prompt_kinds() -> Vec<BtPromptKind> {
+        vec![
+            BtPromptKind::Confirm {
+                passkey: "000042".into(),
+            },
+            BtPromptKind::EnterPasskey,
+            BtPromptKind::EnterPin,
+            BtPromptKind::DisplayPasskey {
+                passkey: "123456".into(),
+                entered: 3,
+            },
+            BtPromptKind::DisplayPin { pin: "0000".into() },
+            BtPromptKind::Authorize,
+            BtPromptKind::AuthorizeService {
+                service: "Audio sink".into(),
+            },
+        ]
+    }
+
+    /// Every failure a row or a device can carry.
+    pub fn net_failures() -> Vec<NetFailure> {
+        vec![
+            NetFailure::WrongPassword,
+            NetFailure::NoSecrets,
+            NetFailure::SsidNotFound,
+            NetFailure::Dhcp,
+            NetFailure::Config,
+            NetFailure::Timeout,
+            NetFailure::CableUnplugged,
+            NetFailure::Denied,
+            NetFailure::Unsupported,
+            NetFailure::Other(53),
+            NetFailure::Rejected("r".into()),
+        ]
+    }
+
+    pub fn bt_failures() -> Vec<BtFailure> {
+        vec![
+            BtFailure::HostDown,
+            BtFailure::NotReady,
+            BtFailure::AuthFailed,
+            BtFailure::AuthRejected,
+            BtFailure::AuthTimeout,
+            BtFailure::AuthCanceled,
+            BtFailure::ConnectionFailed,
+            BtFailure::InProgress,
+            BtFailure::ProfileUnavailable,
+            BtFailure::Other("o".into()),
+        ]
+    }
+
+    /// A password, as a `Secret` (the tests' `TEST_PASSWORD` spelling, never a real one).
+    pub fn secret(text: &str) -> Secret {
+        Secret::from_bytes(text.as_bytes()).unwrap()
     }
 
     /// Every kind of clipboard entry.
@@ -1924,6 +2844,12 @@ pub(crate) mod samples {
             ObjectRef::Player(PlayerId(5)),
             ObjectRef::ClipEntry(ClipId(6)),
             ObjectRef::Wallpaper(WallpaperId(7)),
+            ObjectRef::NetDevice(NetDeviceId(8)),
+            ObjectRef::NetRow(NetRowId(9)),
+            ObjectRef::NetPrompt(PromptId(10)),
+            ObjectRef::BtAdapter(BtAdapterId(11)),
+            ObjectRef::BtDevice(BtDeviceId(12)),
+            ObjectRef::BtPrompt(PromptId(13)),
         ]
     }
 
@@ -1940,6 +2866,15 @@ pub(crate) mod samples {
             },
             Event::LockRequested,
             Event::SleepImminent { cookie: 99 },
+            Event::NetAttemptFailed {
+                name: "HomeNet".into(),
+                failure: NetFailure::WrongPassword,
+            },
+            Event::BtAttemptFailed {
+                name: "Phone".into(),
+                op: BtOp::Pairing,
+                failure: BtFailure::AuthRejected,
+            },
         ]
     }
 
@@ -2069,6 +3004,37 @@ pub(crate) mod samples {
             Req::Power {
                 action: PowerAction::Hibernate,
             },
+            Req::NetSetWifi { on: true },
+            Req::NetScan,
+            Req::NetSetAirplane { on: false },
+            Req::NetActivate { row: NetRowId(2) },
+            Req::NetDisconnect { row: NetRowId(2) },
+            Req::NetForget { row: NetRowId(2) },
+            Req::NetSetAutoconnect {
+                row: NetRowId(2),
+                on: true,
+            },
+            Req::BtSetPowered { on: true },
+            Req::BtScan { on: true },
+            Req::BtConnect { device: BtDeviceId(3) },
+            Req::BtDisconnect { device: BtDeviceId(3) },
+            Req::BtPair { device: BtDeviceId(3) },
+            Req::BtCancelPairing { device: BtDeviceId(3) },
+            Req::BtForget { device: BtDeviceId(3) },
+            Req::BtSetTrusted {
+                device: BtDeviceId(3),
+                trusted: true,
+            },
+            Req::PromptDecision {
+                prompt: PromptRef::Bt(PromptId(7)),
+                accept: true,
+                trust: true,
+            },
+            Req::PromptDecision {
+                prompt: PromptRef::Net(PromptId(4)),
+                accept: false,
+                trust: false,
+            },
         ]
     }
 
@@ -2156,6 +3122,24 @@ pub(crate) mod samples {
             ToHelper::ClipboardCleared,
             ToHelper::SleepLockReady { cookie: 99 },
             ToHelper::Shutdown,
+            ToHelper::NetConnectSecret {
+                row: NetRowId(2),
+                secret: secret("pw"),
+            },
+            ToHelper::NetConnectHidden {
+                ssid: b"Hidden".to_vec(),
+                security: HiddenSecurity::Sae,
+                secret: Some(secret("pw")),
+            },
+            ToHelper::NetConnectHidden {
+                ssid: b"Open".to_vec(),
+                security: HiddenSecurity::Open,
+                secret: None,
+            },
+            ToHelper::PromptSecret {
+                prompt: PromptRef::Bt(PromptId(7)),
+                secret: secret("1234"),
+            },
         ]);
         out
     }
@@ -2556,7 +3540,7 @@ mod tests {
         assert_eq!(max(&Object::Player(samples::player())), 32);
         assert_eq!(max(&Object::AudioNode(samples::audio_node())), 512);
         let singletons = counts.iter().filter(|(_, max)| max.is_none()).count();
-        assert_eq!(singletons, 7, "{counts:?}");
+        assert_eq!(singletons, 9, "{counts:?}");
         let by_kind = [
             (Domain::Tray, 64),
             (Domain::Clipboard, 1000),
@@ -2840,6 +3824,308 @@ mod tests {
         assert_eq!(hello.validate().unwrap_err().what(), "favourites file");
     }
 
+    // --- Network and Bluetooth (05 §2.2) ---
+
+    #[test]
+    fn golden_bytes_net_and_bluetooth_parts() {
+        golden("BtPromptKind", &samples::bt_prompt_kinds(), GOLDEN_BT_PROMPTS);
+        golden("NetFailure", &samples::net_failures(), GOLDEN_NET_FAILURES);
+        golden("BtFailure", &samples::bt_failures(), GOLDEN_BT_FAILURES);
+        for kind in samples::bt_prompt_kinds() {
+            round_trip(&kind);
+        }
+        for failure in samples::net_failures() {
+            round_trip(&failure);
+            failure.validate().unwrap();
+        }
+        for failure in samples::bt_failures() {
+            round_trip(&failure);
+            failure.validate().unwrap();
+        }
+    }
+
+    /// The variant index of each fieldless enum of the two domains, and of the appended variants.
+    #[test]
+    fn net_and_bluetooth_variant_indices_are_stable() {
+        fn indices<T: Serialize + Debug>(values: &[T]) {
+            for (index, value) in values.iter().enumerate() {
+                assert_eq!(encode(value).unwrap()[0] as usize, index, "{value:?}");
+            }
+        }
+        indices(&[
+            Connectivity::Unknown,
+            Connectivity::None,
+            Connectivity::Portal,
+            Connectivity::Limited,
+            Connectivity::Full,
+        ]);
+        indices(&[
+            PrimaryLink::None,
+            PrimaryLink::Wired,
+            PrimaryLink::Wifi,
+            PrimaryLink::Other,
+        ]);
+        indices(&[DeviceKind::Ethernet, DeviceKind::Wifi]);
+        indices(&[
+            DeviceState::Unmanaged,
+            DeviceState::Unavailable,
+            DeviceState::Disconnected,
+            DeviceState::Preparing,
+            DeviceState::Configuring,
+            DeviceState::NeedAuth,
+            DeviceState::IpConfig,
+            DeviceState::IpCheck,
+            DeviceState::Secondaries,
+            DeviceState::Activated,
+            DeviceState::Deactivating,
+            DeviceState::Failed,
+        ]);
+        indices(&[RowKind::Wifi, RowKind::Wired]);
+        indices(&[
+            WifiSecurity::None,
+            WifiSecurity::Owe,
+            WifiSecurity::Wep,
+            WifiSecurity::WpaPsk,
+            WifiSecurity::Wpa2Psk,
+            WifiSecurity::Sae,
+            WifiSecurity::WpaEap,
+            WifiSecurity::Wpa2Eap,
+            WifiSecurity::Wpa3Eap,
+            WifiSecurity::Unsupported,
+        ]);
+        indices(&[
+            ConnState::Idle,
+            ConnState::Activating,
+            ConnState::Activated,
+            ConnState::Deactivating,
+        ]);
+        indices(&[HiddenSecurity::Open, HiddenSecurity::WpaPsk, HiddenSecurity::Sae]);
+        indices(&[AgentWhy::Disabled, AgentWhy::Refused, AgentWhy::NoSession]);
+        indices(&[
+            BtRfkill::Unknown,
+            BtRfkill::Unblocked,
+            BtRfkill::SoftBlocked,
+            BtRfkill::HardBlocked,
+        ]);
+        indices(&[
+            BtKind::Computer,
+            BtKind::Phone,
+            BtKind::Modem,
+            BtKind::Network,
+            BtKind::Headset,
+            BtKind::Headphones,
+            BtKind::AudioVideo,
+            BtKind::Keyboard,
+            BtKind::Mouse,
+            BtKind::Joypad,
+            BtKind::Tablet,
+            BtKind::Peripheral,
+            BtKind::Camera,
+            BtKind::Printer,
+            BtKind::Imaging,
+            BtKind::Wearable,
+            BtKind::Toy,
+            BtKind::Health,
+            BtKind::Unknown,
+        ]);
+        indices(&[
+            BtOp::Idle,
+            BtOp::Connecting,
+            BtOp::Disconnecting,
+            BtOp::Pairing,
+            BtOp::Forgetting,
+        ]);
+        // Appended after the sample lists the older goldens cover.
+        assert_eq!(encode(&Object::NetStatus(samples::net_status())).unwrap()[0], 15);
+        assert_eq!(encode(&Object::BtPrompt(samples::bt_prompt())).unwrap()[0], 22);
+        assert_eq!(encode(&ObjectRef::BtPrompt(PromptId(1))).unwrap()[0], 13);
+        assert_eq!(
+            encode(&Event::BtAttemptFailed {
+                name: String::new(),
+                op: BtOp::Idle,
+                failure: BtFailure::HostDown,
+            })
+            .unwrap()[0],
+            5
+        );
+        assert_eq!(
+            encode(&Req::PromptDecision {
+                prompt: PromptRef::Net(PromptId(1)),
+                accept: false,
+                trust: false,
+            })
+            .unwrap()[0],
+            43
+        );
+        assert_eq!(
+            encode(&ToHelper::PromptSecret {
+                prompt: PromptRef::Net(PromptId(1)),
+                secret: samples::secret("x"),
+            })
+            .unwrap()[0],
+            15
+        );
+        assert_eq!(encode(&Domain::Network).unwrap()[0], 12);
+    }
+
+    #[test]
+    fn profile_bits_round_trip_and_unknown_bits_do_not_decode() {
+        round_trip(&BtProfiles::all());
+        assert!(matches!(
+            decode::<BtProfiles>(&encode(&0x20u8).unwrap()),
+            Err(WireError::Decode(_))
+        ));
+    }
+
+    /// Nothing that holds a secret prints it (a stray `{:?}`, an error text, a log line).
+    #[test]
+    fn secret_messages_print_no_content() {
+        const PASSWORD: &str = "skarn-test-password";
+        for message in [
+            ToHelper::NetConnectSecret {
+                row: NetRowId(1),
+                secret: samples::secret(PASSWORD),
+            },
+            ToHelper::NetConnectHidden {
+                ssid: b"x".to_vec(),
+                security: HiddenSecurity::WpaPsk,
+                secret: Some(samples::secret(PASSWORD)),
+            },
+            ToHelper::PromptSecret {
+                prompt: PromptRef::Net(PromptId(1)),
+                secret: samples::secret(PASSWORD),
+            },
+        ] {
+            let printed = format!("{message:?} {:#?}", message);
+            assert!(!printed.contains(PASSWORD), "{printed}");
+            assert!(printed.contains("redacted"), "{printed}");
+            assert!(!message.kind().is_empty());
+            // The decoded secret lands in a page of its own, equal to the sent one.
+            let bytes = encode(&message).unwrap();
+            let decoded = decode::<ToHelper>(&bytes).unwrap();
+            assert_eq!(decoded, message);
+            decoded.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn secret_message_bounds() {
+        let with_nul = ToHelper::PromptSecret {
+            prompt: PromptRef::Bt(PromptId(1)),
+            secret: Secret::from_bytes(b"12\x0034").unwrap(),
+        };
+        assert_eq!(with_nul.validate().unwrap_err().what(), "secret");
+        let hidden =
+            |ssid: Vec<u8>, security, secret: Option<Secret>| ToHelper::NetConnectHidden { ssid, security, secret };
+        assert!(hidden(vec![b'x'; 32], HiddenSecurity::Open, None).validate().is_ok());
+        assert_eq!(
+            hidden(vec![b'x'; 33], HiddenSecurity::Open, None)
+                .validate()
+                .unwrap_err()
+                .what(),
+            "ssid"
+        );
+        assert_eq!(
+            hidden(Vec::new(), HiddenSecurity::Open, None)
+                .validate()
+                .unwrap_err()
+                .what(),
+            "ssid"
+        );
+        // A password for an open network, or none for a secured one, is malformed.
+        assert_eq!(
+            hidden(b"x".to_vec(), HiddenSecurity::Open, Some(samples::secret("pw")))
+                .validate()
+                .unwrap_err()
+                .what(),
+            "hidden network secret"
+        );
+        assert_eq!(
+            hidden(b"x".to_vec(), HiddenSecurity::Sae, None)
+                .validate()
+                .unwrap_err()
+                .what(),
+            "hidden network secret"
+        );
+    }
+
+    #[test]
+    fn net_and_bluetooth_bounds() {
+        let row = |change: &dyn Fn(&mut NetRow)| {
+            let mut row = samples::net_row();
+            change(&mut row);
+            Object::NetRow(row)
+        };
+        bound("network name", bounds::STRING, |n| row(&|r| r.name = s(n)));
+        bound("ssid", bounds::SSID, |n| row(&|r| r.ssid = vec![b'x'; n]));
+        bound("addresses", bounds::NET_ADDRESSES, |n| {
+            row(&|r| r.active.as_mut().unwrap().ipv4 = strings(n))
+        });
+        bound("dns servers", bounds::NET_ADDRESSES, |n| {
+            row(&|r| r.active.as_mut().unwrap().dns = strings(n))
+        });
+        bound("network error", bounds::NET_ERROR, |n| {
+            row(&|r| r.failure = Some(NetFailure::Rejected(s(n))))
+        });
+        bound("signal", 100, |n| row(&|r| r.signal = n as u8));
+        bound("battery", 100, |n| {
+            let mut device = samples::bt_device();
+            device.battery = Some(n as u8);
+            Object::BtDevice(device)
+        });
+        bound("device name", bounds::STRING, |n| {
+            let mut device = samples::bt_device();
+            device.name = s(n);
+            Object::BtDevice(device)
+        });
+        bound("bluetooth error", bounds::NET_ERROR, |n| Event::BtAttemptFailed {
+            name: String::new(),
+            op: BtOp::Connecting,
+            failure: BtFailure::Other(s(n)),
+        });
+        bound("passkey", bounds::STRING, |n| {
+            let mut prompt = samples::bt_prompt();
+            prompt.kind = BtPromptKind::Confirm { passkey: s(n) };
+            Object::BtPrompt(prompt)
+        });
+        bound("portal url", bounds::PATH, |n| {
+            let mut status = samples::net_status();
+            status.portal_url = Some(s(n));
+            Object::NetStatus(status)
+        });
+    }
+
+    #[test]
+    fn net_and_bluetooth_replica_counts() {
+        let max = |object: Object| object.max_count();
+        assert_eq!(max(Object::NetRow(samples::net_row())), Some(256));
+        assert_eq!(max(Object::BtDevice(samples::bt_device())), Some(256));
+        assert_eq!(max(Object::BtPrompt(samples::bt_prompt())), Some(8));
+        assert_eq!(max(Object::NetStatus(samples::net_status())), None);
+    }
+
+    #[test]
+    fn network_settings_bounds() {
+        let mut config = samples::config();
+        for seconds in [0, 10, 120] {
+            config.network.as_mut().unwrap().scan_seconds = seconds;
+            assert!(config.validate().is_ok(), "{seconds}");
+        }
+        for seconds in [1, 9, 121] {
+            config.network.as_mut().unwrap().scan_seconds = seconds;
+            assert_eq!(config.validate().unwrap_err().what(), "network scan seconds");
+        }
+        config.network = None;
+        for seconds in [0, 30, 3600] {
+            config.bluetooth.as_mut().unwrap().scan_timeout_seconds = seconds;
+            assert!(config.validate().is_ok(), "{seconds}");
+        }
+        for seconds in [1, 29, 3601] {
+            config.bluetooth.as_mut().unwrap().scan_timeout_seconds = seconds;
+            assert_eq!(config.validate().unwrap_err().what(), "bluetooth scan timeout");
+        }
+    }
+
     const GOLDEN_TO_SKARN: &[&str] = &[
         "0007070707070707070707070707070707d2090a302e312e30202867312902020e",
         "010704020164",
@@ -2859,6 +4145,14 @@ mod tests {
         "030c022f77010c",
         "030dedfd03082f772f612e706e6705612e706e670a01a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "030e00030102",
+        "030f01010100020116687474703a2f2f706f7274616c2e6578616d706c652f02010101010001",
+        "0310010107776c703130733005070001e2061130303a31313a32323a33333a34343a3535",
+        "031102010007486f6d654e657407486f6d654e657456040100012436663166306338342d306136622d346535332d386435372d30303030303030303030303107486f6d654e6574010180e2cfaa060102010a026e6f01010e3139322e3136382e312e352f3234010b3139322e3136382e312e31010b3139322e3136382e312e31000001e206011130303a31313a32323a33333a34343a363601bc28012407776c70313073301130303a31313a32323a33333a34343a3535",
+        "031204010207486f6d654e6574020101000164",
+        "031302010001000100",
+        "03140105736b61726e1130303a41413a42423a43433a44443a4545046863693001010100",
+        "031503011141413a42423a43433a44443a45453a30310550686f6e65010101000001017b015011010100",
+        "031607030550686f6e6500063031323334350137",
         "04000161",
         "040101",
         "040202",
@@ -2867,6 +4161,12 @@ mod tests {
         "040505",
         "040606",
         "040707",
+        "040808",
+        "040909",
+        "040a0a",
+        "040b0b",
+        "040c0c",
+        "040d0d",
         "058080808020",
         "06a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a508c002b401800a",
         "07a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
@@ -2887,11 +4187,13 @@ mod tests {
         "0901010203000446696c65010166000100010101064374726c2b510101020446696c65010166000100010101064374726c2b510000",
         "0902",
         "090363",
+        "090407486f6d654e657400",
+        "09050550686f6e650303",
         "0a040a746578742f706c61696e",
     ];
     const GOLDEN_TO_HELPER: &[&str] = &[
-        "000707070707070707070707070707070763092f732f662e6a736f6e01010101044f736c6f010000000000c04d400000000000802540010f0001c8010701f4038080400100022f7701020106627265657a6501001630800110ac0260c002b40101a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50109",
-        "01092f732f662e6a736f6e01010101044f736c6f010000000000c04d400000000000802540010f0001c8010701f4038080400100022f7701020106627265657a650100",
+        "000707070707070707070707070707070763092f732f662e6a736f6e01010101044f736c6f010000000000c04d400000000000802540010f0001c8010701f4038080400100022f7701020106627265657a650100010a010100d8041630800110ac0260c002b40101a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50109",
+        "01092f732f662e6a736f6e01010101044f736c6f010000000000c04d400000000000802540010f0001c8010701f4038080400100022f7701020106627265657a650100010a010100d804",
         "021630800110ac0260c002b401",
         "0310",
         "0400",
@@ -2923,6 +4225,23 @@ mod tests {
         "051a1901",
         "051b1a082f772f612e706e678014a00b0101",
         "051c1b01",
+        "051d1c01",
+        "051e1d",
+        "051f1e00",
+        "05201f02",
+        "05212002",
+        "05222102",
+        "0523220201",
+        "05242301",
+        "05252401",
+        "05262503",
+        "05272603",
+        "05282703",
+        "05292803",
+        "052a2903",
+        "052b2a0301",
+        "052c2b01070101",
+        "052d2b00040000",
         "0601a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "0701a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "0804010a746578742f706c61696e01056b6974747901050001",
@@ -2930,7 +4249,22 @@ mod tests {
         "0a",
         "0b63",
         "0c",
+        "0d02027077",
+        "0e0648696464656e0201027077",
+        "0e044f70656e0000",
+        "0f01070431323334",
     ];
+    const GOLDEN_BT_PROMPTS: &[&str] = &[
+        "0006303030303432",
+        "01",
+        "02",
+        "030631323334353603",
+        "040430303030",
+        "05",
+        "060a417564696f2073696e6b",
+    ];
+    const GOLDEN_NET_FAILURES: &[&str] = &["00", "01", "02", "03", "04", "05", "06", "07", "08", "0935", "0a0172"];
+    const GOLDEN_BT_FAILURES: &[&str] = &["00", "01", "02", "03", "04", "05", "06", "07", "08", "09016f"];
     const GOLDEN_CLIP_KINDS: &[&str] = &[
         "00017001",
         "0101a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5020309696d6167652f706e6704",

@@ -6,13 +6,18 @@
 use std::os::fd::OwnedFd;
 
 use crate::common::Validate;
-use crate::panel::ToSkarn;
+use crate::panel::{ToHelper, ToSkarn};
 use crate::wire::{self, Receiver, WireMessage};
 
 /// The `decode_to_skarn` target: `data` as a sequence of packets fed to one [`Receiver`], each
 /// completed message decoded as [`ToSkarn`] and checked against its bounds, as Skarn's link does.
 pub fn decode_to_skarn(data: &[u8]) -> usize {
     decode_packets::<ToSkarn>(data)
+}
+
+/// The `decode_to_helper` target: the same for Skarn's messages, which carry secrets (05 §2.2.3).
+pub fn decode_to_helper(data: &[u8]) -> usize {
+    decode_packets::<ToHelper>(data)
 }
 
 /// Splits `data` into packets and feeds them to one receiver as `recv` would, decoding every
@@ -91,6 +96,66 @@ mod tests {
             .filter(|msg| msg.fds() == FdCount::NONE)
             .map(|msg| wire::encode(msg).unwrap().to_vec())
             .collect()
+    }
+
+    /// One message of every variant of `ToHelper`, the secret-carrying ones included, the ones that
+    /// need fds left out.
+    fn valid_helper_messages() -> Vec<Vec<u8>> {
+        crate::panel::samples::to_helper()
+            .iter()
+            .filter(|msg| msg.fds() == FdCount::NONE)
+            .map(|msg| wire::encode(msg).unwrap().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn well_formed_helper_input_decodes() {
+        let mut data = Vec::new();
+        for message in valid_helper_messages() {
+            packet(
+                &mut data,
+                0,
+                &[&FrameHeader::default().to_bytes()[..], &message].concat(),
+            );
+        }
+        assert_eq!(decode_to_helper(&data), valid_helper_messages().len());
+    }
+
+    /// Mutated `ToHelper` messages, the secret-carrying ones included, never panic.
+    #[test]
+    fn mutated_helper_input_never_panics() {
+        let mut rng = Rng(0x5eed_1234_abcd_0002);
+        let valid = valid_helper_messages();
+        for _ in 0..20_000 {
+            let mut data = Vec::new();
+            for _ in 0..1 + rng.below(6) {
+                let mut bytes = FrameHeader::default().to_bytes().to_vec();
+                bytes.extend_from_slice(&valid[rng.below(valid.len())]);
+                for _ in 0..rng.below(4) {
+                    let at = rng.below(bytes.len());
+                    bytes[at] = rng.next() as u8;
+                }
+                if rng.below(4) == 0 {
+                    bytes.truncate(rng.below(bytes.len() + 1));
+                }
+                packet(&mut data, 0, &bytes);
+            }
+            decode_to_helper(&data);
+        }
+    }
+
+    /// A secret with a NUL, which a D-Bus string cannot hold, breaks a bound: the link ends.
+    #[test]
+    fn a_secret_with_a_nul_does_not_count() {
+        use crate::panel::{PromptId, PromptRef};
+        let bad = ToHelper::PromptSecret {
+            prompt: PromptRef::Bt(PromptId(1)),
+            secret: crate::Secret::from_bytes(b"12\x0034").unwrap(),
+        };
+        let bytes = wire::encode(&bad).unwrap();
+        let mut data = Vec::new();
+        packet(&mut data, 0, &[&FrameHeader::default().to_bytes()[..], &bytes].concat());
+        assert_eq!(decode_to_helper(&data), 0);
     }
 
     #[test]

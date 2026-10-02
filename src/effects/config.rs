@@ -315,6 +315,8 @@ pub enum PanelKind {
     Calendar,
     Notifications,
     Mixer,
+    Network,
+    Bluetooth,
     ControlCentre,
     TaskPreview,
     TaskOverflow,
@@ -332,12 +334,14 @@ pub enum PanelKind {
 
 impl PanelKind {
     /// Every kind a file can name, in the contract's order.
-    pub const NAMED: [PanelKind; 16] = [
+    pub const NAMED: [PanelKind; 18] = [
         PanelKind::Bar,
         PanelKind::Launcher,
         PanelKind::Calendar,
         PanelKind::Notifications,
         PanelKind::Mixer,
+        PanelKind::Network,
+        PanelKind::Bluetooth,
         PanelKind::ControlCentre,
         PanelKind::TaskPreview,
         PanelKind::TaskOverflow,
@@ -358,6 +362,8 @@ impl PanelKind {
             PanelKind::Calendar => "calendar",
             PanelKind::Notifications => "notifications",
             PanelKind::Mixer => "mixer",
+            PanelKind::Network => "network",
+            PanelKind::Bluetooth => "bluetooth",
             PanelKind::ControlCentre => "control_centre",
             PanelKind::TaskPreview => "task_preview",
             PanelKind::TaskOverflow => "task_overflow",
@@ -380,6 +386,8 @@ impl PanelKind {
             | PanelKind::Calendar
             | PanelKind::Notifications
             | PanelKind::Mixer
+            | PanelKind::Network
+            | PanelKind::Bluetooth
             | PanelKind::ControlCentre
             | PanelKind::TaskPreview
             | PanelKind::TaskOverflow
@@ -977,6 +985,8 @@ pub struct PanelEffects {
     pub calendar: PanelEffectFields,
     pub notifications: PanelEffectFields,
     pub mixer: PanelEffectFields,
+    pub network: PanelEffectFields,
+    pub bluetooth: PanelEffectFields,
     pub control_centre: PanelEffectFields,
     pub task_preview: PanelEffectFields,
     pub task_overflow: PanelEffectFields,
@@ -1009,6 +1019,8 @@ impl PanelEffects {
             PanelKind::Calendar => &self.calendar,
             PanelKind::Notifications => &self.notifications,
             PanelKind::Mixer => &self.mixer,
+            PanelKind::Network => &self.network,
+            PanelKind::Bluetooth => &self.bluetooth,
             PanelKind::ControlCentre => &self.control_centre,
             PanelKind::TaskPreview => &self.task_preview,
             PanelKind::TaskOverflow => &self.task_overflow,

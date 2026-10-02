@@ -113,6 +113,14 @@ pub struct Seams {
     pub proc_dir: Option<PathBuf>,
     /// `SKARN_PANEL_QALC`: the `qalc` binary, or none.
     pub qalc: Option<Qalc>,
+    /// `SKARN_PANEL_RFKILL`: a file that stands in for `/dev/rfkill` (05 §2.1,
+    /// [`services::rfkill`]).
+    pub rfkill: Option<PathBuf>,
+    /// `SKARN_PANEL_BT_SYSFS`: a directory that stands in for `/sys/class/bluetooth`.
+    pub bt_sysfs: Option<PathBuf>,
+    /// `SKARN_PANEL_DUMPABLE=1`: keep the process dumpable (and core-dumpable), so that a test
+    /// harness or a debugger can read its `/proc/<pid>/environ` ([`sandbox::harden`]).
+    pub dumpable: bool,
     /// What was set but refused, for the log once it exists.
     pub refused: Vec<String>,
 }
@@ -144,6 +152,13 @@ impl Seams {
             offline: flag_on(text("SKARN_PANEL_OFFLINE").as_deref()),
             gpu_stats: text("SKARN_PANEL_GPU_STATS"),
             proc_dir: var("SKARN_PANEL_PROC").filter(|dir| !dir.is_empty()).map(PathBuf::from),
+            rfkill: var("SKARN_PANEL_RFKILL")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            bt_sysfs: var("SKARN_PANEL_BT_SYSFS")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+            dumpable: flag_on(text("SKARN_PANEL_DUMPABLE").as_deref()),
             qalc: var("SKARN_PANEL_QALC").filter(|qalc| !qalc.is_empty()).map(|qalc| {
                 if qalc == "none" {
                     Qalc::None
@@ -409,6 +424,9 @@ mod tests {
             ("SKARN_PANEL_GPU_STATS", "echo 1,2,3"),
             ("SKARN_PANEL_PROC", "/tmp/proc"),
             ("SKARN_PANEL_QALC", "none"),
+            ("SKARN_PANEL_RFKILL", "/tmp/rfkill"),
+            ("SKARN_PANEL_BT_SYSFS", "/tmp/bt"),
+            ("SKARN_PANEL_DUMPABLE", "1"),
         ]));
         assert!(seams.offline);
         assert_eq!(seams.weather_url.as_deref(), Some("file:///fixtures/open-meteo.json"));
@@ -424,10 +442,14 @@ mod tests {
         assert_eq!(seams.gpu_stats.as_deref(), Some("echo 1,2,3"));
         assert_eq!(seams.proc_dir.as_deref(), Some(Path::new("/tmp/proc")));
         assert_eq!(seams.qalc, Some(Qalc::None));
+        assert_eq!(seams.rfkill.as_deref(), Some(Path::new("/tmp/rfkill")));
+        assert_eq!(seams.bt_sysfs.as_deref(), Some(Path::new("/tmp/bt")));
+        assert!(seams.dumpable);
         assert!(seams.test_urls());
 
         let none = Seams::from_vars(vars(&[("SKARN_PANEL_OFFLINE", "0"), ("SKARN_PANEL_QALC", "/opt/qalc")]));
         assert!(!none.offline);
+        assert!(!none.dumpable);
         assert_eq!(none.qalc, Some(Qalc::Path("/opt/qalc".into())));
         assert!(!none.test_urls());
         assert_eq!(Seams::from_vars(vars(&[])), Seams::default());

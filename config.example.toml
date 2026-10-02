@@ -352,7 +352,8 @@ vrr = "auto"
 #   { panel-toggle = "launcher" }
 #                               open or close a popup of the panel on the focused output:
 #                               "launcher", "calendar", "notifications", "mixer",
-#                               "control-centre", "clipboard", "wallpaper", "power"
+#                               "network", "bluetooth", "control-centre", "clipboard",
+#                               "wallpaper", "power"
 #   "lock"                      lock the session with the panel's lock screen
 #   { volume = "+5" }           the default speakers' volume: "+5", "-5" or "40" (percent);
 #                               { volume = { change = "+5", target = "input" } } is the
@@ -1060,6 +1061,63 @@ enable = true
 
 
 # ---------------------------------------------------------------------------
+# [panel.network]: the Network button and popup (Wi-Fi and Ethernet, through
+# NetworkManager), left of the volume button.
+# ---------------------------------------------------------------------------
+[panel.network]
+
+# Be NetworkManager's client and secret agent and show the button. false shows no
+# button, makes no D-Bus call and registers no agent (applies on reload).
+enable = true
+
+# "auto" and "always" show the button; "never" hides it (panel-toggle network still
+# opens the popup).
+show_in_bar = "auto"
+
+# How often the open popup asks for a Wi-Fi scan: 10 ... 120 seconds, or 0 for only
+# when it opens and on the rescan button. Scanning briefly disturbs a connected radio.
+scan_seconds = 10
+
+# Register as NetworkManager's secret agent, which asks for a Wi-Fi password again
+# after a wrong one and for 802.1X secrets. false leaves it to nm-applet or another
+# agent (applies on reload); a first connection to a secured network still works.
+agent = true
+
+# What the popup's "Network settings" button runs, as shell words
+# ("nm-connection-editor"). "" runs nm-connection-editor when it is installed and
+# hides the button when it is not.
+settings_command = ""
+
+
+# ---------------------------------------------------------------------------
+# [panel.bluetooth]: the Bluetooth button and popup (through BlueZ), between the
+# network button and the volume button.
+# ---------------------------------------------------------------------------
+[panel.bluetooth]
+
+# Be BlueZ's client and pairing agent and show the button. false: nothing is called or
+# registered (applies on reload).
+enable = true
+
+# "auto" shows the button when BlueZ is running, an adapter exists or rfkill lists a
+# Bluetooth switch; "always"; "never" (panel-toggle bluetooth still opens the popup).
+show_in_bar = "auto"
+
+# Register the pairing agent and ask to be the default one, so that a pairing request
+# from a phone or a keyboard reaches the popup. false leaves pairing to another program
+# (Blueman, bluetoothctl's agent); applies on reload.
+agent = true
+
+# The longest one open popup scans for devices: 30 ... 3600 seconds, or 0 until the
+# popup closes. Scanning also stops when the session locks or a pairing starts.
+scan_timeout_seconds = 600
+
+# Devices BlueZ knows only by their address (no name) are listed below the named ones
+# in the nearby list. true hides them (KDE's behaviour).
+hide_unnamed = false
+
+
+# ---------------------------------------------------------------------------
 # [panel.system_monitor]: the control centre's system readings.
 # ---------------------------------------------------------------------------
 [panel.system_monitor]
@@ -1073,9 +1131,10 @@ gpu = "auto"
 # [panel.effects.<kind or group>]: opacity and blur of the panel's own surfaces,
 # by kind (see [[panel_rule]] below for the match by output and for lists).
 #
-# Kinds: bar, launcher, calendar, notifications, mixer, control_centre, task_preview,
-# task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip,
-# toast, lock. Groups: popups (launcher ... task_overflow and clipboard), menus
+# Kinds: bar, launcher, calendar, notifications, mixer, network, bluetooth,
+# control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid,
+# task_menu, tray_menu, tooltip, toast, lock. Groups: popups (launcher ... task_overflow
+# and clipboard), menus
 # (task_menu, tray_menu), covers (wallpaper_picker, power_grid), all.
 #
 # A surface takes, in this order, the built-in defaults (the bar blurs only what is

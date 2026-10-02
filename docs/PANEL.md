@@ -190,6 +190,37 @@ picks the default) and one slider per application stream, with its output's name
 switches a card's profile, "Off" included (which hides that card's devices from the Mixer tab).
 Sliders go to `max_volume` (100 to 150 percent). Changing a volume unmutes.
 
+### Network and Bluetooth
+
+Two buttons sit between the bell and the volume button, **Network** (Wi-Fi and Ethernet, through
+NetworkManager) and **Bluetooth** (through BlueZ), each a glyph for the state it is in with a tooltip.
+Left click opens the button's popup above it; **middle click** switches the radio, Wi-Fi or the
+Bluetooth adapters. `skarn msg panel-toggle network` and `panel-toggle bluetooth` open the popups
+too, even for a button that is hidden. `[panel.network]` and `[panel.bluetooth]` switch them off,
+hide them and tune them ([the keys below](#panelnetwork)); the design is
+[design/panel/05-network-bluetooth.md](design/panel/05-network-bluetooth.md).
+
+* **The helper does all the D-Bus work** (`org.freedesktop.NetworkManager`, `org.bluez`, both on the
+  system bus) and never starts either daemon: a popup that cannot work says why ("NetworkManager is
+  not running", "Bluetooth is not installed", "No system D-Bus") and, for the two daemons, offers a
+  button that copies the `systemctl enable --now …` command. With `enable = false` no D-Bus call is
+  made and no agent is registered.
+* **Visibility.** The Network button shows whenever `enable` is on once the helper has reported
+  (`show_in_bar = "never"` hides it, `"always"` shows it from the start). The Bluetooth button shows
+  when BlueZ is running, an adapter exists or `/dev/rfkill` lists a Bluetooth switch, so a machine
+  without Bluetooth has no icon; `"always"` and `"never"` override that.
+* **Scanning only while the popup is open.** The popup asks the helper for Wi-Fi scans (every
+  `scan_seconds`) and Bluetooth discovery (for at most `scan_timeout_seconds`) and nothing runs while
+  it is closed.
+* **Secrets.** A Wi-Fi password or a Bluetooth PIN is typed into a masked field, goes to the helper
+  in one message and from there to NetworkManager or BlueZ in one call, and is never stored by Skarn,
+  logged, put on a command line or kept in the clipboard history; NetworkManager keeps the Wi-Fi
+  password in its own profile. The helper is made non-dumpable (`PR_SET_DUMPABLE 0`, no core files)
+  for that reason: `/proc/<pid>/environ` and its memory are hidden from your other processes, while
+  `comm`, `stat` and `status` stay readable.
+
+Until the packages that build the popups' lists land, the popups show the state card only.
+
 ### Clock and calendar
 
 The clock shows `clock_format` (`%H:%M`); hovering for half a second shows `clock_tooltip_format`
@@ -302,7 +333,7 @@ from `skarn msg`. With the panel off they answer `unsupported` with `data.featur
 
 | Action | Does |
 |--------|------|
-| `{ panel-toggle = "launcher" }` | opens or closes a popup on the focused output: `launcher`, `calendar`, `notifications`, `mixer`, `control-centre`, `clipboard`, `wallpaper`, `power` (`skarn msg panel-toggle launcher`) |
+| `{ panel-toggle = "launcher" }` | opens or closes a popup on the focused output: `launcher`, `calendar`, `notifications`, `mixer`, `network`, `bluetooth`, `control-centre`, `clipboard`, `wallpaper`, `power` (`skarn msg panel-toggle launcher`) |
 | `"lock"` | locks with the panel's lock screen |
 | `{ volume = "+5" }` | the default output's volume: `"+5"`, `"-5"` or `"40"` (percent); `{ volume = { change = "+5", target = "input" } }` for the microphone |
 | `"toggle-mute"` | mutes or unmutes the default output; `{ toggle-mute = "input" }` the microphone |
@@ -431,6 +462,31 @@ must come out absolute.
 |-----|---------|---------|
 | `enable` | `true` | be the session's tray (`org.kde.StatusNotifierWatcher`) and show it |
 
+### `[panel.network]`
+
+The Network button and popup, and NetworkManager's client and secret agent in the helper
+([Network and Bluetooth](#network-and-bluetooth)).
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | be NetworkManager's client and secret agent and show the button; `false` shows no button, makes no D-Bus call and registers no agent (applies on reload) |
+| `show_in_bar` | `"auto"` | `"auto"` and `"always"` show the button while `enable` is on (`auto` once the helper has reported); `"never"` hides it, `panel-toggle network` still opens the popup |
+| `scan_seconds` | `10` | how often the open popup asks for a Wi-Fi scan, 10 to 120, or 0 for only on open and on the rescan button; NetworkManager refuses scans closer than 10 s, and scanning briefly disturbs a connected radio |
+| `agent` | `true` | register as NetworkManager's secret agent (the prompts for wrong or missing secrets); `false` leaves them to nm-applet or another agent; applies on reload |
+| `settings_command` | `""` | what the popup's "Network settings" button runs, as shell words (`"nm-connection-editor"`); `""` runs `nm-connection-editor` when it is installed and hides the button when it is not |
+
+### `[panel.bluetooth]`
+
+The Bluetooth button and popup, and BlueZ's client and pairing agent in the helper.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `enable` | `true` | be BlueZ's client and pairing agent and show the button; `false`: nothing is called or registered (applies on reload) |
+| `show_in_bar` | `"auto"` | `"auto"`: shown when BlueZ is running, an adapter exists or rfkill lists a Bluetooth switch; `"always"`; `"never"` (`panel-toggle bluetooth` still opens the popup) |
+| `agent` | `true` | register the pairing agent and ask to be the default one, so that a phone's pairing request reaches the popup; `false` leaves pairing to another program (Blueman); applies on reload |
+| `scan_timeout_seconds` | `600` | the longest one open popup scans for devices, 30 to 3600, or 0 until the popup closes; then "Scan again" |
+| `hide_unnamed` | `false` | `true` hides devices BlueZ knows only by their address (KDE's behaviour); `false` lists them below the named ones |
+
 ### `[panel.system_monitor]`
 
 | Key | Default | Meaning |
@@ -485,9 +541,9 @@ Opacity and blur of the panel's own surfaces, by kind. `docs/EFFECTS.md` is the 
 language, how blur works and what it costs, recipes); this is what is specific to the panel.
 
 Every surface of the panel has a **kind**: `bar`, `launcher`, `calendar`, `notifications`, `mixer`,
-`control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`,
-`task_menu`, `tray_menu`, `tooltip`, `toast` or `lock`. The groups `popups` (the first eight popups
-of the list, and any popup nothing names), `menus` (the two menus), `covers` (the wallpaper picker
+`network`, `bluetooth`, `control_centre`, `task_preview`, `task_overflow`, `clipboard`,
+`wallpaper_picker`, `power_grid`, `task_menu`, `tray_menu`, `tooltip`, `toast` or `lock`. The groups
+`popups` (the first ten popups of the list, and any popup nothing names), `menus` (the two menus), `covers` (the wallpaper picker
 and the power grid) and `all` stand for several. A table `[panel.effects.<kind or group>]` takes
 `opacity`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`,
 `blur_vibrancy`, `blur_xray` and `unset` (no `"client"`, no inactive or fullscreen opacity, no
@@ -635,6 +691,11 @@ resets the panel's own state.
 * **The clipboard history** holds whatever you copy, unencrypted, until it is deleted or pushed out
   (`persist = false` keeps it in memory; `enable = false` records nothing; password-manager offers
   are never recorded, the primary selection never is).
+* **Passwords and PINs.** The helper is non-dumpable (`PR_SET_DUMPABLE 0`) and writes no core file
+  (`RLIMIT_CORE 0`), as skarn-auth is, so another process of yours cannot read its memory,
+  environment or descriptors through `/proc` or `ptrace`; `comm`, `stat`, `status` and `cmdline` stay
+  readable. Landlock lets it write `/dev/rfkill` (the Bluetooth unblock and airplane mode) and nothing
+  else new. See [Network and Bluetooth](#network-and-bluetooth).
 * **Logs** never hold notification text, clipboard contents, menu labels, the weather place or a
   password at `info` and above.
 * **Captures.** The bar, toasts, popups (the power grid, the clipboard manager and the wallpaper
@@ -672,6 +733,9 @@ already.
 | `SKARN_PANEL_GPU_STATS=<command>` | panel helper | a command printing `util,used_mib,total_mib` per sample |
 | `SKARN_PANEL_PROC=<dir>` | panel helper | `stat` and `meminfo` from this directory instead of `/proc` |
 | `SKARN_PANEL_QALC=<path or none>` | panel helper | the `qalc` binary, or none |
+| `SKARN_PANEL_RFKILL=<file>` | panel helper | a file that stands in for `/dev/rfkill`: read as rfkill events, and a write appends one; the sandbox lets the helper write it |
+| `SKARN_PANEL_BT_SYSFS=<dir>` | panel helper | a directory that stands in for `/sys/class/bluetooth` |
+| `SKARN_PANEL_DUMPABLE=1` | panel helper | keep the helper dumpable, so that a test reads its `/proc/<pid>/environ` (the headless suite sets it) |
 | `SKARN_PANEL_HELPER_LOG`, `SKARN_AUTH_LOG` | the helpers | their log filters |
 | `SKARN_AUTH_POLKIT_SOCKET`, `SKARN_AUTH_POLKIT_HELPER` | skarn-auth built with `--features test-seams` | a fake polkit agent-helper socket or binary; ignored otherwise, and `make install` refuses such a build |
 

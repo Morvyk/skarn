@@ -62,6 +62,26 @@ bounded!(transition_ms, u32, "transition_ms", 0, 2000);
 bounded!(max_volume, u32, "max_volume", 100, 150);
 bounded!(step, u32, "step", 1, 25);
 
+/// A key that is 0 ("off") or within `min ..= max`, as a `deserialize_with` function.
+macro_rules! zero_or_bounded {
+    ($name:ident, $key:literal, $min:expr, $max:expr) => {
+        fn $name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+            let value = u32::deserialize(deserializer)?;
+            if value == 0 || ($min..=$max).contains(&value) {
+                Ok(value)
+            } else {
+                Err(de::Error::custom(format!(
+                    concat!($key, " {} is neither 0 nor within {} ..= {}"),
+                    value, $min, $max
+                )))
+            }
+        }
+    };
+}
+
+zero_or_bounded!(scan_seconds, "scan_seconds", 10, 120);
+zero_or_bounded!(scan_timeout_seconds, "scan_timeout_seconds", 30, 3600);
+
 /// `[panel]` (04 §1.2 with contract A3).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -115,6 +135,8 @@ pub struct PanelConfig {
     pub wallpaper: WallpaperConfig,
     pub mixer: MixerConfig,
     pub tray: TrayConfig,
+    pub network: NetworkConfig,
+    pub bluetooth: BluetoothConfig,
     pub system_monitor: SystemMonitorConfig,
     /// `[panel.effects.<kind|group>]`: opacity and blur per panel surface kind, under
     /// `[[panel_rule]]` (effects contract §2.7). A table of the lock screen may not switch blur on.
@@ -155,6 +177,8 @@ impl Default for PanelConfig {
             wallpaper: WallpaperConfig::default(),
             mixer: MixerConfig::default(),
             tray: TrayConfig::default(),
+            network: NetworkConfig::default(),
+            bluetooth: BluetoothConfig::default(),
             system_monitor: SystemMonitorConfig::default(),
             effects: PanelEffects::default(),
         }
@@ -257,6 +281,22 @@ impl PanelConfig {
                 self.mixer.max_volume, self.mixer.step
             ),
             format!("panel.tray: enable={}", self.tray.enable),
+            format!(
+                "panel.network: enable={} show_in_bar={} scan_seconds={} agent={} settings_command={:?}",
+                self.network.enable,
+                self.network.show_in_bar.as_str(),
+                self.network.scan_seconds,
+                self.network.agent,
+                self.network.settings_command.as_str()
+            ),
+            format!(
+                "panel.bluetooth: enable={} show_in_bar={} agent={} scan_timeout_seconds={} hide_unnamed={}",
+                self.bluetooth.enable,
+                self.bluetooth.show_in_bar.as_str(),
+                self.bluetooth.agent,
+                self.bluetooth.scan_timeout_seconds,
+                self.bluetooth.hide_unnamed
+            ),
             format!("panel.system_monitor: gpu={}", self.system_monitor.gpu.as_str()),
         ]
     }
@@ -304,6 +344,14 @@ impl PanelConfig {
             icon_theme: decorations.icon_theme.trim().to_owned(),
             lock_on_sleep: lock.lock_on_sleep,
             lock_on_logind_request: lock.lock_on_logind_request,
+            network: self.network.enable.then_some(proto::NetworkSettings {
+                scan_seconds: self.network.scan_seconds,
+                agent: self.network.agent,
+            }),
+            bluetooth: self.bluetooth.enable.then_some(proto::BluetoothSettings {
+                agent: self.bluetooth.agent,
+                scan_timeout_seconds: self.bluetooth.scan_timeout_seconds,
+            }),
         }
     }
 
@@ -1113,6 +1161,138 @@ impl Default for TrayConfig {
     }
 }
 
+/// `[panel.network] show_in_bar` and `[panel.bluetooth] show_in_bar` (05 §3).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ShowInBar {
+    /// The button shows when there is something for it to show: the Network button whenever
+    /// `enable` is on (its popup carries the "NetworkManager is not running" message), the
+    /// Bluetooth button when BlueZ is on the bus, an adapter exists in sysfs or rfkill lists a
+    /// Bluetooth switch.
+    #[default]
+    Auto,
+    /// The button shows while `enable` is on.
+    Always,
+    /// No button; `panel-toggle network` and `panel-toggle bluetooth` still open the popup.
+    Never,
+}
+
+impl ShowInBar {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShowInBar::Auto => "auto",
+            ShowInBar::Always => "always",
+            ShowInBar::Never => "never",
+        }
+    }
+}
+
+/// `[panel.network]` (05 §3.1): the Network button and popup, and NetworkManager's client and
+/// secret agent in the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Be NetworkManager's client and secret agent and show the button; false shows no button,
+    /// makes no D-Bus call and registers no agent. Applies on reload.
+    pub enable: bool,
+    pub show_in_bar: ShowInBar,
+    /// How often the open popup asks for a Wi-Fi scan, 10 ..= 120, or 0: only when it opens and on
+    /// the rescan button.
+    #[serde(deserialize_with = "scan_seconds")]
+    pub scan_seconds: u32,
+    /// Register as NetworkManager's secret agent (the prompts for wrong or missing secrets);
+    /// false leaves it to nm-applet or another agent. Applies on reload.
+    pub agent: bool,
+    /// The "Network settings" button's command as shell words; `""` is `nm-connection-editor`
+    /// when it is installed (the button is hidden when it is not).
+    pub settings_command: SettingsCommand,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        NetworkConfig {
+            enable: true,
+            show_in_bar: ShowInBar::Auto,
+            scan_seconds: 10,
+            agent: true,
+            settings_command: SettingsCommand::default(),
+        }
+    }
+}
+
+/// `[panel.bluetooth]` (05 §3.2): the Bluetooth button and popup, and BlueZ's client and pairing
+/// agent in the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BluetoothConfig {
+    /// Be BlueZ's client and pairing agent and show the button; false: nothing is called or
+    /// registered. Applies on reload.
+    pub enable: bool,
+    pub show_in_bar: ShowInBar,
+    /// Register the pairing agent and ask to be the default one; false leaves it to another
+    /// program. Applies on reload.
+    pub agent: bool,
+    /// The most one open popup scans for devices, 30 ..= 3600, or 0: until it closes.
+    #[serde(deserialize_with = "scan_timeout_seconds")]
+    pub scan_timeout_seconds: u32,
+    /// Hide devices BlueZ knows only by their address (KDE's behaviour) instead of listing them
+    /// below the named ones.
+    pub hide_unnamed: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        BluetoothConfig {
+            enable: true,
+            show_in_bar: ShowInBar::Auto,
+            agent: true,
+            scan_timeout_seconds: 600,
+            hide_unnamed: false,
+        }
+    }
+}
+
+/// `[panel.network] settings_command`: shell words (`"nm-connection-editor"`,
+/// `"kcmshell6 kcm_networkmanagement"`), split as [`shell_words`] does with nothing expanded; `""`
+/// is the default, [`DEFAULT_SETTINGS_COMMAND`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct SettingsCommand(String);
+
+/// What the "Network settings" button runs when `settings_command` is empty.
+pub const DEFAULT_SETTINGS_COMMAND: &str = "nm-connection-editor";
+
+impl SettingsCommand {
+    /// The command as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The program and its arguments; [`DEFAULT_SETTINGS_COMMAND`] when none is configured.
+    pub fn argv(&self) -> Vec<String> {
+        match shell_words(&self.0) {
+            Ok(words) if !words.is_empty() => words,
+            _ => vec![DEFAULT_SETTINGS_COMMAND.to_owned()],
+        }
+    }
+
+    /// Whether the user named a command (the button is then shown without looking for the
+    /// default program).
+    pub fn is_custom(&self) -> bool {
+        !self.0.trim().is_empty()
+    }
+}
+
+impl TryFrom<String> for SettingsCommand {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        shell_words(&text).map_err(|err| format!("settings_command {text:?}: {err}"))?;
+        Ok(SettingsCommand(text))
+    }
+}
+
 /// `[panel.system_monitor]`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -1205,7 +1385,8 @@ pub struct PanelConfigDiff {
     /// the panel's default binds come or go (CORE.2, KIT.7, CMP.1; `compile_binds` reads it).
     pub enabled: Option<bool>,
     /// The surfaces and their layout: `[panel] position`, `height`, `floating`, `margin`,
-    /// `radius`, `font`, `font_size`, `outputs`, `workspace_pills` and `[panel.wallpaper] enable`
+    /// `radius`, `font`, `font_size`, `outputs`, `workspace_pills`, `[panel.wallpaper] enable` and
+    /// the `enable` and `show_in_bar` of `[panel.network]` and `[panel.bluetooth]`
     /// (relaid out at the next frame; a new height, `floating` or `margin` moves the zone; `outputs` and the wallpaper open or close surfaces). KIT.7.
     pub layout: bool,
     /// The clocks: `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday` (the
@@ -1222,8 +1403,9 @@ pub struct PanelConfigDiff {
     pub launcher: bool,
     /// What the components read when they next need it: the toasts' timing
     /// (`toast_min_seconds`, `toast_max_seconds`, `honour_app_timeout`, `critical_in_dnd`),
-    /// `[panel.mixer]`, `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard]
-    /// ignore_apps` (Skarn filters offers before the helper sees them, A21).
+    /// `[panel.mixer]`, `[panel.network] settings_command`, `[panel.bluetooth] hide_unnamed`,
+    /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
+    /// filters offers before the helper sees them, A21).
     pub components: bool,
     /// `[idle] lock_after` and `screen_off_after`: re-armed, counting from now (L5).
     pub idle: bool,
@@ -1297,6 +1479,9 @@ fn layout_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
         &panel.outputs,
         panel.workspace_pills,
         panel.wallpaper.enable,
+        // The two buttons come and go with the bar's items.
+        (panel.network.enable, panel.network.show_in_bar),
+        (panel.bluetooth.enable, panel.bluetooth.show_in_bar),
     )
 }
 
@@ -1344,6 +1529,8 @@ fn component_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
             notifications.critical_in_dnd,
         ),
         &panel.mixer,
+        &panel.network.settings_command,
+        panel.bluetooth.hide_unnamed,
         panel.wallpaper.fill,
         panel.wallpaper.transition_ms,
         &panel.clipboard.ignore_apps,
@@ -1427,6 +1614,8 @@ mod tests {
             "calendar",
             "notifications",
             "mixer",
+            "network",
+            "bluetooth",
             "control_centre",
             "task_preview",
             "task_overflow",
@@ -1461,6 +1650,10 @@ mod tests {
                               "transition_ms": 400},
                 "mixer": {"max_volume": 100, "step": 5},
                 "tray": {"enable": true},
+                "network": {"enable": true, "show_in_bar": "auto", "scan_seconds": 10, "agent": true,
+                            "settings_command": ""},
+                "bluetooth": {"enable": true, "show_in_bar": "auto", "agent": true, "scan_timeout_seconds": 600,
+                              "hide_unnamed": false},
                 "system_monitor": {"gpu": "auto"},
                 "effects": effects
             })
@@ -1503,6 +1696,8 @@ mod tests {
             ("panel.wallpaper", "transition_ms", "0", "2000", "-1", "2001"),
             ("panel.mixer", "max_volume", "100", "150", "99", "151"),
             ("panel.mixer", "step", "1", "25", "0", "26"),
+            ("panel.network", "scan_seconds", "10", "120", "9", "121"),
+            ("panel.bluetooth", "scan_timeout_seconds", "30", "3600", "29", "3601"),
             ("panel.weather", "latitude", "-90.0", "90.0", "-90.1", "90.1"),
             ("panel.weather", "longitude", "-180.0", "180.0", "-180.1", "180.1"),
         ];
@@ -1535,6 +1730,60 @@ mod tests {
             err.contains("toast_max_seconds 5 is less than toast_min_seconds 10"),
             "{err}"
         );
+    }
+
+    /// `[panel.network]` and `[panel.bluetooth]` (05 §3): the defaults, 0 as "off" for the two
+    /// timings and nothing between it and the lowest value, `show_in_bar`'s three words, and the
+    /// settings command as shell words.
+    #[test]
+    fn the_network_and_bluetooth_tables() {
+        let config = PanelConfig::default();
+        assert!(config.network.enable && config.network.agent && config.network.scan_seconds == 10);
+        assert_eq!(config.network.show_in_bar, ShowInBar::Auto);
+        assert_eq!(config.network.settings_command.argv(), ["nm-connection-editor"]);
+        assert!(!config.network.settings_command.is_custom());
+        assert!(config.bluetooth.enable && config.bluetooth.agent && !config.bluetooth.hide_unnamed);
+        assert_eq!(config.bluetooth.scan_timeout_seconds, 600);
+
+        for good in ["0", "10", "120"] {
+            assert!(panel(&format!("[panel.network]\nscan_seconds = {good}\n")).is_ok(), "{good}");
+        }
+        for bad in ["1", "9", "121", "-1", "\"10\""] {
+            let err = error(&format!("[panel.network]\nscan_seconds = {bad}\n"));
+            assert!(err.starts_with("line 2, column 16"), "{bad}: {err}");
+        }
+        assert!(error("[panel.network]\nscan_seconds = 5\n").contains("scan_seconds 5 is neither 0 nor within 10 ..= 120"));
+        for good in ["0", "30", "3600"] {
+            assert!(
+                panel(&format!("[panel.bluetooth]\nscan_timeout_seconds = {good}\n")).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in ["1", "29", "3601"] {
+            let err = error(&format!("[panel.bluetooth]\nscan_timeout_seconds = {bad}\n"));
+            assert!(err.contains("scan_timeout_seconds"), "{bad}: {err}");
+        }
+        for (word, value) in [
+            ("auto", ShowInBar::Auto),
+            ("always", ShowInBar::Always),
+            ("never", ShowInBar::Never),
+        ] {
+            let text = format!("[panel.network]\nshow_in_bar = {word:?}\n[panel.bluetooth]\nshow_in_bar = {word:?}\n");
+            let config = panel(&text).unwrap();
+            assert_eq!((config.network.show_in_bar, config.bluetooth.show_in_bar), (value, value));
+            assert_eq!(value.as_str(), word);
+        }
+        assert!(error("[panel.network]\nshow_in_bar = \"sometimes\"\n").starts_with("line 2, column 15"));
+        assert!(error("[panel.bluetooth]\nshow_in_bar = true\n").starts_with("line 2"));
+
+        let custom = panel("[panel.network]\nsettings_command = \"kcmshell6 'kcm networkmanagement'\"\n").unwrap();
+        assert_eq!(custom.network.settings_command.argv(), ["kcmshell6", "kcm networkmanagement"]);
+        assert!(custom.network.settings_command.is_custom());
+        assert!(error("[panel.network]\nsettings_command = \"'open\"\n").contains("settings_command"));
+        // Only blanks: the default.
+        let blank = panel("[panel.network]\nsettings_command = \"  \"\n").unwrap();
+        assert_eq!(blank.network.settings_command.argv(), ["nm-connection-editor"]);
+        assert!(!blank.network.settings_command.is_custom());
     }
 
     #[test]
@@ -1724,6 +1973,8 @@ mod tests {
             "panel.wallpaper",
             "panel.mixer",
             "panel.tray",
+            "panel.network",
+            "panel.bluetooth",
             "panel.system_monitor",
         ] {
             let err = error(&format!("[{table}]\nbogus = 1\n"));
@@ -1801,6 +2052,20 @@ step = 1
 [panel.tray]
 enable = false
 
+[panel.network]
+enable = false
+show_in_bar = "always"
+scan_seconds = 0
+agent = false
+settings_command = "kcmshell6 kcm_networkmanagement"
+
+[panel.bluetooth]
+enable = false
+show_in_bar = "never"
+agent = false
+scan_timeout_seconds = 3600
+hide_unnamed = true
+
 [panel.system_monitor]
 gpu = "nvidia"
 "#;
@@ -1813,6 +2078,9 @@ gpu = "nvidia"
         assert_eq!(json["panel"]["outputs"], json!(["DP-1"]));
         assert_eq!(json["panel"]["weather"]["latitude"], 59.33);
         assert_eq!(json["panel"]["wallpaper"]["fill"], "contain");
+        assert_eq!(json["panel"]["network"]["show_in_bar"], "always");
+        assert_eq!(json["panel"]["network"]["settings_command"], "kcmshell6 kcm_networkmanagement");
+        assert_eq!(json["panel"]["bluetooth"]["scan_timeout_seconds"], 3600);
 
         // One line per table, in the file's order, naming every key of it.
         let lines = config.panel.describe(true, &env());
@@ -1826,6 +2094,8 @@ gpu = "nvidia"
             "wallpaper",
             "mixer",
             "tray",
+            "network",
+            "bluetooth",
             "system_monitor",
         ];
         assert_eq!(lines.len(), tables.len());
@@ -1921,6 +2191,14 @@ gpu = "nvidia"
                 icon_theme: String::new(),
                 lock_on_sleep: true,
                 lock_on_logind_request: true,
+                network: Some(proto::NetworkSettings {
+                    scan_seconds: 10,
+                    agent: true,
+                }),
+                bluetooth: Some(proto::BluetoothSettings {
+                    agent: true,
+                    scan_timeout_seconds: 600,
+                }),
             }
         );
         assert_eq!(
@@ -1979,6 +2257,14 @@ folder = "/mnt/HDD/Pictures/Wallpapers"
 [panel.tray]
 enable = false
 
+[panel.network]
+scan_seconds = 30
+agent = false
+
+[panel.bluetooth]
+agent = false
+scan_timeout_seconds = 0
+
 [panel.system_monitor]
 gpu = "nvidia"
 "#,
@@ -2026,6 +2312,20 @@ gpu = "nvidia"
         assert_eq!(helper.icon_theme, "Papirus-Dark");
         assert!(!helper.lock_on_sleep && !helper.lock_on_logind_request);
         assert_eq!(
+            helper.network,
+            Some(proto::NetworkSettings {
+                scan_seconds: 30,
+                agent: false,
+            })
+        );
+        assert_eq!(
+            helper.bluetooth,
+            Some(proto::BluetoothSettings {
+                agent: false,
+                scan_timeout_seconds: 0,
+            })
+        );
+        assert_eq!(
             config.panel.auth_config(&config.lock, &env()),
             proto::AuthHelperConfig {
                 pam_service: "login".into(),
@@ -2037,7 +2337,8 @@ gpu = "nvidia"
         // A service switched off is `None`, and the other calculators map one to one.
         let off = parse(
             "[panel.weather]\nenable = false\n[panel.notifications]\nenable = false\n\
-             [panel.clipboard]\nenable = false\n",
+             [panel.clipboard]\nenable = false\n[panel.network]\nenable = false\n\
+             [panel.bluetooth]\nenable = false\n",
         )
         .unwrap();
         let helper = off.panel.helper_config(&off.lock, &off.decorations, &env());
@@ -2045,6 +2346,7 @@ gpu = "nvidia"
             (helper.weather, helper.notifications, helper.clipboard),
             (None, None, None)
         );
+        assert_eq!((helper.network, helper.bluetooth), (None, None), "enable = false starts nothing");
         for (calculator, mode) in [
             (Calculator::Auto, proto::CalcMode::Auto),
             (Calculator::Qalc, proto::CalcMode::Qalc),
@@ -2177,6 +2479,18 @@ gpu = "nvidia"
             (&[("panel.wallpaper.folder", json!("/w"))], "helper"),
             (&[("panel.tray.enable", json!(false))], "helper"),
             (&[("panel.system_monitor.gpu", json!("amd"))], "helper"),
+            // The two buttons come and go with the bar's items, and the helper stops or starts the
+            // service: `enable` is two classes.
+            (&[("panel.network.enable", json!(false))], "layout+helper"),
+            (&[("panel.network.show_in_bar", json!("never"))], "layout"),
+            (&[("panel.network.scan_seconds", json!(30))], "helper"),
+            (&[("panel.network.agent", json!(false))], "helper"),
+            (&[("panel.network.settings_command", json!("nm-connection-editor --type=wifi"))], "components"),
+            (&[("panel.bluetooth.enable", json!(false))], "layout+helper"),
+            (&[("panel.bluetooth.show_in_bar", json!("always"))], "layout"),
+            (&[("panel.bluetooth.agent", json!(false))], "helper"),
+            (&[("panel.bluetooth.scan_timeout_seconds", json!(120))], "helper"),
+            (&[("panel.bluetooth.hide_unnamed", json!(true))], "components"),
             (&[("decorations.icon_theme", json!("Papirus"))], "helper"),
             (&[("lock.lock_on_sleep", json!(false))], "helper"),
             (&[("lock.lock_on_logind_request", json!(false))], "helper"),
@@ -2186,7 +2500,7 @@ gpu = "nvidia"
         ];
         for (changes, class) in cases {
             let diff = PanelConfigDiff::between(&base, &changed(&base, changes), &env());
-            assert_eq!(diff.names(), [*class], "{changes:?}");
+            assert_eq!(diff.names().join("+"), *class, "{changes:?}");
         }
 
         // Every key of `[panel]` is one of the cases (so a new key needs a class).

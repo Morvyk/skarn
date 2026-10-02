@@ -1686,3 +1686,65 @@ and your other Bluetooth devices nearby for the unnamed-device rows. Rows marked
   beyond the brief's "introspect/tree only"; nothing was changed. No other call was made to the real
   system bus, no service was started, stopped or contacted for state changes, no secret was requested
   or read, and no network or Bluetooth state was changed.
+
+---
+
+## NB.0 log
+
+What package NB.0 (the plumbing) built, and where it differs from the text above.
+
+**Built as designed:** the proto domains, requests, prompts, `ToHelper` without `Clone`, golden
+bytes and a `decode_to_helper` fuzz target; `PanelHelperConfig { network, bluetooth }`; the two
+helper services as stubs (`Disabled`, or `Unavailable { Failed, "not implemented" }` with an empty
+domain; every request answered `Unavailable`; the secret messages reach them as `Notice`s);
+`services/dbus_objects.rs` (the `ObjectCache`, `ObjectWatcher`, `presence`, `owner_changes`, tested
+against a private system bus) and `services/rfkill.rs` (seam `SKARN_PANEL_RFKILL`, a file: read as
+events, a write appends one); the sandbox writes `/dev/rfkill` and the seam file; the helper is
+non-dumpable with no core files; `[panel.network]`/`[panel.bluetooth]` with validation, hot reload
+classes, `--check-config` lines and notes, the settings inventory, `config.example.toml` and
+`docs/PANEL.md`; `Slot::{Network, Bluetooth}`, `PopupId::{Network, Bluetooth}`, `PanelKind` and
+`[panel.effects.network|bluetooth]`, `panel-toggle network|bluetooth`; the replicas, `PanelEvent`s,
+`ReplyTarget::{Network, Bluetooth}`; the secret outbox (`core/secrets.rs`, `World.secrets`,
+`Skarn::panel_send_secret`, drained at the end of `panel_apply`) and `FakeHelper::watch_secret`;
+the buttons and the placeholder popups (`src/panel/placeholder.rs` is the shared kit card).
+
+**Differences from the text above**
+* Only `scan_seconds`, `agent` (network) and `agent`, `scan_timeout_seconds` (Bluetooth) reach the
+  helper, as §3's second sentence says (not "the first four keys").
+* The Bluetooth `show_in_bar = "auto"` rule reads the replicated `BtStatus` (`hardware` or an rfkill
+  state), so with the stub it is hidden. The Network `auto` shows once the helper has reported the
+  service's state (not before, so no button flashes before the helper starts and the existing
+  goldens are untouched). The acceptance line "no new button with defaults" therefore holds only
+  until the helper reports; the stub does, so the Network button then shows its placeholder.
+* `ToHelper` keeps the derived `Debug`: `Secret` prints `Secret(<redacted>)`, so the message prints
+  `PromptSecret { prompt: .., secret: Secret(<redacted>) }`, not `PromptSecret { .. }`.
+* Two more seams: `SKARN_PANEL_BT_SYSFS` (declared, unread until BT.1) and `SKARN_PANEL_DUMPABLE=1`
+  (see the spike below). The headless harness sets all three.
+* `fixtures_net.rs`/`fixtures_bt.rs` are not merged into `fixtures::model()` (that would show both
+  buttons in every scene's bar); NET.2/BT.2 merge them when needed.
+* `--check-config` cannot say that a daemon is installed but not running without asking the bus, so
+  it notes only "not installed" (from the D-Bus service files) and "no Bluetooth adapter"; "not
+  running" is the popups' message.
+* `testkit/src/{bluez,networkmanager}.rs` hold the names and the real-bus guard; the fakes are BT.1
+  and NET.1.
+
+**Spike 1: does `Settings.Connection.Update` drop stored secrets?** Not answerable here (no real
+NetworkManager, and the fake is NET.1's). The check is written down as a TODO in
+`testkit/src/networkmanager.rs`: the fake must model both behaviours and NET.1 runs
+`NetSetAutoconnect` against each; checklist row NB7 settles the real daemon.
+
+**Spike 2: can a popup open itself without taking the keyboard?** Yes. `KeyboardMode::OnClick`
+already works for a popup the panel opens by itself: the host test
+`an_on_click_popup_opened_by_the_panel_leaves_the_keyboard_alone_until_it_is_clicked` shows the
+focused window keeps the keyboard and receives keys typed meanwhile, the popup takes it on the first
+click and gives it back when it closes. What is still missing is only the per-instance choice in
+`PanelPopup::keyboard` (it is `&self`, so BT.3/NET.3 set it from the prompt that opened the popup).
+
+**Spike 3: does anything read the helper's `/proc/<pid>/` entries that non-dumpable hides?**
+Product code: no. Skarn reads only `/proc/self` and `comm`/`stat`; the helpers read `stat` of other
+pids; the portal's `shared_env` reads the `environ` of systemd frontend units, not the helper's.
+Tests: yes, `e2e/tests/panel.rs` (the first panel scenario, PN-50, PN-55) and the sweep in
+`e2e/src/session.rs` read `/proc/<panel helper>/environ`; `PR_SET_DUMPABLE 0` makes that
+`EACCES`. The harness therefore sets `SKARN_PANEL_DUMPABLE=1`, which skips the hardening; the
+binary test `the_helper_is_not_dumpable_unless_the_seam_says_so` checks both modes (and that
+`comm`, `stat`, `status` and `cmdline` stay readable).

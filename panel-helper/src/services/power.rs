@@ -533,6 +533,8 @@ mod tests {
             icon_theme: "breeze".into(),
             lock_on_sleep,
             lock_on_logind_request,
+            network: None,
+            bluetooth: None,
         }
     }
 

@@ -1907,6 +1907,8 @@ fn service_name(service: Service) -> &'static str {
         Service::SleepLock => "sleep-lock",
         Service::Pam => "pam",
         Service::Polkit => "polkit-agent",
+        Service::Network => "network-manager",
+        Service::Bluetooth => "bluez",
     }
 }
 
@@ -1947,6 +1949,7 @@ fn unavailable_name(reason: Unavailable) -> &'static str {
         Unavailable::NotInSession => "not-in-session",
         Unavailable::Denied => "denied",
         Unavailable::Failed => "failed",
+        Unavailable::NotRunning => "not-running",
     }
 }
 
@@ -1965,6 +1968,8 @@ fn domain_name(domain: Domain) -> &'static str {
         Domain::Clipboard => "clipboard",
         Domain::Wallpapers => "wallpapers",
         Domain::Power => "power",
+        Domain::Network => "network",
+        Domain::Bluetooth => "bluetooth",
     }
 }
 

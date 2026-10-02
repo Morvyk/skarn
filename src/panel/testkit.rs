@@ -12,6 +12,10 @@
 //! message that never comes fails the test instead of hanging it. [`FakeAuth`] checks every
 //! message Skarn sends it: the `Debug` output names the variant only, and a secret the test
 //! typed ([`FakeAuth::watch_secret`]) is in no message but the three variants that carry one.
+//! [`FakeHelper`] does the same for the helper's three secret-carrying messages
+//! ([`FakeHelper::watch_secret`], 05 §4.2): a password typed into the Network popup is in no
+//! message but `NetConnectSecret`, `NetConnectHidden` and `PromptSecret`, and none of them prints
+//! it.
 //!
 //! # The fake clock
 //!
@@ -46,7 +50,8 @@ use skarn_panel_proto::{
         Service, ServiceState, SkarnHello, ToHelper, ToSkarn,
     },
     testing::{sealed_memfd, Peer, PeerError, DEFAULT_TIMEOUT},
-    wire, BUILD_ID,
+    wire::{self, WireMessage},
+    BUILD_ID,
 };
 use smithay::{
     backend::input::{ButtonState, KeyState},
@@ -88,18 +93,33 @@ pub(crate) struct FakeHelper {
     peer: Peer,
     /// The last `Done`'s `seq`.
     seq: u64,
+    /// The secrets the test typed, looked for in every message.
+    secrets: Vec<Vec<u8>>,
 }
 
 impl FakeHelper {
     /// A new link: the fake and the fd Skarn's end takes (`attach_for_test`).
     pub(crate) fn pair() -> (FakeHelper, OwnedFd) {
         let (peer, fd) = Peer::pair().expect("a socket pair");
-        (FakeHelper { peer, seq: 0 }, fd)
+        (
+            FakeHelper {
+                peer,
+                seq: 0,
+                secrets: Vec::new(),
+            },
+            fd,
+        )
     }
 
     /// The peer itself, for what the methods here do not cover (its timeout, frames).
     pub(crate) fn peer(&mut self) -> &mut Peer {
         &mut self.peer
+    }
+
+    /// From now on, `secret` must appear only in the messages that carry a secret, and in none
+    /// of those printed.
+    pub(crate) fn watch_secret(&mut self, secret: &str) {
+        self.secrets.push(secret.as_bytes().to_vec());
     }
 
     /// Sends `message` with no fds.
@@ -204,16 +224,30 @@ impl FakeHelper {
 
     /// The next message Skarn sent and its fds.
     pub(crate) fn next_with_fds(&mut self) -> (ToHelper, Vec<OwnedFd>) {
-        self.peer
-            .recv::<ToHelper>()
-            .unwrap_or_else(|err| panic!("the fake helper heard nothing from Skarn: {err}"))
+        let message = self
+            .peer
+            .recv_message()
+            .unwrap_or_else(|err| panic!("the fake helper heard nothing from Skarn: {err}"));
+        self.checked(message)
     }
 
     /// The next message if one is there already, without waiting.
     pub(crate) fn try_next(&mut self) -> Option<(ToHelper, Vec<OwnedFd>)> {
-        self.peer
-            .try_recv::<ToHelper>()
-            .unwrap_or_else(|err| panic!("the fake helper's link failed: {err}"))
+        self.peer.set_timeout(Duration::ZERO);
+        let message = self.peer.recv_message();
+        self.peer.set_timeout(DEFAULT_TIMEOUT);
+        match message {
+            Ok(message) => Some(self.checked(message)),
+            Err(PeerError::Timeout) => None,
+            Err(err) => panic!("the fake helper's link failed: {err}"),
+        }
+    }
+
+    fn checked(&self, message: wire::Message) -> (ToHelper, Vec<OwnedFd>) {
+        let bytes = message.bytes.to_vec();
+        let (decoded, fds) = wire::decode_message::<ToHelper>(message).expect("Skarn sends valid messages");
+        assert_helper_redacted(&decoded, &bytes, &self.secrets);
+        (decoded, fds)
     }
 
     /// Nothing arrives within `wait`.
@@ -428,6 +462,29 @@ impl FakeAuth {
 
     /// Closes this end: skarn-auth crashed, from Skarn's view.
     pub(crate) fn close(self) {}
+}
+
+/// The rule [`FakeHelper`] checks each message against: none of `secrets` is in what any message
+/// prints, nor in its bytes (`bytes`, as they came over the link) unless it is one of the three
+/// variants that carry a secret, whose `Secret` prints redacted.
+fn assert_helper_redacted(message: &ToHelper, bytes: &[u8], secrets: &[Vec<u8>]) {
+    let debug = format!("{message:?}");
+    let carries = matches!(
+        message,
+        ToHelper::NetConnectSecret { .. } | ToHelper::NetConnectHidden { .. } | ToHelper::PromptSecret { .. }
+    );
+    for watched in secrets {
+        assert!(
+            !contains(debug.as_bytes(), watched),
+            "a secret the test typed is in what {} prints",
+            message.kind()
+        );
+        assert!(
+            carries || !contains(bytes, watched),
+            "a secret the test typed went out in {}, which carries none",
+            message.kind()
+        );
+    }
 }
 
 /// The rule FakeAuth checks each message against: its `Debug` output is the variant's name and

@@ -74,6 +74,14 @@ fn key(object: &Object) -> Key {
         Object::Weather(_) => Key::Singleton("weather"),
         Object::WallpaperFolder(_) => Key::Singleton("wallpaper-folder"),
         Object::PowerCaps(_) => Key::Singleton("power-caps"),
+        Object::NetStatus(_) => Key::Singleton("net-status"),
+        Object::NetDevice(device) => Key::Ref(ObjectRef::NetDevice(device.id)),
+        Object::NetRow(row) => Key::Ref(ObjectRef::NetRow(row.id)),
+        Object::NetPrompt(prompt) => Key::Ref(ObjectRef::NetPrompt(prompt.id)),
+        Object::BtStatus(_) => Key::Singleton("bt-status"),
+        Object::BtAdapter(adapter) => Key::Ref(ObjectRef::BtAdapter(adapter.id)),
+        Object::BtDevice(device) => Key::Ref(ObjectRef::BtDevice(device.id)),
+        Object::BtPrompt(prompt) => Key::Ref(ObjectRef::BtPrompt(prompt.id)),
     }
 }
 

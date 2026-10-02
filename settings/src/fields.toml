@@ -1151,6 +1151,59 @@ default = "\"off\""
 choices = ["off", "on", "auto"]
 
 [[field]]
+path = ["panel", "bluetooth", "agent"]
+kind = "bool"
+page = "Panel"
+label = "Agent"
+help = "Register the panel's Bluetooth pairing agent and ask to be the default one, so a pairing request from a phone or a keyboard reaches the Bluetooth popup. false leaves pairing to another program (Blueman, bluetoothctl's agent)."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "bluetooth", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Show the Bluetooth button and talk to BlueZ (bluetoothd). false calls and registers nothing."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "bluetooth", "hide_unnamed"]
+kind = "bool"
+page = "Panel"
+label = "Hide unnamed"
+help = "Devices BlueZ knows only by their address (no name) are listed below the named ones in the nearby list; true hides them (KDE's default)."
+sample = "false"
+source = "src/panel/config.rs"
+default = "false"
+
+[[field]]
+path = ["panel", "bluetooth", "scan_timeout_seconds"]
+kind = "integer"
+page = "Panel"
+label = "Scan timeout"
+help = "The longest one open Bluetooth popup scans for devices, 30 ... 3600 seconds; 0 scans until the popup closes. Scanning always stops when the popup closes, the session locks or a pairing starts."
+sample = "600"
+source = "src/panel/config.rs"
+default = "600"
+min = 0
+max = 3600
+
+[[field]]
+path = ["panel", "bluetooth", "show_in_bar"]
+kind = "enum"
+page = "Panel"
+label = "Show in bar"
+help = "\"auto\": the button shows when BlueZ is running, an adapter exists or rfkill lists a Bluetooth switch; \"always\"; \"never\" (panel-toggle bluetooth still opens the popup)."
+sample = "\"auto\""
+source = "src/panel/config.rs"
+default = "\"auto\""
+choices = ["auto", "always", "never"]
+
+[[field]]
 path = ["panel", "clipboard", "enable"]
 kind = "bool"
 page = "Panel"
@@ -1489,6 +1542,59 @@ source = "src/panel/config.rs"
 default = "5"
 min = 1
 max = 25
+
+[[field]]
+path = ["panel", "network", "agent"]
+kind = "bool"
+page = "Panel"
+label = "Agent"
+help = "Register as NetworkManager's secret agent, which asks for a Wi-Fi password again after a wrong one and for 802.1X secrets. false leaves it to nm-applet or another agent; the first connection to a secured network still works."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "network", "enable"]
+kind = "bool"
+page = "Panel"
+label = "Enable"
+help = "Show the Network button and talk to NetworkManager. false calls and registers nothing."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
+path = ["panel", "network", "scan_seconds"]
+kind = "integer"
+page = "Panel"
+label = "Scan seconds"
+help = "How often the open Network popup asks for a Wi-Fi scan, 10 ... 120 seconds; 0 scans only when the popup opens and on the rescan button. Scanning briefly disturbs a connected radio."
+sample = "10"
+source = "src/panel/config.rs"
+default = "10"
+min = 0
+max = 120
+
+[[field]]
+path = ["panel", "network", "settings_command"]
+kind = "string"
+page = "Panel"
+label = "Settings command"
+help = "What the Network popup's settings button runs, as shell words (\"nm-connection-editor\"). \"\" = nm-connection-editor when it is installed; the button is hidden when it is not."
+sample = "\"\""
+source = "src/panel/config.rs"
+default = "\"\""
+
+[[field]]
+path = ["panel", "network", "show_in_bar"]
+kind = "enum"
+page = "Panel"
+label = "Show in bar"
+help = "\"auto\" and \"always\" show the button; \"never\" hides it (panel-toggle network still opens the popup)."
+sample = "\"auto\""
+source = "src/panel/config.rs"
+default = "\"auto\""
+choices = ["auto", "always", "never"]
 
 [[field]]
 path = ["panel", "notifications", "critical_in_dnd"]
@@ -1859,7 +1965,7 @@ path = ["panel_rule", "{rule}", "exclude", "kind"]
 kind = "union"
 page = "Effects"
 label = "Kind"
-help = "The surface kind: bar, launcher, calendar, notifications, mixer, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
+help = "The surface kind: bar, launcher, calendar, notifications, mixer, network, bluetooth, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
 sample = "\"bar\""
 source = "src/effects/config.rs"
 
@@ -1877,7 +1983,7 @@ path = ["panel_rule", "{rule}", "kind"]
 kind = "union"
 page = "Effects"
 label = "Kind"
-help = "The surface kind: bar, launcher, calendar, notifications, mixer, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
+help = "The surface kind: bar, launcher, calendar, notifications, mixer, network, bluetooth, control_centre, task_preview, task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups, menus, covers, all. Absent: every kind"
 sample = "[\"toast\", \"tooltip\"]"
 source = "src/effects/config.rs"
 
