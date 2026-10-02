@@ -8,6 +8,9 @@
 //! outside the allowed directories fails and one inside succeeds, and that every task of the
 //! process has `NoNewPrivs: 1`. The parent, unsandboxed, removes the tree afterwards.
 //!
+//! The same child checks the rfkill seam (05 §4.1: the device and nothing else beside it is
+//! writable) and the hardening (`PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0`, 05 §4.2).
+//!
 //! Skips (prints `SKIP: Landlock ...`) on a kernel without Landlock.
 
 use std::io::ErrorKind;
@@ -79,6 +82,21 @@ fn threads_have_no_new_privs() -> Vec<String> {
     missing
 }
 
+/// The process is not dumpable and its core limit is 0, as `sandbox::harden` makes it.
+fn check_hardening() {
+    assert_eq!(
+        rustix::process::dumpable_behavior().expect("PR_GET_DUMPABLE"),
+        rustix::process::DumpableBehavior::NotDumpable
+    );
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let core = limits
+        .lines()
+        .find(|line| line.starts_with("Max core file size"))
+        .expect("a core limit");
+    let fields: Vec<&str> = core.split_whitespace().collect();
+    assert_eq!(&fields[fields.len() - 3..], ["0", "0", "bytes"], "{core}");
+}
+
 fn thread_count() -> usize {
     std::fs::read_dir("/proc/self/task").unwrap().count()
 }
@@ -87,7 +105,16 @@ fn child(root: &Path) -> ExitCode {
     assert_eq!(thread_count(), 1, "the child starts with one thread");
     let dirs = Dirs::from_env().expect("the XDG directories");
     let favourites = root.join("favourites/favourites.json");
-    let plan = Plan::new(&dirs, &favourites, &Seams::default());
+    // The seam file must exist when the ruleset is made: a rule needs an open path.
+    let rfkill = root.join("outside/rfkill");
+    std::fs::write(&rfkill, b"").unwrap();
+    let seams = Seams {
+        rfkill: Some(rfkill.clone()),
+        ..Seams::default()
+    };
+    let plan = Plan::new(&dirs, &favourites, &seams);
+    assert!(sandbox::harden(false).is_empty(), "hardening failed");
+    check_hardening();
     let (outcome, uncreated) = sandbox::apply(true, &plan).expect("the sandbox applies");
     assert!(uncreated.is_empty(), "{uncreated:?}");
     match outcome {
@@ -97,6 +124,23 @@ fn child(root: &Path) -> ExitCode {
     }
 
     let outside = root.join("outside");
+    // The seam file is writable (appended to, as `rfkill::set_blocked` does), its neighbours are not.
+    let seam = skarn_panel_helper::services::rfkill::set_blocked(
+        &rfkill,
+        skarn_panel_helper::services::rfkill::Kind::Bluetooth,
+        true,
+    );
+    assert!(seam.is_ok(), "the rfkill seam is not writable: {seam:?}");
+    assert_eq!(
+        std::fs::read(&rfkill).unwrap().len(),
+        skarn_panel_helper::services::rfkill::EVENT_SIZE
+    );
+    let neighbour = outside.join("rfkill-neighbour");
+    assert_eq!(
+        write(&neighbour),
+        Err(ErrorKind::PermissionDenied),
+        "a file beside the seam"
+    );
     let allowed = [
         dirs.state.join("x"),
         dirs.cache.join("x"),

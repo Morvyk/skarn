@@ -1341,6 +1341,8 @@ mod tests {
             icon_theme: "breeze".into(),
             lock_on_sleep: false,
             lock_on_logind_request: false,
+            network: None,
+            bluetooth: None,
         }
     }
 

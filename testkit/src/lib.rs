@@ -11,7 +11,9 @@
 //!   into a sink.
 //! * The fakes: [`FakeLogind`] and [`FakePolkit`] (system bus), [`FakeAgentHelper`] (polkit's
 //!   agent-helper socket), [`FakeSniItem`] (a tray item with its menu), [`FakeMpris`] (a media
-//!   player) and [`NotifyClient`] (an application sending notifications).
+//!   player) and [`NotifyClient`] (an application sending notifications). [`bluez`] and
+//!   [`networkmanager`] are the places of `org.bluez` and NetworkManager's fakes (packages BT.1
+//!   and NET.1); until then they hold the names and the real-bus guard.
 //!
 //! Every fake runs its own zbus connection on a tokio runtime of its own, records what it
 //! receives in order (as text that never contains a secret), and goes away with its bus names
@@ -27,9 +29,11 @@
 //! unset `DBUS_SYSTEM_BUS_ADDRESS` would mean.
 
 pub mod agent_helper;
+pub mod bluez;
 pub mod bus;
 pub mod logind;
 pub mod mpris;
+pub mod networkmanager;
 pub mod notify;
 pub mod pipewire;
 pub mod polkit;

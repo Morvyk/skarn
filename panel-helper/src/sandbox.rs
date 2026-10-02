@@ -16,7 +16,9 @@
 //!
 //! **Where writes are allowed:** `$XDG_STATE_HOME/skarn`, `$XDG_CACHE_HOME/skarn`,
 //! `$XDG_CACHE_HOME/thumbnails`, `$XDG_DATA_HOME/qalculate`, the directory of
-//! `[panel.launcher] favourites_file` (contract A17), `/dev/null` and the `/dev/nvidia*` devices.
+//! `[panel.launcher] favourites_file` (contract A17), `/dev/null`, `/dev/rfkill` (the Bluetooth
+//! switch's unblock and airplane mode, 05 ND7) and the `/dev/nvidia*` devices, and the file
+//! `SKARN_PANEL_RFKILL` names when that seam is set.
 //! **Where execution is allowed:** `/usr/bin`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/bin`,
 //! `/lib`, `/lib64` (for `qalc`, `curl`, `sh` and their loaders), and the `SKARN_PANEL_QALC` binary
 //! when that seam names one.
@@ -60,6 +62,8 @@ pub struct Plan {
     /// Directories (and device files) beneath which every handled right but `Execute` is
     /// allowed.
     pub writable: Vec<PathBuf>,
+    /// Files, not created, that may be written (the `SKARN_PANEL_RFKILL` seam).
+    pub files: Vec<PathBuf>,
     /// Directories (and files) beneath which `Execute` is allowed.
     pub executable: Vec<PathBuf>,
 }
@@ -77,13 +81,19 @@ impl Plan {
             writable.push(parent.to_owned());
         }
         writable.push(PathBuf::from("/dev/null"));
+        writable.push(PathBuf::from("/dev/rfkill"));
         writable.extend(nvidia_devices(Path::new("/dev")));
         writable.dedup();
         let mut executable: Vec<PathBuf> = EXECUTABLE.iter().map(PathBuf::from).collect();
         if let Some(Qalc::Path(qalc)) = &seams.qalc {
             executable.push(qalc.clone());
         }
-        Plan { writable, executable }
+        let files = seams.rfkill.iter().filter(|path| path.is_absolute()).cloned().collect();
+        Plan {
+            writable,
+            files,
+            executable,
+        }
     }
 
     /// Creates the writable directories that do not exist yet (0700): a Landlock rule needs an
@@ -139,6 +149,7 @@ pub fn restrict(plan: &Plan) -> Result<Outcome, String> {
         .handle_access(handled)
         .and_then(|ruleset| ruleset.create())
         .and_then(|ruleset| ruleset.add_rules(path_beneath_rules(&plan.writable, write)))
+        .and_then(|ruleset| ruleset.add_rules(path_beneath_rules(&plan.files, write)))
         .and_then(|ruleset| ruleset.add_rules(path_beneath_rules(&plan.executable, AccessFs::Execute)))
         .and_then(|ruleset| ruleset.restrict_self())
         .map_err(|err| format!("cannot apply the Landlock ruleset: {err}"))?;
@@ -159,6 +170,36 @@ pub fn apply(sandbox: bool, plan: &Plan) -> Result<(Outcome, Vec<(PathBuf, io::E
     }
     let failed = plan.create_dirs();
     Ok((restrict(plan)?, failed))
+}
+
+/// What [`harden`] could not do, with why; empty when it all worked.
+pub type Failures = Vec<String>;
+
+/// Makes the process non-dumpable (`PR_SET_DUMPABLE 0`) and turns core dumps off
+/// (`RLIMIT_CORE 0`), as skarn-auth does (`auth/src/harden.rs`): the helper holds Wi-Fi passwords
+/// and Bluetooth PINs while the user types them (05 §4.2), and another process of the user must
+/// neither ptrace it, nor read its memory through `/proc`, nor find its secrets in a core file.
+/// `/proc/<pid>/{comm,stat,status,cmdline}` stay readable; `environ`, `maps`, `mem` and `fd` do
+/// not. `keep_dumpable` (the `SKARN_PANEL_DUMPABLE` seam) skips both, for the headless suite's
+/// reads of the helper's environment. Runs on the main thread, before the runtime, like
+/// [`apply`]: both survive `execve` of the children the helper starts (`PR_SET_DUMPABLE` is reset
+/// to 1 by `execve`; the core limit is inherited).
+pub fn harden(keep_dumpable: bool) -> Failures {
+    let mut failures = Failures::new();
+    if keep_dumpable {
+        return failures;
+    }
+    if let Err(err) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable) {
+        failures.push(format!("cannot make the process non-dumpable: {err}"));
+    }
+    let none = rustix::process::Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    if let Err(err) = rustix::process::setrlimit(rustix::process::Resource::Core, none) {
+        failures.push(format!("cannot turn core dumps off: {err}"));
+    }
+    failures
 }
 
 /// What [`restrict`] handles on a kernel of Landlock ABI `abi`.
@@ -185,17 +226,19 @@ mod tests {
     fn the_plan_allows_the_helpers_dirs_and_the_favourites_directory() {
         let plan = Plan::new(&dirs(), Path::new("/f/sub/favourites.json"), &Seams::default());
         assert_eq!(
-            plan.writable[..6],
+            plan.writable[..7],
             [
                 PathBuf::from("/s/skarn"),
                 "/c/skarn".into(),
                 "/c/thumbnails".into(),
                 "/d/qalculate".into(),
                 "/f/sub".into(),
-                "/dev/null".into()
+                "/dev/null".into(),
+                "/dev/rfkill".into()
             ]
         );
-        assert!(plan.writable[6..].iter().all(|device| {
+        assert!(plan.files.is_empty());
+        assert!(plan.writable[7..].iter().all(|device| {
             device.parent() == Some(Path::new("/dev"))
                 && device.file_name().unwrap().to_string_lossy().starts_with("nvidia")
         }));
@@ -211,6 +254,52 @@ mod tests {
             "a relative favourites file adds nothing"
         );
         assert_eq!(plan.executable.last(), Some(&PathBuf::from("/opt/qalc")));
+    }
+
+    /// `/dev/rfkill` is writable and nothing else of `/dev` but the devices that were before it
+    /// (05 §4.1); the seam's file is a file rule, never a directory to create.
+    #[test]
+    fn the_plan_allows_rfkill() {
+        let plan = Plan::new(&dirs(), Path::new("/f/favourites.json"), &Seams::default());
+        assert!(plan.writable.contains(&PathBuf::from("/dev/rfkill")));
+        assert!(
+            plan.writable
+                .iter()
+                .filter(|path| path.starts_with("/dev"))
+                .all(|path| path == Path::new("/dev/null")
+                    || path == Path::new("/dev/rfkill")
+                    || path.file_name().unwrap().to_string_lossy().starts_with("nvidia")),
+            "{:?}",
+            plan.writable
+        );
+        let seams = Seams {
+            rfkill: Some("/run/t/rfkill".into()),
+            ..Seams::default()
+        };
+        let plan = Plan::new(&dirs(), Path::new("/f/favourites.json"), &seams);
+        assert_eq!(plan.files, [PathBuf::from("/run/t/rfkill")]);
+        assert!(
+            !plan.writable.contains(&PathBuf::from("/run/t/rfkill")),
+            "a file is not created as a directory"
+        );
+        let relative = Seams {
+            rfkill: Some("rfkill".into()),
+            ..Seams::default()
+        };
+        assert!(
+            Plan::new(&dirs(), Path::new("/f/favourites.json"), &relative)
+                .files
+                .is_empty()
+        );
+    }
+
+    /// The seam leaves the process as it is (the real hardening is checked in `tests/sandbox.rs`,
+    /// which has a main thread of its own: a test binary's process is shared by every test).
+    #[test]
+    fn the_dumpable_seam_changes_nothing() {
+        let before = rustix::process::dumpable_behavior().unwrap();
+        assert!(harden(true).is_empty());
+        assert_eq!(rustix::process::dumpable_behavior().unwrap(), before);
     }
 
     /// The ruleset never handles connecting to Unix sockets (the buses, PipeWire) nor reading.

@@ -330,6 +330,11 @@ pub async fn dispatch(
             }
             ToHelper::ClipboardCleared => router.notice(Notice::ClipboardCleared),
             ToHelper::SleepLockReady { cookie } => router.notice(Notice::SleepLockReady { cookie }),
+            ToHelper::NetConnectSecret { row, secret } => router.notice(Notice::NetConnectSecret { row, secret }),
+            ToHelper::NetConnectHidden { ssid, security, secret } => {
+                router.notice(Notice::NetConnectHidden { ssid, security, secret })
+            }
+            ToHelper::PromptSecret { prompt, secret } => router.notice(Notice::PromptSecret { prompt, secret }),
             ToHelper::Shutdown => {
                 tracing::info!("Skarn asked the helper to shut down");
                 return Exit::Normal;
@@ -366,6 +371,8 @@ mod tests {
                 icon_theme: "breeze".into(),
                 lock_on_sleep: false,
                 lock_on_logind_request: false,
+                network: None,
+                bluetooth: None,
             },
             sizes: ImageSizes::default(),
             held_images: Vec::new(),

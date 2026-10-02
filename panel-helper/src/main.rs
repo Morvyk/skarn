@@ -88,6 +88,9 @@ fn run() -> Exit {
         "the sandbox must come before the first thread"
     );
     let seams = Seams::from_env();
+    // Non-dumpable and no core files, before the first thread: the helper handles passwords
+    // (05 §4.2).
+    let hardening = sandbox::harden(seams.dumpable);
     let Some(dirs) = Dirs::from_env() else {
         eprintln!("{NAME}: neither the XDG base directories nor HOME are set");
         return Exit::Fatal;
@@ -105,6 +108,12 @@ fn run() -> Exit {
     logging::install_panic_hook();
     for warning in &logging.warnings {
         tracing::warn!("{warning}");
+    }
+    for failure in &hardening {
+        tracing::warn!("hardening: {failure}");
+    }
+    if seams.dumpable {
+        tracing::warn!("SKARN_PANEL_DUMPABLE is set: the helper stays dumpable");
     }
     for refused in &seams.refused {
         tracing::warn!("{refused}");
