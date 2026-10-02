@@ -366,7 +366,7 @@ Behaviour:
 ### B.7 Notifications and errors (g)
 `kded/notification.cpp` watches every device's `StateChanged`: on `Failed` it posts one
 notification whose text maps the **reason** enum (`NM_DEVICE_STATE_REASON_*`) to a
-sentence: e.g. NoSecrets (7) "no secrets were provided", the AuthSupplicant* group (9-12)
+sentence: e.g. NoSecrets (7) "no secrets were provided", the AuthSupplicant* group (8-11: disconnect, config failed, failed, timeout; NM's enum has UNKNOWN 0, NONE 1)
 "authorization supplicant failed / timed out", ConfigFailed (4), Dhcp* (15-17 "DHCP
 failed"), Carrier (40) "the cable was disconnected", ... (about 60 mapped values; the
 implementers should map the same ones in their own words). On `Activated` the open
