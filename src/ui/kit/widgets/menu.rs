@@ -1527,6 +1527,8 @@ mod tests {
         harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(menus.clone()))));
         let mut on = Config::default();
         on.general.panel = true;
+        // Docked: the bar's buttons are where `open` anchors the menu.
+        on.panel.floating = false;
         harness.state.apply_panel_config(&Config::default(), &on);
         harness.dispatch();
         Some((harness, menus))
