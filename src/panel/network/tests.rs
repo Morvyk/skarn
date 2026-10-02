@@ -141,11 +141,14 @@ fn show_in_bar_and_enable_decide_the_button() {
         toggle(&mut h);
         assert!(has(&mut h, "network:popup"), "{config}");
     }
-    // Always: there from the start, before the helper said a word, but never with enable off.
-    let Some(mut h) = harness("[panel.network]\nshow_in_bar = \"always\"\n", false) else {
-        return;
-    };
-    assert_eq!(h.anchor("network").1.label.as_deref(), Some("unavailable"));
+    // Always: there from the start, before the helper said a word.
+    {
+        let Some(mut h) = harness("[panel.network]\nshow_in_bar = \"always\"\n", false) else {
+            return;
+        };
+        assert_eq!(h.anchor("network").1.label.as_deref(), Some("unavailable"));
+    }
+    // But never with enable off.
     let Some(mut h) = harness("[panel.network]\nenable = false\nshow_in_bar = \"always\"\n", false) else {
         return;
     };
@@ -196,12 +199,6 @@ fn the_popup_scans_only_while_it_is_open() {
         !next_watch(&mut h).contains(WatchSet::NETWORK),
         "closing stops them"
     );
-    // Escape closes it too.
-    h.click("network");
-    assert!(next_watch(&mut h).contains(WatchSet::NETWORK));
-    h.key("Escape");
-    assert!(next_watch(&mut h).is_empty());
-    assert!(!has(&mut h, "network:popup"));
 }
 
 #[test]

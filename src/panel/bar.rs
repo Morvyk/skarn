@@ -495,7 +495,7 @@ mod tests {
         let notifications = bare.place(Slot::Notifications).unwrap().rect;
         assert_eq!(
             notifications.loc.x + notifications.size.w + RIGHT_GAP,
-            x_of(&bare, Slot::Mixer)
+            x_of(&bare, Slot::Network)
         );
 
         // Pills off: the divider follows the launcher.

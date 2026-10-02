@@ -134,4 +134,38 @@ mod tests {
         outbox.clear();
         assert!(outbox.is_empty());
     }
+
+    /// A password left in the outbox goes to the helper once, as the secret message and nothing
+    /// else (`FakeHelper` checks every message for it), and the outbox is empty after.
+    #[test]
+    fn a_password_in_the_outbox_goes_out_once_as_a_secret() {
+        use crate::panel::testkit::PanelHarness;
+
+        let Some(mut h) = PanelHarness::new() else { return };
+        h.helper.watch_secret("skarn-test-password");
+        h.state
+            .panel
+            .ui
+            .world
+            .secrets
+            .net_connect(NetRowId(7), Secret::from_bytes(b"skarn-test-password").unwrap());
+        h.state.panel_apply();
+        assert!(h.state.panel.ui.world.secrets.is_empty());
+        loop {
+            match h.helper_next() {
+                ToHelper::NetConnectSecret { row, secret } => {
+                    assert_eq!(row, NetRowId(7));
+                    assert_eq!(secret.expose(), b"skarn-test-password");
+                    break;
+                }
+                other => assert!(!format!("{other:?}").contains("skarn-test-password")),
+            }
+        }
+        // A message that carries no secret is refused, and a secret with a NUL breaks a bound.
+        assert!(!h.state.panel_send_secret(ToHelper::Shutdown));
+        assert!(!h.state.panel_send_secret(ToHelper::PromptSecret {
+            prompt: PromptRef::Bt(PromptId(1)),
+            secret: Secret::from_bytes(b"1\x002").unwrap(),
+        }));
+    }
 }

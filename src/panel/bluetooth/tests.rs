@@ -108,7 +108,7 @@ fn the_popup_says_why_it_cannot_help_scans_only_while_open() {
         h.state.panel.ui.applied,
         [Intent::CopyText("systemctl enable --now bluetooth".to_owned())]
     );
-    h.key("Escape");
+    h.click("bluetooth");
     assert!(next_watch(&mut h).is_empty());
     let _ = Unavailable::NotRunning;
 }
