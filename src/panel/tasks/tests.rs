@@ -446,7 +446,7 @@ fn the_overflow_holds_the_rest_and_menus_open_above_their_cells() {
     };
     assert_eq!(*owner, PopupId::TaskMenu(hidden.clone()));
     assert_eq!(output, fixtures::OUTPUT);
-    assert_eq!(*anchor, rect(overflow.loc.x, 720 - 46, 40, 46));
+    assert_eq!(*anchor, rect(overflow.loc.x + 8, 720 - 8 - 46, 40, 46));
 
     // A right click on a cell of the bar: its menu above that cell.
     let first = task_widget("app.n0");
@@ -455,7 +455,7 @@ fn the_overflow_holds_the_rest_and_menus_open_above_their_cells() {
         panic!("{intents:?}");
     };
     let cell = frame.hits.iter().find(|hit| hit.id == first).unwrap().rect;
-    assert_eq!(*anchor, rect(cell.loc.x, 720 - 46, 40, 46));
+    assert_eq!(*anchor, rect(cell.loc.x + 8, 720 - 8 - 46, 40, 46));
     assert_eq!(model.item(CLOSE).map(|item| item.label.as_str()), Some("Close window"));
     // Its outcome: the item chosen, for the group it was opened for.
     let chosen = ui.components[index].menu_outcome(

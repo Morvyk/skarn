@@ -115,6 +115,7 @@ pub struct SessionBuilder {
     binds: Vec<(String, String)>,
     xwayland: bool,
     portal: bool,
+    floating_bar: bool,
     quickshell: Option<PathBuf>,
     quickshell_env: Vec<(OsString, OsString)>,
     parent_env: Option<Env>,
@@ -151,6 +152,7 @@ impl SessionBuilder {
             binds: Vec::new(),
             xwayland: false,
             portal: false,
+            floating_bar: false,
             quickshell: None,
             quickshell_env: Vec::new(),
             parent_env: None,
@@ -275,6 +277,14 @@ impl SessionBuilder {
     /// waits until both helpers are `running`.
     pub fn panel(mut self) -> SessionBuilder {
         self.panel = true;
+        self
+    }
+
+    /// Keeps the panel's default floating bar. A panel session is docked (`[panel] floating =
+    /// false`) unless this is asked for, so the scenarios that count the strip's pixels read the
+    /// same bar whatever the product's default is; a `[panel]` snippet still overrides either.
+    pub fn floating_bar(mut self) -> SessionBuilder {
+        self.floating_bar = true;
         self
     }
 
@@ -515,6 +525,9 @@ impl SessionBuilder {
             wallpaper.insert("folder".into(), text(&panel.wallpapers));
             let mut panel_table = toml::Table::new();
             panel_table.insert("wallpaper".into(), wallpaper.into());
+            if !self.floating_bar {
+                panel_table.insert("floating".into(), false.into());
+            }
             config["general"]
                 .as_table_mut()
                 .unwrap()

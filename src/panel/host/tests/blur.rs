@@ -36,9 +36,15 @@ struct World {
     scale: f64,
 }
 
-/// A 640x480 output at `scale` with the panel on, `effects` as `[panel.effects]` and `decorations`
-/// as `[decorations]` TOML, the wallpaper a [`TestSurface::Split`].
+/// A 640x480 output at `scale` with the panel on and its bar docked, `effects` as
+/// `[panel.effects]` and `decorations` as `[decorations]` TOML, the wallpaper a
+/// [`TestSurface::Split`].
 fn world(scale: f64, effects: &str, decorations: &str) -> Option<World> {
+    world_in(scale, effects, decorations, "floating = false\n")
+}
+
+/// [`world`] with `panel` as the keys of `[panel]`.
+fn world_in(scale: f64, effects: &str, decorations: &str, panel: &str) -> Option<World> {
     let mut harness = Harness::new()?;
     if let Err(why) = headless_for_tests(&mut harness.state) {
         eprintln!("skipped: {why}");
@@ -62,7 +68,7 @@ fn world(scale: f64, effects: &str, decorations: &str) -> Option<World> {
     let source = Rc::new(TestSource::default());
     harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
     let effects = effects.replace('[', "[panel.effects.");
-    let text = format!("[decorations]\n{decorations}\n{effects}");
+    let text = format!("[panel]\n{panel}\n[decorations]\n{decorations}\n{effects}");
     let mut config = crate::config::parse(&text).unwrap_or_else(|err| panic!("the test config parses: {err}"));
     config.general.panel = true;
     harness.state.config = config.clone();
@@ -377,7 +383,7 @@ fn error_against_reference(
     params: &crate::effects::BlurParams,
     inset: i32,
     over: Option<([f32; 3], f32)>,
-    shadow: Option<Rectangle<i32, Physical>>,
+    shadow: Option<(Rectangle<i32, Physical>, ShadowStyle)>,
 ) -> f32 {
     let color = surface_of(&world.harness, &world.output).color.state;
     let plan = BlurPlan::new(params.size, params.passes, world.scale);
@@ -400,9 +406,8 @@ fn error_against_reference(
         while x < region.loc.x + region.size.w - inset {
             let c = model.at((x - rs.loc.x) as usize, (y - rs.loc.y) as usize);
             let mut expected = from_working(&color, look_reference(c, &look, (x as u32, y as u32)));
-            if let Some(card) = shadow {
-                // The card's shadow is drawn over the blur (black, POPUP's alpha, blurred box).
-                let style = ShadowStyle::POPUP;
+            if let Some((card, style)) = shadow {
+                // The card's shadow is drawn over the blur (black, the style's alpha, blurred box).
                 let f = world.scale as f32;
                 let rect = [
                     card.loc.x as f32,
@@ -443,7 +448,7 @@ fn transparent() -> &'static str {
     "panel_background = \"#00000000\"\npanel_card = \"#00000000\"\npanel_border = \"#00000000\"\n"
 }
 
-fn bar_case(scale: f64, shadow: bool) {
+fn bar_case(scale: f64) {
     let Some(mut world) = world(scale, "[bar]\nblur = true\n", transparent()) else {
         return;
     };
@@ -459,14 +464,6 @@ fn bar_case(scale: f64, shadow: bool) {
     let beneath = screen(&mut world, &mut socket);
     let on = crate::config::parse("[panel.effects.bar]\nblur = true\n").unwrap();
     world.harness.state.effects_apply_config(&on);
-    if shadow {
-        world
-            .harness
-            .state
-            .panel
-            .host
-            .update(bar, |spec| spec.shadow = Some(ShadowStyle::POPUP));
-    }
     let shown = screen(&mut world, &mut socket);
     let error = error_against_reference(
         &world,
@@ -476,12 +473,9 @@ fn bar_case(scale: f64, shadow: bool) {
         &fx.blur,
         (3.0 * scale) as i32,
         None,
-        shadow.then_some(region),
+        None,
     );
-    eprintln!(
-        "bar at {scale}, shadow {shadow}: {:.2}/255 off the reference",
-        error * 255.0
-    );
+    eprintln!("bar at {scale}: {:.2}/255 off the reference", error * 255.0);
     assert!(error <= 2.0 / 255.0, "{:.2}/255", error * 255.0);
     // It is a blur: the split's edge is not sharp inside the bar.
     let mid = region.loc.y + region.size.h / 2;
@@ -489,24 +483,72 @@ fn bar_case(scale: f64, shadow: bool) {
     assert!((left[0] - edge[0]).abs() > 0.02, "{left:?} {edge:?}");
 }
 
+/// A floating bar: its card's blur and its own shadow (the theme's, [`ShadowStyle::bar`]) read
+/// back as the reference inside the card, away from the rounded corners.
+fn floating_bar_case(scale: f64) {
+    let panel = "floating = true\nmargin = 8\nradius = 14\n";
+    let Some(mut world) = world_in(scale, "[bar]\nblur = true\n", transparent(), panel) else {
+        return;
+    };
+    let mut socket = TestSocket::connect(&mut world.harness, "efx10-float");
+    let bar = world.harness.state.panel.host.bar(HEADLESS).unwrap();
+    let rect = world.harness.state.panel.host.rect(bar).unwrap();
+    // The card is inset by the margin at the sides and the bottom; the host drew the shape.
+    let (w, h) = ((640.0 / scale).round() as i32, (480.0 / scale).round() as i32);
+    assert_eq!(rect, Rectangle::new((8, h - 8 - 46).into(), (w - 16, 46).into()));
+    let spec = world.harness.state.panel.host.spec(bar).unwrap().clone();
+    assert_eq!(spec.corner_radii, [14.0; 4]);
+    assert_eq!(spec.shadow, Some(ShadowStyle::bar(14.0)));
+    let region = physical_rect((0, 0).into(), rect, Scale::from(scale));
+    let fx = world.harness.state.panel.host.effects(bar).unwrap().clone();
+    assert!(fx.blur.xray && fx.blurred());
+    // What is beneath the card is the wallpaper alone: the same scene with the blur off and the
+    // bar docked (a transparent strip, no shadow).
+    let text = format!("[panel]\n{panel}\n[decorations]\n{}", transparent());
+    let floating = crate::config::parse(&format!("{text}\n[panel.effects.bar]\nblur = true\n")).unwrap();
+    let mut docked = crate::config::parse(&format!("{text}\n[panel.effects.bar]\nblur = false\n")).unwrap();
+    docked.panel.floating = false;
+    docked.general.panel = true;
+    let mut floating = floating;
+    floating.general.panel = true;
+    world.harness.state.apply_panel_config(&floating, &docked);
+    world.harness.state.effects_apply_config(&docked);
+    let beneath = screen(&mut world, &mut socket);
+    world.harness.state.apply_panel_config(&docked, &floating);
+    world.harness.state.effects_apply_config(&floating);
+    let shown = screen(&mut world, &mut socket);
+    let error = error_against_reference(
+        &world,
+        &shown,
+        &beneath,
+        region,
+        &fx.blur,
+        (17.0 * scale) as i32,
+        None,
+        Some((region, ShadowStyle::bar(14.0))),
+    );
+    eprintln!("floating bar at {scale}: {:.2}/255 off the reference", error * 255.0);
+    assert!(error <= 2.0 / 255.0, "{:.2}/255", error * 255.0);
+}
+
+#[test]
+fn a_blurred_floating_bar_reads_back_the_reference_at_scale_1() {
+    floating_bar_case(1.0);
+}
+
+#[test]
+fn a_blurred_floating_bar_reads_back_the_reference_at_scale_1_5() {
+    floating_bar_case(1.5);
+}
+
 #[test]
 fn a_blurred_bar_reads_back_the_reference_at_scale_1() {
-    bar_case(1.0, false);
-}
-
-#[test]
-fn a_blurred_bar_with_a_shadow_reads_back_the_reference_at_scale_1() {
-    bar_case(1.0, true);
-}
-
-#[test]
-fn a_blurred_bar_with_a_shadow_reads_back_the_reference_at_scale_1_5() {
-    bar_case(1.5, true);
+    bar_case(1.0);
 }
 
 #[test]
 fn a_blurred_bar_reads_back_the_reference_at_scale_1_5() {
-    bar_case(1.5, false);
+    bar_case(1.5);
 }
 
 fn popup_case(scale: f64, shadow: bool) {
@@ -543,7 +585,7 @@ fn popup_case(scale: f64, shadow: bool) {
         &fx.blur,
         (48.0 * scale) as i32,
         Some(([0x30, 0x60, 0x90].map(|v| v as f32 / 255.0), 102.0 / 255.0)),
-        shadow.then_some(region),
+        shadow.then_some((region, ShadowStyle::POPUP)),
     );
     eprintln!("popup at {scale}: {:.2}/255 off the reference", error * 255.0);
     assert!(error <= 2.0 / 255.0, "{:.2}/255", error * 255.0);

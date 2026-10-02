@@ -867,6 +867,16 @@ position = "bottom"
 # The bar's height in logical pixels, 32 ... 96. Maximized windows fit above it.
 height = 46
 
+# A floating bar: a rounded card with `margin` logical pixels (0 ... 64) between it and
+# the output's sides and bottom edge, the desktop showing around it and clicks in the
+# gap reaching what is below. Maximized windows fit above the bar and its gap
+# (height + margin). `radius` is the card's corner radius in logical pixels (0 ... 64,
+# at most half the height). false is the docked strip along the whole edge: margin and
+# radius then do nothing.
+floating = true
+margin = 8
+radius = 14
+
 # The panel's font: a family name as fc-list shows it ("" = fontconfig's monospace
 # font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are
 # Nerd Font glyphs: without a Nerd Font they show as boxes. A family that is not

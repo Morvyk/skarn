@@ -93,7 +93,7 @@ use smithay::{
 pub use self::anchors::{Anchor, AnchorSpec, AnchorState};
 pub use self::input::ShellHit;
 #[allow(unused_imports)]
-pub use self::place::{CrossAlign, Edge, Place, ToastStack};
+pub use self::place::{BarShape, CrossAlign, Edge, Place, ToastStack};
 use super::{stats::PanelStats, theme::PanelTheme};
 use crate::{
     decor::{Decorations, Rgba},
@@ -179,6 +179,17 @@ impl ShadowStyle {
         color: Rgba::rgba(0, 0, 0, 102),
         radii: [8.0; 4],
     };
+
+    /// A floating bar of corner `radius`: the popups' shadow, a little tighter and closer, as
+    /// the bar is always on screen.
+    pub fn bar(radius: f32) -> ShadowStyle {
+        ShadowStyle {
+            blur: 8.0,
+            offset: (0, 2),
+            radii: [radius; 4],
+            ..ShadowStyle::POPUP
+        }
+    }
 
     /// Toasts: σ 8.
     pub const TOAST: ShadowStyle = ShadowStyle {
@@ -1073,7 +1084,7 @@ impl ShellHost {
         let bounds = Rectangle::from_size(known.size);
         Some(place::place(
             &Place::BarStrip,
-            (known.size.w, theme.bar_height).into(),
+            (known.size.w, theme.bar_shape().reserved()).into(),
             bounds,
             None,
         ))
@@ -1118,7 +1129,7 @@ impl ShellHost {
         }
         let kit = theme.kit();
         let bounds = Rectangle::from_size(known.size);
-        let spec = surface.spec.clone();
+        let mut spec = surface.spec.clone();
         let state = surface.state.clone();
         let mut measure = TextMeasure::new(deco, &mut self.measure);
         let mut cx = LayoutCx {
@@ -1130,15 +1141,33 @@ impl ShellHost {
             scale: known.scale,
         };
         let asked = match spec.place {
-            Place::BarStrip => Size::from((known.size.w, theme.bar_height)),
+            Place::BarStrip => Size::from((known.size.w, theme.bar_shape().reserved())),
             Place::Cover => known.size,
             _ => source.size(id, &mut cx),
         };
-        let placed = place::place(&spec.place, asked, bounds, bar);
+        let mut placed = place::place(&spec.place, asked, bounds, bar);
+        // The bar's card inside its strip, and what shapes it: the shadow and the blurred
+        // backdrop follow the theme, so a reload needs no other hook.
+        let shape = theme.bar_shape();
+        let corner = if spec.band == Band::Bar && shape.floating {
+            placed = shape.card(placed);
+            shape.corner(placed)
+        } else {
+            0.0
+        };
         let mut frame = source.layout(id, placed.size, &mut cx);
         frame.size = placed.size;
         match spec.band {
-            Band::Bar => backdrop(&mut frame, STRIP, theme.bar, Some(theme.border)),
+            Band::Bar if shape.floating => {
+                float_backdrop(&mut frame, STRIP, theme.bar, theme.border, corner);
+                spec.shadow = Some(ShadowStyle::bar(corner));
+                spec.corner_radii = [corner; 4];
+            }
+            Band::Bar => {
+                backdrop(&mut frame, STRIP, theme.bar, Some(theme.border));
+                spec.shadow = None;
+                spec.corner_radii = [0.0; 4];
+            }
             Band::Wallpaper => backdrop(&mut frame, DESKTOP, theme.desktop, None),
             _ => {}
         }
@@ -1146,6 +1175,9 @@ impl ShellHost {
         stats.layouts += 1;
         let serial = self.layouts;
         let surface = self.surfaces.get_mut(&id).expect("looked up above");
+        if spec.band == Band::Bar {
+            (surface.spec.shadow, surface.spec.corner_radii) = (spec.shadow, spec.corner_radii);
+        }
         surface.rect = Some(placed);
         surface.stale = false;
         if due {
@@ -1218,6 +1250,22 @@ fn backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Option<Rgba>) {
     if let Some(edge) = edge {
         back.fill((id, 1), rect(0, 0, bounds.size.w, 1.min(bounds.size.h)), edge, [0.0; 4]);
     }
+    back.prims.append(&mut frame.prims);
+    frame.prims = back.prims;
+}
+
+/// The floating bar's card: `edge` for a 1 px border, `color` inside it, both rounded by
+/// `radius` (the popups' card, `launcher`'s). The host draws them, as it does the docked strip.
+fn float_backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Rgba, radius: f32) {
+    let mut back = Frame::new(frame.size);
+    let bounds = frame.bounds();
+    back.fill((id, 0), bounds, edge, [radius; 4]);
+    back.fill(
+        (id, 1),
+        crate::ui::kit::inset(bounds, 1),
+        color,
+        [(radius - 1.0).max(0.0); 4],
+    );
     back.prims.append(&mut frame.prims);
     frame.prims = back.prims;
 }

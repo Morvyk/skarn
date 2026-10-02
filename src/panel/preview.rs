@@ -131,14 +131,28 @@ struct BarScene {
 }
 
 impl BarScene {
+    /// The default bar: floating.
     fn new(decorations: &DecorationsConfig, output: &PreviewOutput) -> BarScene {
-        let theme = PanelTheme::from_config(decorations, &PanelConfig::default(), 1);
+        BarScene::with_config(decorations, PanelConfig::default(), output)
+    }
+
+    /// The docked bar (`floating = false`).
+    fn docked(decorations: &DecorationsConfig, output: &PreviewOutput) -> BarScene {
+        let config = PanelConfig {
+            floating: false,
+            ..PanelConfig::default()
+        };
+        BarScene::with_config(decorations, config, output)
+    }
+
+    fn with_config(decorations: &DecorationsConfig, config: PanelConfig, output: &PreviewOutput) -> BarScene {
+        let theme = PanelTheme::from_config(decorations, &config, 1);
         let now = Duration::from_secs(10);
         let mut host = ShellHost::new();
         host.set_output(fixtures::OUTPUT, output.logical(), output.scale, OutputView::default());
         let bar = host.open(SurfaceSpec::bar(fixtures::OUTPUT), now);
         let mut ui = PanelUi::default();
-        let mut world = World::new(theme.clone(), PanelConfig::default());
+        let mut world = World::new(theme.clone(), config);
         world.desk = fixtures::desk();
         world.wall = fixtures::wall(now);
         ui.world = world;
@@ -347,7 +361,8 @@ pub(crate) fn run(
     golden::finish(report)
 }
 
-/// The bar scenes at `output`: `panel-bar` and `panel-bar-hover`, with their checks.
+/// The bar scenes at `output`: `panel-bar` and `panel-bar-hover` (the floating bar, the default)
+/// and `panel-bar-docked` and `panel-bar-docked-hover` (`floating = false`), with their checks.
 pub(crate) fn preview_bar(
     renderer: &mut VulkanRenderer,
     decorations: &DecorationsConfig,
@@ -355,14 +370,33 @@ pub(crate) fn preview_bar(
     dir: &Path,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
-    let name = output.name("panel-bar");
-    let hover_name = output.name("panel-bar-hover");
+    bar_scenes(renderer, decorations, output, dir, report, true)?;
+    bar_scenes(renderer, decorations, output, dir, report, false)
+}
+
+fn bar_scenes(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+    floating: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (name, hover_name) = if floating {
+        (output.name("panel-bar"), output.name("panel-bar-hover"))
+    } else {
+        (output.name("panel-bar-docked"), output.name("panel-bar-docked-hover"))
+    };
     let host_size = output.logical();
     let scale = Scale::from(output.scale);
     let mut deco = Decorations::new(decorations);
     // The preview may wait for the fonts; the panel never does.
     deco.text_renderer();
-    let mut scene = BarScene::new(decorations, output);
+    let mut scene = if floating {
+        BarScene::new(decorations, output)
+    } else {
+        BarScene::docked(decorations, output)
+    };
 
     let started = std::time::Instant::now();
     scene.settle(&mut deco);
@@ -417,12 +451,15 @@ pub(crate) fn preview_bar(
     let launcher = scene.widget(LAUNCHER);
     let clock = scene.widget(CLOCK);
     let bar = Rectangle::new(scene.origin(), scene.frame().size);
+    // A floating bar's card is 8 px in from the sides and the bottom.
+    let gap = if floating { 8 } else { 0 };
     report.check(
         &format!("{name}: the bar's items"),
         bar.size.h == 46
-            && bar.loc.y + bar.size.h == host_size.h
-            && launcher.loc.x == 4
-            && clock.loc.x + clock.size.w == host_size.w - 4
+            && bar.loc.y + bar.size.h == host_size.h - gap
+            && bar.loc.x == gap
+            && launcher.loc.x == gap + 4
+            && clock.loc.x + clock.size.w == host_size.w - gap - 4
             && scene.frame().hits.len() == 1 + 4 + 4 + 1 + 1 + 1 + 1,
         format!(
             "bar {bar:?}, launcher {launcher:?}, clock {clock:?}, {} hits",

@@ -415,7 +415,7 @@ source lays it out at the size it was given and its content scrolls.
 
 | `Place` | Where |
 |---------|-------|
-| `BarStrip` | the output's bottom strip, full width, as tall as the card asks |
+| `BarStrip` | the output's bottom strip, full width, as tall as the card asks: the bar's `reserved` height, `height + margin` while it floats. The bar's card is `BarShape::card` of it |
 | `Anchored { anchor, edge, gap, align }` | on `edge`'s side (`Above`, `Below`, `Left`, `Right`) of a rectangle, `gap` away (negative overlaps), lined up as `CrossAlign::{Centre, Start, End}` says; flips to the side with room, else the asked side cut to what it has |
 | `AtPoint { point, offset }` | at a point plus offset, mirrored on an axis that would cross the far edge |
 | `Centred` | centred in the work area (the output without the strip) |
@@ -452,7 +452,13 @@ draws nothing but the host's own parts.
 
 ### 9.5 What the host draws itself
 
-The bar's strip (`panel_background` plus a 1 px `panel_border` on top), the wallpaper's backdrop
+The bar's card and the wallpaper's backdrop are the host's too. A docked bar is the strip
+(`panel_background` plus a 1 px `panel_border` on top); a floating one (`BarShape`, from `[panel]
+floating`, `margin`, `radius` through the theme) is the card inset by `margin` at the sides and the
+bottom, a 1 px `panel_border` ring round `panel_background`, both rounded by `radius` cut to half
+the height, with a `ShadowStyle::bar` shadow (sigma 8, 2 px down) and the blurred backdrop clipped to
+the same radii; the host sets the surface's shadow and `corner_radii` at every layout from the theme,
+and the surface's rectangle, the pointer's hit region, is the card. The wallpaper's backdrop
 (`panel_desktop`), and every surface's **shadow** (`SurfaceSpec::shadow`). The shadow is a
 `Prim::Shadow` of the whole card that the painter draws behind the frame's own primitives
 (`Painter::paint_under`), so it is the last of the surface's elements, fades and slides with it and
@@ -540,10 +546,11 @@ at the minute; the font loader and the host's flush have pings. Each fire counts
 
 ### 9.9 Zone
 
-The bar's strip is subtracted from the windows' work area in `Skarn::work_area`, the one place every
+The bar's strip (`BarShape::reserved` tall: the card and, while floating, the gap under it) is
+subtracted from the windows' work area in `Skarn::work_area`, the one place every
 placement, fit and IPC `outputs` ask (`panel/zone.rs`). `BarZone` keeps a height per output name,
 not a rectangle, so a mode or scale change (which has no hook) cannot leave a stale strip. When the
-strip changes (panel switched, height or `outputs` changed, an output added) maximised windows are
+strip changes (panel switched, height, `floating`, `margin` or `outputs` changed, an output added) maximised windows are
 fitted again. Layer-shell clients are still arranged by Smithay from the whole output: a client bar
 anchored to the bottom is drawn over the panel's strip and both zones are taken from the windows.
 

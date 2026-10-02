@@ -1050,8 +1050,9 @@ mod panel {
         );
     }
 
-    /// 04 §2.2's shape: the bar, the anchors back to front, the popups and toasts named by their
-    /// surface's anchor, and the lock with `internal` false until CMP.14.
+    /// 04 §2.2's shape: the bar (the card of the default floating bar, 8 px in from the sides and
+    /// the bottom), the anchors back to front, the popups and toasts named by their surface's
+    /// anchor, and the lock with `internal` false until CMP.14.
     #[test]
     fn panel_layout_has_04s_shape() {
         let Some((mut h, source)) = harness() else {
@@ -1061,14 +1062,14 @@ mod panel {
         let buttons: Vec<Value> = (0..3)
             .map(|n| {
                 let button = bar_button_rect(n);
-                let at = Rectangle::new((button.loc.x, 674 + button.loc.y).into(), button.size);
+                let at = Rectangle::new((8 + button.loc.x, 666 + button.loc.y).into(), button.size);
                 json!({ "key": format!("button:{n}"), "rect": json_rect(at), "state": [] })
             })
             .collect();
         assert_eq!(
             layout,
             json!({
-                "bar": {"x": 0, "y": 674, "width": 1280, "height": 46},
+                "bar": {"x": 8, "y": 666, "width": 1264, "height": 46},
                 "anchors": buttons,
                 "popups": [],
                 "toasts": [],

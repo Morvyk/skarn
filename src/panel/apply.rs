@@ -897,7 +897,8 @@ mod tests {
         assert_eq!(keys.last().map(String::as_str), Some("clock"));
         let (output, launcher) = h.anchor("launcher");
         assert_eq!(output, OUT);
-        // The whole height of the 46 px bar at the bottom of the 720 px output, 4 from its edge.
+        // The whole height of the 46 px floating bar, 8 px above the bottom of the 720 px output,
+        // its card 8 px in from the side and the launcher 4 from the card's edge.
         assert_eq!(
             (
                 launcher.rect.loc.x,
@@ -905,7 +906,7 @@ mod tests {
                 launcher.rect.size.w,
                 launcher.rect.size.h
             ),
-            (4, 720 - 46, 46, 46)
+            (8 + 4, 720 - 8 - 46, 46, 46)
         );
 
         // The click reaches the launcher's button, which asks for its popup on this output.

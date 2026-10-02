@@ -294,22 +294,28 @@ impl CellView {
 /// Where the cells of one bar were drawn (bar-local), and what did not fit.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Placed {
-    /// The bar's height, to put its rectangles on the output.
-    bar_height: i32,
+    /// Where the bar's card is on the output, to put its rectangles there.
+    bar: Rect,
     cells: Vec<(String, Rect)>,
     overflow: Option<Rect>,
     hidden: Vec<String>,
 }
 
-/// `r` on the bar of `cx.output` (bar-local) in the output's coordinates: the bar runs along the
-/// output's bottom edge.
-fn on_output(cx: &Cx<'_>, r: Rect, bar_height: i32) -> Rect {
-    let height = cx
-        .desk
-        .output(cx.output)
-        .map_or(bar_height, |output| output.logical.size.h);
-    let y = height - bar_height.min(height);
-    rect(r.loc.x, r.loc.y + y, r.size.w, r.size.h)
+/// The bar's card on `cx.output`: the strip along its bottom edge (what the host placed) less
+/// the floating bar's margins.
+fn bar_card(cx: &Cx<'_>) -> Rect {
+    let shape = cx.theme.bar_shape();
+    let (w, h) = cx.desk.output(cx.output).map_or((0, shape.reserved()), |output| {
+        (output.logical.size.w, output.logical.size.h)
+    });
+    let reserved = shape.reserved().min(h);
+    shape.card(rect(0, h - reserved, w, reserved))
+}
+
+/// `r` on the bar of `cx.output` (bar-local) in the output's coordinates, `bar` being the bar's
+/// card ([`bar_card`]).
+fn on_output(r: Rect, bar: Rect) -> Rect {
+    rect(r.loc.x + bar.loc.x, r.loc.y + bar.loc.y, r.size.w, r.size.h)
 }
 
 /// Draws the cell of `group` in `r`: its button with the icon, the veil of a minimised app, and
@@ -521,7 +527,7 @@ impl Component for Tasks {
             state: paint.state,
         };
         let mut placed = Placed {
-            bar_height: place.rect.size.h,
+            bar: bar_card(cx),
             ..Placed::default()
         };
         for (group, r) in groups.iter().zip(&place.cells) {
@@ -609,7 +615,7 @@ impl Component for Tasks {
                     return Vec::new();
                 };
                 self.menu_open = Some(group.key.clone());
-                self.menu_intents(cx, &group, on_output(cx, *r, placed.bar_height))
+                self.menu_intents(cx, &group, on_output(*r, placed.bar))
             }
             _ => group.click(cx.desk, button),
         }
@@ -649,7 +655,7 @@ impl Component for Tasks {
             return None;
         }
         let placed = self.placed.borrow().get(cx.output).cloned()?;
-        let anchor = on_output(cx, placed.overflow?, placed.bar_height);
+        let anchor = on_output(placed.overflow?, placed.bar);
         (!placed.hidden.is_empty()).then(|| {
             Box::new(OverflowPopup {
                 keys: placed.hidden,

@@ -108,7 +108,11 @@ impl Skarn {
         let mut moved = Vec::new();
         for (output, name) in outputs.iter().zip(&names) {
             let shows = self.panel.enabled && self.panel.config.outputs.includes(name);
-            let height = if shows { self.panel.theme.bar_height } else { 0 };
+            let height = if shows {
+                self.panel.theme.bar_shape().reserved()
+            } else {
+                0
+            };
             if self.panel.zone.set(name, height) {
                 moved.push(output);
             }
@@ -196,10 +200,11 @@ mod tests {
         harness.dispatch();
     }
 
-    /// `config` with the panel on (or off).
+    /// `config` with the panel on (or off), the bar docked: the strip is its 46 px.
     fn panel(on: bool, config: &Config) -> Config {
         let mut config = config.clone();
         config.general.panel = on;
+        config.panel.floating = false;
         config
     }
 
@@ -259,6 +264,48 @@ mod tests {
         assert_eq!(harness.state.work_area(&output), Some(whole));
         assert_eq!(harness.state.work_area(&second), Some(rect(1280, 0, 800, 600)));
         assert_eq!(asked_height(&window), tall);
+    }
+
+    #[test]
+    fn a_floating_bar_reserves_its_gap_and_the_windows_follow_every_key() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
+        let off = Config::default();
+        // The default is floating: the 46 px card and the 8 px gap under it are the zone.
+        let mut on = off.clone();
+        on.general.panel = true;
+        assert!(on.panel.floating);
+        apply(&mut harness, &off, &on);
+        assert_eq!(harness.state.panel.zone.height("OUT-1"), 54);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 666)));
+
+        // A wider gap takes more, and so does a taller bar; the radius moves nothing.
+        let mut wider = on.clone();
+        wider.panel.margin = 20;
+        apply(&mut harness, &on, &wider);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 654)));
+        let mut round = wider.clone();
+        round.panel.radius = 4;
+        apply(&mut harness, &wider, &round);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 654)));
+        let mut taller = round.clone();
+        taller.panel.height = 60;
+        apply(&mut harness, &round, &taller);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 640)));
+
+        // Docked again, the margin does nothing: the strip is the bar's height.
+        let mut docked = taller.clone();
+        docked.panel.floating = false;
+        apply(&mut harness, &taller, &docked);
+        assert_eq!(harness.state.panel.zone.height("OUT-1"), 60);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 660)));
+        // A zero margin, floating, takes the bar's height alone.
+        let mut flush = taller.clone();
+        flush.panel.margin = 0;
+        apply(&mut harness, &docked, &flush);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 660)));
     }
 
     #[test]

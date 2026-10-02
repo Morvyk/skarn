@@ -453,7 +453,7 @@ How workspaces behave is `docs/WORKSPACES.md`.
 | `vrr` | object | `{supported, mode: "off" \| "on" \| "auto", active}` |
 | `hdr` | object | `{capable, mode: "off" \| "on" \| "auto", active, sdr_white (cd/m²), sdr_transfer: "gamma22" \| "srgb"}`; `active` is whether it is in HDR (PQ) mode now |
 | `brightness` | number | final software brightness, 0.05–1.0 (default 1.0); distinct from hardware brightness and HDR SDR white |
-| `work_area` | Rect | `logical` minus the exclusive zones of layer surfaces |
+| `work_area` | Rect | `logical` minus the exclusive zones of layer surfaces and, with the native panel on, its bar's strip: `height` for a docked bar, `height + margin` for a floating one (the default) |
 | `active_workspace` | string \| null | the numbered workspace it shows |
 | `special_workspace` | string \| null | the special workspace shown over it |
 | `workspaces` | [string] | the workspaces on it, numbered ones in order, then special ones by name |

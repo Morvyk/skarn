@@ -1360,6 +1360,16 @@ default = "\"monday\""
 choices = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 [[field]]
+path = ["panel", "floating"]
+kind = "bool"
+page = "Panel"
+label = "Floating bar"
+help = "A floating bar: a rounded card with the margin between it and the output's sides and bottom edge, the desktop showing around it and clicks in the gap reaching what is below. false is the docked strip along the whole edge: margin and radius then do nothing."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
 path = ["panel", "font"]
 kind = "font"
 page = "Panel"
@@ -1443,6 +1453,18 @@ help = "What runs applications that need a terminal (Terminal=true in their .des
 sample = "\"\""
 source = "src/panel/config.rs"
 default = "\"\""
+
+[[field]]
+path = ["panel", "margin"]
+kind = "integer"
+page = "Panel"
+label = "Floating margin"
+help = "The floating bar's gap to the output's sides and bottom edge in logical pixels, 0 ... 64. Maximized windows fit above the bar and its gap (height + margin). Only with floating = true."
+sample = "8"
+source = "src/panel/config.rs"
+default = "8"
+min = 0
+max = 64
 
 [[field]]
 path = ["panel", "mixer", "max_volume"]
@@ -1576,6 +1598,18 @@ sample = "\"bottom\""
 source = "src/panel/config.rs"
 default = "\"bottom\""
 choices = ["bottom"]
+
+[[field]]
+path = ["panel", "radius"]
+kind = "integer"
+page = "Panel"
+label = "Floating radius"
+help = "The floating bar's corner radius in logical pixels, 0 ... 64 (at most half the bar's height). Its blur follows it. Only with floating = true."
+sample = "14"
+source = "src/panel/config.rs"
+default = "14"
+min = 0
+max = 64
 
 [[field]]
 path = ["panel", "sandbox"]

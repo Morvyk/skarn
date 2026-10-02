@@ -78,9 +78,12 @@ reload at once; `sandbox` and `polkit_agent` apply when the helpers next start.
 
 ## The bar
 
-One bar, full width, on the **bottom** edge of every output (`[panel] outputs` limits which), 46
-logical pixels tall (`height`, 32 to 96; 69 physical pixels at scale 1.5). Maximised windows and new
-windows fit above it, and a fullscreen window covers it. Left to right:
+One bar on the **bottom** edge of every output (`[panel] outputs` limits which), 46 logical pixels
+tall (`height`, 32 to 96; 69 physical pixels at scale 1.5). By default it **floats**: a rounded card
+(`radius`, 14) that keeps `margin` (8) logical pixels from the output's sides and bottom edge, with a
+1 px `panel_border` line and a soft shadow, the desktop showing around it. `floating = false` is the
+docked bar: one strip along the whole edge, a 1 px line along its top, no rounding and no shadow.
+Maximised windows and new windows fit above it, and a fullscreen window covers it. Left to right:
 
 1. the **launcher** button, then the **workspace pills** (`workspace_pills`), a divider and the
    **open applications**;
@@ -88,7 +91,23 @@ windows fit above it, and a fullscreen window covers it. Left to right:
    bell**, the **volume** button, the **control centre** button and the **clock** at the far right.
 
 The bar has one strip and one exclusive zone: a layer-shell bar of your own anchored to the bottom is
-drawn over the native one, and windows keep clear of both. The bar, toasts and popups are part of
+drawn over the native one, and windows keep clear of both.
+
+**The floating bar's geometry.** The zone (the strip) is the output's bottom `height + margin` rows,
+full width: the card and the gap under it, so maximised and new windows end above the gap, as KDE's
+floating panels do, and `work_area` in `skarn msg outputs` is the output less that strip. The card is
+the strip less `margin` at both sides and at the bottom, and it is all that takes the pointer: a
+click, a hover or the wheel in the gap goes to whatever is below it (a window's resize handle at the
+screen's bottom edge, the wallpaper), and the panel's cursor shows only over the card. Popups,
+tooltips and toasts keep off the whole strip: they sit 5 px above the card's top (the toasts 10 px
+from the right edge), and a popup's side is kept 8 px from the output's edge as before. Sizes are
+logical pixels and each corner of the card is rounded to whole physical pixels, so at 1.5 the 8 px
+gap is 12 physical pixels and the card, its shadow and its blur share their edges. `radius` is cut
+to half the height (a pill) and is the radius of the blur too: `[panel.effects.bar] blur = true`
+blurs the card only, not the corners or the gap, and still blurs only the wallpaper and the layers
+below the windows by default (`blur_xray`). With `margin = 0` the card touches the sides and bottom
+and the zone is `height`. `margin` and `radius` do nothing with `floating = false`. A fullscreen
+window that covers the output hides the bar and reserves no zone, floating or not. The bar, toasts and popups are part of
 what screenshots and screencasts see; the lock screen never is.
 
 ## The parts
@@ -331,6 +350,9 @@ must come out absolute.
 |-----|---------|---------|
 | `position` | `"bottom"` | the bar's edge; only `"bottom"` is accepted |
 | `height` | `46` | the bar's height in logical pixels, 32 to 96 (an error outside); windows follow |
+| `floating` | `true` | a rounded card detached from the output's edges; `false` is the docked strip. Windows follow |
+| `margin` | `8` | the floating bar's gap to the output's sides and bottom edge, 0 to 64 logical pixels (an error outside); the zone is `height + margin`; ignored while docked |
+| `radius` | `14` | the floating bar's corner radius in logical pixels, 0 to 64 (an error outside), cut to half the height; ignored while docked. A fixed value, not derived from `[decorations] corner_radius` |
 | `font` | `"JetBrainsMono Nerd Font"` | the panel's font family as `fc-list` shows it; `""` is the monospace font |
 | `font_size` | `13.0` | in logical pixels, 8 to 32 (13 is 10 pt) |
 | `outputs` | `"all"` | `"all"` or a list of output names (1 to 16) that get a bar |
@@ -442,7 +464,7 @@ The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act onl
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `accent` | `#3daee9` | the accent of the panel and of Skarn's dialogs |
-| `panel_background` | `#202326f0` | the bar |
+| `panel_background` | `#202326f0` | the bar (the floating card's fill; its 1 px edge is `panel_border`) |
 | `panel_popup_background` | `#202326f5` | popups and menus (kept at 90 percent opacity or more; 40 percent or more while a `[panel.effects]` table blurs popups) |
 | `panel_card` | `#ffffff0d` | a card or button |
 | `panel_card_hover` | `#ffffff1a` | hovered |

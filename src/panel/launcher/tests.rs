@@ -502,9 +502,9 @@ fn the_launcher_opens_above_its_button_and_launches_what_is_typed() {
     h.click("launcher");
     h.turn();
     let id = card(&h);
-    // Kickoff: at the output's left margin, 5 px above the bar (U4, PN-9).
+    // Kickoff: at the output's left margin, 5 px above the floating bar and its 8 px gap (U4, PN-9).
     let rect = h.state.panel.host.rect(id).unwrap();
-    assert_eq!((rect.loc.x, rect.loc.y + rect.size.h), (8, 720 - 46 - 5));
+    assert_eq!((rect.loc.x, rect.loc.y + rect.size.h), (8, 720 - 8 - 46 - 5));
     assert_eq!((rect.size.w, rect.size.h), CARD);
     assert!(h.anchor("launcher").1.state.open, "its button shows it open");
     // The field has the keyboard; the favourite shows.

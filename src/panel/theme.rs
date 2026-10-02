@@ -14,7 +14,7 @@
 use crate::{
     decor::{DecorationsConfig, Rgba},
     effects::{config::BlurSetting, PanelEffects},
-    panel::config::PanelConfig,
+    panel::{config::PanelConfig, host::BarShape},
     ui::kit::{Font, FontFamily, Theme, LINE_HEIGHT_SCALE},
 };
 
@@ -88,6 +88,12 @@ pub struct PanelTheme {
     pub font_size: f32,
     /// `[panel] height`, logical pixels.
     pub bar_height: i32,
+    /// `[panel] floating`: the bar is a rounded card inside its strip.
+    pub bar_floating: bool,
+    /// `[panel] margin`, logical pixels; 0 while the bar is docked.
+    pub bar_margin: i32,
+    /// `[panel] radius`, logical pixels; 0 while the bar is docked.
+    pub bar_radius: i32,
     /// Bumped by whoever rebuilds the theme when anything in it changed; the kit's caches and
     /// the host's layouts key on it.
     pub generation: u64,
@@ -142,7 +148,31 @@ impl PanelTheme {
                 BASE_SIZE
             },
             bar_height: panel.height.clamp(32, 96) as i32,
+            bar_floating: panel.floating,
+            bar_margin: if panel.floating { panel.margin.min(64) as i32 } else { 0 },
+            bar_radius: if panel.floating { panel.radius.min(64) as i32 } else { 0 },
             generation,
+        }
+    }
+
+    /// The default theme with the bar docked: the tests that count the strip's pixels.
+    #[cfg(test)]
+    pub fn docked() -> PanelTheme {
+        PanelTheme {
+            bar_floating: false,
+            bar_margin: 0,
+            bar_radius: 0,
+            ..PanelTheme::default()
+        }
+    }
+
+    /// The bar's shape: where its strip and card are on an output.
+    pub fn bar_shape(&self) -> BarShape {
+        BarShape {
+            height: self.bar_height,
+            margin: self.bar_margin,
+            radius: self.bar_radius,
+            floating: self.bar_floating,
         }
     }
 

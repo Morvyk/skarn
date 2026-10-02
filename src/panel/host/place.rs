@@ -19,10 +19,57 @@ pub const MARGIN: i32 = 8;
 #[allow(dead_code)]
 pub const SUBMENU_OVERLAP: i32 = 4;
 
+/// The bar's shape on an output: how tall it is and, when it floats, how far from the output's
+/// sides and bottom edge and how round (the `[panel]` keys, through the theme).
+///
+/// The *strip* is what the bar reserves: the output's bottom rows, full width, `reserved` tall
+/// (the card and the gap under it). It is the windows' exclusive zone and what popups and toasts
+/// keep off ([`Place::BarStrip`]). The *card* is what is drawn and takes the pointer: the strip
+/// itself while docked, inset by the margin on both sides and at the bottom while floating, so
+/// the gap belongs to whatever is below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarShape {
+    /// The card's height.
+    pub height: i32,
+    /// The gap between the card and the output's sides and bottom edge; 0 while docked.
+    pub margin: i32,
+    /// The card's corner radius, before it is cut to half the height; 0 while docked.
+    pub radius: i32,
+    /// Whether it floats: a rounded card with a border and a shadow, not the docked strip with
+    /// its line along the top.
+    pub floating: bool,
+}
+
+impl BarShape {
+    /// The strip's height: the card and the gap below it.
+    pub fn reserved(self) -> i32 {
+        self.height + self.margin
+    }
+
+    /// The card inside `strip` (output-local, what [`Place::BarStrip`] placed): inset at the
+    /// sides and the bottom by the margin, never less than empty.
+    pub fn card(self, strip: Rect) -> Rect {
+        let side = self.margin.clamp(0, (strip.size.w / 2).max(0));
+        let below = self.margin.clamp(0, strip.size.h.max(0));
+        rect(
+            strip.loc.x + side,
+            strip.loc.y,
+            strip.size.w - 2 * side,
+            strip.size.h - below,
+        )
+    }
+
+    /// The card's corner radius (logical): at most half its height, which is a pill.
+    pub fn corner(self, card: Rect) -> f32 {
+        self.radius.clamp(0, card.size.h / 2) as f32
+    }
+}
+
 /// Where a surface is placed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// The bar: the output's bottom strip, full width, as tall as the card asks.
+    /// The bar's strip: the output's bottom rows, full width, as tall as the card asks (the
+    /// bar's [`BarShape::reserved`] height; its card is [`BarShape::card`] inside it).
     BarStrip,
     /// Anchored to a rectangle (a button's rectangle in the bar, a menu row), on `edge`'s side of
     /// it, `gap` away (negative: overlapping), aligned with it across as `align` says.
@@ -472,5 +519,95 @@ mod tests {
         // One that is taller than all of it still shows, alone.
         let origins = stack.layout(&[size(380, 700), size(380, 90)], small, Some(bar));
         assert_eq!(origins.len(), 1);
+    }
+
+    /// A floating bar of 46 px with the default 8 px gap and 14 px corners.
+    const FLOATING: BarShape = BarShape {
+        height: 46,
+        margin: 8,
+        radius: 14,
+        floating: true,
+    };
+
+    #[test]
+    fn a_floating_bar_reserves_its_gap_and_its_card_is_inset_in_the_strip() {
+        assert_eq!(FLOATING.reserved(), 54);
+        let strip = place(&Place::BarStrip, size(2560, 54), output(), None);
+        assert_eq!(strip, rect(0, 1386, 2560, 54));
+        let card = FLOATING.card(strip);
+        assert_eq!(card, rect(8, 1386, 2544, 46));
+        // The gap is what is left of the strip: the sides and the 8 px under the card.
+        assert_eq!(card.loc.y + card.size.h + FLOATING.margin, 1440);
+        // Docked: the card is the strip.
+        let docked = BarShape {
+            margin: 0,
+            radius: 0,
+            floating: false,
+            ..FLOATING
+        };
+        let strip = place(&Place::BarStrip, size(2560, docked.reserved()), output(), None);
+        assert_eq!(docked.card(strip), strip);
+        assert_eq!(docked.corner(strip), 0.0);
+        // A margin of 0 floats flush: the zone is the height.
+        let flush = BarShape { margin: 0, ..FLOATING };
+        assert_eq!(flush.reserved(), 46);
+    }
+
+    #[test]
+    fn the_card_is_never_negative_and_the_corners_are_a_pill_at_most() {
+        // An output narrower than twice the margin has a card of no width, not a negative one.
+        let narrow = rect(0, 0, 10, 54);
+        assert!(FLOATING.card(narrow).size.w >= 0);
+        assert_eq!(FLOATING.card(rect(0, 0, 0, 0)).size, size(0, 0));
+        let card = rect(8, 0, 400, 46);
+        assert_eq!(FLOATING.corner(card), 14.0);
+        let round = BarShape { radius: 64, ..FLOATING };
+        assert_eq!(round.corner(card), 23.0);
+        let square = BarShape { radius: 0, ..FLOATING };
+        assert_eq!(square.corner(card), 0.0);
+    }
+
+    #[test]
+    fn popups_and_toasts_keep_off_the_whole_strip_of_a_floating_bar() {
+        let strip = place(&Place::BarStrip, size(2560, 54), output(), None);
+        // A popup anchored on the card's launcher button, 5 px above it, as high as asked and
+        // slid to the output's margin.
+        let button = rect(12, 1386, 46, 46);
+        let card = place(&above(button), size(300, 200), output(), Some(strip));
+        assert_eq!(card, rect(MARGIN, 1386 - 5 - 200, 300, 200));
+        // A centred one is kept off the strip and the margin above it.
+        let centred = place(&Place::Centred, size(300, 4000), output(), Some(strip));
+        assert_eq!(centred.loc.y + centred.size.h, 1386 - MARGIN);
+        // The toasts sit 5 px above the card's top.
+        let origins = ToastStack::default().layout(&[size(380, 90)], output(), Some(strip));
+        assert_eq!(origins, vec![Point::from((2560 - 10 - 380, 1386 - 5 - 90))]);
+    }
+
+    #[test]
+    fn the_card_and_its_corners_land_on_whole_physical_pixels_at_every_scale() {
+        use crate::decor::physical_rect;
+        use smithay::utils::Scale;
+        for (scale, w, h) in [(1.0, 1920, 1080), (1.5, 1707, 960), (2.0, 1920, 1080)] {
+            let bounds = rect(0, 0, w, h);
+            let strip = place(&Place::BarStrip, size(w, 54), bounds, None);
+            let card = FLOATING.card(strip);
+            let physical = physical_rect((0, 0).into(), card, Scale::from(scale));
+            // The gap under the card and at its sides, in physical pixels, matches on both sides
+            // to within the pixel the rounding of an odd logical width can move.
+            let output = physical_rect((0, 0).into(), bounds, Scale::from(scale));
+            let (left, right) = (physical.loc.x, output.size.w - physical.loc.x - physical.size.w);
+            let below = output.size.h - physical.loc.y - physical.size.h;
+            assert!((left - right).abs() <= 1, "{scale}: {left} {right}");
+            assert_eq!(left, (8.0 * scale).round() as i32, "{scale}");
+            assert_eq!(
+                below,
+                (h as f64 * scale).round() as i32 - (((h - 8) as f64) * scale).round() as i32,
+                "{scale}"
+            );
+            // Its corner radius is a whole number of physical pixels at the scales that are
+            // whole and the nearest half at 1.5: 21 px.
+            let radius = FLOATING.corner(card) * scale as f32;
+            assert!(radius.fract() == 0.0, "{scale}: {radius}");
+        }
     }
 }
