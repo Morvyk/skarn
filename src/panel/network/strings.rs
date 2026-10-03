@@ -336,6 +336,28 @@ pub fn no_devices() -> Message {
     )
 }
 
+// ---- the password card and the hidden-network form ------------------------------------------------
+
+pub const PASSWORD_LABEL: &str = "Password";
+pub const PASSWORD_ASK: &str = "Type the password, then press Enter";
+pub const PASSWORD_PLACEHOLDER: &str = "Password";
+pub const WRONG_PASSWORD_RETRY: &str = "Wrong password, try again";
+pub const HINT_WPA: &str = "Use 8 to 63 characters, or 64 hex digits";
+pub const HINT_WEP: &str = "Use 5 or 13 characters, or 10 or 26 hex digits";
+pub const HIDDEN_BUTTON: &str = "Connect to hidden network";
+pub const HIDDEN_TITLE: &str = "Hidden network";
+pub const HIDDEN_NAME: &str = "Network name";
+pub const HIDDEN_NAME_PLACEHOLDER: &str = "SSID";
+pub const HIDDEN_SECURITY: &str = "Security";
+pub const SECURITY_OPEN: &str = "Open";
+pub const SECURITY_WPA: &str = "WPA/WPA2";
+pub const SECURITY_SAE: &str = "WPA3";
+
+/// The card's title.
+pub fn password_for(name: &str) -> String {
+    format!("Password for {name}")
+}
+
 pub const NO_SAVED: &str = "No saved Wi-Fi networks";
 
 #[cfg(test)]

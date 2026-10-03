@@ -835,7 +835,11 @@ fn a_stale_popup_is_inert() {
     world.changed = DomainSet::NETWORK;
     let mut model = fixtures_net::model();
     model.mark_stale();
-    let mut popup = NetworkPopup::new(Default::default(), NetView::default());
+    let mut popup = NetworkPopup::new(
+        Default::default(),
+        NetView::default(),
+        crate::panel::host::KeyboardMode::OnOpen,
+    );
     assert!(popup.model_changed(&model, &world));
     let cx = world.cx(fixtures::OUTPUT, None);
     let anchors = popup.anchors(&cx);
@@ -879,4 +883,311 @@ fn a_connection_being_made_animates_and_an_idle_popup_does_not() {
         h.anchor("network:row:3").1.label.as_deref(),
         Some("Neighbour · Connecting")
     );
+}
+
+// ---- NET.3: passwords, prompts, the hidden-network form ------------------------------------------
+
+use skarn_panel_proto::panel::{HiddenSecurity, NetPrompt, PromptId, PromptRef, SecretKind};
+
+const PASSWORD: &str = "skarn-test-password";
+
+/// `text` typed on the keyboard, key by key.
+fn type_text(h: &mut PanelHarness, text: &str) {
+    for c in text.chars() {
+        let chord = match c {
+            '-' => "minus".to_owned(),
+            ' ' => "space".to_owned(),
+            upper if upper.is_ascii_uppercase() => format!("shift+{}", upper.to_ascii_lowercase()),
+            other => other.to_string(),
+        };
+        h.key(&chord);
+    }
+}
+
+/// The next message of kind `wanted` Skarn sends the helper (others skipped).
+fn next_secret_message(h: &mut PanelHarness) -> ToHelper {
+    loop {
+        let message = h.helper_next();
+        if matches!(
+            message,
+            ToHelper::NetConnectSecret { .. } | ToHelper::NetConnectHidden { .. } | ToHelper::PromptSecret { .. }
+        ) {
+            return message;
+        }
+    }
+}
+
+fn dots(h: &mut PanelHarness, key: &str) -> usize {
+    h.anchor(key).1.label.unwrap_or_default().chars().count()
+}
+
+#[test]
+fn a_secured_unknown_network_asks_for_its_password_and_sends_it_through_the_outbox_only() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the password card");
+    h.helper.watch_secret(PASSWORD);
+    requests(&mut h);
+    h.click("network:row:3:action");
+    assert!(has(&mut h, "network:prompt"), "the card asks");
+    assert!(
+        h.anchor("network:prompt")
+            .1
+            .label
+            .as_deref()
+            .unwrap()
+            .starts_with("Password for Neighbour")
+    );
+    assert!(h.anchor("network:prompt:connect").1.state.disabled, "nothing typed yet");
+
+    // Typing: too short is refused with a hint; long enough enables Connect.
+    h.click("network:prompt:field");
+    type_text(&mut h, "short");
+    assert_eq!(
+        dots(&mut h, "network:prompt:field"),
+        5,
+        "a dot per character, never the text"
+    );
+    assert!(h.anchor("network:prompt:connect").1.state.disabled);
+    type_text(&mut h, "-test");
+    h.key("BackSpace");
+    assert!(dots(&mut h, "network:prompt:field") > 0);
+    h.key("ctrl+u");
+    assert_eq!(dots(&mut h, "network:prompt:field"), 0, "Ctrl+U clears");
+    type_text(&mut h, PASSWORD);
+    assert_eq!(dots(&mut h, "network:prompt:field"), PASSWORD.len());
+    assert!(!h.anchor("network:prompt:connect").1.state.disabled);
+
+    h.state.panel.ui.applied.clear();
+    h.key("Return");
+    let ToHelper::NetConnectSecret { row, secret } = next_secret_message(&mut h) else {
+        panic!("a first connection sends NetConnectSecret");
+    };
+    assert_eq!(row, NetRowId(3));
+    assert_eq!(secret.expose(), PASSWORD.as_bytes());
+    // The password was never an intent, and the field and the card are gone.
+    assert!(!format!("{:?}", h.state.panel.ui.applied).contains(PASSWORD));
+    assert!(!has(&mut h, "network:prompt"), "the card closes once it is sent");
+    assert_eq!(requests(&mut h), [], "no request carries it either");
+}
+
+#[test]
+fn the_connect_button_and_the_escape_key_do_what_they_say() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("connect and cancel");
+    h.helper.watch_secret(PASSWORD);
+    h.click("network:row:3:action");
+    h.click("network:prompt:field");
+    type_text(&mut h, PASSWORD);
+    h.click("network:prompt:connect");
+    assert!(matches!(next_secret_message(&mut h), ToHelper::NetConnectSecret { .. }));
+
+    // Cancel drops what was typed; Escape does the same, before anything else closes.
+    h.click("network:row:3:action");
+    h.click("network:prompt:field");
+    type_text(&mut h, PASSWORD);
+    h.click("network:prompt:cancel");
+    assert!(!has(&mut h, "network:prompt"));
+    h.click("network:row:3:action");
+    h.click("network:prompt:field");
+    type_text(&mut h, "abc");
+    h.key("Escape");
+    assert!(
+        !has(&mut h, "network:prompt") && has(&mut h, "network:popup"),
+        "Escape closed the card only"
+    );
+    // Reopening it shows an empty field.
+    h.click("network:row:3:action");
+    assert_eq!(dots(&mut h, "network:prompt:field"), 0);
+}
+
+#[test]
+fn a_prompt_from_the_helper_shows_the_retry_and_its_answer_goes_to_that_prompt() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("a prompt");
+    h.helper.watch_secret(PASSWORD);
+    let prompt = NetPrompt {
+        id: PromptId(41),
+        row: Some(NetRowId(3)),
+        name: "Neighbour".into(),
+        kind: SecretKind::WifiPsk,
+        retry: true,
+        expires_in_s: 100,
+    };
+    h.helper.upsert(Object::NetPrompt(prompt));
+    h.helper.done();
+    h.turn_until("the prompt", |state| state.panel.core.model.net_prompts().count() == 1);
+    h.turn();
+    let (_, card) = h.anchor("network:prompt");
+    assert_eq!(
+        card.label.as_deref(),
+        Some("Password for Neighbour · Wrong password, try again")
+    );
+    assert!(card.state.selected, "marked as a retry");
+    // The field has the keyboard already: typing goes in.
+    type_text(&mut h, PASSWORD);
+    assert_eq!(dots(&mut h, "network:prompt:field"), PASSWORD.len());
+    h.key("Return");
+    let ToHelper::PromptSecret { prompt, secret } = next_secret_message(&mut h) else {
+        panic!("an answer to a prompt is PromptSecret");
+    };
+    assert_eq!(prompt, PromptRef::Net(PromptId(41)));
+    assert_eq!(secret.expose(), PASSWORD.as_bytes());
+
+    // Cancelling is a decision, and what was typed goes with it.
+    type_text(&mut h, "abc");
+    h.click("network:prompt:cancel");
+    let (_, body) = h.helper_request();
+    assert_eq!(
+        body,
+        Req::PromptDecision {
+            prompt: PromptRef::Net(PromptId(41)),
+            accept: false,
+            trust: false
+        }
+    );
+    assert_eq!(dots(&mut h, "network:prompt:field"), 0);
+    // The helper removes the prompt: the card goes.
+    h.helper
+        .remove(skarn_panel_proto::panel::ObjectRef::NetPrompt(PromptId(41)));
+    h.helper.done();
+    h.turn_until("the removal", |state| state.panel.core.model.net_prompts().count() == 0);
+    h.turn();
+    assert!(!has(&mut h, "network:prompt"));
+}
+
+#[test]
+fn a_prompt_with_the_popup_closed_opens_it_without_taking_the_keyboard() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("a prompt while closed");
+    report(&mut h, ServiceState::Ready);
+    send_network(&mut h, fixtures_net::objects_with_ethernet());
+    assert!(!has(&mut h, "network:popup"));
+    h.helper.upsert(Object::NetPrompt(NetPrompt {
+        id: PromptId(7),
+        row: Some(NetRowId(3)),
+        name: "Neighbour".into(),
+        kind: SecretKind::WifiPsk,
+        retry: false,
+        expires_in_s: 100,
+    }));
+    h.helper.done();
+    h.turn_until("the popup", |state| state.panel.ui.popup.is_some());
+    h.turn();
+    assert!(has(&mut h, "network:prompt"));
+    let open = h.state.panel.ui.popup.as_ref().expect("the popup is open");
+    assert_eq!(
+        open.popup.keyboard(),
+        crate::panel::host::KeyboardMode::OnClick,
+        "keys typed elsewhere never reach it"
+    );
+}
+
+#[test]
+fn a_prompt_never_closes_the_popup_the_user_has_open() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("a prompt over another popup");
+    report(&mut h, ServiceState::Ready);
+    send_network(&mut h, fixtures_net::objects_with_ethernet());
+    h.click("mixer");
+    assert!(has(&mut h, "mixer:tab:mixer"));
+    h.helper.upsert(Object::NetPrompt(NetPrompt {
+        id: PromptId(8),
+        row: Some(NetRowId(3)),
+        name: "Neighbour".into(),
+        kind: SecretKind::WifiPsk,
+        retry: false,
+        expires_in_s: 100,
+    }));
+    h.helper.done();
+    h.turn_until("the prompt", |state| state.panel.core.model.net_prompts().count() == 1);
+    h.turn();
+    assert!(
+        has(&mut h, "mixer:tab:mixer") && !has(&mut h, "network:popup"),
+        "the user's popup stays"
+    );
+    // The button waits for the click, and the click shows the card.
+    h.click("network");
+    assert!(has(&mut h, "network:prompt"));
+}
+
+#[test]
+fn a_field_left_alone_is_zeroed_and_closing_the_popup_zeroes_it() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the idle clear");
+    h.click("network:row:3:action");
+    h.click("network:prompt:field");
+    type_text(&mut h, "abcdefgh");
+    assert_eq!(dots(&mut h, "network:prompt:field"), 8);
+    // The panel's clock moves on (as its tick does), 29 s and then 31 s after the last key.
+    let advance = |h: &mut PanelHarness, seconds: u64| {
+        let panel = &mut h.state.panel;
+        panel.ui.world.wall.mono += Duration::from_secs(seconds);
+        let id = panel.ui.popup.as_ref().map(|open| open.id).expect("the popup is open");
+        if panel
+            .ui
+            .popup
+            .as_mut()
+            .is_some_and(|open| open.popup.wall_changed(&panel.ui.world))
+        {
+            panel.ui.bump(&mut panel.host, id);
+        }
+        h.turn();
+    };
+    advance(&mut h, 29);
+    assert_eq!(dots(&mut h, "network:prompt:field"), 8);
+    advance(&mut h, 2);
+    assert_eq!(dots(&mut h, "network:prompt:field"), 0, "30 s without a key");
+    // Closing the popup with something typed.
+    h.click("network:prompt:field");
+    type_text(&mut h, "abcdefgh");
+    h.click("network");
+    h.click("network");
+    h.click("network:row:3:action");
+    assert_eq!(dots(&mut h, "network:prompt:field"), 0);
+}
+
+#[test]
+fn the_hidden_network_form_sends_its_name_security_and_password() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the hidden form");
+    h.helper.watch_secret(PASSWORD);
+    h.click("network:hidden");
+    assert!(has(&mut h, "network:hidden:ssid") && has(&mut h, "network:back"));
+    assert!(
+        h.anchor("network:hidden:security:wpa").1.state.selected,
+        "WPA is the default"
+    );
+    assert!(h.anchor("network:hidden:connect").1.state.disabled);
+    // The name field has the keyboard.
+    type_text(&mut h, "Ghost");
+    assert_eq!(h.anchor("network:hidden:ssid").1.label.as_deref(), Some("Ghost"));
+    h.click("network:hidden:field");
+    type_text(&mut h, PASSWORD);
+    assert!(!h.anchor("network:hidden:connect").1.state.disabled);
+    h.click("network:hidden:connect");
+    let ToHelper::NetConnectHidden { ssid, security, secret } = next_secret_message(&mut h) else {
+        panic!("the form sends NetConnectHidden");
+    };
+    assert_eq!((ssid, security), (b"Ghost".to_vec(), HiddenSecurity::WpaPsk));
+    assert_eq!(secret.expect("a password for WPA").expose(), PASSWORD.as_bytes());
+    assert!(has(&mut h, "network:saved"), "back on the list");
+
+    // An open network has no password field and sends none.
+    h.click("network:hidden");
+    h.click("network:hidden:security:open");
+    assert!(!has(&mut h, "network:hidden:field"));
+    h.click("network:hidden:ssid");
+    type_text(&mut h, "Quiet");
+    h.click("network:hidden:connect");
+    let ToHelper::NetConnectHidden { ssid, security, secret } = next_secret_message(&mut h) else {
+        panic!("the form sends NetConnectHidden");
+    };
+    assert_eq!(
+        (ssid, security, secret),
+        (b"Quiet".to_vec(), HiddenSecurity::Open, None)
+    );
+    // Escape leaves the form without sending anything.
+    h.click("network:hidden");
+    h.key("Escape");
+    assert!(!has(&mut h, "network:hidden:ssid") && has(&mut h, "network:saved"));
 }

@@ -21,7 +21,9 @@
 //! form and the failure notification from [`PanelEvent::NetAttemptFailed`].
 
 pub mod details;
+pub mod form;
 pub mod model;
+pub mod notify;
 pub mod popup;
 pub mod sort;
 pub mod strings;
@@ -147,6 +149,10 @@ pub struct Network {
     view: NetView,
     /// The popup is open: the helper scans while it is ([`Component::watch`]).
     open: Rc<Cell<bool>>,
+    /// A prompt arrived while no popup was open: open this one, without taking the keyboard.
+    open_for_prompt: Cell<bool>,
+    /// The next popup is the prompt's: it takes the keyboard only when clicked (05 §2.5).
+    prompted: Cell<bool>,
 }
 
 impl Network {
@@ -273,7 +279,20 @@ impl Component for Network {
                 Align::Centre,
             );
         }
-        if self.failed(open) {
+        if !open && !self.view.prompts.is_empty() {
+            // A password is waited for: the accent dot, where a failure's would be.
+            paint.frame.fill(
+                (NETWORK, 9),
+                rect(
+                    place.rect.loc.x + place.rect.size.w / 2 + 6,
+                    place.rect.loc.y + place.rect.size.h / 2 - 12,
+                    8,
+                    8,
+                ),
+                theme.accent,
+                [4.0; 4],
+            );
+        } else if self.failed(open) {
             paint.frame.fill(
                 (NETWORK, 8),
                 rect(
@@ -378,6 +397,14 @@ impl Component for Network {
         }
         let view = NetView::of(model);
         let changed = self.view != view;
+        // A prompt that was not there before, with no popup open: it opens one.
+        let new_prompt = view
+            .prompts
+            .iter()
+            .any(|prompt| !self.view.prompts.iter().any(|known| known.id == prompt.id));
+        if new_prompt && !self.open.get() {
+            self.open_for_prompt.set(true);
+        }
         self.view = view;
         // The bar item reads the status, the radio and whether the helper is away.
         changed
@@ -388,11 +415,28 @@ impl Component for Network {
             return None;
         }
         self.open.set(true);
-        Some(Box::new(NetworkPopup::new(self.open.clone(), self.view.clone())))
+        let keyboard = if self.prompted.take() {
+            crate::panel::host::KeyboardMode::OnClick
+        } else {
+            crate::panel::host::KeyboardMode::OnOpen
+        };
+        Some(Box::new(NetworkPopup::new(
+            self.open.clone(),
+            self.view.clone(),
+            keyboard,
+        )))
     }
 
     fn button_of(&self, id: &PopupId) -> Option<WidgetId> {
         (*id == PopupId::Network).then_some(NETWORK)
+    }
+
+    fn helper_events(&mut self, _events: &[crate::panel::core::PanelEvent], _world: &World) -> Vec<Intent> {
+        if self.open_for_prompt.take() && !self.open.get() {
+            self.prompted.set(true);
+            return vec![Intent::OpenPopup { id: PopupId::Network }];
+        }
+        Vec::new()
     }
 
     fn watch(&self) -> WatchSet {

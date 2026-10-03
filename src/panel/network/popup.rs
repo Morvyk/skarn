@@ -19,7 +19,8 @@ use std::{cell::Cell, cell::RefCell, collections::BTreeMap, rc::Rc, time::Durati
 
 use skarn_ipc::action::{Action, Command};
 use skarn_panel_proto::panel::{
-    ConnState, Connectivity, NetDevice, NetRow, NetRowId, NetStatus, Req, RowKind, Service, WifiRadio, WifiSecurity,
+    ConnState, Connectivity, HiddenSecurity, NetDevice, NetRow, NetRowId, NetStatus, PromptId, PromptRef, Req, RowKind,
+    Service, WifiRadio, WifiSecurity,
 };
 use smithay::{
     input::{keyboard::Keysym, pointer::CursorIcon},
@@ -27,7 +28,9 @@ use smithay::{
 };
 
 use super::{
-    details, glyph,
+    details,
+    form::{self, CardTarget, Form, FormKey, FormPart, Rule},
+    glyph,
     model::NetView,
     sort::{self, Section},
     strings::{self, Message},
@@ -37,7 +40,7 @@ use crate::{
     panel::{
         component::{Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
         core::{ReplyTarget, model::PanelModel},
-        host::{AnchorSpec, AnchorState, MouseButton},
+        host::{AnchorSpec, AnchorState, KeyboardMode, MouseButton, WallWants},
         placeholder::Placeholder,
         theme::PanelText,
     },
@@ -101,6 +104,7 @@ const AUTO: WidgetId = widget_id("network/row/auto");
 const FORGET: WidgetId = widget_id("network/row/forget");
 const KEEP: WidgetId = widget_id("network/row/keep");
 const ROW_SETTINGS: WidgetId = widget_id("network/row/settings");
+const HIDDEN: WidgetId = widget_id("network/hidden");
 
 fn part_of(part: WidgetId, id: u64) -> WidgetId {
     tab_id(part, id as usize)
@@ -132,6 +136,8 @@ enum Part {
     Forget(NetRowId),
     Keep,
     RowSettings,
+    Form(FormPart),
+    HiddenPage,
 }
 
 /// What the button of a placeholder does.
@@ -173,6 +179,7 @@ impl StateAction {
 enum Page {
     List,
     Saved,
+    Hidden,
 }
 
 /// What the list area holds.
@@ -212,6 +219,18 @@ pub struct NetworkPopup {
     parts: RefCell<BTreeMap<WidgetId, Part>>,
     /// The focused widget at the last layout.
     focus: Cell<Option<WidgetId>>,
+    /// The password card and the hidden-network form.
+    form: Form,
+    keyboard: KeyboardMode,
+}
+
+/// What the password card is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Card {
+    /// A first connection to the secured network of this row.
+    Connect(NetRowId),
+    /// NetworkManager's request (a prompt).
+    Prompt(PromptId),
 }
 
 /// The height of a line of `font`.
@@ -265,7 +284,7 @@ fn row_glyph(row: &NetRow, device: Option<&NetDevice>, frame: usize) -> &'static
 }
 
 impl NetworkPopup {
-    pub fn new(open: Rc<Cell<bool>>, view: NetView) -> NetworkPopup {
+    pub fn new(open: Rc<Cell<bool>>, view: NetView, keyboard: KeyboardMode) -> NetworkPopup {
         NetworkPopup {
             open,
             view,
@@ -275,7 +294,37 @@ impl NetworkPopup {
             confirm: None,
             parts: RefCell::default(),
             focus: Cell::new(None),
+            form: Form::default(),
+            keyboard,
         }
+    }
+
+    /// A prompt waiting for the user's answer, or the first connection being typed for: what the
+    /// password card shows, if anything.
+    fn card(&self) -> Option<(Card, CardTarget)> {
+        if self.page != Page::List {
+            return None;
+        }
+        if let Some(prompt) = self.view.prompts.first() {
+            return Some((
+                Card::Prompt(prompt.id),
+                CardTarget {
+                    name: prompt.name.clone(),
+                    rule: Rule::of_kind(prompt.kind),
+                    retry: prompt.retry,
+                },
+            ));
+        }
+        let id = self.form.row?;
+        let row = self.row_by_id(id)?;
+        Some((
+            Card::Connect(id),
+            CardTarget {
+                name: row.name,
+                rule: Rule::of_security(row.security),
+                retry: false,
+            },
+        ))
     }
 
     // ---- what is listed ----------------------------------------------------------------------
@@ -388,7 +437,7 @@ impl NetworkPopup {
         if self.view.status.is_none() || !self.view.synced {
             return Body::Message(strings::nothing_yet(), glyph::STRENGTH[1], None);
         }
-        if self.page == Page::Saved {
+        if matches!(self.page, Page::Saved | Page::Hidden) {
             return Body::List(Vec::new());
         }
         let rows = self.rows();
@@ -510,12 +559,14 @@ impl NetworkPopup {
                 (HEADER_H + self.banner_height() + placeholder.height(cx, lcx, POPUP_WIDTH) + FOOTER_H)
                     .clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
             }
+            Body::List(_) if self.page == Page::Hidden => HEADER_H + form::HIDDEN_HEIGHT,
             Body::List(items) => {
                 let content = match self.page {
                     Page::List => self.content_height(&items, cx),
-                    Page::Saved => (self.saved_rows().len().max(1) as i32) * (ROW_H + 2) + PAD,
+                    _ => (self.saved_rows().len().max(1) as i32) * (ROW_H + 2) + PAD,
                 };
-                (HEADER_H + self.banner_height() + content + FOOTER_H).clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
+                let card = if self.card().is_some() { form::CARD_HEIGHT } else { 0 };
+                (HEADER_H + self.banner_height() + content + card + FOOTER_H).clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
             }
         }
     }
@@ -1235,10 +1286,25 @@ impl NetworkPopup {
             draw.usable,
         );
         self.note(Part::SavedPage, SAVED);
-        let _ = width;
+        let hidden = rect(
+            PAD + 168 + 8,
+            y + (FOOTER_H - BUTTON_H) / 2,
+            width - 2 * PAD - 168 - 8,
+            BUTTON_H,
+        );
+        button(
+            draw.frame,
+            &draw.ctx,
+            HIDDEN,
+            hidden,
+            &format!("{}…", strings::HIDDEN_BUTTON),
+            ButtonKind::Secondary,
+            draw.usable,
+        );
+        self.note(Part::HiddenPage, HIDDEN);
     }
 
-    fn saved_header(&self, draw: &mut Draw<'_, '_>, width: i32) {
+    fn saved_header(&self, draw: &mut Draw<'_, '_>, width: i32, title: &str) {
         let theme = draw.cx.theme;
         button(
             draw.frame,
@@ -1259,7 +1325,7 @@ impl NetworkPopup {
                 width - 2 * PAD - 84,
                 line(strong),
             ),
-            strings::SAVED_TITLE,
+            title,
             strong,
             theme.text,
             Align::Start,
@@ -1290,12 +1356,15 @@ impl NetworkPopup {
             self.collapse();
         } else {
             self.confirm = None;
+            self.form.close();
             self.frozen = Some(sort::listed(&self.view.rows, &self.view.devices));
             self.expanded = Some(id);
         }
     }
 
     fn collapse(&mut self) {
+        self.form.row = None;
+        self.form.clear();
         self.expanded = None;
         self.frozen = None;
         self.confirm = None;
@@ -1316,13 +1385,74 @@ impl NetworkPopup {
                 if known_or_open {
                     vec![Self::helper(Req::NetActivate { row: id })]
                 } else {
-                    // A secured network with no profile needs its password first (NET.3's
-                    // field); until then the row opens to show what it is.
-                    self.expand(id);
+                    // A secured network with no profile needs its password first: the row opens
+                    // and the password card asks for it.
+                    if self.expanded != Some(id) {
+                        self.expand(id);
+                    }
+                    self.form.open_connect(id);
                     Vec::new()
                 }
             }
         }
+    }
+
+    /// Enter or Connect on the password card: the password goes to the helper through the outbox.
+    fn submit_card(&mut self, cx: &Cx<'_>) -> Vec<Intent> {
+        let Some((card, target)) = self.card() else {
+            return Vec::new();
+        };
+        if !target.rule.accepts(self.form.chars()) {
+            return Vec::new();
+        }
+        let Some(secret) = self.form.take_secret() else {
+            return Vec::new();
+        };
+        match card {
+            Card::Connect(row) => {
+                cx.world.secrets.net_connect(row, secret);
+                self.form.close();
+            }
+            Card::Prompt(id) => cx.world.secrets.answer(PromptRef::Net(id), secret),
+        }
+        Vec::new()
+    }
+
+    /// Cancel on the password card: a prompt is declined, a first connection is dropped.
+    fn cancel_card(&mut self) -> Vec<Intent> {
+        match self.card() {
+            Some((Card::Prompt(id), _)) => {
+                self.form.clear();
+                vec![Self::helper(Req::PromptDecision {
+                    prompt: PromptRef::Net(id),
+                    accept: false,
+                    trust: false,
+                })]
+            }
+            Some((Card::Connect(_), _)) => {
+                self.form.close();
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Connect on the hidden-network form.
+    fn submit_hidden(&mut self, cx: &Cx<'_>) -> Vec<Intent> {
+        if !self.form.hidden_ready() {
+            return Vec::new();
+        }
+        let security = self.form.hidden.security;
+        let ssid = self.form.hidden.ssid.text().as_bytes().to_vec();
+        let secret = if security == HiddenSecurity::Open {
+            None
+        } else {
+            self.form.take_secret()
+        };
+        cx.world.secrets.net_connect_hidden(ssid, security, secret);
+        self.form.close();
+        self.page = Page::List;
+        Vec::new()
     }
 
     fn state_action(&self, action: StateAction) -> Vec<Intent> {
@@ -1387,18 +1517,38 @@ impl PanelPopup for NetworkPopup {
             }
             body => {
                 let mut y = 0;
-                if self.page == Page::Saved {
-                    self.saved_header(&mut draw, width);
-                } else {
-                    self.header(&mut draw, width);
+                match self.page {
+                    Page::Saved => self.saved_header(&mut draw, width, strings::SAVED_TITLE),
+                    Page::Hidden => self.saved_header(&mut draw, width, strings::HIDDEN_TITLE),
+                    Page::List => self.header(&mut draw, width),
                 }
                 y += HEADER_H;
                 y = self.banners(&mut draw, y, width);
                 let footer = self.page == Page::List;
+                let card = self.card();
+                let card_h = if card.is_some() { form::CARD_HEIGHT } else { 0 };
                 let bottom = size.h - if footer { FOOTER_H } else { 0 };
-                let viewport = rect(0, y, width, (bottom - y).max(0));
+                let viewport = rect(0, y, width, (bottom - card_h - y).max(0));
+                if let Some((_, target)) = &card {
+                    let area = rect(PAD, bottom - card_h + 4, width - 2 * PAD, card_h - 8);
+                    for (widget, part) in
+                        self.form
+                            .draw_card(draw.frame, &draw.ctx, lcx.measure, cx, area, target, usable)
+                    {
+                        self.note(Part::Form(part), widget);
+                    }
+                }
                 match (self.page, body) {
                     (Page::Saved, _) => self.saved_page(&mut draw, viewport, width),
+                    (Page::Hidden, _) => {
+                        let area = rect(0, y, width, form::HIDDEN_HEIGHT);
+                        for (widget, part) in
+                            self.form
+                                .draw_hidden(draw.frame, &draw.ctx, lcx.measure, cx, area, usable)
+                        {
+                            self.note(Part::Form(part), widget);
+                        }
+                    }
                     (Page::List, Body::List(items)) => self.list_page(&mut draw, &items, viewport, width),
                     (Page::List, Body::Message(message, glyph, action)) => {
                         let placeholder = placeholder(&message, glyph, action);
@@ -1486,9 +1636,37 @@ impl PanelPopup for NetworkPopup {
             }
             Part::Back => {
                 self.collapse();
+                self.form.close();
                 self.page = Page::List;
                 Vec::new()
             }
+            Part::HiddenPage => {
+                self.collapse();
+                self.page = Page::Hidden;
+                self.form.start_hidden();
+                Vec::new()
+            }
+            Part::Form(FormPart::Connect) => {
+                if self.page == Page::Hidden {
+                    self.submit_hidden(cx)
+                } else {
+                    self.submit_card(cx)
+                }
+            }
+            Part::Form(FormPart::Cancel) => self.cancel_card(),
+            Part::Form(FormPart::Security(security)) => {
+                self.form.hidden.security = security;
+                Vec::new()
+            }
+            // Return in a field submits it; a click only focuses it (the host did).
+            Part::Form(FormPart::Field | FormPart::Ssid) if enter => {
+                if self.page == Page::Hidden {
+                    self.submit_hidden(cx)
+                } else {
+                    self.submit_card(cx)
+                }
+            }
+            Part::Form(FormPart::Field | FormPart::Ssid) => Vec::new(),
             Part::State(action) => self.state_action(action),
             Part::Row(id) => {
                 if enter {
@@ -1526,9 +1704,31 @@ impl PanelPopup for NetworkPopup {
         }
     }
 
-    fn key(&mut self, _cx: &Cx<'_>, key: &UiKey) -> (bool, Vec<Intent>) {
+    fn key(&mut self, cx: &Cx<'_>, key: &UiKey) -> (bool, Vec<Intent>) {
+        // Typing into a field is the field's.
+        match self.form.key(self.focus.get(), key, cx.world.wall.mono) {
+            FormKey::Used => return (true, Vec::new()),
+            FormKey::Submit => {
+                let intents = if self.page == Page::Hidden {
+                    self.submit_hidden(cx)
+                } else {
+                    self.submit_card(cx)
+                };
+                return (true, intents);
+            }
+            FormKey::Unused => {}
+        }
         match key.modified {
             Keysym::Escape => {
+                // The innermost first: a password being asked for, then the rest.
+                if self.card().is_some() {
+                    return (true, self.cancel_card());
+                }
+                if self.page == Page::Hidden {
+                    self.form.close();
+                    self.page = Page::List;
+                    return (true, Vec::new());
+                }
                 if self.confirm.take().is_some() {
                     return (true, Vec::new());
                 }
@@ -1563,6 +1763,30 @@ impl PanelPopup for NetworkPopup {
         }
     }
 
+    fn paste(&mut self, cx: &Cx<'_>, text: String) -> bool {
+        self.form.paste(self.focus.get(), &text, cx.world.wall.mono)
+    }
+
+    fn focus_request(&mut self) -> Option<WidgetId> {
+        self.form.take_focus_request()
+    }
+
+    fn keyboard(&self) -> KeyboardMode {
+        self.keyboard
+    }
+
+    fn wall_wants(&self, _cx: &Cx<'_>) -> WallWants {
+        // A password left in the field is zeroed after 30 s: the clock ticks while there is one.
+        WallWants {
+            seconds: self.form.counting(),
+            at_unix_ms: None,
+        }
+    }
+
+    fn wall_changed(&mut self, world: &World) -> bool {
+        self.form.expire(world.wall.mono)
+    }
+
     fn model_changed(&mut self, model: &PanelModel, world: &World) -> bool {
         if !NetView::concerns(world.changed) {
             return false;
@@ -1570,6 +1794,19 @@ impl PanelPopup for NetworkPopup {
         let view = NetView::of(model);
         if self.view == view {
             return false;
+        }
+        // A prompt that arrived gets a fresh field with the keyboard; one that went (answered,
+        // timed out, withdrawn) takes what was typed with it.
+        let had = self.view.prompts.first().map(|prompt| prompt.id);
+        let has = view.prompts.first().map(|prompt| prompt.id);
+        if had != has {
+            self.form.clear();
+            if has.is_some() {
+                self.form.focus_field();
+                if self.page == Page::Hidden {
+                    self.page = Page::List;
+                }
+            }
         }
         self.view = view;
         // The row that was expanded is gone (forgotten, out of range for good): collapse.
@@ -1614,6 +1851,53 @@ impl PanelPopup for NetworkPopup {
                     );
                 }
             }
+            return anchors;
+        }
+        if self.page == Page::Hidden {
+            push(
+                "network:back".into(),
+                BACK,
+                Some(strings::BACK.into()),
+                AnchorState::default(),
+            );
+            push(
+                "network:hidden:ssid".into(),
+                form::SSID,
+                Some(self.form.hidden.ssid.text().to_owned()),
+                AnchorState::default(),
+            );
+            for (key, widget, security) in [
+                ("open", form::SECURITY_OPEN, HiddenSecurity::Open),
+                ("wpa", form::SECURITY_WPA, HiddenSecurity::WpaPsk),
+                ("sae", form::SECURITY_SAE, HiddenSecurity::Sae),
+            ] {
+                push(
+                    format!("network:hidden:security:{key}"),
+                    widget,
+                    None,
+                    AnchorState {
+                        selected: self.form.hidden.security == security,
+                        ..AnchorState::default()
+                    },
+                );
+            }
+            if self.form.hidden.security != HiddenSecurity::Open {
+                push(
+                    "network:hidden:field".into(),
+                    form::FIELD,
+                    Some("•".repeat(self.form.chars())),
+                    AnchorState::default(),
+                );
+            }
+            push(
+                "network:hidden:connect".into(),
+                form::CONNECT,
+                Some(strings::CONNECT.into()),
+                AnchorState {
+                    disabled: !self.form.hidden_ready(),
+                    ..AnchorState::default()
+                },
+            );
             return anchors;
         }
         if self.page == Page::Saved {
@@ -1764,12 +2048,57 @@ impl PanelPopup for NetworkPopup {
                     Some(strings::SAVED_NETWORKS.into()),
                     AnchorState::default(),
                 );
+                push(
+                    "network:hidden".into(),
+                    HIDDEN,
+                    Some(strings::HIDDEN_BUTTON.into()),
+                    AnchorState::default(),
+                );
             }
+        }
+        if let Some((_, target)) = self.card() {
+            let status = if target.retry {
+                strings::WRONG_PASSWORD_RETRY
+            } else {
+                strings::PASSWORD_ASK
+            };
+            push(
+                "network:prompt".into(),
+                form::TEXT,
+                Some(format!("{} · {status}", strings::password_for(&target.name))),
+                AnchorState {
+                    selected: target.retry,
+                    ..AnchorState::default()
+                },
+            );
+            // The field's label is its dot count, never its text.
+            push(
+                "network:prompt:field".into(),
+                form::FIELD,
+                Some("•".repeat(self.form.chars())),
+                AnchorState::default(),
+            );
+            push(
+                "network:prompt:connect".into(),
+                form::CONNECT,
+                Some(strings::CONNECT.into()),
+                AnchorState {
+                    disabled: !target.rule.accepts(self.form.chars()),
+                    ..AnchorState::default()
+                },
+            );
+            push(
+                "network:prompt:cancel".into(),
+                form::CANCEL,
+                Some(strings::CANCEL.into()),
+                AnchorState::default(),
+            );
         }
         anchors
     }
 
     fn closed(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
+        self.form.close();
         self.open.set(false);
         Vec::new()
     }

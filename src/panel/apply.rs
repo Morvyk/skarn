@@ -123,8 +123,10 @@ impl Skarn {
         // The polkit dialog's (CMP.15): a request to show, PAM's prompts, the results.
         self.panel_polkit_events(&events);
         for event in events {
-            if let PanelEvent::NotificationArrived { id, replaced } = event {
-                self.panel_notification_arrived(id, replaced);
+            match event {
+                PanelEvent::NotificationArrived { id, replaced } => self.panel_notification_arrived(id, replaced),
+                PanelEvent::NetAttemptFailed { name, failure } => self.panel_net_failed(&name, &failure),
+                _ => {}
             }
         }
         self.panel_apply();
@@ -443,6 +445,14 @@ impl Skarn {
                     self.panel_toggle_popup(id, output, origin);
                 }
                 Intent::ClosePopup => self.panel_close_popup(),
+                Intent::OpenPopup { id } => {
+                    if self.panel.ui.popup.is_none() {
+                        let output = self.panel.ui.bars().next().map(|(_, output)| output.to_owned());
+                        if let Some(output) = output {
+                            self.panel_toggle_popup(id, &output, None);
+                        }
+                    }
+                }
                 Intent::Menu {
                     owner,
                     model,
