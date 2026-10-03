@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use skarn_panel_proto::panel::{BtFailure, BtOp};
+use skarn_panel_proto::panel::{AgentState, BtFailure, BtOp};
 use tokio::sync::mpsc::UnboundedSender;
 use zbus::Connection;
 use zbus::zvariant::ObjectPath;
@@ -29,6 +29,8 @@ pub enum Done {
     DiscoveryRefused,
     /// Powering the adapters did not work: the text of the error.
     PowerFailed(String),
+    /// The pairing agent's registration: how it went.
+    Agent(AgentState),
 }
 
 /// Pairs (when `pair`), trusts the new device, and connects (when `connect`): the wizard's order

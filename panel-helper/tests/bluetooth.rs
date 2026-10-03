@@ -13,9 +13,9 @@ use skarn_panel_helper::{BusAddresses, Dirs, Environment, Exit, Seams, serve};
 use skarn_panel_proto::BUILD_ID;
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{
-    Answer, BluetoothSettings, BtAdapter, BtDevice, BtDeviceId, BtFailure, BtOp, BtRfkill, BtStatus, Domain, Event,
-    Failure, ImageSizes, Object, ObjectRef, PanelHelperConfig, Req, ReqId, Service, ServiceState, SkarnHello, ToHelper,
-    ToSkarn, WatchSet,
+    Answer, BluetoothSettings, BtAdapter, BtDevice, BtDeviceId, BtFailure, BtOp, BtPrompt, BtPromptKind, BtRfkill,
+    BtStatus, Domain, Event, Failure, ImageSizes, Object, ObjectRef, PanelHelperConfig, PromptId, PromptRef, Req,
+    ReqId, Secret, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, WatchSet,
 };
 use skarn_panel_proto::testing::Peer;
 use skarn_testkit::bluez::device_path;
@@ -55,6 +55,7 @@ struct Replica {
     status: Option<BtStatus>,
     adapters: BTreeMap<u64, BtAdapter>,
     devices: BTreeMap<u64, BtDevice>,
+    prompts: BTreeMap<u64, BtPrompt>,
     events: Vec<Event>,
     replies: BTreeMap<u32, Result<Answer, Failure>>,
 }
@@ -87,6 +88,7 @@ fn timing() -> Timing {
         fresh: Duration::from_secs(45),
         retry: Duration::from_millis(50),
         cap: None,
+        ..Timing::default()
     }
 }
 
@@ -215,6 +217,12 @@ impl Rig {
                     }
                     replica.adapters.insert(adapter.id.0, adapter);
                 }
+                Object::BtPrompt(prompt) => {
+                    if let Some(seen) = &mut self.snapshot {
+                        seen.push(prompt.id.0);
+                    }
+                    replica.prompts.insert(prompt.id.0, prompt);
+                }
                 Object::BtDevice(device) => {
                     if let Some(seen) = &mut self.snapshot {
                         seen.push(device.id.0);
@@ -223,6 +231,9 @@ impl Rig {
                 }
                 _ => {}
             },
+            ToSkarn::Remove(ObjectRef::BtPrompt(id)) => {
+                replica.prompts.remove(&id.0);
+            }
             ToSkarn::Remove(ObjectRef::BtDevice(id)) => {
                 replica.devices.remove(&id.0);
             }
@@ -233,6 +244,7 @@ impl Rig {
                 if let Some(seen) = self.snapshot.take() {
                     replica.devices.retain(|id, _| seen.contains(id));
                     replica.adapters.retain(|id, _| seen.contains(id));
+                    replica.prompts.retain(|id, _| seen.contains(id));
                     // A snapshot without a status object has none.
                 }
             }
@@ -818,5 +830,477 @@ fn disabled_by_the_configuration_nothing_is_called() {
         }),
     )));
     rig.until("ready", |replica| replica.state == Some(ServiceState::Ready));
+    rig.finish();
+}
+
+// ---- BT.3: the pairing agent (05 §5.4, Bluetooth items 5-8 and 13) ----
+
+use skarn_testkit::PairScript;
+
+/// Everything the helper logs, from any thread: the secrets test greps it.
+fn log() -> &'static std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Sink(buffer.clone()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buffer
+    })
+}
+
+fn logged(text: &str) -> bool {
+    String::from_utf8_lossy(&log().lock().unwrap()).contains(text)
+}
+
+impl Rig {
+    /// The pairing prompt that shows now, read until one does.
+    fn prompt(&mut self) -> BtPrompt {
+        self.until("a prompt", |replica| !replica.prompts.is_empty());
+        self.replica.prompts.values().next().unwrap().clone()
+    }
+
+    fn decide(&mut self, prompt: &BtPrompt, accept: bool, trust: bool) -> Result<Answer, Failure> {
+        self.request(Req::PromptDecision {
+            prompt: PromptRef::Bt(prompt.id),
+            accept,
+            trust,
+        })
+    }
+
+    fn secret(&self, prompt: &BtPrompt, text: &str) {
+        self.send(ToHelper::PromptSecret {
+            prompt: PromptRef::Bt(prompt.id),
+            secret: Secret::from_bytes(text.as_bytes()).unwrap(),
+        });
+    }
+
+    /// A rig with the popup open and the nearby phone listed, ready to pair.
+    fn nearby() -> Option<(Rig, BtDeviceId)> {
+        let mut rig = Rig::new()?;
+        rig.ready();
+        rig.watch(true);
+        rig.until("the phone", |replica| replica.named("Phone").is_some());
+        let phone = rig.id_of(NEARBY);
+        Some((rig, phone))
+    }
+}
+
+#[test]
+fn the_agent_registers_as_the_default_with_keyboard_display() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    rig.until("registered", |replica| {
+        replica
+            .status
+            .as_ref()
+            .is_some_and(|status| status.agent == skarn_panel_proto::panel::AgentState::Registered)
+    });
+    let agents = rig.bluez().agents();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        (agents[0].capability.as_str(), agents[0].default),
+        ("KeyboardDisplay", true)
+    );
+    assert_eq!(agents[0].path, "/org/skarn/panel/agent");
+    rig.finish();
+}
+
+#[test]
+fn a_refused_capability_falls_back_and_agent_false_registers_nothing() {
+    let Some(mut rig) = Rig::without_daemon(
+        timing(),
+        Some(BluetoothSettings {
+            agent: true,
+            scan_timeout_seconds: 600,
+        }),
+    ) else {
+        return;
+    };
+    let bluez = FakeBluez::start(rig.bus.address());
+    bluez.refuse_capability("KeyboardDisplay");
+    rig.bluez = Some(bluez);
+    rig.until("registered with the fallback", |replica| {
+        replica
+            .status
+            .as_ref()
+            .is_some_and(|status| status.agent == skarn_panel_proto::panel::AgentState::Registered)
+    });
+    assert_eq!(rig.bluez().agents()[0].capability, "DisplayYesNo");
+    rig.finish();
+
+    let Some(mut off) = Rig::with(
+        timing(),
+        Some(BluetoothSettings {
+            agent: false,
+            scan_timeout_seconds: 600,
+        }),
+    ) else {
+        return;
+    };
+    off.until("ready", |replica| {
+        replica.state == Some(ServiceState::Ready) && replica.status.is_some()
+    });
+    off.drain(Duration::from_millis(300));
+    assert!(off.bluez().agents().is_empty());
+    assert_eq!(
+        off.replica.status.as_ref().unwrap().agent,
+        skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Disabled)
+    );
+    off.finish();
+}
+
+#[test]
+fn numeric_comparison_shows_the_code_and_pairs_trusts_and_connects_on_yes() {
+    let Some((mut rig, phone)) = Rig::nearby() else { return };
+    rig.bluez()
+        .set_pair_script(&path(NEARBY), PairScript::NumericComparison { passkey: 42 });
+    assert_eq!(rig.request(Req::BtPair { device: phone }), Ok(Answer::Ok));
+    let prompt = rig.prompt();
+    assert_eq!(
+        prompt.kind,
+        BtPromptKind::Confirm {
+            passkey: "000042".into()
+        }
+    );
+    assert!(prompt.local && prompt.name == "Phone" && prompt.device == phone);
+    assert_eq!(rig.replica.named("Phone").unwrap().op, BtOp::Pairing);
+    assert_eq!(rig.decide(&prompt, true, false), Ok(Answer::Ok));
+    rig.until("paired, trusted and connected", |replica| {
+        replica
+            .named("Phone")
+            .is_some_and(|device| device.paired && device.trusted && device.connected)
+    });
+    rig.until("the prompt gone", |replica| replica.prompts.is_empty());
+    // The scan stopped while the pairing ran (BlueZ prefers it so) and starts again.
+    wait_until("the scan again", WAIT, || {
+        (!rig.bluez().sessions(HCI).is_empty()).then_some(())
+    });
+    // A decision for a prompt that is gone: Gone.
+    assert_eq!(rig.decide(&prompt, true, false), Err(Failure::Gone));
+    rig.finish();
+}
+
+#[test]
+fn a_no_fails_the_pairing_with_one_event_and_leaves_nothing_paired() {
+    let Some((mut rig, phone)) = Rig::nearby() else { return };
+    rig.bluez()
+        .set_pair_script(&path(NEARBY), PairScript::NumericComparison { passkey: 7 });
+    rig.request(Req::BtPair { device: phone }).unwrap();
+    let prompt = rig.prompt();
+    rig.decide(&prompt, false, false).unwrap();
+    rig.until("the failure", |replica| {
+        replica
+            .named("Phone")
+            .is_some_and(|device| device.failure == Some(BtFailure::AuthRejected) && device.op == BtOp::Idle)
+    });
+    assert_eq!(
+        rig.replica.events,
+        [Event::BtAttemptFailed {
+            name: "Phone".into(),
+            op: BtOp::Pairing,
+            failure: BtFailure::AuthRejected
+        }]
+    );
+    assert!(!rig.bluez().device(&path(NEARBY)).unwrap().paired);
+    rig.finish();
+}
+
+#[test]
+fn a_typed_passkey_and_a_typed_pin_answer_their_calls_and_never_reach_the_log() {
+    let Some((mut rig, phone)) = Rig::nearby() else { return };
+    let _ = log();
+    rig.bluez()
+        .set_pair_script(&path(NEARBY), PairScript::Passkey { expect: 123_456 });
+    rig.request(Req::BtPair { device: phone }).unwrap();
+    let prompt = rig.prompt();
+    assert_eq!(prompt.kind, BtPromptKind::EnterPasskey);
+    // A decision cannot carry the digits: the helper refuses and keeps waiting.
+    assert!(matches!(rig.decide(&prompt, true, false), Err(Failure::Invalid(_))));
+    rig.secret(&prompt, "123456");
+    rig.until("paired", |replica| {
+        replica.named("Phone").is_some_and(|device| device.paired)
+    });
+
+    // A wrong passkey fails the pairing.
+    let (mut other, phone) = Rig::nearby().unwrap();
+    other
+        .bluez()
+        .set_pair_script(&path(NEARBY), PairScript::Passkey { expect: 123_456 });
+    other.request(Req::BtPair { device: phone }).unwrap();
+    let prompt = other.prompt();
+    other.secret(&prompt, "654321");
+    other.until("the failure", |replica| {
+        replica
+            .named("Phone")
+            .is_some_and(|device| device.failure == Some(BtFailure::AuthFailed))
+    });
+    other.finish();
+
+    // A PIN.
+    let (mut pin, phone) = Rig::nearby().unwrap();
+    pin.bluez().set_pair_script(
+        &path(NEARBY),
+        PairScript::PinCode {
+            expect: "xK9qWm".into(),
+        },
+    );
+    pin.request(Req::BtPair { device: phone }).unwrap();
+    let prompt = pin.prompt();
+    assert_eq!(prompt.kind, BtPromptKind::EnterPin);
+    pin.secret(&prompt, "xK9qWm");
+    pin.until("paired with the PIN", |replica| {
+        replica.named("Phone").is_some_and(|device| device.paired)
+    });
+    pin.finish();
+    rig.finish();
+
+    // Neither a passkey, a wrong one, nor the PIN is in anything the helper wrote or the fake saw.
+    for secret in ["123456", "654321", "xK9qWm"] {
+        assert!(!logged(secret), "{secret} in the log");
+    }
+}
+
+#[test]
+fn the_code_a_device_must_be_typed_with_is_shown_and_follows_the_typing() {
+    let Some((mut rig, phone)) = Rig::nearby() else { return };
+    rig.bluez().set_display_delay(Duration::from_millis(150));
+    rig.bluez().set_pair_script(
+        &path(NEARBY),
+        PairScript::DisplayPasskey {
+            passkey: 4242,
+            steps: 3,
+        },
+    );
+    rig.request(Req::BtPair { device: phone }).unwrap();
+    rig.until("the code", |replica| {
+        replica
+            .prompts
+            .values()
+            .any(|prompt| matches!(&prompt.kind, BtPromptKind::DisplayPasskey { passkey, .. } if passkey == "004242"))
+    });
+    // One prompt object all along, updated in place; it ends with the pairing.
+    rig.until("paired", |replica| {
+        replica.named("Phone").is_some_and(|device| device.paired)
+    });
+    rig.until("the prompt gone", |replica| replica.prompts.is_empty());
+    rig.finish();
+}
+
+#[test]
+fn a_remote_pairing_opens_a_prompt_the_user_accepts_with_trust() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    let stranger = rig
+        .bluez()
+        .add_device(DeviceSpec::new(HCI, "AA:BB:CC:00:00:09").name("Watch"));
+    rig.bluez().remote_pairing(&stranger, PairScript::Authorization);
+    let prompt = rig.prompt();
+    assert_eq!(prompt.kind, BtPromptKind::Authorize);
+    assert!(!prompt.local, "a nearby device started this");
+    assert_eq!(prompt.name, "Watch");
+    // The device is listed so that the prompt has something to name.
+    assert!(rig.replica.named("Watch").is_some());
+    rig.decide(&prompt, true, true).unwrap();
+    assert_eq!(rig.bluez().wait_remote_result(&stranger), Ok(()));
+    wait_until("trusted", WAIT, || {
+        rig.bluez()
+            .device(&stranger)
+            .filter(|device| device.trusted)
+            .map(|_| ())
+    });
+    rig.finish();
+}
+
+#[test]
+fn a_service_authorization_names_the_service() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    rig.bluez().remote_pairing(
+        &path(SPEAKER),
+        PairScript::ServiceAuthorization {
+            uuid: "0000110b-0000-1000-8000-00805f9b34fb".into(),
+        },
+    );
+    let prompt = rig.prompt();
+    assert_eq!(
+        prompt.kind,
+        BtPromptKind::AuthorizeService {
+            service: "audio playback".into()
+        }
+    );
+    rig.decide(&prompt, false, false).unwrap();
+    assert!(rig.bluez().wait_remote_result(&path(SPEAKER)).is_err(), "rejected");
+    rig.finish();
+}
+
+#[test]
+fn a_prompt_nobody_answers_is_rejected_and_removed_and_cancel_removes_at_once() {
+    let mut quick = timing();
+    quick.prompt = Duration::from_millis(400);
+    let Some(mut rig) = Rig::with(
+        quick,
+        Some(BluetoothSettings {
+            agent: true,
+            scan_timeout_seconds: 600,
+        }),
+    ) else {
+        return;
+    };
+    rig.ready();
+    rig.bluez().remote_pairing(&path(SPEAKER), PairScript::Authorization);
+    rig.prompt();
+    rig.until("the prompt to time out", |replica| replica.prompts.is_empty());
+    assert!(
+        rig.bluez().wait_remote_result(&path(SPEAKER)).is_err(),
+        "the call was answered rejected"
+    );
+
+    // bluetoothd cancels: the prompt goes without waiting for any time.
+    let mut slow = timing();
+    slow.prompt = Duration::from_secs(60);
+    let Some(mut other) = Rig::with(
+        slow,
+        Some(BluetoothSettings {
+            agent: true,
+            scan_timeout_seconds: 600,
+        }),
+    ) else {
+        return;
+    };
+    other.ready();
+    other.bluez().remote_pairing(&path(SPEAKER), PairScript::Authorization);
+    other.prompt();
+    other.bluez().cancel_from_bluetoothd();
+    other.until("the prompt to go", |replica| replica.prompts.is_empty());
+    other.finish();
+    rig.finish();
+}
+
+#[test]
+fn a_locked_session_refuses_a_remote_request_at_once() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    rig.send(ToHelper::LockState { locked: true });
+    std::thread::sleep(Duration::from_millis(100));
+    rig.bluez().remote_pairing(&path(SPEAKER), PairScript::Authorization);
+    assert!(rig.bluez().wait_remote_result(&path(SPEAKER)).is_err());
+    rig.drain(Duration::from_millis(100));
+    assert!(rig.replica.prompts.is_empty(), "no prompt on a locked screen");
+    rig.finish();
+}
+
+#[test]
+fn one_prompt_shows_three_wait_and_the_fifth_is_refused() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    let mut devices = Vec::new();
+    for index in 0..5 {
+        devices.push(
+            rig.bluez()
+                .add_device(DeviceSpec::new(HCI, &format!("AA:BB:CC:00:01:0{index}")).name(&format!("D{index}"))),
+        );
+    }
+    for device in &devices {
+        rig.bluez().remote_pairing(device, PairScript::Authorization);
+        // One at a time, so that the order of arrival is the order of the queue.
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // The fifth was refused at once.
+    assert!(rig.bluez().wait_remote_result(&devices[4]).is_err());
+    let shown = rig.prompt();
+    assert_eq!(shown.name, "D0");
+    rig.decide(&shown, true, false).unwrap();
+    rig.until("the next shows", |replica| {
+        replica.prompts.values().any(|prompt| prompt.name == "D1")
+    });
+    rig.finish();
+}
+
+#[test]
+fn a_prompt_for_a_device_replaces_the_one_before() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    rig.bluez()
+        .remote_pairing(&path(SPEAKER), PairScript::NumericComparison { passkey: 1 });
+    let first = rig.prompt();
+    rig.bluez()
+        .remote_pairing(&path(SPEAKER), PairScript::NumericComparison { passkey: 2 });
+    rig.until("the second code", |replica| {
+        replica.prompts.len() == 1
+            && replica.prompts.values().any(|prompt| {
+                prompt.kind
+                    == BtPromptKind::Confirm {
+                        passkey: "000002".into(),
+                    }
+            })
+    });
+    assert_eq!(rig.replica.prompts.len(), 1);
+    assert_ne!(rig.replica.prompts.values().next().unwrap().id, first.id);
+    rig.finish();
+}
+
+#[test]
+fn a_secret_for_a_prompt_that_is_gone_is_dropped() {
+    let _ = log();
+    let Some(mut rig) = Rig::new() else { return };
+    rig.ready();
+    rig.send(ToHelper::PromptSecret {
+        prompt: PromptRef::Bt(PromptId(77)),
+        secret: Secret::from_bytes(b"5555").unwrap(),
+    });
+    assert_eq!(
+        rig.request(Req::PromptDecision {
+            prompt: PromptRef::Bt(PromptId(77)),
+            accept: true,
+            trust: false
+        }),
+        Err(Failure::Gone)
+    );
+    // The log works (it holds the line about the drop) and holds nothing of the secret.
+    wait_until("the drop to be logged", WAIT, || {
+        logged("a typed secret for a Bluetooth prompt that is gone").then_some(())
+    });
+    assert!(!logged("5555"));
+    rig.finish();
+}
+
+#[test]
+fn cancelling_a_shown_code_cancels_the_pairing() {
+    let Some((mut rig, phone)) = Rig::nearby() else { return };
+    rig.bluez()
+        .set_pair_script(&path(NEARBY), PairScript::NumericComparison { passkey: 9 });
+    rig.request(Req::BtPair { device: phone }).unwrap();
+    rig.prompt();
+    assert_eq!(rig.request(Req::BtCancelPairing { device: phone }), Ok(Answer::Ok));
+    rig.until("the failure", |replica| {
+        replica
+            .named("Phone")
+            .is_some_and(|device| device.failure == Some(BtFailure::AuthCanceled))
+    });
+    rig.until("the prompt gone", |replica| replica.prompts.is_empty());
     rig.finish();
 }

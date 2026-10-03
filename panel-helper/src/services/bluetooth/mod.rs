@@ -30,8 +30,8 @@ use futures_util::StreamExt;
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::config::BluetoothSettings;
 use skarn_panel_proto::panel::{
-    AgentState, Answer, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtFailure, BtOp, BtStatus, Domain, Event,
-    Failure, Object, ObjectRef, Req, Service, ServiceState, WatchSet,
+    AgentState, Answer, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtFailure, BtOp, BtPrompt, BtStatus, Domain,
+    Event, Failure, Object, ObjectRef, PromptRef, Req, Service, ServiceState, WatchSet,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -42,7 +42,7 @@ use self::hardware::Radio;
 use self::model::{AdapterInfo, DeviceInfo};
 use self::requests::Done;
 use super::dbus_objects::{self, Change, ObjectCache, ObjectWatcher, Presence};
-use super::{Request, ServiceCx, ServiceSpec};
+use super::{Notice, Request, ServiceCx, ServiceSpec};
 
 /// The least an RSSI must move to publish a device again (05 §2.6.2).
 pub const RSSI_STEP: i16 = 5;
@@ -58,6 +58,8 @@ pub struct Timing {
     pub retry: Duration,
     /// Replaces `scan_timeout_seconds` (a test cannot wait 30 s).
     pub cap: Option<Duration>,
+    /// How long a held pairing request waits for the user before it is rejected.
+    pub prompt: Duration,
 }
 
 impl Default for Timing {
@@ -67,6 +69,7 @@ impl Default for Timing {
             fresh: FRESH,
             retry: Duration::from_secs(1),
             cap: None,
+            prompt: Duration::from_secs(u64::from(agent::PROMPT_TIMEOUT_S)),
         }
     }
 }
@@ -108,6 +111,7 @@ struct Inbox {
     locked: tokio::sync::watch::Receiver<bool>,
     rfkill: hardware::Watch,
     done: mpsc::UnboundedReceiver<Done>,
+    agent: mpsc::UnboundedReceiver<agent::AgentEvent>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +150,7 @@ struct Published {
     status: Option<BtStatus>,
     adapters: BTreeMap<u64, BtAdapter>,
     devices: BTreeMap<u64, (String, BtDevice)>,
+    prompt: Option<BtPrompt>,
 }
 
 struct Svc {
@@ -162,16 +167,25 @@ struct Svc {
     agent: AgentState,
     done_tx: mpsc::UnboundedSender<Done>,
     actions: Option<mpsc::UnboundedSender<Action>>,
+    queue: agent::Queue,
+    agent_events: mpsc::UnboundedSender<agent::AgentEvent>,
+    /// The unique name of bluetoothd, the only caller the agent serves.
+    agent_owner: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    registrar: Option<tokio::task::JoinHandle<()>>,
+    /// Whether the session was locked at the last look.
+    was_locked: bool,
 }
 
 async fn run(cx: ServiceCx, timing: Timing) {
     let (done_tx, done) = mpsc::unbounded_channel();
+    let (agent_events, agent_rx) = mpsc::unbounded_channel();
     let mut inbox = Inbox {
         config: cx.config.clone(),
         watch: cx.watch.clone(),
         locked: cx.locked.clone(),
         rfkill: hardware::Watch::start(&cx.seams),
         done,
+        agent: agent_rx,
     };
     let settings = BluetoothSettings {
         agent: true,
@@ -191,6 +205,11 @@ async fn run(cx: ServiceCx, timing: Timing) {
         sysfs: false,
         done_tx,
         actions: None,
+        queue: agent::Queue::new(timing.prompt),
+        agent_events,
+        agent_owner: Default::default(),
+        registrar: None,
+        was_locked: false,
     };
     svc.main(&mut inbox).await;
 }
@@ -210,6 +229,9 @@ impl Svc {
             };
             self.settings = settings;
             self.agent = agent::initial_state(&settings);
+            if let Some(bus) = self.cx.buses.system.clone() {
+                self.export_agent(&bus, settings.agent).await;
+            }
             let cap = self.timing.cap.or_else(|| {
                 (settings.scan_timeout_seconds != 0).then(|| Duration::from_secs(settings.scan_timeout_seconds.into()))
             });
@@ -247,6 +269,24 @@ impl Svc {
                     self.publish_status_only();
                 }
             }
+        }
+    }
+
+    /// Exports `org.bluez.Agent1` on the bus, or takes it away (and the registration with it).
+    async fn export_agent(&mut self, bus: &Connection, on: bool) {
+        let server = bus.object_server();
+        if on {
+            let object = agent::AgentObject::new(self.agent_events.clone(), self.agent_owner.clone());
+            if let Err(err) = server.at(agent::PATH, object).await {
+                tracing::warn!("cannot export the pairing agent: {err}");
+            }
+        } else if server
+            .remove::<agent::AgentObject, _>(agent::PATH)
+            .await
+            .unwrap_or(false)
+            || self.registrar.is_some()
+        {
+            agent::unregister(bus).await;
         }
     }
 
@@ -385,6 +425,15 @@ impl Svc {
         };
         self.ops.clear();
         self.seen.clear();
+        self.queue.clear();
+        *self.agent_owner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = name_owner(bus).await;
+        if self.settings.agent {
+            self.registrar = Some(tokio::spawn(agent::registrar(
+                bus.clone(),
+                self.done_tx.clone(),
+                self.timing.retry,
+            )));
+        }
         self.radio = hardware::read_radio(&cx.seams);
         self.sysfs = hardware::has_adapter(&cx.seams);
         self.discovery.lost();
@@ -409,8 +458,12 @@ impl Svc {
                     Some(request) => self.request(bus, watcher.cache(), request),
                     None => break Pass::End,
                 },
-                notice = cx.next_notice() => if notice.is_none() {
-                    break Pass::End;
+                notice = cx.next_notice() => match notice {
+                    Some(notice) => self.on_notice(notice),
+                    None => break Pass::End,
+                },
+                event = inbox.agent.recv() => if let Some(event) = event {
+                    self.on_agent(event, watcher.cache());
                 },
                 done = inbox.done.recv() => if let Some(done) = done {
                     self.on_done(done);
@@ -437,6 +490,12 @@ impl Svc {
             self.discovery.lost();
         }
         self.actions = None;
+        if let Some(registrar) = self.registrar.take() {
+            registrar.abort();
+        }
+        self.queue.clear();
+        self.agent = agent::initial_state(&self.settings);
+        *self.agent_owner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if matches!(pass, Pass::Gone) {
             self.unavailable(Unavailable::NotRunning, "");
         }
@@ -474,6 +533,8 @@ impl Svc {
                 self.ops.entry(path).or_default().op = Some(op);
             }
             Done::Finished { path, failed } => {
+                // The pairing is over: so is whatever bluetoothd was asking about it.
+                self.queue.remove_device(&path);
                 let state = self.ops.entry(path.clone()).or_default();
                 state.op = None;
                 state.failure = failed.as_ref().map(|(_, failure)| failure.clone());
@@ -489,6 +550,7 @@ impl Svc {
                 }
             }
             Done::DiscoveryRefused => self.discovery.start_failed(),
+            Done::Agent(state) => self.agent = state,
             Done::PowerFailed(text) => {
                 self.cx.publish.event(Event::BtAttemptFailed {
                     name: "Bluetooth".into(),
@@ -509,10 +571,10 @@ impl Svc {
             .filter(|(_, device)| !device.paired && !device.connected)
             .filter_map(|(path, _)| self.seen.expires(path, self.timing.fresh))
             .min();
-        match (self.discovery.deadline(), stale) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.discovery.deadline(), stale, self.queue.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn pairing(&self) -> bool {
@@ -525,6 +587,13 @@ impl Svc {
         let now = Instant::now();
         let adapters = model::adapters(cache);
         let devices = model::devices(cache);
+        // Prompts nobody answered are rejected; the ones a lock leaves are the user's own.
+        self.queue.expire(now);
+        let locked = *self.cx.locked.borrow();
+        if locked && !self.was_locked {
+            self.queue.reject_remote();
+        }
+        self.was_locked = locked;
 
         let first_powered = adapters
             .iter()
@@ -562,6 +631,7 @@ impl Svc {
             let listed = info.paired
                 || info.connected
                 || busy
+                || self.queue.has_device(&info.path)
                 || (scanning && !info.blocked && self.seen.fresh(&info.path, now, self.timing.fresh));
             if !listed {
                 continue;
@@ -575,8 +645,10 @@ impl Svc {
             next_devices.insert(id, (info.path.clone(), device));
         }
 
+        let prompt = self.prompt_object(&devices);
         if snapshot {
             let objects = std::iter::once(Object::BtStatus(status.clone()))
+                .chain(prompt.clone().map(Object::BtPrompt))
                 .chain(next_adapters.values().cloned().map(Object::BtAdapter))
                 .chain(
                     next_devices
@@ -614,12 +686,86 @@ impl Svc {
             {
                 self.cx.publish.remove(ObjectRef::BtDevice(BtDeviceId(*id)));
             }
+            if self.published.prompt != prompt {
+                if let Some(old) = self
+                    .published
+                    .prompt
+                    .as_ref()
+                    .filter(|old| prompt.as_ref().is_none_or(|new| new.id != old.id))
+                {
+                    self.cx.publish.remove(ObjectRef::BtPrompt(old.id));
+                }
+                if let Some(new) = &prompt {
+                    self.cx.publish.upsert(Object::BtPrompt(new.clone()));
+                }
+            }
         }
         self.published = Published {
             status: Some(status),
             adapters: next_adapters,
             devices: next_devices,
+            prompt,
         };
+    }
+
+    /// The prompt that shows, as it is replicated.
+    fn prompt_object(&mut self, devices: &[DeviceInfo]) -> Option<BtPrompt> {
+        let entry = self.queue.shown()?;
+        let device = devices.iter().find(|device| device.path == entry.device);
+        let name = device.map_or_else(
+            || entry.device.rsplit('/').next().unwrap_or_default().to_owned(),
+            |device| device.name.clone(),
+        );
+        Some(BtPrompt {
+            id: entry.id,
+            device: BtDeviceId(self.ids.of(&entry.device)),
+            name,
+            kind: entry.kind.wire(),
+            local: entry.local,
+            expires_in_s: u16::try_from(self.timing.prompt.as_secs()).unwrap_or(u16::MAX),
+        })
+    }
+
+    /// A request, a cancellation or a release from bluetoothd.
+    fn on_agent(&mut self, event: agent::AgentEvent, cache: &ObjectCache) {
+        match event {
+            agent::AgentEvent::Incoming(incoming) => {
+                let local = self
+                    .ops
+                    .get(&incoming.device)
+                    .is_some_and(|state| state.op == Some(BtOp::Pairing));
+                // Unknown to the cache: BlueZ has not announced the device yet; the prompt shows
+                // under its path until it does.
+                let _ = cache;
+                let locked = *self.cx.locked.borrow();
+                self.queue.add(Instant::now(), incoming, local, locked);
+            }
+            agent::AgentEvent::Cancel => {
+                self.queue.clear();
+            }
+            agent::AgentEvent::Released => {
+                self.queue.clear();
+                self.agent = AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Refused);
+            }
+        }
+    }
+
+    /// A typed PIN or passkey (05 §4.2): it goes into the one reply of the call that waits for it,
+    /// or is dropped (and its page zeroed) when that call is gone.
+    fn on_notice(&mut self, notice: Notice) {
+        if let Notice::PromptSecret {
+            prompt: PromptRef::Bt(id),
+            secret,
+        } = notice
+        {
+            let wanted = self.queue.get(id).is_some_and(|entry| entry.kind.wants_secret());
+            if wanted {
+                self.queue.decide(id, agent::Decision::Secret(secret));
+            } else {
+                // Said without its content (05 §4.2); the page is zeroed as `secret` drops.
+                tracing::debug!("a typed secret for a Bluetooth prompt that is gone is dropped");
+            }
+        }
     }
 
     fn device_object(&self, id: BtDeviceId, adapter: BtAdapterId, info: &DeviceInfo) -> BtDevice {
@@ -741,7 +887,36 @@ impl Svc {
                 ok(reply);
                 tokio::spawn(requests::cancel_pairing(bus.clone(), info.path));
             }
-            // The agent's prompts are package BT.3's.
+            Req::PromptDecision {
+                prompt: PromptRef::Bt(id),
+                accept,
+                trust,
+            } => {
+                let Some(entry) = self.queue.get(id) else {
+                    return reply.send(Err(Failure::Gone));
+                };
+                let device = entry.device.clone();
+                let (held, wants_secret) = (entry.kind.held(), entry.kind.wants_secret());
+                if wants_secret && accept {
+                    // The PIN or the passkey comes as a secret, never as a decision.
+                    return reply.send(Err(Failure::Invalid("this prompt wants typed text".into())));
+                }
+                ok(reply);
+                if held {
+                    let decision = if accept && !wants_secret {
+                        agent::Decision::Accept { trust }
+                    } else {
+                        agent::Decision::Reject
+                    };
+                    self.queue.decide(id, decision);
+                } else {
+                    // A code the user was shown: closing it cancels the pairing it belongs to.
+                    self.queue.remove(id);
+                    if !accept {
+                        tokio::spawn(requests::cancel_pairing(bus.clone(), device));
+                    }
+                }
+            }
             Req::PromptDecision { .. } => reply.send(Err(Failure::Gone)),
             _ => reply.send(Err(Failure::Unavailable(Service::Bluetooth))),
         }
@@ -788,6 +963,13 @@ pub fn throttle(old: &BtDevice, new: BtDevice) -> BtDevice {
     let mut same = new.clone();
     same.rssi = old.rssi;
     if same == *old { old.clone() } else { new }
+}
+
+/// The unique name of the current owner of `org.bluez`.
+async fn name_owner(bus: &Connection) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(bus).await.ok()?;
+    let name = zbus::names::BusName::try_from(NAME).ok()?;
+    dbus.get_name_owner(name).await.ok().map(|owner| owner.to_string())
 }
 
 #[cfg(test)]

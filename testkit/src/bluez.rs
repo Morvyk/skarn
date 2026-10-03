@@ -300,6 +300,8 @@ struct Inner {
     rfkill: Option<PathBuf>,
     agent_timeout: Duration,
     connect_delay: Duration,
+    /// How long each `DisplayPasskey` step lasts, so that a screen can show it.
+    display_delay: Duration,
     /// Pairings in flight, by device path: waking one fails it with `AuthenticationCanceled`.
     cancels: HashMap<String, Arc<Notify>>,
     remote: Vec<(String, Result<(), String>)>,
@@ -345,6 +347,7 @@ impl FakeBluez {
                 rfkill: None,
                 agent_timeout: Duration::from_secs(60),
                 connect_delay: Duration::ZERO,
+                display_delay: Duration::ZERO,
                 cancels: HashMap::new(),
                 remote: Vec::new(),
                 running: false,
@@ -643,6 +646,11 @@ impl FakeBluez {
     /// How long `Connect()` takes before it answers (zero by default).
     pub fn set_connect_delay(&self, delay: Duration) {
         self.state.lock().connect_delay = delay;
+    }
+
+    /// How long each step of a `DisplayPasskey` pairing lasts (zero by default).
+    pub fn set_display_delay(&self, delay: Duration) {
+        self.state.lock().display_delay = delay;
     }
 
     /// How long bluetoothd waits for the agent before it gives up (60 s by default): `Pair()`
@@ -1626,6 +1634,10 @@ async fn run_script(connection: &Connection, state: &Arc<State>, path: &str, scr
                     .display_passkey(&device, *passkey, entered)
                     .await
                     .map_err(|err| agent_error(&err))?;
+                let pause = state.lock().display_delay;
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
             }
             Ok(())
         }
