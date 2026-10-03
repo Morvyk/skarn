@@ -5,12 +5,12 @@
 use std::time::Duration;
 
 use skarn_ipc::{
-    action::{Action, PanelPopupName},
     OutputRef,
+    action::{Action, PanelPopupName},
 };
 use skarn_panel_proto::{
     common::{DomainSet, Unavailable},
-    panel::{Domain, Object, Req, Service, ServiceState, ToHelper, WatchSet},
+    panel::{Domain, NetRow, NetRowId, Object, Req, Service, ServiceState, ToHelper, WatchSet, WifiSecurity},
 };
 
 use super::*;
@@ -22,7 +22,7 @@ use crate::{
         component::World,
         fixtures, fixtures_net,
         host::MouseButton,
-        testkit::{Options, PanelHarness, OUT},
+        testkit::{OUT, Options, PanelHarness},
         theme::PanelTheme,
     },
 };
@@ -255,10 +255,13 @@ fn faces_and_tooltips_follow_the_status() {
     assert_eq!(network.face(&world), Face::Unavailable);
 
     network.model_changed(&fixtures_net::model(), &world);
-    assert_eq!(network.face(&world), Face::Wifi);
+    assert_eq!(network.face(&world), Face::Wifi(4));
     let tooltip =
         |network: &Network, world: &World| network.tooltip(&world.cx(fixtures::OUTPUT, None), NETWORK).unwrap();
-    assert_eq!(tooltip(&network, &world), "Network\nMiddle-click: turn Wi-Fi off/on");
+    assert_eq!(
+        tooltip(&network, &world),
+        "Network\nWi-Fi: HomeNet, 86%\nMiddle-click: turn Wi-Fi off/on"
+    );
 
     // A hardware switch: no hint, nothing to toggle.
     let mut hardware = PanelModel::default();
@@ -273,7 +276,7 @@ fn faces_and_tooltips_follow_the_status() {
     hardware.apply_done().unwrap();
     network.model_changed(&hardware, &world);
     assert_eq!(network.face(&world), Face::Disconnected);
-    assert_eq!(tooltip(&network, &world), "Network");
+    assert_eq!(tooltip(&network, &world), "Network\nNo connection");
 
     // Airplane mode wins over a link.
     let airplane = skarn_panel_proto::panel::NetStatus {
@@ -290,10 +293,590 @@ fn faces_and_tooltips_follow_the_status() {
     model.apply_done().unwrap();
     network.model_changed(&model, &world);
     assert_eq!(network.face(&world), Face::Airplane);
+    assert_eq!(
+        tooltip(&network, &world),
+        "Network\nAirplane mode\nMiddle-click: turn Wi-Fi off/on"
+    );
 
     // The service is not ready: unavailable, and its own tooltip.
     world.services.insert(Service::Network, ServiceState::Disabled);
     assert_eq!(network.face(&world), Face::Unavailable);
     assert_eq!(tooltip(&network, &world), "Network unavailable");
-    assert_ne!(Face::Unavailable.glyph(), Face::Wifi.glyph());
+    assert_ne!(Face::Unavailable.glyph(), Face::Wifi(4).glyph());
+}
+
+// ---- NET.2: the list ---------------------------------------------------------------------------
+
+/// A ready panel with the machine of [`fixtures_net::objects_with_ethernet`] replicated and the
+/// popup open.
+fn open_popup() -> Option<PanelHarness> {
+    let mut h = harness("", true)?;
+    // Five days after Cafe was last used.
+    h.set_wall_clock(1_790_432_000_000, 0);
+    report(&mut h, ServiceState::Ready);
+    send_network(&mut h, fixtures_net::objects_with_ethernet());
+    h.click("network");
+    h.turn();
+    Some(h)
+}
+
+/// The requests Skarn sent the helper since the last look (other messages dropped).
+fn requests(h: &mut PanelHarness) -> Vec<Req> {
+    h.turn();
+    let mut found = Vec::new();
+    while let Some((message, _)) = h.helper.try_next() {
+        if let ToHelper::Request { body, .. } = message {
+            found.push(body);
+        }
+    }
+    found
+}
+
+fn row_keys(h: &mut PanelHarness) -> Vec<String> {
+    h.anchors()
+        .into_iter()
+        .map(|(_, anchor)| anchor.key)
+        .filter(|key| key.starts_with("network:row:") && key.matches(':').count() == 2)
+        .collect()
+}
+
+#[test]
+fn the_popup_lists_connected_rows_first_then_known_then_unknown_by_signal() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the network list");
+    // Ethernet (5) and HomeNet (1) are connected: wired first; then Cafe (known), Neighbour 41%,
+    // Guest 25%; Office is out of range and is on the Saved page only.
+    assert_eq!(
+        row_keys(&mut h),
+        [
+            "network:row:5",
+            "network:row:1",
+            "network:row:2",
+            "network:row:3",
+            "network:row:4"
+        ]
+    );
+    let (_, home) = h.anchor("network:row:1");
+    assert_eq!(home.label.as_deref(), Some("HomeNet · Connected · 866 Mbit/s"));
+    assert!(home.state.selected, "connected");
+    assert_eq!(
+        h.anchor("network:row:2").1.label.as_deref(),
+        Some("Cafe · Saved · Last used 21 Sep 2026")
+    );
+    assert_eq!(h.anchor("network:row:3").1.label.as_deref(), Some("Neighbour · WPA2"));
+    assert_eq!(h.anchor("network:row:4").1.label.as_deref(), Some("Guest · Open"));
+    assert_eq!(h.anchor("network:row:1:action").1.label.as_deref(), Some("Disconnect"));
+    assert_eq!(h.anchor("network:row:3:action").1.label.as_deref(), Some("Connect"));
+    assert!(
+        !has(&mut h, "network:row:6"),
+        "a saved network out of range is not in the list"
+    );
+}
+
+#[test]
+fn the_buttons_send_what_the_row_says() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the row buttons");
+    requests(&mut h);
+    // Known: activate. Open: activate. Connected: disconnect.
+    h.click("network:row:2:action");
+    assert_eq!(requests(&mut h), [Req::NetActivate { row: NetRowId(2) }]);
+    h.click("network:row:4:action");
+    assert_eq!(requests(&mut h), [Req::NetActivate { row: NetRowId(4) }]);
+    h.click("network:row:1:action");
+    assert_eq!(requests(&mut h), [Req::NetDisconnect { row: NetRowId(1) }]);
+    h.click("network:row:5:action");
+    assert_eq!(requests(&mut h), [Req::NetDisconnect { row: NetRowId(5) }]);
+    // A secured network with no profile needs its password: no request from NET.2's button, the
+    // row opens instead.
+    h.click("network:row:3:action");
+    assert_eq!(requests(&mut h), []);
+    assert!(h.anchor("network:row:3").1.state.open);
+}
+
+#[test]
+fn a_click_on_a_row_opens_its_details_and_a_second_click_closes_them() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the row details");
+    assert!(!has(&mut h, "network:row:1:detail:0"));
+    h.click("network:row:1");
+    let (_, ipv4) = h.anchor("network:row:1:detail:0");
+    assert_eq!(ipv4.label.as_deref(), Some("IPv4: 192.168.1.23/24"));
+    assert_eq!(
+        h.anchor("network:row:1:detail:1").1.label.as_deref(),
+        Some("Gateway: 192.168.1.1")
+    );
+    assert!(h.anchor("network:row:1").1.state.open);
+    assert!(has(&mut h, "network:row:1:auto") && has(&mut h, "network:row:1:forget"));
+    // Another row opens instead.
+    h.click("network:row:2");
+    assert!(!has(&mut h, "network:row:1:detail:0") && has(&mut h, "network:row:2:detail:0"));
+    h.click("network:row:2");
+    assert!(!has(&mut h, "network:row:2:detail:0"));
+    // Right click on a value copies it.
+    h.click("network:row:1");
+    let at = h.anchor_point("network:row:1:detail:0");
+    h.state.panel.ui.applied.clear();
+    h.click_at(at, MouseButton::Right);
+    assert_eq!(
+        h.state.panel.ui.applied,
+        [Intent::CopyText("192.168.1.23/24".to_owned())]
+    );
+}
+
+#[test]
+fn the_autoconnect_switch_and_forget_work_from_the_details() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("autoconnect and forget");
+    h.click("network:row:2");
+    assert!(
+        h.anchor("network:row:2:auto").1.state.selected,
+        "Cafe connects automatically"
+    );
+    requests(&mut h);
+    h.click("network:row:2:auto");
+    assert_eq!(
+        requests(&mut h),
+        [Req::NetSetAutoconnect {
+            row: NetRowId(2),
+            on: false
+        }]
+    );
+    // Forget asks first; Keep backs out.
+    h.click("network:row:2:forget");
+    assert_eq!(requests(&mut h), [], "nothing is forgotten by one click");
+    assert!(has(&mut h, "network:row:2:keep") && !has(&mut h, "network:row:2:auto"));
+    h.click("network:row:2:keep");
+    assert!(has(&mut h, "network:row:2:auto") && !has(&mut h, "network:row:2:keep"));
+    h.click("network:row:2:forget");
+    h.click("network:row:2:forget");
+    assert_eq!(requests(&mut h), [Req::NetForget { row: NetRowId(2) }]);
+}
+
+#[test]
+fn the_unknown_networks_have_no_forget() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("an unknown network");
+    h.click("network:row:3");
+    assert!(has(&mut h, "network:row:3:detail:0"));
+    assert!(!has(&mut h, "network:row:3:forget") && !has(&mut h, "network:row:3:auto"));
+}
+
+#[test]
+fn the_saved_networks_page_lists_every_profile_with_its_switch_and_forget() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the saved networks page");
+    h.click("network:saved");
+    assert!(has(&mut h, "network:back") && !has(&mut h, "network:row:1"));
+    // By last use: HomeNet (1790517000), Ethernet is not a Wi-Fi profile, Cafe (1790000000),
+    // Office (1789000000).
+    let saved: Vec<String> = h
+        .anchors()
+        .into_iter()
+        .map(|(_, anchor)| anchor.key)
+        .filter(|key| key.starts_with("network:saved:") && key.matches(':').count() == 2)
+        .collect();
+    assert_eq!(saved, ["network:saved:1", "network:saved:2", "network:saved:6"]);
+    assert!(
+        !h.anchor("network:saved:6:auto").1.state.selected,
+        "Office does not connect automatically"
+    );
+    requests(&mut h);
+    h.click("network:saved:6:auto");
+    assert_eq!(
+        requests(&mut h),
+        [Req::NetSetAutoconnect {
+            row: NetRowId(6),
+            on: true
+        }]
+    );
+    h.click("network:saved:6:forget");
+    assert!(has(&mut h, "network:saved:6:keep"));
+    h.click("network:saved:6:forget");
+    assert_eq!(requests(&mut h), [Req::NetForget { row: NetRowId(6) }]);
+    h.click("network:back");
+    assert!(has(&mut h, "network:row:1") && !has(&mut h, "network:back"));
+}
+
+#[test]
+fn escape_closes_the_innermost_thing_first() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("escape");
+    h.click("network:row:2");
+    h.click("network:row:2:forget");
+    assert!(has(&mut h, "network:row:2:keep"));
+    h.key("Escape");
+    assert!(
+        !has(&mut h, "network:row:2:keep") && has(&mut h, "network:row:2:detail:0"),
+        "the confirmation first"
+    );
+    h.key("Escape");
+    assert!(
+        !has(&mut h, "network:row:2:detail:0") && has(&mut h, "network:popup"),
+        "then the row"
+    );
+    h.click("network:saved");
+    h.key("Escape");
+    assert!(
+        has(&mut h, "network:popup") && !has(&mut h, "network:back"),
+        "then the page"
+    );
+    h.key("Escape");
+    assert!(!has(&mut h, "network:popup"), "and then the popup");
+}
+
+#[test]
+fn the_header_switches_the_radios_and_scans_and_opens_the_settings() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("the network header");
+    report(&mut h, ServiceState::Ready);
+    let mut objects = fixtures_net::objects_with_ethernet();
+    objects[0] = Object::NetStatus(skarn_panel_proto::panel::NetStatus {
+        rfkill: Some(Airplane {
+            all_soft_blocked: false,
+        }),
+        ..fixtures_net::status()
+    });
+    send_network(&mut h, objects);
+    h.click("network");
+    h.turn();
+    requests(&mut h);
+    assert!(h.anchor("network:switch").1.state.selected, "Wi-Fi is on");
+    h.click("network:switch");
+    assert_eq!(requests(&mut h), [Req::NetSetWifi { on: false }]);
+    h.click("network:airplane");
+    assert_eq!(requests(&mut h), [Req::NetSetAirplane { on: true }]);
+    h.click("network:rescan");
+    assert_eq!(requests(&mut h), [Req::NetScan]);
+    h.state.panel.ui.applied.clear();
+    h.click("network:settings");
+    assert_eq!(
+        h.state.panel.ui.applied,
+        [Intent::Action(Action::Spawn {
+            command: skarn_ipc::action::Command::Argv(vec!["nm-connection-editor".to_owned()]),
+            cwd: None,
+            env: None,
+        })]
+    );
+}
+
+#[test]
+fn the_settings_button_follows_the_editor_and_the_configured_command() {
+    let Some(mut h) = harness("", true) else { return };
+    report(&mut h, ServiceState::Ready);
+    let mut objects = fixtures_net::objects_with_ethernet();
+    objects[0] = Object::NetStatus(skarn_panel_proto::panel::NetStatus {
+        editor_available: false,
+        ..fixtures_net::status()
+    });
+    send_network(&mut h, objects);
+    h.click("network");
+    assert!(
+        !has(&mut h, "network:settings"),
+        "no editor installed, no command configured"
+    );
+    assert!(
+        !has(&mut h, "network:airplane"),
+        "rfkill cannot be read: no airplane toggle"
+    );
+    // One compositor at a time.
+    drop(h);
+
+    let Some(mut h) = harness(
+        "[panel.network]\nsettings_command = \"kcmshell6 kcm_networkmanagement\"\n",
+        true,
+    ) else {
+        return;
+    };
+    report(&mut h, ServiceState::Ready);
+    let mut objects = fixtures_net::objects_with_ethernet();
+    objects[0] = Object::NetStatus(skarn_panel_proto::panel::NetStatus {
+        editor_available: false,
+        ..fixtures_net::status()
+    });
+    send_network(&mut h, objects);
+    h.click("network");
+    assert!(
+        has(&mut h, "network:settings"),
+        "a configured command is shown without looking for the default"
+    );
+    h.state.panel.ui.applied.clear();
+    h.click("network:settings");
+    assert_eq!(
+        h.state.panel.ui.applied,
+        [Intent::Action(Action::Spawn {
+            command: skarn_ipc::action::Command::Argv(vec!["kcmshell6".to_owned(), "kcm_networkmanagement".to_owned()]),
+            cwd: None,
+            env: None,
+        })]
+    );
+}
+
+#[test]
+fn a_hardware_switch_disables_the_wifi_switch() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("the hardware switch");
+    report(&mut h, ServiceState::Ready);
+    send_network(
+        &mut h,
+        vec![
+            Object::NetStatus(fixtures_net::status_wifi_hardware_off()),
+            Object::NetDevice(fixtures_net::devices()[0].clone()),
+        ],
+    );
+    h.click("network");
+    h.turn();
+    requests(&mut h);
+    let (_, switch) = h.anchor("network:switch");
+    assert!(switch.state.disabled && !switch.state.selected);
+    let (_, message) = h.anchor("network:message");
+    assert_eq!(message.label.as_deref(), Some("Wi-Fi is off"));
+    h.click("network:switch");
+    h.click("network:action");
+    assert_eq!(requests(&mut h), [], "a hardware switch cannot be undone from here");
+}
+
+#[test]
+fn the_empty_states_say_what_to_do() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("the empty states");
+    report(&mut h, ServiceState::Ready);
+    let wifi = || Object::NetDevice(fixtures_net::devices()[0].clone());
+    let status = |change: &dyn Fn(&mut skarn_panel_proto::panel::NetStatus)| {
+        let mut status = fixtures_net::status();
+        change(&mut status);
+        Object::NetStatus(status)
+    };
+
+    // Wi-Fi off, nothing else: the message and its button.
+    send_network(&mut h, vec![Object::NetStatus(fixtures_net::status_wifi_off()), wifi()]);
+    h.click("network");
+    h.turn();
+    requests(&mut h);
+    assert_eq!(h.anchor("network:message").1.label.as_deref(), Some("Wi-Fi is off"));
+    assert_eq!(h.anchor("network:action").1.label.as_deref(), Some("Turn on"));
+    h.click("network:action");
+    assert_eq!(requests(&mut h), [Req::NetSetWifi { on: true }]);
+
+    // Airplane mode.
+    send_network(
+        &mut h,
+        vec![
+            status(&|s| s.rfkill = Some(Airplane { all_soft_blocked: true })),
+            wifi(),
+        ],
+    );
+    assert_eq!(
+        h.anchor("network:message").1.label.as_deref(),
+        Some("Airplane mode is on")
+    );
+    h.click("network:action");
+    assert_eq!(requests(&mut h), [Req::NetSetAirplane { on: false }]);
+
+    // Looking, then nothing found.
+    send_network(&mut h, vec![status(&|s| s.scanning = true), wifi()]);
+    assert_eq!(
+        h.anchor("network:message").1.label.as_deref(),
+        Some("Looking for Wi-Fi networks…")
+    );
+    assert!(!has(&mut h, "network:action"));
+    send_network(&mut h, vec![status(&|_| {}), wifi()]);
+    assert_eq!(
+        h.anchor("network:message").1.label.as_deref(),
+        Some("No networks found")
+    );
+    h.click("network:action");
+    assert_eq!(requests(&mut h), [Req::NetScan]);
+
+    // No device at all.
+    send_network(
+        &mut h,
+        vec![Object::NetStatus(skarn_panel_proto::panel::NetStatus {
+            wifi: skarn_panel_proto::panel::WifiRadio::Absent,
+            ..fixtures_net::status()
+        })],
+    );
+    assert_eq!(
+        h.anchor("network:message").1.label.as_deref(),
+        Some("No network devices")
+    );
+    assert!(!has(&mut h, "network:switch"), "no Wi-Fi device, no switch");
+}
+
+#[test]
+fn wifi_off_with_a_cable_keeps_the_ethernet_row_and_says_so_below_it() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("wifi off with a cable");
+    report(&mut h, ServiceState::Ready);
+    send_network(
+        &mut h,
+        vec![
+            Object::NetStatus(skarn_panel_proto::panel::NetStatus {
+                primary: PrimaryLink::Wired,
+                ..fixtures_net::status_wifi_off()
+            }),
+            Object::NetDevice(fixtures_net::devices()[0].clone()),
+            Object::NetDevice(fixtures_net::ethernet_device()),
+            Object::NetRow(fixtures_net::ethernet_row()),
+        ],
+    );
+    h.click("network");
+    assert_eq!(row_keys(&mut h), ["network:row:5"]);
+    assert_eq!(h.anchor("network:message").1.label.as_deref(), Some("Wi-Fi is off"));
+    assert_eq!(h.anchor("network:action").1.label.as_deref(), Some("Turn on"));
+}
+
+#[test]
+fn an_unplugged_cable_says_so() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("an unplugged cable");
+    report(&mut h, ServiceState::Ready);
+    send_network(
+        &mut h,
+        vec![
+            Object::NetStatus(fixtures_net::status()),
+            Object::NetDevice(fixtures_net::devices()[0].clone()),
+            Object::NetDevice(fixtures_net::devices()[1].clone()),
+            Object::NetRow(fixtures_net::ethernet_row_unplugged()),
+            Object::NetRow(fixtures_net::connected_row()),
+        ],
+    );
+    h.click("network");
+    let (_, wired) = h.anchor("network:row:5");
+    assert_eq!(wired.label.as_deref(), Some("eno1 · Cable unplugged"));
+}
+
+#[test]
+fn the_list_does_not_move_while_a_row_is_open_and_catches_up_when_it_closes() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the delay rule");
+    h.click("network:row:3");
+    // A new, much stronger network appears, and Neighbour's own signal changes.
+    h.helper.upsert(Object::NetRow(fixtures_net::wifi_row(
+        7,
+        "Newcomer",
+        95,
+        WifiSecurity::Wpa2Psk,
+    )));
+    h.helper.upsert(Object::NetRow(NetRow {
+        signal: 58,
+        ..fixtures_net::wifi_row(3, "Neighbour", 58, WifiSecurity::Wpa2Psk)
+    }));
+    h.helper.done();
+    h.turn_until("the replica", |state| {
+        state.panel.core.model.net_row(&NetRowId(7)).is_some()
+    });
+    h.turn();
+    assert!(!has(&mut h, "network:row:7"), "inserted when the row closes");
+    assert!(
+        h.anchor("network:row:3:detail:0").1.label.as_deref() == Some("Signal: 58%"),
+        "the open row stays current"
+    );
+    assert_eq!(
+        row_keys(&mut h)[..3],
+        ["network:row:5", "network:row:1", "network:row:2"]
+    );
+    h.click("network:row:3");
+    assert!(has(&mut h, "network:row:7"));
+    // The stronger unknown network is now above Neighbour.
+    let keys = row_keys(&mut h);
+    let position = |key: &str| keys.iter().position(|candidate| candidate == key).unwrap();
+    assert!(position("network:row:7") < position("network:row:3"));
+}
+
+#[test]
+fn a_row_that_goes_away_closes_its_details() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("a vanished row");
+    h.click("network:row:2");
+    h.click("network:row:2:forget");
+    h.helper
+        .remove(skarn_panel_proto::panel::ObjectRef::NetRow(NetRowId(2)));
+    h.helper.done();
+    h.turn_until("the removal", |state| {
+        state.panel.core.model.net_row(&NetRowId(2)).is_none()
+    });
+    h.turn();
+    assert!(!has(&mut h, "network:row:2") && !has(&mut h, "network:row:2:keep"));
+    assert!(has(&mut h, "network:row:1"));
+}
+
+#[test]
+fn the_portal_bar_and_the_agent_line_show_only_when_they_apply() {
+    let Some(mut h) = harness("", true) else { return };
+    let _watchdog = Watchdog::new("the portal bar");
+    report(&mut h, ServiceState::Ready);
+    let status = skarn_panel_proto::panel::NetStatus {
+        connectivity: skarn_panel_proto::panel::Connectivity::Portal,
+        portal_url: Some("http://portal.example/check".into()),
+        agent: skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Refused),
+        ..fixtures_net::status()
+    };
+    let mut objects = fixtures_net::objects_with_ethernet();
+    objects[0] = Object::NetStatus(status);
+    send_network(&mut h, objects);
+    h.click("network");
+    assert_eq!(h.anchor("network:portal").1.label.as_deref(), Some("Log in"));
+    h.state.panel.ui.applied.clear();
+    h.click("network:portal");
+    assert_eq!(
+        h.state.panel.ui.applied,
+        [Intent::OpenUrl("http://portal.example/check".to_owned())]
+    );
+    // Without a portal there is no bar.
+    send_network(&mut h, fixtures_net::objects_with_ethernet());
+    assert!(!has(&mut h, "network:portal"));
+}
+
+#[test]
+fn a_stale_popup_is_inert() {
+    let mut world = world();
+    world.services.insert(Service::Network, ServiceState::Ready);
+    world.changed = DomainSet::NETWORK;
+    let mut model = fixtures_net::model();
+    model.mark_stale();
+    let mut popup = NetworkPopup::new(Default::default(), NetView::default());
+    assert!(popup.model_changed(&model, &world));
+    let cx = world.cx(fixtures::OUTPUT, None);
+    let anchors = popup.anchors(&cx);
+    assert!(
+        anchors
+            .iter()
+            .filter(|anchor| anchor.key != "network:popup")
+            .all(|anchor| anchor.state.stale)
+    );
+    assert!(anchors.iter().any(|anchor| anchor.key == "network:row:1"));
+}
+
+#[test]
+fn a_connection_being_made_animates_and_an_idle_popup_does_not() {
+    let Some(mut h) = open_popup() else { return };
+    let _watchdog = Watchdog::new("the connecting animation");
+    // Idle: the popup asks for no repaint of its own.
+    let popup = h.state.panel.ui.popup.as_ref().expect("the popup is open");
+    assert_eq!(popup.popup.next_change(Duration::from_millis(100)), None);
+    h.helper.upsert(Object::NetRow(NetRow {
+        conn: ConnState::Activating,
+        ..fixtures_net::wifi_row(3, "Neighbour", 41, WifiSecurity::Wpa2Psk)
+    }));
+    h.helper.done();
+    h.turn_until("the replica", |state| {
+        state
+            .panel
+            .core
+            .model
+            .net_row(&NetRowId(3))
+            .is_some_and(|row| row.conn == ConnState::Activating)
+    });
+    h.turn();
+    let popup = h.state.panel.ui.popup.as_ref().expect("the popup is open");
+    assert_eq!(
+        popup.popup.next_change(Duration::from_millis(100)),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(h.anchor("network:row:3:action").1.label.as_deref(), Some("Cancel"));
+    assert_eq!(
+        h.anchor("network:row:3").1.label.as_deref(),
+        Some("Neighbour · Connecting")
+    );
 }
