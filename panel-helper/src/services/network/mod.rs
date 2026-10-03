@@ -15,6 +15,7 @@
 //!   **Scans** ([`scan`]) run only while the popup is open.
 
 pub mod agent;
+pub mod connect;
 pub mod model;
 pub mod nm;
 pub mod requests;
@@ -27,12 +28,14 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use skarn_panel_proto::common::Unavailable;
-use skarn_panel_proto::panel::{Domain, Failure, NetworkSettings, PanelHelperConfig, Service, ServiceState};
+use skarn_panel_proto::panel::{
+    Domain, Failure, NetworkSettings, PanelHelperConfig, PromptRef, Service, ServiceState,
+};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::dbus_objects::{Change, ObjectWatcher, Presence, owner_changes, presence};
-use super::{ServiceCx, ServiceSpec};
+use super::{Notice, ServiceCx, ServiceSpec};
 
 /// The network service, registered after the audio and power services (`registry()`).
 pub fn spec() -> ServiceSpec {
@@ -209,12 +212,17 @@ async fn connected(
     let mut watch = cx.watch.clone();
     let mut locked = cx.locked.clone();
     let mut state = nm::State::new(cx, bus, *settings, std::mem::take(ids));
+    let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agent_tx = Some(agent_tx);
     state.read_rfkill();
     state.load_profiles(watcher.cache()).await;
     state.republish(watcher.cache());
     cx.status(ServiceState::Ready);
     tracing::info!("network: NetworkManager loaded");
+    state.register_agent().await;
+    state.republish(watcher.cache());
     state.scan_round(watcher.cache()).await;
+    state.housekeeping(watcher.cache()).await;
 
     let outcome = loop {
         let wake = state.scan_wake;
@@ -249,10 +257,24 @@ async fn connected(
                 request.reply.send(result);
                 state.republish(watcher.cache());
             }
+            message = agent_rx.recv() => {
+                let Some(message) = message else { break Outcome::Reload };
+                state.on_agent(watcher.cache(), message);
+            }
             notice = cx.next_notice() => {
-                // The password messages of NET.3: nobody is waiting for them yet.
-                if notice.is_none() {
-                    break Outcome::Reload;
+                let Some(notice) = notice else { break Outcome::Reload };
+                match notice {
+                    Notice::NetConnectSecret { row, secret } => {
+                        state.connect_secret(watcher.cache(), row, secret).await;
+                    }
+                    Notice::NetConnectHidden { ssid, security, secret } => {
+                        state.connect_hidden(watcher.cache(), ssid, security, secret).await;
+                    }
+                    Notice::PromptSecret { prompt: PromptRef::Net(id), secret } => {
+                        state.answer_prompt(watcher.cache(), id, secret);
+                    }
+                    // Not ours (a Bluetooth prompt, a clipboard offer): dropped, its page zeroed.
+                    _ => {}
                 }
             }
             changed = watch.changed() => {
@@ -275,7 +297,10 @@ async fn connected(
             } => {}
         }
         state.scan_round(watcher.cache()).await;
+        state.housekeeping(watcher.cache()).await;
     };
+
+    state.unregister_agent().await;
 
     *ids = state.take_ids();
     if matches!(outcome, Outcome::Gone) {

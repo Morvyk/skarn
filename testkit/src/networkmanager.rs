@@ -31,6 +31,7 @@ mod objects;
 mod world;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zbus::fdo::ObjectManager;
@@ -315,6 +316,25 @@ impl ProfileSpec {
     }
 }
 
+/// A `GetSecrets` call the fake made to the agent and is waiting on ([`FakeNetworkManager::ask_agent`]).
+#[derive(Clone)]
+pub struct AgentCall {
+    outcome: Arc<Mutex<Option<Result<bool, String>>>>,
+}
+
+impl AgentCall {
+    /// How it ended, if it has: `Ok(true)` with a secret in the answer, `Ok(false)` with none,
+    /// `Err(name)` with the error's last word (`NoSecrets`, `UserCanceled`, `AgentCanceled`).
+    pub fn finished(&self) -> Option<Result<bool, String>> {
+        self.outcome.lock().unwrap().clone()
+    }
+
+    /// Waits for it to end.
+    pub fn wait(&self) -> Result<bool, String> {
+        wait_until("the agent call to end", PATIENCE, || self.finished())
+    }
+}
+
 /// One active connection, for the tests' eyes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveSummary {
@@ -388,6 +408,95 @@ impl FakeNetworkManager {
     /// The agent identifiers registered so far, in order (also those replaced since).
     pub fn agent_registrations(&self) -> Vec<String> {
         self.inner.w().agent_registrations.clone()
+    }
+
+    /// Asks the registered secret agent for `setting`'s secrets of the profile named `profile`, as
+    /// NetworkManager does (`GetSecrets` with `flags`, `secret_flags`). The call is held open: the
+    /// returned handle says when it ended. The profile's settings (without secrets) go with it; a
+    /// profile that does not exist is asked about as a made-up Wi-Fi profile.
+    pub fn ask_agent(&self, profile: &str, setting: &str, flags: u32) -> AgentCall {
+        let outcome: Arc<Mutex<Option<Result<bool, String>>>> = Arc::default();
+        let (name, setting, shared, done) = (profile.to_owned(), setting.to_owned(), self.inner.clone(), outcome.clone());
+        self.service.spawn(async move {
+            let (path, dict) = {
+                let world = shared.w();
+                match world.profiles.values().find(|candidate| candidate.name() == name) {
+                    Some(found) => (objects::profile_path(found.id), found.settings.clone()),
+                    None => (
+                        objects::profile_path(999),
+                        Dict::from([
+                            (
+                                "connection".to_owned(),
+                                HashMap::from([("id".to_owned(), owned(name.as_str()))]),
+                            ),
+                            (
+                                SECURITY.to_owned(),
+                                HashMap::from([("key-mgmt".to_owned(), owned("wpa-psk"))]),
+                            ),
+                        ]),
+                    ),
+                }
+            };
+            let sender = shared.w().agents.first().map(|agent| agent.sender.clone());
+            let Some(sender) = sender else {
+                *done.lock().unwrap() = Some(Err("no agent".to_owned()));
+                return;
+            };
+            let body = (
+                dict,
+                zbus::zvariant::ObjectPath::try_from(path.as_str()).unwrap(),
+                setting,
+                Vec::<String>::new(),
+                flags,
+            );
+            let reply = shared
+                .conn()
+                .call_method(
+                    Some(sender.as_str()),
+                    AGENT_PATH,
+                    Some(AGENT_INTERFACE),
+                    "GetSecrets",
+                    &body,
+                )
+                .await;
+            *done.lock().unwrap() = Some(match reply {
+                Ok(message) => Ok(message
+                    .body()
+                    .deserialize::<Dict>()
+                    .is_ok_and(|reply| reply.values().any(|section| !section.is_empty()))),
+                Err(zbus::Error::MethodError(name, _, _)) => Err(name.rsplit('.').next().unwrap_or("").to_owned()),
+                Err(other) => Err(other.to_string()),
+            });
+        });
+        AgentCall { outcome }
+    }
+
+    /// `CancelGetSecrets` for the profile named `profile`, as NetworkManager sends it.
+    pub fn cancel_agent(&self, profile: &str, setting: &str) {
+        let (name, setting, shared) = (profile.to_owned(), setting.to_owned(), self.inner.clone());
+        self.service.run(async move {
+            let path = {
+                let world = shared.w();
+                world
+                    .profiles
+                    .values()
+                    .find(|candidate| candidate.name() == name)
+                    .map_or_else(|| objects::profile_path(999), |found| objects::profile_path(found.id))
+            };
+            let sender = shared.w().agents.first().map(|agent| agent.sender.clone());
+            if let Some(sender) = sender {
+                let _ = shared
+                    .conn()
+                    .call_method(
+                        Some(sender.as_str()),
+                        AGENT_PATH,
+                        Some(AGENT_INTERFACE),
+                        "CancelGetSecrets",
+                        &(zbus::zvariant::ObjectPath::try_from(path.as_str()).unwrap(), setting),
+                    )
+                    .await;
+            }
+        });
     }
 
     /// The identifiers of the agents registered now.

@@ -5,7 +5,9 @@
 
 use std::io::Read;
 
-use skarn_panel_proto::panel::{Answer, ConnState, Failure, NetRowId, Req, RowKind, WifiRadio, WifiSecurity};
+use skarn_panel_proto::panel::{
+    Answer, ConnState, Failure, NetRowId, PromptRef, Req, RowKind, WifiRadio, WifiSecurity,
+};
 use tokio::time::Instant;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
 
@@ -104,6 +106,17 @@ pub async fn handle(state: &mut State<'_>, cache: &ObjectCache, req: Req) -> Res
         Req::NetDisconnect { row } => disconnect(state, row).await,
         Req::NetForget { row } => forget(state, row).await,
         Req::NetSetAutoconnect { row, on } => set_autoconnect(state, cache, row, on).await,
+        Req::PromptDecision {
+            prompt: PromptRef::Net(id),
+            ..
+        } => {
+            // A prompt that needs text is answered by `PromptSecret`; a decision on it is a cancel.
+            if state.cancel_prompt(cache, id) {
+                Ok(Answer::Ok)
+            } else {
+                Err(Failure::Gone)
+            }
+        }
         Req::PromptDecision { .. } => Err(Failure::Gone),
         other => Err(Failure::Invalid(format!("not a network request: {other:?}"))),
     }

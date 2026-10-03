@@ -134,6 +134,7 @@ pub async fn signals(bus: &Connection) -> zbus::Result<BoxStream<'static, Signal
 /// What the objects published so far are keyed by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Published {
+    Prompt(skarn_panel_proto::panel::PromptId),
     Status,
     Device(skarn_panel_proto::panel::NetDeviceId),
     Row(skarn_panel_proto::panel::NetRowId),
@@ -170,6 +171,14 @@ pub struct State<'a> {
     pub agent: AgentState,
     pub rfkill: Option<Airplane>,
     editor: bool,
+    /// The secret requests the user has to answer (NET.3).
+    pub queue: super::agent::Queue<super::connect::Pending>,
+    /// What the user did with the last prompt of a row.
+    pub answers: HashMap<RowKey, super::connect::Answer>,
+    /// Where NetworkManager's agent calls arrive.
+    pub agent_tx: Option<tokio::sync::mpsc::UnboundedSender<super::agent::AgentMsg>>,
+    pub agent_retry: Option<Instant>,
+    pub agent_backoff: Duration,
 }
 
 impl<'a> State<'a> {
@@ -192,6 +201,11 @@ impl<'a> State<'a> {
             scanning_since: None,
             rfkill: None,
             editor: editor_installed(),
+            queue: super::connect::queue(),
+            answers: HashMap::new(),
+            agent_tx: None,
+            agent_retry: None,
+            agent_backoff: Duration::from_secs(1),
         }
     }
 
@@ -278,6 +292,12 @@ impl<'a> State<'a> {
         for row in &built.rows {
             next.insert(Published::Row(row.id), Object::NetRow(row.clone()));
         }
+        if let Some(entry) = self.queue.shown() {
+            next.insert(
+                Published::Prompt(entry.id),
+                Object::NetPrompt(entry.item.prompt.clone()),
+            );
+        }
         self.model = built;
 
         if !self.snapshot_sent {
@@ -294,6 +314,7 @@ impl<'a> State<'a> {
                     match key {
                         Published::Device(id) => self.cx.publish.remove(ObjectRef::NetDevice(*id)),
                         Published::Row(id) => self.cx.publish.remove(ObjectRef::NetRow(*id)),
+                        Published::Prompt(id) => self.cx.publish.remove(ObjectRef::NetPrompt(*id)),
                         Published::Status => {}
                     }
                 }
@@ -395,6 +416,25 @@ impl<'a> State<'a> {
             .min();
     }
 
+    /// What is due besides scans: a registration to retry, a prompt that timed out. Also moves
+    /// `scan_wake` to the earliest of everything.
+    pub async fn housekeeping(&mut self, cache: &ObjectCache) {
+        let now = Instant::now();
+        if self.agent_retry.is_some_and(|at| at <= now) {
+            self.agent_retry = None;
+            self.register_agent().await;
+            self.republish(cache);
+        }
+        self.expire_prompts(cache);
+        if *self.cx.locked.borrow() {
+            self.withdraw_prompts(cache);
+        }
+        self.scan_wake = [self.scan_wake, self.agent_retry, self.queue.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
+    }
+
     /// `LastScan` moved: the scan the indicator waited for is done.
     pub fn scan_finished(&mut self) {
         self.scanning_since = None;
@@ -412,6 +452,7 @@ impl<'a> State<'a> {
                 }
                 if let Some(key) = self.last_active.get(path).cloned() {
                     self.failures.remove(&key);
+                    self.answers.remove(&key);
                 }
             }
             120 => {
@@ -421,7 +462,13 @@ impl<'a> State<'a> {
                     .map(|attempt| attempt.row.clone())
                     .or_else(|| self.last_active.get(path).cloned());
                 let Some(key) = key else { return };
-                let supplied = attempt.as_ref().is_some_and(|attempt| attempt.supplied);
+                // A password went in (typed first, or answered to a prompt) and was refused: wrong.
+                // The user cancelling a prompt is not.
+                let supplied = match self.answers.remove(&key) {
+                    Some(super::connect::Answer::Cancelled) => false,
+                    Some(super::connect::Answer::Supplied) => true,
+                    None => attempt.as_ref().is_some_and(|attempt| attempt.supplied),
+                };
                 let failure = model::failure_for_reason(reason, supplied);
                 tracing::info!("network: activation on {path} failed: reason {reason}");
                 let name = self

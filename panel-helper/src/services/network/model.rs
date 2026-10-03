@@ -285,11 +285,18 @@ pub enum RowKey {
 #[derive(Debug, Default)]
 pub struct Ids {
     next: u64,
+    prompt: u64,
     devices: HashMap<String, NetDeviceId>,
     rows: HashMap<RowKey, NetRowId>,
 }
 
 impl Ids {
+    /// The next prompt's number (never reused).
+    pub fn next_prompt(&mut self) -> u64 {
+        self.prompt += 1;
+        self.prompt
+    }
+
     fn device(&mut self, path: &str) -> NetDeviceId {
         if let Some(id) = self.devices.get(path) {
             return *id;
