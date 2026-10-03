@@ -486,6 +486,7 @@ The Bluetooth button and popup, and BlueZ's client and pairing agent in the help
 | `agent` | `true` | register the pairing agent and ask to be the default one, so that a phone's pairing request reaches the popup; `false` leaves pairing to another program (Blueman); applies on reload |
 | `scan_timeout_seconds` | `600` | the longest one open popup scans for devices, 30 to 3600, or 0 until the popup closes; then "Scan again" |
 | `hide_unnamed` | `false` | `true` hides devices BlueZ knows only by their address (KDE's behaviour); `false` lists them below the named ones |
+| `settings_command` | `""` | what the popup's "Bluetooth settings" button runs, as shell words; `""` is `blueman-manager` when it is installed, and the button is hidden when it is not |
 
 ### `[panel.system_monitor]`
 

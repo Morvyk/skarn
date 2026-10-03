@@ -123,8 +123,11 @@ impl Skarn {
         // The polkit dialog's (CMP.15): a request to show, PAM's prompts, the results.
         self.panel_polkit_events(&events);
         for event in events {
-            if let PanelEvent::NotificationArrived { id, replaced } = event {
-                self.panel_notification_arrived(id, replaced);
+            match event {
+                PanelEvent::NotificationArrived { id, replaced } => self.panel_notification_arrived(id, replaced),
+                // The Bluetooth popup says it itself while it is open (bt_* block).
+                PanelEvent::BtAttemptFailed { name, op, failure } => self.panel_bt_attempt_failed(&name, op, &failure),
+                _ => {}
             }
         }
         self.panel_apply();

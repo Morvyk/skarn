@@ -1193,6 +1193,16 @@ min = 0
 max = 3600
 
 [[field]]
+path = ["panel", "bluetooth", "settings_command"]
+kind = "string"
+page = "Panel"
+label = "Settings command"
+help = "What the Bluetooth popup's settings button runs, as shell words. \"\" = blueman-manager when it is installed; the button is hidden when it is not."
+sample = "\"\""
+source = "src/panel/config.rs"
+default = "\"\""
+
+[[field]]
 path = ["panel", "bluetooth", "show_in_bar"]
 kind = "enum"
 page = "Panel"

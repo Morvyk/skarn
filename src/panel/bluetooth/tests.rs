@@ -180,7 +180,7 @@ fn faces_and_tooltips_follow_the_status() {
     assert_eq!(bluetooth.face(&world), Face::Connected);
     assert_eq!(
         tooltip(&bluetooth, &world),
-        "Bluetooth\n1 device connected\nMiddle-click: turn Bluetooth off/on"
+        "Bluetooth\nWH-1000XM5 connected (80%)\nMiddle-click: turn Bluetooth off/on"
     );
 
     let mut idle = fixtures_bt::objects();

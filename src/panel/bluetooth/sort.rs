@@ -37,6 +37,7 @@ pub struct Lists {
 
 impl Lists {
     /// Whether nothing at all is listed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.connected.is_empty()
             && self.paired.is_empty()
@@ -46,6 +47,7 @@ impl Lists {
 
     /// Every row in the order they are drawn: the connected, the paired, the nearby named, the
     /// nearby unnamed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rows(&self) -> impl Iterator<Item = &Row> {
         self.connected
             .iter()
