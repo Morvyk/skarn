@@ -21,6 +21,12 @@ pub fn configured_off(settings: &NetworkSettings) -> Option<AgentState> {
     (!settings.agent).then_some(AgentState::NotRegistered(AgentWhy::Disabled))
 }
 
+/// The agent's state before NET.3 registers one: `Disabled` when `agent = false`, else not
+/// registered.
+pub fn initial_state(settings: &NetworkSettings) -> AgentState {
+    configured_off(settings).unwrap_or(AgentState::NotRegistered(AgentWhy::Refused))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
