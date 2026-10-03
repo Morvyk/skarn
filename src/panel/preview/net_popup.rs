@@ -81,14 +81,20 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn Error>> {
     let full = fixtures_net::objects_with_ethernet();
 
-    let mut list = Spec::new("panel-net-list", full.clone());
-    list.open_rows = vec![NetRowId(1)];
-    list.anchors = vec![
+    let mut details = Spec::new("panel-net-details", full.clone());
+    details.open_rows = vec![NetRowId(1)];
+    details.anchors = vec![
         ("network:row:5", Some("Wired connection 1 · Connected · 1 Gbit/s")),
         ("network:row:1", Some("HomeNet · Connected · 866 Mbit/s")),
         ("network:row:1:detail:0", Some("IPv4: 192.168.1.23/24")),
         ("network:row:1:auto", None),
         ("network:row:1:forget", None),
+    ];
+
+    let mut list = Spec::new("panel-net-list", full.clone());
+    list.anchors = vec![
+        ("network:row:5", Some("Wired connection 1 · Connected · 1 Gbit/s")),
+        ("network:row:1", Some("HomeNet · Connected · 866 Mbit/s")),
         ("network:row:3", Some("Neighbour · WPA2")),
         ("network:row:4", Some("Guest · Open")),
         ("network:switch", None),

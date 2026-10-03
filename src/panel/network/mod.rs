@@ -245,7 +245,7 @@ impl Component for Network {
 
     fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
         let theme = cx.theme;
-        let face = self.face_at(cx.world, paint.now.as_millis());
+        let face = self.face_at(cx.world, cx.world.wall.mono.as_millis());
         let mut glyph = Label::new(face.glyph(), theme.font(PanelText::Glyph));
         if face.dim() || self.view.stale {
             glyph = glyph.color(theme.subtext);

@@ -68,7 +68,7 @@ const NOTE_H: i32 = 24;
 const SECTION_H: i32 = 28;
 const ROW_H: i32 = 52;
 const ROW_ICON: i32 = 24;
-const BUTTON_W: i32 = 92;
+const BUTTON_W: i32 = 104;
 const BUTTON_H: i32 = 30;
 const ICON_BUTTON: i32 = 32;
 const DETAIL_LINE: i32 = 20;
@@ -1035,7 +1035,18 @@ impl NetworkPopup {
                 usable,
             };
             let mut y = top;
+            let (view_top, view_bottom) = (viewport.loc.y, viewport.loc.y + viewport.size.h);
             for item in items {
+                // Only what is in view is drawn (an element per primitive, and nothing cut away).
+                let height = match item {
+                    Item::Section(_) => SECTION_H,
+                    Item::Row(row) => self.row_height(row, cx) + 2,
+                    Item::Tail(..) => TAIL_H,
+                };
+                if y + height <= view_top || y >= view_bottom {
+                    y += height;
+                    continue;
+                }
                 match item {
                     Item::Section(title) => {
                         let font = cx.theme.font(PanelText::Caption);
@@ -1130,7 +1141,6 @@ impl NetworkPopup {
             ),
             None => "Never used".to_owned(),
         };
-        let range = if row.in_range { "In range" } else { "Out of range" };
         let (title_h, caption_h) = (line(title_font), line(caption_font));
         let top = y + ROW_H / 2 - (title_h + caption_h) / 2;
         draw.frame.text(
@@ -1157,7 +1167,7 @@ impl NetworkPopup {
         draw.frame.text(
             (id, 52),
             rect(text_x, top + title_h, text_w.max(0), caption_h),
-            &fit(&format!("{range} · {used}"), text_w, caption_font),
+            &fit(&used, text_w, caption_font),
             caption_font,
             kit.text_dim,
             Align::Start,
