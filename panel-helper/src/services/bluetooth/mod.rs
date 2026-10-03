@@ -8,6 +8,9 @@
 //! adds the agent and the pairing flow in [`agent`].
 
 pub mod agent;
+pub mod discovery;
+pub mod hardware;
+pub mod model;
 
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{Domain, Failure, Service, ServiceState};
