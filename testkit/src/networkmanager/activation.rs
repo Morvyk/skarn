@@ -373,16 +373,20 @@ async fn ask_agents(s: &Shared, id: u32, profile: u32, setting: &str, key: &str,
             },
             () = cancel.notified() => {
                 s.calls.push(format!("AgentCancel {name} {setting}"));
-                let _ = s
-                    .conn()
-                    .call_method(
-                        Some(agent.sender.as_str()),
-                        AGENT_PATH,
-                        Some(AGENT_INTERFACE),
-                        "CancelGetSecrets",
-                        &(ObjectPath::try_from(path.as_str()).unwrap(), setting.to_owned()),
-                    )
-                    .await;
+                // Not awaited: NetworkManager does not wait for the agent to acknowledge.
+                let connection = s.conn().clone();
+                let (sender, path, setting) = (agent.sender.clone(), path.clone(), setting.to_owned());
+                tokio::spawn(async move {
+                    let _ = connection
+                        .call_method(
+                            Some(sender.as_str()),
+                            AGENT_PATH,
+                            Some(AGENT_INTERFACE),
+                            "CancelGetSecrets",
+                            &(ObjectPath::try_from(path.as_str()).unwrap(), setting),
+                        )
+                        .await;
+                });
                 return Asked::Cancelled;
             }
         }

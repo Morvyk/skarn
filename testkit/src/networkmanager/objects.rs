@@ -401,7 +401,10 @@ impl ManagerIface {
         }
         let hardware = self.s.w().wifi_hardware;
         if hardware {
-            activation::set_wifi_enabled(&self.s, enabled).await;
+            // Not awaited here: the setter holds this object's lock, and the change emits its
+            // own `PropertiesChanged` through it.
+            let shared = self.s.clone();
+            tokio::spawn(async move { activation::set_wifi_enabled(&shared, enabled).await });
         }
         Ok(())
     }
@@ -1026,7 +1029,8 @@ impl DeviceIface {
         let Some(active) = active else {
             return Err(DeviceError::NotActive("the device is not active".into()));
         };
-        if let Some(profile) = self.s.w().actives.get(&active).map(|active| active.profile) {
+        let profile = self.s.w().actives.get(&active).map(|active| active.profile);
+        if let Some(profile) = profile {
             self.s.w().blocked.insert(profile);
         }
         activation::deactivate(&self.s, active, super::world::reason::USER_REQUESTED).await;
