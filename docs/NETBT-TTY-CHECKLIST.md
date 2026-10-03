@@ -7,7 +7,7 @@ tests, the helper's tests against mock `org.bluez` and `org.freedesktop.NetworkM
 private `dbus-daemon`, `skarn --ui-preview`, the headless suite NB-1...NB-16). It follows
 [S2-TTY-CHECKLIST.md](S2-TTY-CHECKLIST.md); the design is
 [design/panel/05-network-bluetooth.md](design/panel/05-network-bluetooth.md), which is right where the
-two differ. **Status: skeleton; the rows are finished by package NB.9 once the feature is built.**
+two differ. **Status: the Bluetooth rows (BT1 to BT18) are final for package BT; the Network rows wait for package NET.**
 
 ## Before you start
 
@@ -51,3 +51,7 @@ and your other Bluetooth devices nearby for the unnamed-device rows. Rows marked
 | BT12 | **DISRUPTS** service stopped (NB-14) | `systemctl stop bluetooth`, then start it | "The Bluetooth service is not running" with the command to copy; the list returns on start |
 | BT13 | Agent coexistence | run `bluetoothctl` (its own agent) and pair from the popup | pairing still works; with `[panel.bluetooth] agent = false` the popup says another program handles requests |
 | BT14 | Logs (NB-16) | after all of the above: `journalctl --user -t skarn-panel-helper \| grep -iE 'psk\|passkey\|pin\|password'` | nothing that contains a secret (matching words in unrelated lines is fine) |
+| BT15 | Settings button | with `blueman-manager` installed (or `settings_command` set) click the cog in the header | the program starts; without one the cog is absent |
+| BT16 | Failure notification | close the popup, then make a connect fail (switch the device off and use the middle-click-free route: `panel-toggle bluetooth`, press Connect, close the popup before it fails) | one notification "Could not connect to <name>" with the reason; none for a success |
+| BT17 | Live rfkill | with the popup open, press the hardware radio key or run `rfkill block bluetooth` from a shell, then unblock | the popup swaps to the "Bluetooth is off" card and back without being reopened (the helper follows `/dev/rfkill`) |
+| BT18 | Device kinds | look at your real devices' glyphs and subtitles | a keyboard, mouse, headphones, phone and a speaker each get their own glyph and kind word; a device BlueZ cannot classify says what it does ("Input", "Audio") or "Other device" |
