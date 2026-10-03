@@ -271,19 +271,33 @@ const TABLE: &[(&str, &[&str])] = &[
 ];
 
 /// The paths of one of everything, to introspect.
-fn path_of(interface: &str, wifi: &str, wired: &str, ap: &str, active: &str, ip4: &str, ip6: &str, profile: &str) -> String {
-    match interface {
-        "org.freedesktop.NetworkManager" => MANAGER_PATH.to_owned(),
-        "org.freedesktop.NetworkManager.AgentManager" => AGENT_MANAGER_PATH.to_owned(),
-        "org.freedesktop.NetworkManager.Settings" => SETTINGS_PATH.to_owned(),
-        "org.freedesktop.NetworkManager.Settings.Connection" => profile.to_owned(),
-        "org.freedesktop.NetworkManager.Device" | "org.freedesktop.NetworkManager.Device.Wireless" => wifi.to_owned(),
-        "org.freedesktop.NetworkManager.Device.Wired" => wired.to_owned(),
-        "org.freedesktop.NetworkManager.AccessPoint" => ap.to_owned(),
-        "org.freedesktop.NetworkManager.Connection.Active" => active.to_owned(),
-        "org.freedesktop.NetworkManager.IP4Config" => ip4.to_owned(),
-        "org.freedesktop.NetworkManager.IP6Config" => ip6.to_owned(),
-        other => panic!("{other}"),
+struct Paths {
+    wifi: String,
+    wired: String,
+    ap: String,
+    active: String,
+    ip4: String,
+    ip6: String,
+    profile: String,
+}
+
+impl Paths {
+    fn of(&self, interface: &str) -> String {
+        match interface {
+            "org.freedesktop.NetworkManager" => MANAGER_PATH.to_owned(),
+            "org.freedesktop.NetworkManager.AgentManager" => AGENT_MANAGER_PATH.to_owned(),
+            "org.freedesktop.NetworkManager.Settings" => SETTINGS_PATH.to_owned(),
+            "org.freedesktop.NetworkManager.Settings.Connection" => self.profile.clone(),
+            "org.freedesktop.NetworkManager.Device" | "org.freedesktop.NetworkManager.Device.Wireless" => {
+                self.wifi.clone()
+            }
+            "org.freedesktop.NetworkManager.Device.Wired" => self.wired.clone(),
+            "org.freedesktop.NetworkManager.AccessPoint" => self.ap.clone(),
+            "org.freedesktop.NetworkManager.Connection.Active" => self.active.clone(),
+            "org.freedesktop.NetworkManager.IP4Config" => self.ip4.clone(),
+            "org.freedesktop.NetworkManager.IP6Config" => self.ip6.clone(),
+            other => panic!("{other}"),
+        }
     }
 }
 
@@ -336,22 +350,17 @@ async fn the_objects_have_the_names_and_types_of_networkmanager() {
             .map(|(path, _)| path.to_string())
             .unwrap_or_else(|| panic!("no object has {wanted}"))
     };
-    let paths: Vec<String> = TABLE
-        .iter()
-        .map(|(interface, _)| {
-            path_of(
-                interface,
-                &device_path(wifi.0),
-                &device_path(wired.0),
-                &find("org.freedesktop.NetworkManager.AccessPoint"),
-                &find("org.freedesktop.NetworkManager.Connection.Active"),
-                &find("org.freedesktop.NetworkManager.IP4Config"),
-                &find("org.freedesktop.NetworkManager.IP6Config"),
-                &skarn_testkit::networkmanager::profile_path(profile.0),
-            )
-        })
-        .collect();
-    for ((interface, names), path) in TABLE.iter().zip(&paths) {
+    let paths = Paths {
+        wifi: device_path(wifi.0),
+        wired: device_path(wired.0),
+        ap: find("org.freedesktop.NetworkManager.AccessPoint"),
+        active: find("org.freedesktop.NetworkManager.Connection.Active"),
+        ip4: find("org.freedesktop.NetworkManager.IP4Config"),
+        ip6: find("org.freedesktop.NetworkManager.IP6Config"),
+        profile: skarn_testkit::networkmanager::profile_path(profile.0),
+    };
+    for (interface, names) in TABLE {
+        let path = &paths.of(interface);
         let introspectable = proxy(&connection, path, "org.freedesktop.DBus.Introspectable").await;
         let xml: String = introspectable.call("Introspect", &()).await.unwrap();
         let start = xml
