@@ -86,6 +86,7 @@ use crate::{
     },
 };
 
+mod bt;
 mod effects;
 mod golden;
 mod net;
@@ -350,6 +351,7 @@ pub(crate) fn run(
             preview_lock(renderer, decorations, &output, dir, report)?;
             preview_mixer(renderer, decorations, &output, dir, report)?;
             net::preview_net(renderer, decorations, &output, dir, report)?;
+            bt::preview_bt(renderer, decorations, &output, dir, report)?;
             preview_wallpaper(renderer, decorations, &output, dir, report)?;
             preview_task_preview(renderer, decorations, &output, dir, report)?;
             preview_control_centre(renderer, decorations, &output, dir, report)?;

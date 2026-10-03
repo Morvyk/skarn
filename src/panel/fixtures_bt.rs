@@ -91,6 +91,53 @@ pub fn devices() -> Vec<BtDevice> {
     ]
 }
 
+/// Every kind of device with a name for it, for the scene that shows every glyph.
+pub const KINDS: [(BtKind, &str); 19] = [
+    (BtKind::Headphones, "Headphones"),
+    (BtKind::Headset, "Headset"),
+    (BtKind::AudioVideo, "Speaker"),
+    (BtKind::Keyboard, "Keyboard"),
+    (BtKind::Mouse, "Mouse"),
+    (BtKind::Joypad, "Controller"),
+    (BtKind::Tablet, "Tablet"),
+    (BtKind::Phone, "Phone"),
+    (BtKind::Computer, "Laptop"),
+    (BtKind::Camera, "Camera"),
+    (BtKind::Printer, "Printer"),
+    (BtKind::Imaging, "Scanner"),
+    (BtKind::Wearable, "Watch"),
+    (BtKind::Health, "Scale"),
+    (BtKind::Toy, "Robot"),
+    (BtKind::Peripheral, "Dongle"),
+    (BtKind::Modem, "Modem"),
+    (BtKind::Network, "Router"),
+    (BtKind::Unknown, "Mystery"),
+];
+
+/// The domain with `kinds` (a range of [`KINDS`]) as nearby devices, the strongest signal first
+/// in the order of [`KINDS`]: the glyph sheets.
+pub fn kinds_objects(kinds: std::ops::Range<usize>) -> Vec<Object> {
+    let mut objects = vec![
+        Object::BtStatus(BtStatus {
+            discovering: false,
+            ..status()
+        }),
+        Object::BtAdapter(adapter()),
+    ];
+    for index in kinds {
+        let (kind, name) = KINDS[index];
+        objects.push(Object::BtDevice(device(
+            100 + index as u64,
+            Some(name),
+            kind,
+            false,
+            false,
+            Some(-40 - index as i16),
+        )));
+    }
+    objects
+}
+
 /// The whole domain as the helper publishes it.
 pub fn objects() -> Vec<Object> {
     let mut objects = vec![Object::BtStatus(status()), Object::BtAdapter(adapter())];
@@ -100,11 +147,16 @@ pub fn objects() -> Vec<Object> {
 
 /// A model holding only the `Bluetooth` domain, as a `Done` applied it.
 pub fn model() -> PanelModel {
+    model_of(objects())
+}
+
+/// A model holding `objects` as the `Bluetooth` domain.
+pub fn model_of(objects: Vec<Object>) -> PanelModel {
     let mut model = PanelModel::default();
     model
         .stage(Staged::Snapshot(Domain::Bluetooth))
         .expect("the fixture stays within the bounds");
-    for object in objects() {
+    for object in objects {
         model
             .stage(Staged::Upsert(object))
             .expect("the fixture stays within the bounds");

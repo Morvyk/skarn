@@ -234,7 +234,7 @@ fn the_lists_show_connected_first_then_paired_then_nearby_named_above_unnamed() 
         .1
         .label
         .unwrap()
-        .contains("Connected \u{b7} Headphones \u{b7} 80% battery"));
+        .contains("Headphones \u{b7} 80% battery"));
     assert!(h.anchor(&row(3)).1.label.unwrap().contains("-62 dBm"));
     assert_eq!(
         h.anchor("bluetooth:scan").1.label.as_deref(),
@@ -328,7 +328,10 @@ fn a_click_expands_the_details_forget_asks_first_and_escape_closes_in_order() {
     assert!(has(&mut h, "bluetooth:row:2:forget") && !has(&mut h, "bluetooth:row:2:forget:yes"));
     h.click("bluetooth:row:2:forget");
     h.key("Escape");
-    assert!(has(&mut h, "bluetooth:row:2:forget"), "the question closed, the row did not");
+    assert!(
+        has(&mut h, "bluetooth:row:2:forget"),
+        "the question closed, the row did not"
+    );
     h.click("bluetooth:row:2:forget");
     h.click("bluetooth:row:2:forget:yes");
     assert_eq!(request(&mut h), Req::BtForget { device: BtDeviceId(2) });
@@ -338,7 +341,10 @@ fn a_click_expands_the_details_forget_asks_first_and_escape_closes_in_order() {
     assert!(has(&mut h, "bluetooth:popup") && !has(&mut h, "bluetooth:row:1:trust"));
     h.key("Escape");
     assert!(!has(&mut h, "bluetooth:popup"));
-    assert!(next_watch(&mut h).is_empty(), "closing tells the helper to stop scanning");
+    assert!(
+        next_watch(&mut h).is_empty(),
+        "closing tells the helper to stop scanning"
+    );
 }
 
 #[test]
@@ -374,7 +380,10 @@ fn the_switch_powers_off_and_a_card_turns_it_on() {
         vec![Object::BtStatus(fixtures_bt::status()), Object::BtAdapter(off)],
     );
     h.click("bluetooth");
-    assert_eq!(h.anchor("bluetooth:message").1.label.as_deref(), Some("Bluetooth is off"));
+    assert_eq!(
+        h.anchor("bluetooth:message").1.label.as_deref(),
+        Some("Bluetooth is off")
+    );
     assert!(!h.anchor("bluetooth:switch").1.state.selected);
     h.click("bluetooth:turn-on");
     assert_eq!(request(&mut h), Req::BtSetPowered { on: true });
@@ -478,7 +487,12 @@ fn a_failed_device_says_why_and_a_busy_one_shows_no_button() {
         }
     }
     open_popup(&mut h, objects);
-    assert!(h.anchor(&row(2)).1.label.unwrap().contains("The device is not reachable"));
+    assert!(h
+        .anchor(&row(2))
+        .1
+        .label
+        .unwrap()
+        .contains("The device is not reachable"));
     assert!(h.anchor(&row(3)).1.label.unwrap().contains("Pairing\u{2026}"));
     assert!(
         !has(&mut h, "bluetooth:row:3:action"),
@@ -517,7 +531,8 @@ fn the_popup_animates_only_while_something_is_busy() {
 
 #[test]
 fn the_settings_button_shows_for_a_configured_command_and_spawns_it() {
-    let Some(mut h) = harness("[panel.bluetooth]\nsettings_command = \"my-bluetooth-settings --page devices\"\n") else {
+    let Some(mut h) = harness("[panel.bluetooth]\nsettings_command = \"my-bluetooth-settings --page devices\"\n")
+    else {
         return;
     };
     let _watchdog = Watchdog::new("the bluetooth settings button");

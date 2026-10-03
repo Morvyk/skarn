@@ -146,9 +146,8 @@ pub const HEADING_CONNECTED: &str = "Connected";
 pub const HEADING_PAIRED: &str = "Paired devices";
 pub const HEADING_NEARBY: &str = "Nearby devices";
 pub const SEARCHING: &str = "Searching for devices\u{2026}";
-pub const SCAN_STOPPED: &str = "Scan stopped";
 pub const SCAN_AGAIN: &str = "Scan again";
-pub const NO_PAIRED: &str = "No devices paired. Nearby devices appear below.";
+pub const NO_PAIRED: &str = "No devices paired";
 pub const NO_NEARBY_SCANNING: &str = "No devices found yet";
 pub const NO_NEARBY: &str = "No nearby devices";
 
@@ -227,9 +226,6 @@ pub fn profile_words(profiles: BtProfiles) -> Vec<&'static str> {
     .map(|(_, word)| word)
     .collect()
 }
-
-/// The word a connected device's subtitle starts with.
-pub const CONNECTED_WORD: &str = "Connected";
 
 /// "80% battery".
 pub fn battery(percent: u8) -> String {

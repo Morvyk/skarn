@@ -151,7 +151,7 @@ pub fn kind_glyph(kind: BtKind) -> &'static str {
     match kind {
         BtKind::Computer => "\u{f0322}",
         BtKind::Phone => "\u{f011c}",
-        BtKind::Modem => "\u{f0b52}",
+        BtKind::Modem => "\u{f1087}",
         BtKind::Network => "\u{f05a9}",
         BtKind::Headset => "\u{f02ce}",
         BtKind::Headphones => "\u{f02cb}",
@@ -159,20 +159,20 @@ pub fn kind_glyph(kind: BtKind) -> &'static str {
         BtKind::Keyboard => "\u{f030c}",
         BtKind::Mouse => "\u{f037d}",
         BtKind::Joypad => "\u{f0297}",
-        BtKind::Tablet => "\u{f04f7}",
+        BtKind::Tablet => "\u{f04f6}",
         BtKind::Peripheral => "\u{f0fb0}",
         BtKind::Camera => "\u{f0100}",
         BtKind::Printer => "\u{f042a}",
         BtKind::Imaging => "\u{f06ab}",
-        BtKind::Wearable => "\u{f04e8}",
-        BtKind::Toy => "\u{f0f1f}",
-        BtKind::Health => "\u{f02d1}",
+        BtKind::Wearable => "\u{f0589}",
+        BtKind::Toy => "\u{f1288}",
+        BtKind::Health => "\u{f05f6}",
         BtKind::Unknown => "\u{f00af}",
     }
 }
 
 /// The text under a device's name: what it is doing, or why it failed, or (joined with " · ") that
-/// it is connected, what it is, its battery and, for a nearby device, its signal.
+/// what it is, its battery and, for a nearby device, its signal.
 pub fn subtitle(device: &BtDevice, nearby: bool) -> String {
     if let Some(busy) = strings::busy(device.op) {
         return busy.to_owned();
@@ -181,9 +181,6 @@ pub fn subtitle(device: &BtDevice, nearby: bool) -> String {
         return strings::failure(failure);
     }
     let mut parts = Vec::new();
-    if device.connected {
-        parts.push(strings::CONNECTED_WORD.to_owned());
-    }
     parts.push(strings::kind_label(device.kind, device.profiles));
     if let Some(percent) = device.battery {
         parts.push(strings::battery(percent));
@@ -238,10 +235,7 @@ mod tests {
     fn the_subtitle_joins_what_is_known_and_never_guesses() {
         let mut headphones = device(1, "A", true, true, None);
         headphones.battery = Some(80);
-        assert_eq!(
-            subtitle(&headphones, false),
-            "Connected \u{b7} Headphones \u{b7} 80% battery"
-        );
+        assert_eq!(subtitle(&headphones, false), "Headphones \u{b7} 80% battery");
         let nearby = device(2, "B", false, false, Some(-62));
         assert_eq!(subtitle(&nearby, true), "Headphones \u{b7} -62 dBm");
         assert_eq!(

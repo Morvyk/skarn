@@ -379,6 +379,16 @@ impl Component for Bluetooth {
     }
 }
 
+/// The row of device `id`, for the preview scenes that click it.
+pub(crate) fn row_widget(id: BtDeviceId) -> WidgetId {
+    part_of(ROWS, id.0)
+}
+
+/// The Forget button of device `id`'s details.
+pub(crate) fn forget_widget(id: BtDeviceId) -> WidgetId {
+    part_of(FORGETS, id.0)
+}
+
 /// What a widget of the popup is, as last laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
@@ -1048,16 +1058,6 @@ impl BluetoothPopup {
                 frame.stop(SCAN_AGAIN, r);
                 self.note(SCAN_AGAIN, Part::ScanAgain);
                 right -= 8;
-                let w = lcx.measure.width(strings::SCAN_STOPPED, caption);
-                right -= w;
-                frame.text(
-                    (SCAN_TEXT, 0),
-                    rect(right, (HEADER - caption_line) / 2, w, caption_line),
-                    strings::SCAN_STOPPED,
-                    caption,
-                    theme.subtext,
-                    Align::End,
-                );
             } else if status.discovering {
                 let w = lcx.measure.width(strings::SEARCHING, caption);
                 right -= w;
@@ -1083,7 +1083,7 @@ impl BluetoothPopup {
         let body_font = theme.font(PanelText::Body);
         let title_w = lcx.measure.width(strings::SWITCH, body_font);
         let sub_w = caption_text.map_or(0, |text| lcx.measure.width(text, caption));
-        let label_w = title_w.max(sub_w).min((right - PAD - 46 - 8).max(title_w));
+        let label_w = (title_w.max(sub_w) + 6).min((right - PAD - 46 - 8).max(title_w));
         let h = switch_height(ctx.theme, caption_text.is_some());
         let r = rect(PAD, (HEADER - h) / 2, switch_width(label_w), h);
         // Drawn always; a hard block or a stale helper makes it do nothing (`activate`).
@@ -1120,7 +1120,7 @@ impl BluetoothPopup {
         let width = viewport.size.w;
         let mut y = first;
         let (view_top, view_bottom) = (viewport.loc.y, viewport.loc.y + viewport.size.h);
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let height = item.height();
             if y + height > view_top && y < view_bottom {
                 match item {
@@ -1154,7 +1154,7 @@ impl BluetoothPopup {
                         let font = theme.font(PanelText::Body);
                         let line = theme.line(PanelText::Body);
                         frame.text(
-                            (EMPTY_TEXT, 0),
+                            (EMPTY_TEXT, index as u8),
                             rect(PAD, y + (list::EMPTY - line) / 2, width - 2 * PAD, line),
                             text,
                             font,
