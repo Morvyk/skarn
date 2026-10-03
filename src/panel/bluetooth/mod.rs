@@ -21,6 +21,7 @@
 //! ([`PanelPopup::keyboard`] = `KeyboardMode::OnClick`, the NB.0 spike's finding).
 
 pub mod model;
+pub mod sort;
 pub mod strings;
 
 use std::{cell::Cell, rc::Rc};
