@@ -251,7 +251,7 @@ impl BluetoothPopup {
         let theme = cx.theme;
         let words = words(prompt);
         let usable = !self.view.stale;
-        self.card.idle_clear(lcx.now);
+        self.card.idle_clear(cx.now.mono);
         let inner = width - 2 * CARD_PAD;
         let mut y = CARD_PAD;
         let title_font = theme.font(PanelText::Title);
@@ -355,7 +355,7 @@ impl BluetoothPopup {
     }
 
     /// A click or Enter on a widget of the card.
-    pub(super) fn prompt_activate(&mut self, cx: &Cx<'_>, part: Part, pressed: bool) -> Vec<Intent> {
+    pub(super) fn prompt_activate(&mut self, cx: &Cx<'_>, part: Part, pressed: bool, by_key: bool) -> Vec<Intent> {
         let Some(prompt) = self.prompt().cloned() else {
             return Vec::new();
         };
@@ -371,6 +371,11 @@ impl BluetoothPopup {
             return Vec::new();
         }
         match part {
+            // Enter in the field sends it; a click only focuses it.
+            Part::PromptField if by_key => {
+                self.submit(cx, &prompt);
+                Vec::new()
+            }
             Part::PromptReject(_) => {
                 self.card.clear();
                 vec![helper(false, false)]
@@ -440,7 +445,8 @@ impl BluetoothPopup {
         true
     }
 
-    pub(super) fn prompt_anchors(&self, prompt: &BtPrompt) -> Vec<AnchorSpec> {
+    pub(super) fn prompt_anchors(&self, cx: &Cx<'_>, prompt: &BtPrompt) -> Vec<AnchorSpec> {
+        self.card.idle_clear(cx.now.mono);
         let words = words(prompt);
         let stale = self.view.stale;
         let mut anchors = vec![AnchorSpec::widget("bluetooth:prompt", TITLE).label(words.title.clone())];
@@ -505,5 +511,78 @@ impl Skarn {
         if self.panel_toggle_popup(&PopupId::Bluetooth, &output, None) {
             self.panel.ui.bt_prompt_seen = id.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use skarn_panel_proto::panel::PromptId;
+
+    use super::*;
+
+    fn prompt(kind: BtPromptKind, local: bool) -> BtPrompt {
+        crate::panel::fixtures_bt::prompt(kind, local)
+    }
+
+    #[test]
+    fn a_field_left_alone_is_zeroed_after_thirty_seconds() {
+        let card = Card::default();
+        let t0 = Duration::from_secs(100);
+        card.secret.borrow_mut().apply(SecretKey::Insert('a'));
+        card.last_key.set(Some(t0));
+        assert_eq!(card.next_change(), Some(t0 + IDLE_CLEAR));
+        card.idle_clear(t0 + Duration::from_secs(29));
+        assert_eq!(card.secret.borrow().chars(), 1);
+        card.idle_clear(t0 + IDLE_CLEAR);
+        assert!(card.secret.borrow().is_empty());
+        assert_eq!(card.next_change(), None);
+    }
+
+    #[test]
+    fn the_words_of_every_kind() {
+        let id = PromptId(7);
+        let _ = id;
+        let confirm = words(&prompt(
+            BtPromptKind::Confirm {
+                passkey: "004242".into(),
+            },
+            true,
+        ));
+        assert_eq!(confirm.title, "Pair with JBL Flip 6");
+        assert_eq!(confirm.code.as_deref(), Some("004 242"));
+        assert_eq!((confirm.reject, confirm.accept), ("Cancel", Some("Pair")));
+        let remote = words(&prompt(
+            BtPromptKind::Confirm {
+                passkey: "004242".into(),
+            },
+            false,
+        ));
+        assert_eq!(remote.title, "JBL Flip 6 wants to pair with this computer");
+        assert_eq!((remote.reject, remote.accept), ("Reject", Some("Accept")));
+        let authorize = words(&prompt(BtPromptKind::Authorize, false));
+        assert_eq!(authorize.trust, Some("Accept and trust"));
+        let service = words(&prompt(
+            BtPromptKind::AuthorizeService {
+                service: "audio playback".into(),
+            },
+            false,
+        ));
+        assert_eq!(service.title, "JBL Flip 6 wants to use audio playback");
+        let display = words(&prompt(BtPromptKind::DisplayPin { pin: "0000".into() }, true));
+        assert_eq!((display.code.as_deref(), display.accept), (Some("0000"), None));
+        assert!(words(&prompt(BtPromptKind::EnterPin, true))
+            .hint
+            .contains("Press Enter"));
+    }
+
+    #[test]
+    fn the_field_takes_what_the_kind_allows() {
+        assert!(accepts(&BtPromptKind::EnterPasskey, '7', 5) && !accepts(&BtPromptKind::EnterPasskey, '7', 6));
+        assert!(!accepts(&BtPromptKind::EnterPasskey, 'a', 0));
+        assert!(accepts(&BtPromptKind::EnterPin, 'a', 15) && !accepts(&BtPromptKind::EnterPin, 'a', 16));
+        assert!(!accepts(&BtPromptKind::EnterPin, ' ', 0));
+        assert!(!accepts(&BtPromptKind::Authorize, '1', 0));
+        assert_eq!(group("123456"), "123 456");
+        assert_eq!(group("12"), "12");
     }
 }

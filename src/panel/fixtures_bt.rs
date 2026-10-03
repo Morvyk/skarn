@@ -138,6 +138,18 @@ pub fn kinds_objects(kinds: std::ops::Range<usize>) -> Vec<Object> {
     objects
 }
 
+/// The prompt of device 3 (the nearby speaker): `kind`, started by us (`local`) or by it.
+pub fn prompt(kind: skarn_panel_proto::panel::BtPromptKind, local: bool) -> skarn_panel_proto::panel::BtPrompt {
+    skarn_panel_proto::panel::BtPrompt {
+        id: skarn_panel_proto::panel::PromptId(7),
+        device: BtDeviceId(3),
+        name: "JBL Flip 6".into(),
+        kind,
+        local,
+        expires_in_s: 55,
+    }
+}
+
 /// The whole domain as the helper publishes it.
 pub fn objects() -> Vec<Object> {
     let mut objects = vec![Object::BtStatus(status()), Object::BtAdapter(adapter())];

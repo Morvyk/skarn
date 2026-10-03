@@ -779,7 +779,7 @@ impl PanelPopup for BluetoothPopup {
             part,
             Part::PromptAccept(_) | Part::PromptTrust(_) | Part::PromptReject(_) | Part::PromptField
         ) {
-            return self.prompt_activate(cx, part, pressed);
+            return self.prompt_activate(cx, part, pressed, by_key);
         }
         let helper = |body: Req| Intent::Helper {
             body,
@@ -949,7 +949,7 @@ impl PanelPopup for BluetoothPopup {
                 return anchors;
             }
             Body::Prompt(prompt) => {
-                anchors.extend(self.prompt_anchors(&prompt));
+                anchors.extend(self.prompt_anchors(cx, &prompt));
                 return anchors;
             }
             Body::Lists => anchors.extend(self.header_anchors(cx)),

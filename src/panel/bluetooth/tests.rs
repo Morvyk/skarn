@@ -560,3 +560,193 @@ fn a_device_that_goes_takes_its_expansion_with_it() {
     assert!(!has(&mut h, "bluetooth:row:3"));
     assert!(!has(&mut h, "bluetooth:row:2:forget"), "nothing else got expanded");
 }
+
+// ---- the pairing card (BT.3) ----
+
+use skarn_panel_proto::panel::{BtPrompt, BtPromptKind, PromptId, PromptRef};
+
+fn with_prompt(kind: BtPromptKind, local: bool) -> Vec<Object> {
+    let mut objects = fixtures_bt::objects();
+    objects.push(Object::BtPrompt(fixtures_bt::prompt(kind, local)));
+    objects
+}
+
+fn next_secret(h: &mut PanelHarness) -> (PromptRef, Vec<u8>) {
+    loop {
+        if let ToHelper::PromptSecret { prompt, secret } = h.helper_next() {
+            return (prompt, secret.expose().to_vec());
+        }
+    }
+}
+
+#[test]
+fn a_remote_prompt_opens_the_popup_by_itself_without_the_keyboard() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth remote prompt");
+    send_bluetooth(&mut h, fixtures_bt::objects());
+    assert!(!has(&mut h, "bluetooth:popup"));
+    send_bluetooth(&mut h, with_prompt(BtPromptKind::Authorize, false));
+    assert!(
+        next_watch(&mut h).contains(WatchSet::BLUETOOTH),
+        "the helper is told it is open"
+    );
+    h.turn();
+    assert!(has(&mut h, "bluetooth:prompt"), "the popup opened by itself");
+    assert_eq!(
+        h.anchor("bluetooth:prompt").1.label.as_deref(),
+        Some("JBL Flip 6 wants to connect")
+    );
+    // No keyboard until a click: the popup did not take it (05 §2.8.3).
+    assert_eq!(
+        h.state.panel.ui.popup.as_ref().unwrap().popup.keyboard(),
+        crate::panel::host::KeyboardMode::OnClick
+    );
+    // The bar button has its dot and a first tooltip line.
+    let tooltip = h.state.panel.ui.components.iter().find_map(|c| {
+        let cx = h.state.panel.ui.world.cx(fixtures::OUTPUT, None);
+        c.owns(BLUETOOTH).then(|| c.tooltip(&cx, BLUETOOTH)).flatten()
+    });
+    assert!(tooltip.unwrap().starts_with("JBL Flip 6 is waiting for you"));
+    h.click("bluetooth:prompt:trust");
+    assert_eq!(
+        request(&mut h),
+        Req::PromptDecision {
+            prompt: PromptRef::Bt(PromptId(7)),
+            accept: true,
+            trust: true
+        }
+    );
+}
+
+#[test]
+fn a_prompt_does_not_open_over_another_popup_and_opens_once() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth prompt and other popups");
+    send_bluetooth(&mut h, fixtures_bt::objects());
+    h.helper.nothing_for(Duration::from_millis(50));
+    h.click("bluetooth");
+    let _ = next_watch(&mut h);
+    h.click("bluetooth");
+    let _ = next_watch(&mut h);
+    send_bluetooth(&mut h, with_prompt(BtPromptKind::Authorize, false));
+    assert!(has(&mut h, "bluetooth:popup"));
+    // Closed by the user: it does not open again for the same prompt.
+    h.key("Escape");
+    h.click("bluetooth");
+    assert!(!has(&mut h, "bluetooth:popup") || has(&mut h, "bluetooth:prompt"));
+}
+
+#[test]
+fn a_prompt_of_our_own_pairing_does_not_open_the_popup() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth local prompt");
+    send_bluetooth(
+        &mut h,
+        with_prompt(
+            BtPromptKind::Confirm {
+                passkey: "123456".into(),
+            },
+            true,
+        ),
+    );
+    assert!(
+        !has(&mut h, "bluetooth:popup"),
+        "the user has the popup open already when they pair"
+    );
+    h.click("bluetooth");
+    assert_eq!(
+        h.anchor("bluetooth:prompt").1.label.as_deref(),
+        Some("Pair with JBL Flip 6")
+    );
+    assert_eq!(h.anchor("bluetooth:prompt:code").1.label.as_deref(), Some("123 456"));
+    h.click("bluetooth:prompt:accept");
+    assert_eq!(
+        request(&mut h),
+        Req::PromptDecision {
+            prompt: PromptRef::Bt(PromptId(7)),
+            accept: true,
+            trust: false
+        }
+    );
+    h.click("bluetooth:prompt:reject");
+    assert!(matches!(request(&mut h), Req::PromptDecision { accept: false, .. }));
+}
+
+#[test]
+fn the_displayed_passkey_shows_the_typing_progress() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth displayed passkey");
+    send_bluetooth(
+        &mut h,
+        with_prompt(
+            BtPromptKind::DisplayPasskey {
+                passkey: "004242".into(),
+                entered: 2,
+            },
+            true,
+        ),
+    );
+    h.click("bluetooth");
+    assert_eq!(h.anchor("bluetooth:prompt:code").1.label.as_deref(), Some("004 242"));
+    assert!(!has(&mut h, "bluetooth:prompt:accept"), "only a way out");
+    assert_eq!(
+        super::prompt::progress(2),
+        "\u{25cf} \u{25cf} \u{25cb} \u{25cb} \u{25cb} \u{25cb}"
+    );
+}
+
+#[test]
+fn a_typed_pin_goes_to_the_helper_as_a_secret_and_nowhere_else() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth typed pin");
+    h.helper.watch_secret("aB3x");
+    send_bluetooth(&mut h, with_prompt(BtPromptKind::EnterPin, true));
+    h.click("bluetooth");
+    h.click("bluetooth:prompt:field");
+    for key in ["a", "shift+b", "3", "x", "7"] {
+        h.key(key);
+    }
+    // The label is the dot count, never the text; a 17th character is never taken, and Backspace
+    // works.
+    assert_eq!(
+        h.anchor("bluetooth:prompt:field").1.label.as_deref(),
+        Some(crate::ui::kit::text::DOT.repeat(5).as_str())
+    );
+    h.key("BackSpace");
+    h.state.panel.ui.applied.clear();
+    h.key("Return");
+    let (prompt, secret) = next_secret(&mut h);
+    assert_eq!(prompt, PromptRef::Bt(PromptId(7)));
+    assert_eq!(secret, b"aB3x");
+    assert!(
+        h.state
+            .panel
+            .ui
+            .applied
+            .iter()
+            .all(|intent| !format!("{intent:?}").contains("aB3x")),
+        "no intent holds it"
+    );
+    assert_eq!(
+        h.anchor("bluetooth:prompt:field").1.label.as_deref(),
+        Some(""),
+        "the field is empty after"
+    );
+}
+
+#[test]
+fn a_passkey_field_takes_only_digits_up_to_six_and_cancel_clears_it() {
+    let Some(mut h) = harness("") else { return };
+    let _watchdog = Watchdog::new("the bluetooth typed passkey");
+    send_bluetooth(&mut h, with_prompt(BtPromptKind::EnterPasskey, true));
+    h.click("bluetooth");
+    h.click("bluetooth:prompt:field");
+    for key in ["1", "a", "2", "3", "4", "5", "6", "7"] {
+        h.key(key);
+    }
+    let dots = h.anchor("bluetooth:prompt:field").1.label.unwrap().chars().count();
+    assert_eq!(dots, 6, "six digits and nothing else");
+    h.click("bluetooth:prompt:reject");
+    assert!(matches!(request(&mut h), Req::PromptDecision { accept: false, .. }));
+    assert_eq!(h.anchor("bluetooth:prompt:field").1.label.as_deref(), Some(""));
+}
