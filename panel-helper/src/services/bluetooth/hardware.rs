@@ -13,8 +13,8 @@ use inotify::{Inotify, WatchMask};
 use skarn_panel_proto::panel::{Airplane, BtRfkill};
 use tokio::io::unix::AsyncFd;
 
-use crate::services::rfkill::{self, Block, Kind, Switches};
 use crate::Seams;
+use crate::services::rfkill::{self, Block, Kind, Switches};
 
 /// Where the kernel lists Bluetooth adapters.
 pub const SYSFS: &str = "/sys/class/bluetooth";
@@ -84,9 +84,9 @@ pub fn read_radio(seams: &Seams) -> Radio {
 /// new costs one read of a few bytes.
 pub enum Watch {
     /// `/dev/rfkill`: readable when a switch changes.
-    Device(AsyncFd<std::fs::File>),
+    Device(Box<AsyncFd<std::fs::File>>),
     /// The seam file: a regular file does not poll, so inotify says when it was written.
-    File(inotify::EventStream<[u8; 256]>),
+    File(Box<inotify::EventStream<[u8; 256]>>),
     /// Nothing to follow (no device, no permission): never wakes.
     None,
 }
@@ -116,7 +116,7 @@ impl Watch {
                 let mut buffer = [0u8; 16 * rfkill::EVENT_SIZE];
                 let drained = guard.try_io(|inner| {
                     use std::io::Read;
-                    (&*inner.get_ref()).read(&mut buffer)
+                    inner.get_ref().read(&mut buffer)
                 });
                 match drained {
                     // Would block: not actually ready, wait again.
@@ -142,7 +142,7 @@ fn open(path: &Path, seam: bool) -> io::Result<Watch> {
         inotify
             .watches()
             .add(path, WatchMask::MODIFY | WatchMask::CLOSE_WRITE)?;
-        return Ok(Watch::File(inotify.into_event_stream([0u8; 256])?));
+        return Ok(Watch::File(Box::new(inotify.into_event_stream([0u8; 256])?)));
     }
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -150,7 +150,7 @@ fn open(path: &Path, seam: bool) -> io::Result<Watch> {
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32 | rustix::fs::OFlags::CLOEXEC.bits() as i32)
         .open(path)?;
     let _ = file.as_fd();
-    Ok(Watch::Device(AsyncFd::new(file)?))
+    Ok(Watch::Device(Box::new(AsyncFd::new(file)?)))
 }
 
 #[cfg(test)]
@@ -231,9 +231,11 @@ mod tests {
         write(&dir.path().join("rfkill"), &[add(1, Kind::Bluetooth, false, false)]);
         let mut watch = Watch::start(&seams);
         assert!(matches!(watch, Watch::File(_)));
-        assert!(tokio::time::timeout(Duration::from_millis(100), watch.changed())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), watch.changed())
+                .await
+                .is_err()
+        );
         write(&dir.path().join("rfkill"), &[add(1, Kind::Bluetooth, true, false)]);
         tokio::time::timeout(Duration::from_secs(5), watch.changed())
             .await
@@ -246,8 +248,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut watch = Watch::start(&seams(dir.path()));
         assert!(matches!(watch, Watch::None));
-        assert!(tokio::time::timeout(Duration::from_millis(50), watch.changed())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), watch.changed())
+                .await
+                .is_err()
+        );
     }
 }

@@ -7,7 +7,7 @@
 use skarn_panel_proto::common::bounds;
 use skarn_panel_proto::panel::{BtFailure, BtKind, BtProfiles};
 
-use crate::services::dbus_objects::{get, ObjectCache};
+use crate::services::dbus_objects::{ObjectCache, get};
 
 pub const ADAPTER: &str = "org.bluez.Adapter1";
 pub const DEVICE: &str = "org.bluez.Device1";

@@ -25,6 +25,12 @@ pub fn configured_off(settings: &BluetoothSettings) -> Option<AgentState> {
     (!settings.agent).then_some(AgentState::NotRegistered(AgentWhy::Disabled))
 }
 
+/// What the status says until the agent registers (BT.3 replaces it with the registration's
+/// outcome): off by configuration, else not registered.
+pub fn initial_state(settings: &BluetoothSettings) -> AgentState {
+    configured_off(settings).unwrap_or(AgentState::NotRegistered(AgentWhy::Refused))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

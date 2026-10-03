@@ -43,9 +43,9 @@ use zbus::message::Header;
 use zbus::names::InterfaceName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
-use zbus::{interface, proxy, Connection};
+use zbus::{Connection, interface, proxy};
 
-use crate::bus::{refuse_real_system_bus, RealSystemBus};
+use crate::bus::{RealSystemBus, refuse_real_system_bus};
 use crate::service::Service;
 use crate::{Calls, PATIENCE};
 
@@ -350,7 +350,7 @@ impl FakeBluez {
                 running: false,
             }),
         });
-        let mut service = Service::start(address, "the fake bluez", |builder| Ok(builder));
+        let mut service = Service::start(address, "the fake bluez", Ok);
         service.owns(NAME);
         let fake = FakeBluez { service, state };
         fake.start_serving();
@@ -1698,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_and_the_dashed_alias_follow_blueZs_scheme() {
+    fn paths_and_the_dashed_alias_follow_bluez_scheme() {
         assert_eq!(
             device_path("hci0", "AA:BB:CC:DD:EE:FF"),
             "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"

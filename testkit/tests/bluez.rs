@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use skarn_testkit::bluez::{adapter_path, device_path, NAME};
-use skarn_testkit::{AdapterSpec, DeviceSpec, FakeBluez, PairScript, PrivateBus, PATIENCE};
+use skarn_testkit::bluez::{NAME, adapter_path, device_path};
+use skarn_testkit::{AdapterSpec, DeviceSpec, FakeBluez, PATIENCE, PairScript, PrivateBus};
 use tokio::sync::Notify;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
-use zbus::{interface, Connection, Proxy};
+use zbus::{Connection, Proxy, interface};
 
 const HCI: &str = "hci0";
 const NAMED: &str = "AA:BB:CC:00:00:01";
