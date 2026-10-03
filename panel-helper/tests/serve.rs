@@ -438,7 +438,7 @@ fn skarn_state_reaches_the_services() {
     assert_eq!(helper.finish(), Exit::Normal);
 }
 
-/// NB.0's stubs (05 §6): the two services are registered, publish an empty domain and a state that
+/// NB.0's stubs (05 §6; the network one is the real service since NET.1): the two services are registered, publish an empty domain and a state that
 /// says "not implemented" while `enable` is on and `Disabled` while it is off, answer every
 /// request `Unavailable`, swallow the secret messages, and follow a reload of `enable`. Neither
 /// touches a bus (this helper has none).
@@ -483,6 +483,11 @@ fn the_network_and_bluetooth_stubs_publish_their_state() {
         let Some(ServiceState::Unavailable { reason, detail }) = state else {
             panic!("{service:?}: {states:?}");
         };
+        if service == Service::Network {
+            // NET.1: the real service; this helper has no system bus.
+            assert_eq!(*reason, Unavailable::NoSystemBus);
+            continue;
+        }
         assert_eq!(*reason, Unavailable::Failed);
         assert!(detail.contains("not implemented"), "{detail}");
     }

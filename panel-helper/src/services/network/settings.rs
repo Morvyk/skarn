@@ -111,7 +111,11 @@ pub fn new_wifi<'a>(
         }
     };
     let secret = match password_key {
-        Some(_) => Some(secret.filter(|secret| usable_secret(security, secret)).ok_or(SettingsError::NeedsPassword)?),
+        Some(_) => Some(
+            secret
+                .filter(|secret| usable_secret(security, secret))
+                .ok_or(SettingsError::NeedsPassword)?,
+        ),
         None => None,
     };
 
@@ -157,7 +161,9 @@ pub fn with_autoconnect(mut dict: Dict, on: bool) -> Dict {
 /// (05 §6, risk 1): a password setting whose flags say NetworkManager owns the secret.
 pub fn secret_setting(dict: &Dict) -> Option<&'static str> {
     let security = dict.get(SECURITY)?;
-    let key_mgmt = security.get("key-mgmt").and_then(|value| String::try_from(value.try_clone().ok()?).ok())?;
+    let key_mgmt = security
+        .get("key-mgmt")
+        .and_then(|value| String::try_from(value.try_clone().ok()?).ok())?;
     let flags = security
         .get("psk-flags")
         .and_then(|value| u32::try_from(value.try_clone().ok()?).ok())
@@ -191,13 +197,28 @@ mod tests {
         let settings = new_wifi(b"HomeNet", WifiSecurity::Wpa2Psk, Some(PASSWORD), false, "uuid-1").unwrap();
         assert_eq!(text(&settings, "connection", "id").as_deref(), Some("HomeNet"));
         assert_eq!(text(&settings, "connection", "uuid").as_deref(), Some("uuid-1"));
-        assert_eq!(text(&settings, "connection", "type").as_deref(), Some("802-11-wireless"));
+        assert_eq!(
+            text(&settings, "connection", "type").as_deref(),
+            Some("802-11-wireless")
+        );
         assert_eq!(settings.sections["connection"]["autoconnect"], Value::from(true));
-        assert!(!settings.sections["connection"].contains_key("permissions"), "system-wide");
+        assert!(
+            !settings.sections["connection"].contains_key("permissions"),
+            "system-wide"
+        );
         assert!(!settings.sections["connection"].contains_key("autoconnect-priority"));
-        assert_eq!(settings.sections["802-11-wireless"]["ssid"], Value::from(b"HomeNet".to_vec()));
-        assert_eq!(text(&settings, "802-11-wireless", "mode").as_deref(), Some("infrastructure"));
-        assert_eq!(text(&settings, "802-11-wireless", "security").as_deref(), Some(SECURITY));
+        assert_eq!(
+            settings.sections["802-11-wireless"]["ssid"],
+            Value::from(b"HomeNet".to_vec())
+        );
+        assert_eq!(
+            text(&settings, "802-11-wireless", "mode").as_deref(),
+            Some("infrastructure")
+        );
+        assert_eq!(
+            text(&settings, "802-11-wireless", "security").as_deref(),
+            Some(SECURITY)
+        );
         assert!(!settings.sections["802-11-wireless"].contains_key("hidden"));
         assert_eq!(text(&settings, SECURITY, "key-mgmt").as_deref(), Some("wpa-psk"));
         assert_eq!(text(&settings, SECURITY, "psk").as_deref(), Some(PASSWORD));
@@ -212,7 +233,10 @@ mod tests {
                 .and_then(|settings| text(&settings, SECURITY, "key-mgmt"))
         };
         assert_eq!(key_mgmt(WifiSecurity::Sae, Some(PASSWORD)).as_deref(), Some("sae"));
-        assert_eq!(key_mgmt(WifiSecurity::WpaPsk, Some(PASSWORD)).as_deref(), Some("wpa-psk"));
+        assert_eq!(
+            key_mgmt(WifiSecurity::WpaPsk, Some(PASSWORD)).as_deref(),
+            Some("wpa-psk")
+        );
         assert_eq!(key_mgmt(WifiSecurity::Owe, None).as_deref(), Some("owe"));
         assert_eq!(key_mgmt(WifiSecurity::Wep, Some("12345")).as_deref(), Some("none"));
         let wep = new_wifi(b"x", WifiSecurity::Wep, Some("12345"), false, "u").unwrap();
@@ -231,8 +255,16 @@ mod tests {
 
     #[test]
     fn enterprise_and_unusable_passwords_are_refused() {
-        for security in [WifiSecurity::WpaEap, WifiSecurity::Wpa2Eap, WifiSecurity::Wpa3Eap, WifiSecurity::Unsupported] {
-            assert_eq!(new_wifi(b"x", security, Some(PASSWORD), false, "u").unwrap_err(), SettingsError::Unsupported);
+        for security in [
+            WifiSecurity::WpaEap,
+            WifiSecurity::Wpa2Eap,
+            WifiSecurity::Wpa3Eap,
+            WifiSecurity::Unsupported,
+        ] {
+            assert_eq!(
+                new_wifi(b"x", security, Some(PASSWORD), false, "u").unwrap_err(),
+                SettingsError::Unsupported
+            );
         }
         for secret in [None, Some(""), Some("short"), Some(&*"x".repeat(64))] {
             assert_eq!(
@@ -241,7 +273,10 @@ mod tests {
                 "{secret:?}"
             );
         }
-        assert!(new_wifi(b"x", WifiSecurity::Wpa2Psk, Some(&"a".repeat(64)), false, "u").is_ok(), "64 hex digits");
+        assert!(
+            new_wifi(b"x", WifiSecurity::Wpa2Psk, Some(&"a".repeat(64)), false, "u").is_ok(),
+            "64 hex digits"
+        );
     }
 
     #[test]
@@ -249,7 +284,10 @@ mod tests {
         assert!(usable_secret(WifiSecurity::Wpa2Psk, "12345678"));
         assert!(!usable_secret(WifiSecurity::Wpa2Psk, "1234567"));
         assert!(usable_secret(WifiSecurity::Wpa2Psk, &"x".repeat(63)));
-        assert!(!usable_secret(WifiSecurity::Wpa2Psk, &"x".repeat(64)), "64 characters must be hex");
+        assert!(
+            !usable_secret(WifiSecurity::Wpa2Psk, &"x".repeat(64)),
+            "64 characters must be hex"
+        );
         assert!(usable_secret(WifiSecurity::Wpa2Psk, &"f".repeat(64)));
         assert!(usable_secret(WifiSecurity::Wep, "abcde") && usable_secret(WifiSecurity::Wep, "abcdefghijklm"));
         assert!(usable_secret(WifiSecurity::Wep, "0123456789") && usable_secret(WifiSecurity::Wep, &"a".repeat(26)));
@@ -262,13 +300,19 @@ mod tests {
         let settings = new_wifi(b"HomeNet", WifiSecurity::Sae, Some(PASSWORD), false, "uuid-1").unwrap();
         let shown = format!("{settings:?}");
         assert!(!shown.contains(PASSWORD), "{shown}");
-        assert!(shown.contains("psk: <redacted>") && shown.contains("HomeNet"), "{shown}");
+        assert!(
+            shown.contains("psk: <redacted>") && shown.contains("HomeNet"),
+            "{shown}"
+        );
     }
 
     #[test]
     fn names_are_sanitised_but_the_ssid_bytes_are_kept() {
         let settings = new_wifi(b"A\x01\xE2\x80\xAEB", WifiSecurity::None, None, false, "u").unwrap();
-        assert_eq!(text(&settings, "connection", "id").as_deref(), Some("A\u{FFFD}\u{FFFD}B"));
+        assert_eq!(
+            text(&settings, "connection", "id").as_deref(),
+            Some("A\u{FFFD}\u{FFFD}B")
+        );
         assert_eq!(
             settings.sections["802-11-wireless"]["ssid"],
             Value::from(b"A\x01\xE2\x80\xAEB".to_vec())
@@ -284,17 +328,29 @@ mod tests {
         let mut dict = Dict::new();
         dict.insert(
             "connection".into(),
-            HashMap::from([("id".to_owned(), owned("HomeNet")), ("autoconnect".to_owned(), owned(true))]),
+            HashMap::from([
+                ("id".to_owned(), owned("HomeNet")),
+                ("autoconnect".to_owned(), owned(true)),
+            ]),
         );
         dict.insert(
             SECURITY.into(),
-            HashMap::from([("key-mgmt".to_owned(), owned("wpa-psk")), ("psk-flags".to_owned(), owned(0u32))]),
+            HashMap::from([
+                ("key-mgmt".to_owned(), owned("wpa-psk")),
+                ("psk-flags".to_owned(), owned(0u32)),
+            ]),
         );
         assert_eq!(secret_setting(&dict), Some(SECURITY));
         let mut edited = with_autoconnect(dict, false);
-        assert_eq!(bool::try_from(edited["connection"]["autoconnect"].try_clone().unwrap()).unwrap(), false);
+        assert!(!bool::try_from(edited["connection"]["autoconnect"].try_clone().unwrap()).unwrap());
         assert!(edited["connection"].contains_key("id"));
-        merge_secrets(&mut edited, Dict::from([(SECURITY.to_owned(), HashMap::from([("psk".to_owned(), owned(PASSWORD))]))]));
+        merge_secrets(
+            &mut edited,
+            Dict::from([(
+                SECURITY.to_owned(),
+                HashMap::from([("psk".to_owned(), owned(PASSWORD))]),
+            )]),
+        );
         assert!(edited[SECURITY].contains_key("psk") && edited[SECURITY].contains_key("key-mgmt"));
     }
 
@@ -303,7 +359,10 @@ mod tests {
         let mut dict = Dict::new();
         dict.insert(
             SECURITY.into(),
-            HashMap::from([("key-mgmt".to_owned(), owned("wpa-psk")), ("psk-flags".to_owned(), owned(1u32))]),
+            HashMap::from([
+                ("key-mgmt".to_owned(), owned("wpa-psk")),
+                ("psk-flags".to_owned(), owned(1u32)),
+            ]),
         );
         assert_eq!(secret_setting(&dict), None, "agent-owned: NetworkManager holds nothing");
         assert_eq!(secret_setting(&Dict::new()), None, "an open or wired profile");

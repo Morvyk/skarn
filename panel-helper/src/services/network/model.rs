@@ -134,7 +134,11 @@ pub fn classify(has_rsn: bool, flags: u32, wpa: u32, rsn: u32) -> WifiSecurity {
         // Something is advertised, and nothing we know: do not offer it.
         return WifiSecurity::Unsupported;
     }
-    if flags & AP_PRIVACY != 0 { WifiSecurity::Wep } else { WifiSecurity::None }
+    if flags & AP_PRIVACY != 0 {
+        WifiSecurity::Wep
+    } else {
+        WifiSecurity::None
+    }
 }
 
 /// The security a saved profile says, for a network that is out of range.
@@ -261,8 +265,7 @@ impl Profile {
             last_used: self.timestamp,
             // `GetSettings` never says whether a secret exists; a system-owned password setting is
             // what a stored one looks like (05 §2.2.1).
-            secrets_stored: self.psk_flags == 0
-                && matches!(self.key_mgmt.as_deref(), Some("wpa-psk" | "sae" | "none")),
+            secrets_stored: self.psk_flags == 0 && matches!(self.key_mgmt.as_deref(), Some("wpa-psk" | "sae" | "none")),
         }
     }
 }
@@ -405,7 +408,9 @@ fn read_ap(cache: &ObjectCache, path: &str, boottime_s: i64, active: Option<&str
     Some(Ap {
         path: path.to_owned(),
         ssid,
-        bssid: get::<String>(properties, "HwAddress").unwrap_or_default().to_lowercase(),
+        bssid: get::<String>(properties, "HwAddress")
+            .unwrap_or_default()
+            .to_lowercase(),
         strength: get::<u8>(properties, "Strength").unwrap_or(0).min(100),
         flags: get(properties, "Flags").unwrap_or(0),
         wpa: get(properties, "WpaFlags").unwrap_or(0),
@@ -468,7 +473,9 @@ fn active_info(
         for address in dict_list(properties, "AddressData").iter().take(MAX_ADDRESSES) {
             if let (Some(text), Some(prefix)) = (
                 text_of(address, "address"),
-                address.get("prefix").and_then(|p| u32::try_from(p.try_clone().ok()?).ok()),
+                address
+                    .get("prefix")
+                    .and_then(|p| u32::try_from(p.try_clone().ok()?).ok()),
             ) {
                 info.ipv4.push(format!("{text}/{prefix}"));
             }
@@ -486,7 +493,9 @@ fn active_info(
         for address in dict_list(properties, "AddressData").iter().take(MAX_ADDRESSES) {
             if let (Some(text), Some(prefix)) = (
                 text_of(address, "address"),
-                address.get("prefix").and_then(|p| u32::try_from(p.try_clone().ok()?).ok()),
+                address
+                    .get("prefix")
+                    .and_then(|p| u32::try_from(p.try_clone().ok()?).ok()),
             ) {
                 info.ipv6.push(format!("{text}/{prefix}"));
             }
@@ -552,9 +561,9 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
         let id = ids.device(path);
         let speed_mbps = match kind {
             DeviceKind::Ethernet => get::<u32>(type_properties, "Speed").filter(|speed| *speed > 0),
-            DeviceKind::Wifi if state == DeviceState::Activated => {
-                get::<u32>(type_properties, "Bitrate").map(|kbps| kbps / 1000).filter(|speed| *speed > 0)
-            }
+            DeviceKind::Wifi if state == DeviceState::Activated => get::<u32>(type_properties, "Bitrate")
+                .map(|kbps| kbps / 1000)
+                .filter(|speed| *speed > 0),
             DeviceKind::Wifi => None,
         };
         model.devices.push(NetDevice {
@@ -598,7 +607,10 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
                 let wireless = cache.interface(dev.path, WIRELESS);
                 let active_ap = wireless.and_then(|properties| path_of(properties, "ActiveAccessPoint"));
                 let mut groups: BTreeMap<Vec<u8>, Vec<Ap>> = BTreeMap::new();
-                for path in wireless.map(|properties| paths_of(properties, "AccessPoints")).unwrap_or_default() {
+                for path in wireless
+                    .map(|properties| paths_of(properties, "AccessPoints"))
+                    .unwrap_or_default()
+                {
                     if let Some(ap) = read_ap(cache, &path, input.boottime_s, active_ap.as_deref()) {
                         groups.entry(ap.ssid.clone()).or_default().push(ap);
                     }
@@ -625,9 +637,11 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
                     let profile = candidates
                         .iter()
                         .max_by_key(|profile| {
-                            let is_active = actives
-                                .iter()
-                                .any(|a| a.uuid == profile.uuid && a.devices.iter().any(|d| d == dev.path) && a.state != ConnState::Idle);
+                            let is_active = actives.iter().any(|a| {
+                                a.uuid == profile.uuid
+                                    && a.devices.iter().any(|d| d == dev.path)
+                                    && a.state != ConnState::Idle
+                            });
                             (
                                 is_active,
                                 available.contains(&profile.path),
@@ -713,7 +727,8 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
                     device: device_path.clone(),
                 };
                 seen_keys.insert(key.clone());
-                let active = device_active.filter(|active| wired_profile.is_some_and(|profile| profile.uuid == active.uuid));
+                let active =
+                    device_active.filter(|active| wired_profile.is_some_and(|profile| profile.uuid == active.uuid));
                 let conn = active.map_or(ConnState::Idle, |active| active.state);
                 let carrier = model.devices.iter().find(|d| d.id == dev.id).and_then(|d| d.carrier);
                 let details = (conn == ConnState::Activated)
@@ -730,7 +745,10 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
                         })
                     })
                     .flatten();
-                let name = wired_profile.map_or_else(|| sanitize(dev.iface.as_bytes()), |profile| sanitize(profile.id.as_bytes()));
+                let name = wired_profile.map_or_else(
+                    || sanitize(dev.iface.as_bytes()),
+                    |profile| sanitize(profile.id.as_bytes()),
+                );
                 let id = ids.row(&key);
                 model.meta.insert(
                     id,
@@ -793,7 +811,11 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
                 .iter()
                 .find(|a| a.uuid == profile.uuid && a.devices.iter().any(|d| d == first.path));
             let conn = active.map_or(ConnState::Idle, |active| active.state);
-            let name = if ssid.is_empty() { sanitize(profile.id.as_bytes()) } else { sanitize(&ssid) };
+            let name = if ssid.is_empty() {
+                sanitize(profile.id.as_bytes())
+            } else {
+                sanitize(&ssid)
+            };
             let id = ids.row(&key);
             model.meta.insert(
                 id,
@@ -839,14 +861,18 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
     };
     let portal_url = manager
         .and_then(|p| get::<String>(p, "ConnectivityCheckUri"))
-        .filter(|uri| connectivity == Connectivity::Portal && (uri.starts_with("http://") || uri.starts_with("https://")));
+        .filter(|uri| {
+            connectivity == Connectivity::Portal && (uri.starts_with("http://") || uri.starts_with("https://"))
+        });
     let primary = manager
         .and_then(|p| path_of(p, "PrimaryConnection"))
         .and_then(|path| cache.interface(&path, ACTIVE))
-        .map_or(PrimaryLink::None, |properties| match get::<String>(properties, "Type").as_deref() {
-            Some("802-3-ethernet") => PrimaryLink::Wired,
-            Some("802-11-wireless") => PrimaryLink::Wifi,
-            _ => PrimaryLink::Other,
+        .map_or(PrimaryLink::None, |properties| {
+            match get::<String>(properties, "Type").as_deref() {
+                Some("802-3-ethernet") => PrimaryLink::Wired,
+                Some("802-11-wireless") => PrimaryLink::Wifi,
+                _ => PrimaryLink::Other,
+            }
         });
     model.status = Some(NetStatus {
         networking: manager_bool("NetworkingEnabled", true),
@@ -870,7 +896,11 @@ pub fn build(input: &Input<'_>, ids: &mut Ids) -> Model {
 }
 
 fn model_link(model: &Model, id: NetDeviceId) -> Option<u32> {
-    model.devices.iter().find(|device| device.id == id).and_then(|device| device.speed_mbps)
+    model
+        .devices
+        .iter()
+        .find(|device| device.id == id)
+        .and_then(|device| device.speed_mbps)
 }
 
 fn model_hw(model: &Model, id: NetDeviceId) -> String {

@@ -63,7 +63,12 @@ pub async fn call<B>(
 where
     B: serde::Serialize + DynamicType,
 {
-    match tokio::time::timeout(PATIENCE, bus.call_method(Some(NAME), path, Some(interface), method, body)).await {
+    match tokio::time::timeout(
+        PATIENCE,
+        bus.call_method(Some(NAME), path, Some(interface), method, body),
+    )
+    .await
+    {
         Ok(Ok(message)) => Ok(message),
         Ok(Err(err)) => Err(CallError::Dbus(err)),
         Err(_) => Err(CallError::Timeout),
@@ -228,7 +233,8 @@ impl<'a> State<'a> {
 
     /// Drops the profiles NetworkManager no longer has.
     pub fn forget_missing_profiles(&mut self, cache: &ObjectCache) {
-        self.profiles.retain(|path, _| cache.interface(path, model::PROFILE).is_some());
+        self.profiles
+            .retain(|path, _| cache.interface(path, model::PROFILE).is_some());
     }
 
     /// Makes the model from the cache and publishes what differs from what Skarn has.
@@ -254,15 +260,14 @@ impl<'a> State<'a> {
                 model::damp(published, row);
             }
             if row.conn != ConnState::Idle {
-                self.last_active.insert(
-                    built.meta[&row.id].device.clone(),
-                    built.meta[&row.id].key.clone(),
-                );
+                self.last_active
+                    .insert(built.meta[&row.id].device.clone(), built.meta[&row.id].key.clone());
             }
         }
         let live: std::collections::HashSet<RowKey> = built.meta.values().map(|meta| meta.key.clone()).collect();
         self.failures.retain(|key, _| live.contains(key));
-        self.attempts.retain(|device, _| built.device_paths.values().any(|path| path == device));
+        self.attempts
+            .retain(|device, _| built.device_paths.values().any(|path| path == device));
 
         if let Some(status) = built.status.clone() {
             next.insert(Published::Status, Object::NetStatus(status));
@@ -335,7 +340,10 @@ impl<'a> State<'a> {
     pub fn radio_on(&self) -> bool {
         matches!(
             self.model.status.as_ref().map(|status| status.wifi),
-            Some(skarn_panel_proto::panel::WifiRadio::Present { enabled: true, hardware_enabled: true })
+            Some(skarn_panel_proto::panel::WifiRadio::Present {
+                enabled: true,
+                hardware_enabled: true
+            })
         )
     }
 
@@ -354,7 +362,10 @@ impl<'a> State<'a> {
             self.scanner.close();
         }
         // The indicator waits for `LastScan` to move, but not for ever.
-        if self.scanning_since.is_some_and(|since| now >= since + SCANNING_PATIENCE) {
+        if self
+            .scanning_since
+            .is_some_and(|since| now >= since + SCANNING_PATIENCE)
+        {
             self.scanning_since = None;
             self.republish(cache);
         }
@@ -405,7 +416,10 @@ impl<'a> State<'a> {
             }
             120 => {
                 let attempt = self.attempts.remove(path);
-                let key = attempt.as_ref().map(|attempt| attempt.row.clone()).or_else(|| self.last_active.get(path).cloned());
+                let key = attempt
+                    .as_ref()
+                    .map(|attempt| attempt.row.clone())
+                    .or_else(|| self.last_active.get(path).cloned());
                 let Some(key) = key else { return };
                 let supplied = attempt.as_ref().is_some_and(|attempt| attempt.supplied);
                 let failure = model::failure_for_reason(reason, supplied);
@@ -441,7 +455,10 @@ impl<'a> State<'a> {
     }
 }
 
-fn row_key(meta: &HashMap<skarn_panel_proto::panel::NetRowId, model::RowMeta>, id: skarn_panel_proto::panel::NetRowId) -> RowKey {
+fn row_key(
+    meta: &HashMap<skarn_panel_proto::panel::NetRowId, model::RowMeta>,
+    id: skarn_panel_proto::panel::NetRowId,
+) -> RowKey {
     meta[&id].key.clone()
 }
 

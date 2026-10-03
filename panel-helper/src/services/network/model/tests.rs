@@ -71,7 +71,13 @@ impl Fixture {
                 ("State", v(state)),
                 (
                     "StateReason",
-                    v(Value::Structure(StructureBuilder::new().add_field(state).add_field(1u32).build().unwrap())),
+                    v(Value::Structure(
+                        StructureBuilder::new()
+                            .add_field(state)
+                            .add_field(1u32)
+                            .build()
+                            .unwrap(),
+                    )),
                 ),
                 ("Managed", v(true)),
                 ("AvailableConnections", paths(available)),
@@ -155,7 +161,9 @@ fn profile(number: u32, id: &str, ssid: &str, timestamp: u64) -> Profile {
 }
 
 fn profiles(list: Vec<Profile>) -> BTreeMap<String, Profile> {
-    list.into_iter().map(|profile| (profile.path.clone(), profile)).collect()
+    list.into_iter()
+        .map(|profile| (profile.path.clone(), profile))
+        .collect()
 }
 
 fn run(fixture: &Fixture, profiles: &BTreeMap<String, Profile>, ids: &mut Ids) -> Model {
@@ -176,11 +184,12 @@ fn run(fixture: &Fixture, profiles: &BTreeMap<String, Profile>, ids: &mut Ids) -
 }
 
 fn row<'a>(model: &'a Model, name: &str) -> &'a NetRow {
-    model
-        .rows
-        .iter()
-        .find(|row| row.name == name)
-        .unwrap_or_else(|| panic!("no row {name}: {:?}", model.rows.iter().map(|row| &row.name).collect::<Vec<_>>()))
+    model.rows.iter().find(|row| row.name == name).unwrap_or_else(|| {
+        panic!(
+            "no row {name}: {:?}",
+            model.rows.iter().map(|row| &row.name).collect::<Vec<_>>()
+        )
+    })
 }
 
 const PSK: u32 = 0x100 | 0x8;
@@ -207,7 +216,11 @@ fn security_is_classified_from_the_flags_and_the_card() {
         (privacy, 0, 0x8, true, WifiSecurity::Unsupported),
     ];
     for (flags, wpa, rsn, has_rsn, expected) in table {
-        assert_eq!(classify(has_rsn, flags, wpa, rsn), expected, "flags {flags:#x} wpa {wpa:#x} rsn {rsn:#x}");
+        assert_eq!(
+            classify(has_rsn, flags, wpa, rsn),
+            expected,
+            "flags {flags:#x} wpa {wpa:#x} rsn {rsn:#x}"
+        );
     }
 }
 
@@ -215,10 +228,18 @@ fn security_is_classified_from_the_flags_and_the_card() {
 fn names_are_made_safe_to_draw() {
     assert_eq!(sanitize(b"HomeNet"), "HomeNet");
     assert_eq!(sanitize(b"a\x01b\x7fc\xc2\x85d"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}d");
-    assert_eq!(sanitize("a\u{202E}b\u{2066}c".as_bytes()), "a\u{FFFD}b\u{FFFD}c", "bidi override and isolate");
+    assert_eq!(
+        sanitize("a\u{202E}b\u{2066}c".as_bytes()),
+        "a\u{FFFD}b\u{FFFD}c",
+        "bidi override and isolate"
+    );
     assert_eq!(sanitize(b"ok\xff"), "ok\u{FFFD}", "invalid UTF-8");
     assert_eq!(sanitize("x".repeat(100).as_bytes()).chars().count(), NAME_CHARS);
-    assert_eq!(sanitize("é".repeat(100).as_bytes()).chars().count(), NAME_CHARS, "cut on a character");
+    assert_eq!(
+        sanitize("é".repeat(100).as_bytes()).chars().count(),
+        NAME_CHARS,
+        "cut on a character"
+    );
 }
 
 #[test]
@@ -227,7 +248,7 @@ fn every_state_reason_maps_to_a_failure() {
         for supplied in [false, true] {
             let failure = failure_for_reason(reason, supplied);
             let expected = match reason {
-                7 | 8..=11 if supplied => NetFailure::WrongPassword,
+                7..=11 if supplied => NetFailure::WrongPassword,
                 7 => NetFailure::NoSecrets,
                 11 => NetFailure::Timeout,
                 53 => NetFailure::SsidNotFound,
@@ -291,7 +312,10 @@ fn a_jittering_strength_is_not_published_again() {
 
 #[test]
 fn buckets_and_channels() {
-    assert_eq!([0, 1, 19, 20, 39, 40, 59, 60, 79, 80, 100].map(bucket), [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    assert_eq!(
+        [0, 1, 19, 20, 39, 40, 59, 60, 79, 80, 100].map(bucket),
+        [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    );
     assert_eq!(channel(2412), Some(1));
     assert_eq!(channel(2437), Some(6));
     assert_eq!(channel(2484), Some(14));
@@ -313,7 +337,11 @@ fn access_points_are_grouped_by_ssid_and_the_strongest_is_the_reference() {
     f.wifi(1, 30, &[&a, &b, &c, &hidden, &stale, &fresh], "/", &[]);
     let model = run(&f, &BTreeMap::new(), &mut Ids::default());
     let names: Vec<_> = model.rows.iter().map(|row| row.name.as_str()).collect();
-    assert_eq!(names, ["Cafe", "Edge", "HomeNet"], "hidden and stale access points are dropped");
+    assert_eq!(
+        names,
+        ["Cafe", "Edge", "HomeNet"],
+        "hidden and stale access points are dropped"
+    );
     let home = row(&model, "HomeNet");
     assert_eq!(home.signal, 71, "the strongest access point of the group");
     assert_eq!(home.security, WifiSecurity::Wpa2Psk);
@@ -350,7 +378,11 @@ fn a_profile_joins_the_group_with_its_ssid_and_a_profile_with_no_group_is_out_of
     let known = profile(1, "HomeNet", "HomeNet", 5000);
     let elsewhere = profile(2, "Office", "Office", 9000);
     f.wifi(1, 30, &[&ap], "/", &[&known.path]);
-    let model = run(&f, &profiles(vec![known.clone(), elsewhere.clone()]), &mut Ids::default());
+    let model = run(
+        &f,
+        &profiles(vec![known.clone(), elsewhere.clone()]),
+        &mut Ids::default(),
+    );
 
     let home = row(&model, "HomeNet");
     let profile_of_row = home.known.as_ref().expect("the row is known");
@@ -375,13 +407,24 @@ fn a_profile_bound_to_another_bssid_or_interface_does_not_match() {
     let mut other_bssid = profile(1, "HomeNet", "HomeNet", 1);
     other_bssid.bssid = Some("ff:ff:ff:ff:ff:ff".into());
     let model = run(&f, &profiles(vec![other_bssid.clone()]), &mut Ids::default());
-    let rows: Vec<_> = model.rows.iter().map(|row| (row.name.as_str(), row.in_range, row.known.is_some())).collect();
-    assert_eq!(rows, [("HomeNet", true, false)], "the group stays unknown; the profile's own key is taken");
+    let rows: Vec<_> = model
+        .rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.in_range, row.known.is_some()))
+        .collect();
+    assert_eq!(
+        rows,
+        [("HomeNet", true, false)],
+        "the group stays unknown; the profile's own key is taken"
+    );
 
     let mut same_bssid = profile(1, "HomeNet", "HomeNet", 1);
     same_bssid.bssid = Some("aa:00:00:00:00:01".into());
     let model = run(&f, &profiles(vec![same_bssid]), &mut Ids::default());
-    assert!(row(&model, "HomeNet").known.is_some(), "BSSIDs compare case-insensitively");
+    assert!(
+        row(&model, "HomeNet").known.is_some(),
+        "BSSIDs compare case-insensitively"
+    );
 
     let mut other_iface = profile(1, "HomeNet", "HomeNet", 1);
     other_iface.iface = Some("wlan9".into());
@@ -431,7 +474,10 @@ fn a_hidden_profile_is_listed_out_of_range_with_its_flag() {
 #[test]
 fn an_activated_row_carries_its_addresses_and_link_details() {
     let mut f = Fixture::default();
-    f.manager(vec![("PrimaryConnection", v(path("/org/freedesktop/NetworkManager/ActiveConnection/1")))]);
+    f.manager(vec![(
+        "PrimaryConnection",
+        v(path("/org/freedesktop/NetworkManager/ActiveConnection/1")),
+    )]);
     let ap = f.ap(1, "HomeNet", "AA:BB:00:00:00:01", 86, PSK, NOW as i32);
     let known = profile(1, "HomeNet", "HomeNet", 1);
     f.wifi(1, 100, &[&ap], &ap, &[&known.path]);
@@ -447,7 +493,8 @@ fn an_activated_row_carries_its_addresses_and_link_details() {
             ("Ip6Config", v(path("/org/freedesktop/NetworkManager/IP6Config/1"))),
         ],
     );
-    let address = |text: &str, prefix: u32| HashMap::from([("address".to_owned(), v(text)), ("prefix".to_owned(), v(prefix))]);
+    let address =
+        |text: &str, prefix: u32| HashMap::from([("address".to_owned(), v(text)), ("prefix".to_owned(), v(prefix))]);
     let server = |text: &str| HashMap::from([("address".to_owned(), v(text))]);
     f.add(
         "/org/freedesktop/NetworkManager/IP4Config/1",
@@ -479,10 +526,16 @@ fn an_activated_row_carries_its_addresses_and_link_details() {
     assert_eq!(info.bssid.as_deref(), Some("AA:BB:00:00:00:01"));
     assert_eq!((info.frequency_mhz, info.channel), (Some(5180), Some(36)));
     assert_eq!(info.link_mbps, Some(866));
-    assert_eq!((info.iface.as_str(), info.hw_address.as_str()), ("wlan1", "02:00:00:00:00:01"));
+    assert_eq!(
+        (info.iface.as_str(), info.hw_address.as_str()),
+        ("wlan1", "02:00:00:00:00:01")
+    );
     assert_eq!(model.status.as_ref().unwrap().primary, PrimaryLink::Wifi);
     let device = &model.devices[0];
-    assert_eq!((device.kind, device.state, device.speed_mbps), (DeviceKind::Wifi, DeviceState::Activated, Some(866)));
+    assert_eq!(
+        (device.kind, device.state, device.speed_mbps),
+        (DeviceKind::Wifi, DeviceState::Activated, Some(866))
+    );
 }
 
 #[test]
@@ -492,7 +545,10 @@ fn an_ethernet_device_always_has_a_row_with_its_cable_state() {
     f.ethernet(7, 20, false, &[]);
     let model = run(&f, &BTreeMap::new(), &mut Ids::default());
     let eno = row(&model, "eno1");
-    assert_eq!((eno.kind, eno.conn, eno.in_range), (RowKind::Wired, ConnState::Idle, false));
+    assert_eq!(
+        (eno.kind, eno.conn, eno.in_range),
+        (RowKind::Wired, ConnState::Idle, false)
+    );
     assert_eq!(model.devices[0].carrier, Some(false));
     assert!(eno.known.is_none());
 
@@ -517,18 +573,33 @@ fn a_device_waits_for_its_own_interface_and_unmanaged_ones_are_skipped() {
     f.add(
         "/org/freedesktop/NetworkManager/Devices/9",
         DEVICE,
-        vec![("Interface", v("wlan9")), ("DeviceType", v(2u32)), ("State", v(30u32)), ("Managed", v(true))],
+        vec![
+            ("Interface", v("wlan9")),
+            ("DeviceType", v(2u32)),
+            ("State", v(30u32)),
+            ("Managed", v(true)),
+        ],
     );
     // A loopback and an unmanaged ethernet.
     f.add(
         "/org/freedesktop/NetworkManager/Devices/1",
         DEVICE,
-        vec![("Interface", v("lo")), ("DeviceType", v(14u32)), ("State", v(100u32)), ("Managed", v(true))],
+        vec![
+            ("Interface", v("lo")),
+            ("DeviceType", v(14u32)),
+            ("State", v(100u32)),
+            ("Managed", v(true)),
+        ],
     );
     f.add(
         "/org/freedesktop/NetworkManager/Devices/2",
         DEVICE,
-        vec![("Interface", v("eno2")), ("DeviceType", v(1u32)), ("State", v(10u32)), ("Managed", v(false))],
+        vec![
+            ("Interface", v("eno2")),
+            ("DeviceType", v(1u32)),
+            ("State", v(10u32)),
+            ("Managed", v(false)),
+        ],
     );
     let model = run(&f, &BTreeMap::new(), &mut Ids::default());
     assert!(model.devices.is_empty() && model.rows.is_empty());
@@ -547,7 +618,13 @@ fn the_status_reads_the_manager() {
     ]);
     f.wifi(1, 20, &[], "/", &[]);
     let status = run(&f, &BTreeMap::new(), &mut Ids::default()).status.unwrap();
-    assert_eq!(status.wifi, WifiRadio::Present { enabled: false, hardware_enabled: false });
+    assert_eq!(
+        status.wifi,
+        WifiRadio::Present {
+            enabled: false,
+            hardware_enabled: false
+        }
+    );
     assert_eq!(status.connectivity, Connectivity::Portal);
     assert_eq!(status.portal_url.as_deref(), Some("http://portal.example/check"));
     assert_eq!(status.primary, PrimaryLink::None);
@@ -560,7 +637,10 @@ fn the_status_reads_the_manager() {
         ("https://p.example/", 4, false),
     ] {
         let mut f = Fixture::default();
-        f.manager(vec![("Connectivity", v(connectivity)), ("ConnectivityCheckUri", v(uri))]);
+        f.manager(vec![
+            ("Connectivity", v(connectivity)),
+            ("ConnectivityCheckUri", v(uri)),
+        ]);
         let status = run(&f, &BTreeMap::new(), &mut Ids::default()).status.unwrap();
         assert_eq!(status.portal_url.is_some(), shown, "{uri} {connectivity}");
     }
@@ -631,5 +711,8 @@ fn a_failure_is_carried_by_its_row_and_an_unparsable_profile_is_skipped() {
     assert!(Profile::parse("/p", &dict("vpn", Some("u"))).is_none());
     assert!(Profile::parse("/p", &dict("802-3-ethernet", None)).is_none());
     let parsed = Profile::parse("/p", &dict("802-3-ethernet", Some("u"))).unwrap();
-    assert_eq!((parsed.kind, parsed.autoconnect, parsed.timestamp), (ProfileKind::Wired, true, None));
+    assert_eq!(
+        (parsed.kind, parsed.autoconnect, parsed.timestamp),
+        (ProfileKind::Wired, true, None)
+    );
 }

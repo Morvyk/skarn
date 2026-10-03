@@ -70,7 +70,7 @@ async fn run(cx: ServiceCx) {
     // The ids are kept across reloads and restarts of the daemon: none is ever reused.
     let mut ids = model::Ids::default();
     loop {
-        let settings = config.borrow_and_update().network.clone();
+        let settings = config.borrow_and_update().network;
         let Some(settings) = settings else {
             cx.publish.snapshot(Domain::Network, []);
             cx.status(ServiceState::Disabled);
@@ -165,15 +165,15 @@ async fn serve(cx: &ServiceCx, config: &mut Config, settings: NetworkSettings, i
                     tokio::select! {
                         () = tokio::time::sleep_until(wake) => break,
                         changed = config.changed() => {
-                            return changed.ok().map(|()| ());
+                            return changed.ok();
                         }
                         request = cx.next_request() => match request {
                             Some(request) => request.reply.send(Err(Failure::Unavailable(Service::Network))),
                             None => return None,
                         },
-                        notice = cx.next_notice() => if notice.is_none() {
-                            return None;
-                        },
+                        notice = cx.next_notice() => {
+                            notice.as_ref()?;
+                        }
                         _ = owners.next() => break,
                     }
                 }
@@ -208,7 +208,7 @@ async fn connected(
     };
     let mut watch = cx.watch.clone();
     let mut locked = cx.locked.clone();
-    let mut state = nm::State::new(cx, bus, settings.clone(), std::mem::take(ids));
+    let mut state = nm::State::new(cx, bus, *settings, std::mem::take(ids));
     state.read_rfkill();
     state.load_profiles(watcher.cache()).await;
     state.republish(watcher.cache());

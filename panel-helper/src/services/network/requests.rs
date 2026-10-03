@@ -43,7 +43,10 @@ fn shorten(text: &str) -> String {
 /// A random version 4 UUID, from the kernel.
 pub fn random_uuid() -> String {
     let mut bytes = [0u8; 16];
-    if std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).is_err() {
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_err()
+    {
         // Never reached on a machine with a kernel; the time is better than a constant.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -86,7 +89,12 @@ pub async fn handle(state: &mut State<'_>, cache: &ObjectCache, req: Req) -> Res
         Req::NetSetWifi { on } => set_wifi(state, on).await,
         Req::NetScan => {
             let now = Instant::now();
-            if state.cx.watch.borrow().contains(skarn_panel_proto::panel::WatchSet::NETWORK) {
+            if state
+                .cx
+                .watch
+                .borrow()
+                .contains(skarn_panel_proto::panel::WatchSet::NETWORK)
+            {
                 state.scanner.manual(now);
             }
             Ok(Answer::Ok)
@@ -103,7 +111,9 @@ pub async fn handle(state: &mut State<'_>, cache: &ObjectCache, req: Req) -> Res
 
 async fn set_wifi(state: &mut State<'_>, on: bool) -> Result<Answer, Failure> {
     match state.model.status.as_ref().map(|status| status.wifi) {
-        Some(WifiRadio::Present { hardware_enabled: true, .. }) => {}
+        Some(WifiRadio::Present {
+            hardware_enabled: true, ..
+        }) => {}
         Some(WifiRadio::Present { .. }) => return Err(Failure::Invalid("the hardware switch has Wi-Fi off".into())),
         _ => return Err(Failure::Invalid("there is no Wi-Fi device".into())),
     }
@@ -139,15 +149,27 @@ async fn activate(state: &mut State<'_>, row: NetRowId) -> Result<Answer, Failur
                 None => none,
             };
             let body = (path(profile)?, device, ap);
-            nm::call(state.bus, model::MANAGER_PATH, model::MANAGER, "ActivateConnection", &body)
-                .await
-                .map_err(failure_of)?;
+            nm::call(
+                state.bus,
+                model::MANAGER_PATH,
+                model::MANAGER,
+                "ActivateConnection",
+                &body,
+            )
+            .await
+            .map_err(failure_of)?;
         }
         (None, RowKind::Wired) => {
             let body = (path("/")?, device, path("/")?);
-            nm::call(state.bus, model::MANAGER_PATH, model::MANAGER, "ActivateConnection", &body)
-                .await
-                .map_err(failure_of)?;
+            nm::call(
+                state.bus,
+                model::MANAGER_PATH,
+                model::MANAGER,
+                "ActivateConnection",
+                &body,
+            )
+            .await
+            .map_err(failure_of)?;
         }
         (None, RowKind::Wifi) => match meta.security {
             WifiSecurity::None | WifiSecurity::Owe => {
@@ -157,7 +179,9 @@ async fn activate(state: &mut State<'_>, row: NetRowId) -> Result<Answer, Failur
                 return Err(Failure::Invalid("this network needs a password".into()));
             }
             WifiSecurity::WpaEap | WifiSecurity::Wpa2Eap | WifiSecurity::Wpa3Eap | WifiSecurity::Unsupported => {
-                return Err(Failure::Invalid("this kind of network is set up in Network settings".into()));
+                return Err(Failure::Invalid(
+                    "this kind of network is set up in Network settings".into(),
+                ));
             }
         },
     }
@@ -183,7 +207,9 @@ pub async fn add_and_activate(
 ) -> Result<String, Failure> {
     let uuid = random_uuid();
     let settings = settings::new_wifi(&meta.ssid, meta.security, secret, hidden, &uuid).map_err(|err| match err {
-        settings::SettingsError::Unsupported => Failure::Invalid("this kind of network is set up in Network settings".into()),
+        settings::SettingsError::Unsupported => {
+            Failure::Invalid("this kind of network is set up in Network settings".into())
+        }
         settings::SettingsError::NeedsPassword => Failure::Invalid("the password is not usable".into()),
     })?;
     let ap = match &meta.ap {
@@ -191,9 +217,15 @@ pub async fn add_and_activate(
         _ => path("/")?,
     };
     let body = (&settings.sections, path(&meta.device)?, ap);
-    let reply = nm::call(state.bus, model::MANAGER_PATH, model::MANAGER, "AddAndActivateConnection", &body)
-        .await
-        .map_err(failure_of)?;
+    let reply = nm::call(
+        state.bus,
+        model::MANAGER_PATH,
+        model::MANAGER,
+        "AddAndActivateConnection",
+        &body,
+    )
+    .await
+    .map_err(failure_of)?;
     let (profile, _active): (OwnedObjectPath, OwnedObjectPath) = reply
         .body()
         .deserialize()
@@ -214,7 +246,9 @@ async fn forget(state: &mut State<'_>, row: NetRowId) -> Result<Answer, Failure>
     let Some(profile) = meta.profile else {
         return Err(Failure::Gone);
     };
-    nm::call(state.bus, &profile, model::PROFILE, "Delete", &()).await.map_err(failure_of)?;
+    nm::call(state.bus, &profile, model::PROFILE, "Delete", &())
+        .await
+        .map_err(failure_of)?;
     state.failures.remove(&meta.key);
     Ok(Answer::Ok)
 }
@@ -237,8 +271,13 @@ async fn set_autoconnect(
     let Some(profile) = meta.profile else {
         return Err(Failure::Gone);
     };
-    let reply = nm::call(state.bus, &profile, model::PROFILE, "GetSettings", &()).await.map_err(failure_of)?;
-    let dict: Dict = reply.body().deserialize().map_err(|err| Failure::Failed(shorten(&err.to_string())))?;
+    let reply = nm::call(state.bus, &profile, model::PROFILE, "GetSettings", &())
+        .await
+        .map_err(failure_of)?;
+    let dict: Dict = reply
+        .body()
+        .deserialize()
+        .map_err(|err| Failure::Failed(shorten(&err.to_string())))?;
     let mut dict = settings::with_autoconnect(dict, on);
     if let Some(setting) = settings::secret_setting(&dict) {
         match nm::call(state.bus, &profile, model::PROFILE, "GetSecrets", &(setting,)).await {
@@ -257,7 +296,9 @@ async fn set_autoconnect(
         .and_then(|value| bool::try_from(value.try_clone().ok()?).ok())
         .unwrap_or(false);
     let method = if unsaved { "UpdateUnsaved" } else { "Update" };
-    nm::call(state.bus, &profile, model::PROFILE, method, &(&dict,)).await.map_err(failure_of)?;
+    nm::call(state.bus, &profile, model::PROFILE, method, &(&dict,))
+        .await
+        .map_err(failure_of)?;
     state.refresh_profile(&profile).await;
     state.republish(cache);
     Ok(Answer::Ok)

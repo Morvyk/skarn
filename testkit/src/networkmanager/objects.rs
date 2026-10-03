@@ -387,17 +387,10 @@ impl ManagerIface {
     }
 
     #[zbus(property)]
-    async fn set_wireless_enabled(&mut self, enabled: bool) -> zbus::Result<()> {
+    async fn set_wireless_enabled(&mut self, enabled: bool) -> zbus::fdo::Result<()> {
         self.s.calls.push(format!("SetWirelessEnabled {enabled}"));
         if self.s.denied("SetWirelessEnabled") {
-            return Err(zbus::Error::MethodError(
-                zbus::names::OwnedErrorName::try_from("org.freedesktop.NetworkManager.PermissionDenied").unwrap(),
-                Some("not authorized".into()),
-                zbus::message::Message::method_call("/", "M")
-                    .unwrap()
-                    .build(&())
-                    .unwrap(),
-            ));
+            return Err(zbus::fdo::Error::AccessDenied("not authorized".into()));
         }
         let hardware = self.s.w().wifi_hardware;
         if hardware {

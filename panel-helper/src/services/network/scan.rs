@@ -103,7 +103,12 @@ impl Scanner {
     fn allowed_at(&self, device: &ScanDevice, now: Instant) -> Instant {
         let after_scan = device.last_scan_age.map(|age| now + MIN_GAP.saturating_sub(age));
         let after_request = self.last_request.get(&device.path).map(|at| *at + MIN_GAP);
-        [after_scan, after_request].into_iter().flatten().max().unwrap_or(now).max(now)
+        [after_scan, after_request]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(now)
+            .max(now)
     }
 
     /// The scans to send at `now` and when to look again.
@@ -233,7 +238,7 @@ mod tests {
             eligible: false,
             ..device("w", None)
         };
-        let plan = scanner.poll(origin, &[busy.clone()]);
+        let plan = scanner.poll(origin, std::slice::from_ref(&busy));
         assert!(plan.request.is_empty());
         assert_eq!(plan.wake, Some(secs(origin, 10)), "looks again a round later");
         assert_eq!(scanner.poll(secs(origin, 10), &[device("w", None)]).request, ["w"]);
