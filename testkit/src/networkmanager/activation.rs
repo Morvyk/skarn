@@ -17,8 +17,8 @@ use zbus::zvariant::{ObjectPath, OwnedValue};
 
 use super::objects::{AGENT_INTERFACE, AGENT_PATH, ActiveIface, Shared, active_path, ap_path, profile_path};
 use super::world::{
-    Active, Ap, ApChange, Dict, Kind, Profile, WIRED, WIRELESS, active_state, boottime_millis,
-    boottime_seconds, device_state, fake_uuid, owned, reason, secret_flags, split_secrets, string_of, unix_seconds,
+    Active, Ap, ApChange, Dict, Kind, Profile, WIRED, WIRELESS, active_state, boottime_millis, boottime_seconds,
+    device_state, fake_uuid, owned, reason, secret_flags, split_secrets, string_of, unix_seconds,
 };
 
 /// How many times an agent is asked after a wrong password before the activation fails.
@@ -27,7 +27,11 @@ const MAX_ASKS: u32 = 3;
 /// A profile NetworkManager makes up for `ActivateConnection("/", device)`.
 pub(super) fn default_profile(s: &Shared, device: u32) -> u32 {
     let mut world = s.w();
-    let iface = world.devices.get(&device).map(|device| device.iface.clone()).unwrap_or_default();
+    let iface = world
+        .devices
+        .get(&device)
+        .map(|device| device.iface.clone())
+        .unwrap_or_default();
     let id = world.id();
     let settings = Dict::from([(
         "connection".to_owned(),
@@ -262,7 +266,8 @@ async fn secrets(s: &Shared, id: u32, device: u32, profile: u32, ssid: &[u8], us
             return true;
         }
         // Either no secret at all, or the one NetworkManager tried did not work.
-        s.device_state(device, device_state::NEED_AUTH, reason::NO_SECRETS).await;
+        s.device_state(device, device_state::NEED_AUTH, reason::NO_SECRETS)
+            .await;
         pause(s).await;
         if !going(s, id, generation) {
             return false;
@@ -282,7 +287,9 @@ async fn secrets(s: &Shared, id: u32, device: u32, profile: u32, ssid: &[u8], us
         match ask_agents(s, id, profile, setting, key, flags).await {
             Asked::Secret(secret) => {
                 if let Some(profile) = s.w().profiles.get_mut(&profile) {
-                    profile.secrets.insert((setting.to_owned(), key.to_owned()), secret.clone());
+                    profile
+                        .secrets
+                        .insert((setting.to_owned(), key.to_owned()), secret.clone());
                 }
                 current = Some(secret);
                 request_new = true;
@@ -345,9 +352,13 @@ async fn ask_agents(s: &Shared, id: u32, profile: u32, setting: &str, key: &str,
             Vec::<String>::new(),
             flags,
         );
-        let call = s
-            .conn()
-            .call_method(Some(agent.sender.as_str()), AGENT_PATH, Some(AGENT_INTERFACE), "GetSecrets", &body);
+        let call = s.conn().call_method(
+            Some(agent.sender.as_str()),
+            AGENT_PATH,
+            Some(AGENT_INTERFACE),
+            "GetSecrets",
+            &body,
+        );
         tokio::select! {
             reply = call => match reply {
                 Ok(message) => {
@@ -443,7 +454,8 @@ async fn finish_active(s: &Shared, id: u32, device: u32, reason_: u32) {
         }
     }
     s.reconcile().await;
-    s.device_changed(device, &["ActiveConnection", "Ip4Config", "Ip6Config"]).await;
+    s.device_changed(device, &["ActiveConnection", "Ip4Config", "Ip6Config"])
+        .await;
     s.wireless_changed(device, &["ActiveAccessPoint", "Bitrate"]).await;
     s.connections_changed().await;
 }
@@ -599,7 +611,12 @@ pub(super) async fn kick_autoconnect(s: &Shared) {
                 .filter_map(|id| world.profiles.get(&id))
                 .filter(|profile| profile.autoconnect() && !world.blocked.contains(&profile.id))
                 .collect();
-            candidates.sort_by_key(|profile| (std::cmp::Reverse(profile.priority()), std::cmp::Reverse(profile.timestamp())));
+            candidates.sort_by_key(|profile| {
+                (
+                    std::cmp::Reverse(profile.priority()),
+                    std::cmp::Reverse(profile.timestamp()),
+                )
+            });
             if let Some(profile) = candidates.first() {
                 let ap = world
                     .aps
@@ -628,7 +645,8 @@ pub(super) async fn set_carrier(s: &Shared, device: u32, carrier: bool) {
     }
     s.wired_changed(device, &["Carrier", "Speed"]).await;
     if carrier {
-        s.device_state(device, device_state::DISCONNECTED, reason::CARRIER).await;
+        s.device_state(device, device_state::DISCONNECTED, reason::CARRIER)
+            .await;
         s.device_changed(device, &["AvailableConnections"]).await;
         kick_autoconnect(s).await;
     } else {

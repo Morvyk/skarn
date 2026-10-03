@@ -45,8 +45,8 @@ pub use objects::{
     ip4_path, ip6_path, profile_path,
 };
 pub use world::{
-    ApChange, DEVICE_ETHERNET, DEVICE_WIFI, SECURITY, WIRED, WIRELESS, active_state, boottime_millis,
-    boottime_seconds, device_state, reason, secret_flags,
+    ApChange, DEVICE_ETHERNET, DEVICE_WIFI, SECURITY, WIRED, WIRELESS, active_state, boottime_millis, boottime_seconds,
+    device_state, reason, secret_flags,
 };
 
 use objects::{AgentManagerIface, Inner, ManagerIface, SettingsIface, Shared};
@@ -357,7 +357,10 @@ impl FakeNetworkManager {
         Ok(FakeNetworkManager { service, inner })
     }
 
-    fn run<T: Send + 'static>(&self, f: impl FnOnce(Shared) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>> + Send + 'static) -> T {
+    fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(Shared) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>> + Send + 'static,
+    ) -> T {
         let inner = self.inner.clone();
         self.service.run(f(inner))
     }
@@ -389,7 +392,12 @@ impl FakeNetworkManager {
 
     /// The identifiers of the agents registered now.
     pub fn agents(&self) -> Vec<String> {
-        self.inner.w().agents.iter().map(|agent| agent.identifier.clone()).collect()
+        self.inner
+            .w()
+            .agents
+            .iter()
+            .map(|agent| agent.identifier.clone())
+            .collect()
     }
 
     // -- Devices ------------------------------------------------------------------------------
@@ -698,7 +706,10 @@ impl FakeNetworkManager {
 
     /// The password the network `ssid` accepts; none set means any password does.
     pub fn set_expected_psk(&self, ssid: &str, psk: &str) {
-        self.inner.w().expected_psk.insert(ssid.as_bytes().to_vec(), psk.to_owned());
+        self.inner
+            .w()
+            .expected_psk
+            .insert(ssid.as_bytes().to_vec(), psk.to_owned());
     }
 
     /// The next activation fails in `Config` with this state reason.
@@ -724,8 +735,16 @@ impl FakeNetworkManager {
             .actives
             .values()
             .map(|active| ActiveSummary {
-                profile: world.profiles.get(&active.profile).map(Profile::name).unwrap_or_default(),
-                iface: world.devices.get(&active.device).map(|device| device.iface.clone()).unwrap_or_default(),
+                profile: world
+                    .profiles
+                    .get(&active.profile)
+                    .map(Profile::name)
+                    .unwrap_or_default(),
+                iface: world
+                    .devices
+                    .get(&active.device)
+                    .map(|device| device.iface.clone())
+                    .unwrap_or_default(),
                 state: active.state,
             })
             .collect()
@@ -808,7 +827,10 @@ mod tests {
 
     #[test]
     fn two_names_never_share_a_bssid() {
-        let (a, b) = (ApSpec::new(DeviceId(1), "HomeNet", 50), ApSpec::new(DeviceId(1), "Cafe", 50));
+        let (a, b) = (
+            ApSpec::new(DeviceId(1), "HomeNet", 50),
+            ApSpec::new(DeviceId(1), "Cafe", 50),
+        );
         assert_ne!(a.bssid, b.bssid);
         assert_eq!(a.bssid.len(), 17);
     }

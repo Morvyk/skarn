@@ -95,7 +95,12 @@ async fn agent_client(bus: &PrivateBus, agent: TestAgent) -> zbus::Connection {
         .build()
         .await
         .unwrap();
-    let manager = proxy(&connection, AGENT_MANAGER_PATH, "org.freedesktop.NetworkManager.AgentManager").await;
+    let manager = proxy(
+        &connection,
+        AGENT_MANAGER_PATH,
+        "org.freedesktop.NetworkManager.AgentManager",
+    )
+    .await;
     let () = manager
         .call("RegisterWithCapabilities", &("org.skarn.test-agent", 0u32))
         .await
@@ -247,7 +252,13 @@ const TABLE: &[(&str, &[&str])] = &[
     ),
     (
         "org.freedesktop.NetworkManager.Settings",
-        &["Connections", "ListConnections", "AddConnection", "NewConnection", "ConnectionRemoved"],
+        &[
+            "Connections",
+            "ListConnections",
+            "AddConnection",
+            "NewConnection",
+            "ConnectionRemoved",
+        ],
     ),
     (
         "org.freedesktop.NetworkManager.Settings.Connection",
@@ -377,29 +388,51 @@ async fn the_objects_have_the_names_and_types_of_networkmanager() {
     }
 
     // Types, read the way the helper reads them.
-    let device = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device").await;
+    let device = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device",
+    )
+    .await;
     let reason: (u32, u32) = device.get_property("StateReason").await.unwrap();
     assert_eq!(reason.0, device_state::DISCONNECTED);
     let kind: u32 = device.get_property("DeviceType").await.unwrap();
     assert_eq!(kind, 2);
-    let ap_proxy = proxy(&connection, &find("org.freedesktop.NetworkManager.AccessPoint"), "org.freedesktop.NetworkManager.AccessPoint").await;
+    let ap_proxy = proxy(
+        &connection,
+        &find("org.freedesktop.NetworkManager.AccessPoint"),
+        "org.freedesktop.NetworkManager.AccessPoint",
+    )
+    .await;
     let ssid: Vec<u8> = ap_proxy.get_property("Ssid").await.unwrap();
     assert_eq!(ssid, b"HomeNet");
     let strength: u8 = ap_proxy.get_property("Strength").await.unwrap();
     assert_eq!(strength, 80);
     let seen: i32 = ap_proxy.get_property("LastSeen").await.unwrap();
     assert!(seen >= 0);
-    let ip4 = proxy(&connection, &find("org.freedesktop.NetworkManager.IP4Config"), "org.freedesktop.NetworkManager.IP4Config").await;
+    let ip4 = proxy(
+        &connection,
+        &find("org.freedesktop.NetworkManager.IP4Config"),
+        "org.freedesktop.NetworkManager.IP4Config",
+    )
+    .await;
     let addresses: Vec<HashMap<String, OwnedValue>> = ip4.get_property("AddressData").await.unwrap();
     assert_eq!(addresses.len(), 1);
-    assert_eq!(String::try_from(addresses[0]["address"].try_clone().unwrap()).unwrap(), "192.168.11.23");
+    assert_eq!(
+        String::try_from(addresses[0]["address"].try_clone().unwrap()).unwrap(),
+        "192.168.11.23"
+    );
     let prefix: u32 = addresses[0]["prefix"].try_clone().unwrap().try_into().unwrap();
     assert_eq!(prefix, 24);
-    let speed: u32 = proxy(&connection, &device_path(wired.0), "org.freedesktop.NetworkManager.Device.Wired")
-        .await
-        .get_property("Speed")
-        .await
-        .unwrap();
+    let speed: u32 = proxy(
+        &connection,
+        &device_path(wired.0),
+        "org.freedesktop.NetworkManager.Device.Wired",
+    )
+    .await
+    .get_property("Speed")
+    .await
+    .unwrap();
     assert_eq!(speed, 1000);
 }
 
@@ -432,7 +465,12 @@ async fn a_known_profile_activates_and_the_device_walks_through_the_states() {
     let profile = nm.add_profile(ProfileSpec::wifi("HomeNet").psk(TEST_PASSWORD).autoconnect(false));
     nm.set_expected_psk("HomeNet", TEST_PASSWORD);
     let connection = bus.connect().await;
-    let device = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device").await;
+    let device = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device",
+    )
+    .await;
     let mut changes = device.receive_signal("StateChanged").await.unwrap();
     let manager = proxy(&connection, MANAGER_PATH, "org.freedesktop.NetworkManager").await;
     let active: OwnedObjectPath = manager
@@ -462,7 +500,12 @@ async fn a_known_profile_activates_and_the_device_walks_through_the_states() {
             device_state::ACTIVATED
         ]
     );
-    let active_proxy = proxy(&connection, active.as_str(), "org.freedesktop.NetworkManager.Connection.Active").await;
+    let active_proxy = proxy(
+        &connection,
+        active.as_str(),
+        "org.freedesktop.NetworkManager.Connection.Active",
+    )
+    .await;
     let state: u32 = active_proxy.get_property("State").await.unwrap();
     assert_eq!(state, active_state::ACTIVATED);
     // A successful activation stamps the profile.
@@ -473,11 +516,20 @@ async fn a_known_profile_activates_and_the_device_walks_through_the_states() {
     )
     .await;
     let settings: Dict = settings.call("GetSettings", &()).await.unwrap();
-    let timestamp: u64 = settings["connection"]["timestamp"].try_clone().unwrap().try_into().unwrap();
+    let timestamp: u64 = settings["connection"]["timestamp"]
+        .try_clone()
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert!(timestamp > 1_000_000_000);
-    assert!(!settings.contains_key("802-11-wireless-security") || !settings["802-11-wireless-security"].contains_key("psk"));
+    assert!(
+        !settings.contains_key("802-11-wireless-security") || !settings["802-11-wireless-security"].contains_key("psk")
+    );
     assert_eq!(
-        nm.calls().iter().filter(|call| call.starts_with("ActivateConnection")).count(),
+        nm.calls()
+            .iter()
+            .filter(|call| call.starts_with("ActivateConnection"))
+            .count(),
         1
     );
 }
@@ -516,23 +568,33 @@ async fn a_wrong_password_asks_the_agent_again_and_the_right_one_connects() {
     assert_eq!(asked.len(), 2, "{asked:?}");
     for (setting, flags) in asked {
         assert_eq!(setting, SECURITY);
-        assert_eq!(flags, secret_flags::ALLOW_INTERACTION | secret_flags::REQUEST_NEW | secret_flags::USER_REQUESTED);
+        assert_eq!(
+            flags,
+            secret_flags::ALLOW_INTERACTION | secret_flags::REQUEST_NEW | secret_flags::USER_REQUESTED
+        );
     }
-    assert!(nm.profile_secret_is("Cafe", TEST_PASSWORD), "the right password was stored");
+    assert!(
+        nm.profile_secret_is("Cafe", TEST_PASSWORD),
+        "the right password was stored"
+    );
     let calls = nm.calls();
     assert!(
-        calls
-            .iter()
-            .any(|call| call == "DeviceState wlan0 60 7"),
+        calls.iter().any(|call| call == "DeviceState wlan0 60 7"),
         "NeedAuth with NoSecrets: {calls:?}"
     );
     let add = calls
         .iter()
         .find(|call| call.starts_with("AddAndActivateConnection "))
         .unwrap();
-    assert!(add.contains("key-mgmt=wpa-psk") && add.contains("secret=set") && add.contains("autoconnect=true"), "{add}");
+    assert!(
+        add.contains("key-mgmt=wpa-psk") && add.contains("secret=set") && add.contains("autoconnect=true"),
+        "{add}"
+    );
     for call in &calls {
-        assert!(!call.contains("typed-and-wrong") && !call.contains(TEST_PASSWORD), "{call}");
+        assert!(
+            !call.contains("typed-and-wrong") && !call.contains(TEST_PASSWORD),
+            "{call}"
+        );
     }
 }
 
@@ -547,7 +609,12 @@ async fn a_cancelled_prompt_or_three_wrong_answers_fail_with_no_secrets() {
     let _agent_connection = agent_client(&bus, agent.clone()).await;
     let connection = bus.connect().await;
     let manager = proxy(&connection, MANAGER_PATH, "org.freedesktop.NetworkManager").await;
-    let device = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device").await;
+    let device = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device",
+    )
+    .await;
     let mut changes = device.receive_signal("StateChanged").await.unwrap();
     let add = |psk: &'static str| {
         let manager = manager.clone();
@@ -579,10 +646,18 @@ async fn a_cancelled_prompt_or_three_wrong_answers_fail_with_no_secrets() {
     };
     assert_eq!(failed, reason::NO_SECRETS);
     nm.wait_device_state(wifi, device_state::DISCONNECTED);
-    assert!(nm.profile("Cafe").is_some(), "NetworkManager keeps the profile; the client deletes it");
+    assert!(
+        nm.profile("Cafe").is_some(),
+        "NetworkManager keeps the profile; the client deletes it"
+    );
 
     // Delete it, then three wrong answers.
-    let settings = proxy(&connection, profile.as_str(), "org.freedesktop.NetworkManager.Settings.Connection").await;
+    let settings = proxy(
+        &connection,
+        profile.as_str(),
+        "org.freedesktop.NetworkManager.Settings.Connection",
+    )
+    .await;
     let () = settings.call("Delete", &()).await.unwrap();
     assert!(nm.profile("Cafe").is_none());
     agent
@@ -623,7 +698,10 @@ async fn without_an_agent_a_missing_secret_fails_at_once() {
         .await
         .unwrap();
     wait_for("the failure", || {
-        nm.calls().iter().any(|call| call == "DeviceState wlan0 120 7").then_some(())
+        nm.calls()
+            .iter()
+            .any(|call| call == "DeviceState wlan0 120 7")
+            .then_some(())
     })
     .await;
     nm.wait_device_state(wifi, device_state::DISCONNECTED);
@@ -651,10 +729,21 @@ async fn cancelling_an_activation_cancels_the_agents_prompt() {
         )
         .await
         .unwrap();
-    wait_for("the agent to be asked", || (!agent.asked.lock().unwrap().is_empty()).then_some(())).await;
-    let device = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device").await;
+    wait_for("the agent to be asked", || {
+        (!agent.asked.lock().unwrap().is_empty()).then_some(())
+    })
+    .await;
+    let device = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device",
+    )
+    .await;
     let () = device.call("Disconnect", &()).await.unwrap();
-    wait_for("CancelGetSecrets", || (!agent.cancelled.lock().unwrap().is_empty()).then_some(())).await;
+    wait_for("CancelGetSecrets", || {
+        (!agent.cancelled.lock().unwrap().is_empty()).then_some(())
+    })
+    .await;
     assert_eq!(agent.cancelled.lock().unwrap()[0], SECURITY);
     nm.wait_device_state(wifi, device_state::DISCONNECTED);
 }
@@ -675,15 +764,22 @@ async fn an_update_keeps_or_drops_a_stored_secret_as_the_switch_says() {
     for keep in [true, false] {
         nm.keep_secrets_on_update(keep);
         let mut dict: Dict = settings.call("GetSettings", &()).await.unwrap();
-        assert!(!dict[SECURITY].contains_key("psk"), "GetSettings never returns a secret");
-        dict.get_mut("connection").unwrap().insert("autoconnect".to_owned(), value(false));
+        assert!(
+            !dict[SECURITY].contains_key("psk"),
+            "GetSettings never returns a secret"
+        );
+        dict.get_mut("connection")
+            .unwrap()
+            .insert("autoconnect".to_owned(), value(false));
         let () = settings.call("Update", &(dict,)).await.unwrap();
         assert_eq!(nm.profile_autoconnect("HomeNet"), Some(false));
         assert_eq!(nm.profile_secret_is("HomeNet", TEST_PASSWORD), keep, "keep = {keep}");
         if !keep {
             // Putting the secret into the update brings it back.
             let mut dict: Dict = settings.call("GetSettings", &()).await.unwrap();
-            dict.get_mut(SECURITY).unwrap().insert("psk".to_owned(), value(TEST_PASSWORD));
+            dict.get_mut(SECURITY)
+                .unwrap()
+                .insert("psk".to_owned(), value(TEST_PASSWORD));
             let () = settings.call("Update", &(dict,)).await.unwrap();
             assert!(nm.profile_secret_is("HomeNet", TEST_PASSWORD));
         }
@@ -703,12 +799,20 @@ async fn scans_are_throttled_and_scripted_access_points_appear() {
     let wifi = nm.add_wifi("wlan0", WIFI_CAPS);
     nm.script_scan(vec![ApChange::Appear(ApSpec::new(wifi, "Neighbour", 40).wpa2_psk())]);
     let connection = bus.connect().await;
-    let wireless = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device.Wireless").await;
+    let wireless = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device.Wireless",
+    )
+    .await;
     let before: i64 = wireless.get_property("LastScan").await.unwrap();
     assert_eq!(before, -1);
     let aps: Vec<OwnedObjectPath> = wireless.get_property("AccessPoints").await.unwrap();
     assert!(aps.is_empty());
-    let () = wireless.call("RequestScan", &(HashMap::<String, OwnedValue>::new(),)).await.unwrap();
+    let () = wireless
+        .call("RequestScan", &(HashMap::<String, OwnedValue>::new(),))
+        .await
+        .unwrap();
     let scanned = {
         let deadline = std::time::Instant::now() + PATIENCE;
         loop {
@@ -746,7 +850,12 @@ async fn the_wifi_radio_hides_access_points_and_a_cable_unplug_deactivates() {
     nm.add_profile(ProfileSpec::wired("Wired connection 1"));
     let connection = bus.connect().await;
     let manager = proxy(&connection, MANAGER_PATH, "org.freedesktop.NetworkManager").await;
-    let wireless = proxy(&connection, &device_path(wifi.0), "org.freedesktop.NetworkManager.Device.Wireless").await;
+    let wireless = proxy(
+        &connection,
+        &device_path(wifi.0),
+        "org.freedesktop.NetworkManager.Device.Wireless",
+    )
+    .await;
 
     // The cable: NetworkManager's own autoconnect brings the wired profile up on a replug.
     nm.autoconnect_now();
@@ -754,11 +863,15 @@ async fn the_wifi_radio_hides_access_points_and_a_cable_unplug_deactivates() {
     nm.set_carrier(wired, false);
     nm.wait_device_state(wired, device_state::UNAVAILABLE);
     assert_eq!(nm.active_connections(), []);
-    let carrier: bool = proxy(&connection, &device_path(wired.0), "org.freedesktop.NetworkManager.Device.Wired")
-        .await
-        .get_property("Carrier")
-        .await
-        .unwrap();
+    let carrier: bool = proxy(
+        &connection,
+        &device_path(wired.0),
+        "org.freedesktop.NetworkManager.Device.Wired",
+    )
+    .await
+    .get_property("Carrier")
+    .await
+    .unwrap();
     assert!(!carrier);
     nm.set_carrier(wired, true);
     nm.wait_active("Wired connection 1", active_state::ACTIVATED);
@@ -816,13 +929,21 @@ async fn a_refusal_is_a_permission_error_and_agents_can_be_refused() {
     let zbus::Error::MethodError(name, _, _) = error else {
         panic!("{error:?}");
     };
-    assert_eq!(name.as_str(), "org.freedesktop.NetworkManager.Settings.PermissionDenied");
+    assert_eq!(
+        name.as_str(),
+        "org.freedesktop.NetworkManager.Settings.PermissionDenied"
+    );
     assert!(nm.profile("HomeNet").is_some());
     let () = settings.call("Delete", &()).await.unwrap();
     assert!(nm.profile("HomeNet").is_none());
 
     nm.refuse_agents(true);
-    let manager = proxy(&connection, AGENT_MANAGER_PATH, "org.freedesktop.NetworkManager.AgentManager").await;
+    let manager = proxy(
+        &connection,
+        AGENT_MANAGER_PATH,
+        "org.freedesktop.NetworkManager.AgentManager",
+    )
+    .await;
     let error = manager
         .call::<_, _, ()>("RegisterWithCapabilities", &("org.skarn.test-agent", 0u32))
         .await
@@ -830,7 +951,10 @@ async fn a_refusal_is_a_permission_error_and_agents_can_be_refused() {
     let zbus::Error::MethodError(name, _, _) = error else {
         panic!("{error:?}");
     };
-    assert_eq!(name.as_str(), "org.freedesktop.NetworkManager.AgentManager.PermissionDenied");
+    assert_eq!(
+        name.as_str(),
+        "org.freedesktop.NetworkManager.AgentManager.PermissionDenied"
+    );
     nm.refuse_agents(false);
     let error = manager
         .call::<_, _, ()>("Register", &("bad identifier!",))
@@ -839,5 +963,8 @@ async fn a_refusal_is_a_permission_error_and_agents_can_be_refused() {
     let zbus::Error::MethodError(name, _, _) = error else {
         panic!("{error:?}");
     };
-    assert_eq!(name.as_str(), "org.freedesktop.NetworkManager.AgentManager.InvalidIdentifier");
+    assert_eq!(
+        name.as_str(),
+        "org.freedesktop.NetworkManager.AgentManager.InvalidIdentifier"
+    );
 }

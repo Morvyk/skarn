@@ -16,8 +16,7 @@ use zbus::{Connection, interface};
 
 use super::activation;
 use super::world::{
-    Active, Agent, Dict, Kind, Profile, World, boottime_millis, device_state, owned,
-    split_secrets, string_of,
+    Active, Agent, Dict, Kind, Profile, World, boottime_millis, device_state, owned, split_secrets, string_of,
 };
 use crate::Calls;
 
@@ -175,11 +174,7 @@ impl Inner {
         let server = self.conn().object_server();
         let mut exported = self.exported.lock().await;
         let paths: BTreeSet<&String> = wanted.iter().map(|(path, _)| path).collect();
-        let gone: Vec<String> = exported
-            .iter()
-            .filter(|path| !paths.contains(path))
-            .cloned()
-            .collect();
+        let gone: Vec<String> = exported.iter().filter(|path| !paths.contains(path)).cloned().collect();
         for path in gone {
             let _ = server.remove::<DeviceIface, _>(path.as_str()).await;
             let _ = server.remove::<WiredIface, _>(path.as_str()).await;
@@ -290,7 +285,8 @@ impl Inner {
             device.reason = reason;
             old
         };
-        self.calls.push(format!("DeviceState {} {new} {reason}", self.iface_of(id)));
+        self.calls
+            .push(format!("DeviceState {} {new} {reason}", self.iface_of(id)));
         self.device_changed(id, &["State", "StateReason"]).await;
         if let Ok(emitter) = SignalEmitter::new(self.conn(), device_path(id)) {
             let _ = DeviceIface::state_changed_signal(&emitter, new, old, reason).await;
@@ -308,7 +304,8 @@ impl Inner {
     /// Sets the manager's `Connectivity`-independent summary properties after a change of
     /// connections.
     pub async fn connections_changed(&self) {
-        self.manager_changed(&["ActiveConnections", "PrimaryConnection", "State"]).await;
+        self.manager_changed(&["ActiveConnections", "PrimaryConnection", "State"])
+            .await;
     }
 }
 
@@ -396,7 +393,10 @@ impl ManagerIface {
             return Err(zbus::Error::MethodError(
                 zbus::names::OwnedErrorName::try_from("org.freedesktop.NetworkManager.PermissionDenied").unwrap(),
                 Some("not authorized".into()),
-                zbus::message::Message::method_call("/", "M").unwrap().build(&()).unwrap(),
+                zbus::message::Message::method_call("/", "M")
+                    .unwrap()
+                    .build(&())
+                    .unwrap(),
             ));
         }
         let hardware = self.s.w().wifi_hardware;
@@ -548,7 +548,9 @@ impl ManagerIface {
         method: &str,
     ) -> Result<(OwnedObjectPath, OwnedObjectPath), ManagerError> {
         let ap = id_of(specific_object.as_str()).filter(|_| specific_object.as_str() != "/");
-        self.s.calls.push(describe_add(&self.s, method, &connection, device.as_str(), ap));
+        self.s
+            .calls
+            .push(describe_add(&self.s, method, &connection, device.as_str(), ap));
         self.deny("AddAndActivateConnection")?;
         let device_id = id_of(device.as_str())
             .filter(|id| self.s.w().devices.contains_key(id))
@@ -589,9 +591,7 @@ fn describe_add(s: &Shared, method: &str, settings: &Dict, device: &str, ap: Opt
     let secret = settings
         .get("802-11-wireless-security")
         .is_some_and(|section| section.contains_key("psk") || section.contains_key("wep-key0"));
-    let iface = id_of(device)
-        .map(|id| s.iface_of(id))
-        .unwrap_or_else(|| "?".into());
+    let iface = id_of(device).map(|id| s.iface_of(id)).unwrap_or_else(|| "?".into());
     format!(
         "{method} ssid={ssid} key-mgmt={} secret={} autoconnect={} permissions={} hidden={} device={iface} ap={}",
         text("802-11-wireless-security", "key-mgmt").unwrap_or_else(|| "-".into()),
@@ -625,7 +625,12 @@ pub(super) struct AgentManagerIface {
 }
 
 impl AgentManagerIface {
-    fn do_register(&self, header: &zbus::message::Header<'_>, identifier: &str, caps: u32) -> Result<(), AgentManagerError> {
+    fn do_register(
+        &self,
+        header: &zbus::message::Header<'_>,
+        identifier: &str,
+        caps: u32,
+    ) -> Result<(), AgentManagerError> {
         self.s.calls.push(format!("AgentRegister {identifier} caps={caps}"));
         let valid = (3..=255).contains(&identifier.len())
             && identifier
@@ -639,7 +644,11 @@ impl AgentManagerIface {
         if world.refuse_agents {
             return Err(AgentManagerError::PermissionDenied("not in a session".into()));
         }
-        if world.agents.iter().any(|agent| agent.identifier == identifier && agent.sender != sender) {
+        if world
+            .agents
+            .iter()
+            .any(|agent| agent.identifier == identifier && agent.sender != sender)
+        {
             return Err(AgentManagerError::PermissionDenied("identifier in use".into()));
         }
         world.agents.retain(|agent| agent.sender != sender);
@@ -751,10 +760,11 @@ impl ConnIface {
             let Some(profile) = world.profiles.get_mut(&self.id) else {
                 return Err(SettingsError::InvalidConnection("gone".into()));
             };
-            if profile.string("connection", "uuid") != settings
-                .get("connection")
-                .and_then(|section| section.get("uuid"))
-                .and_then(string_of)
+            if profile.string("connection", "uuid")
+                != settings
+                    .get("connection")
+                    .and_then(|section| section.get("uuid"))
+                    .and_then(string_of)
             {
                 return Err(SettingsError::InvalidConnection("the uuid cannot change".into()));
             }
@@ -1127,7 +1137,13 @@ impl WirelessIface {
     #[zbus(property)]
     fn bitrate(&self) -> u32 {
         self.device(
-            |device| if device.state == device_state::ACTIVATED { device.bitrate } else { 0 },
+            |device| {
+                if device.state == device_state::ACTIVATED {
+                    device.bitrate
+                } else {
+                    0
+                }
+            },
             0,
         )
     }
@@ -1178,7 +1194,8 @@ impl WirelessIface {
                 return Err(DeviceError::NotAllowed("Scanning not allowed while unavailable".into()));
             }
             let now = std::time::Instant::now();
-            let recent_scan = device.last_scan >= 0 && boottime_millis() - device.last_scan < throttle.as_millis() as i64;
+            let recent_scan =
+                device.last_scan >= 0 && boottime_millis() - device.last_scan < throttle.as_millis() as i64;
             let recent_request = device
                 .last_request
                 .is_some_and(|last| now.duration_since(last) < throttle);
@@ -1337,7 +1354,10 @@ impl ActiveIface {
 
     #[zbus(property, name = "Type")]
     fn kind(&self) -> String {
-        self.active(|_, profile| profile.string("connection", "type").unwrap_or_default(), String::new())
+        self.active(
+            |_, profile| profile.string("connection", "type").unwrap_or_default(),
+            String::new(),
+        )
     }
 
     #[zbus(property)]

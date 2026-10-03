@@ -354,7 +354,10 @@ impl World {
                 .values()
                 .find(|active| {
                     active.state == active_state::ACTIVATED
-                        && self.devices.get(&active.device).is_some_and(|device| device.kind == kind)
+                        && self
+                            .devices
+                            .get(&active.device)
+                            .is_some_and(|device| device.kind == kind)
                 })
                 .map(|active| active.id)
         };
