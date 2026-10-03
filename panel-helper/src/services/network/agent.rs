@@ -240,7 +240,11 @@ pub fn decide(setting: &str, hints: &[String], flags: u32, connection: &Dict) ->
                     password: !key_password,
                     key_password,
                 },
-                key: if key_password { "private-key-password" } else { "password" },
+                key: if key_password {
+                    "private-key-password"
+                } else {
+                    "password"
+                },
                 retry,
             }
         }
@@ -408,10 +412,7 @@ mod tests {
     fn dict(key_mgmt: &str) -> Dict {
         HashMap::from([(
             WIFI_SECURITY.to_owned(),
-            HashMap::from([(
-                "key-mgmt".to_owned(),
-                Value::from(key_mgmt).try_to_owned().unwrap(),
-            )]),
+            HashMap::from([("key-mgmt".to_owned(), Value::from(key_mgmt).try_to_owned().unwrap())]),
         )])
     }
 
@@ -448,11 +449,23 @@ mod tests {
     fn requests_without_interaction_or_for_other_settings_get_no_secrets() {
         let hints: Vec<String> = Vec::new();
         assert_eq!(decide(WIFI_SECURITY, &hints, 0, &dict("wpa-psk")), Decision::NoSecrets);
-        assert_eq!(decide("vpn", &hints, ALLOW_INTERACTION, &dict("wpa-psk")), Decision::NoSecrets);
-        assert_eq!(decide("gsm", &hints, REQUEST_NEW | ALLOW_INTERACTION, &Dict::new()), Decision::NoSecrets);
+        assert_eq!(
+            decide("vpn", &hints, ALLOW_INTERACTION, &dict("wpa-psk")),
+            Decision::NoSecrets
+        );
+        assert_eq!(
+            decide("gsm", &hints, REQUEST_NEW | ALLOW_INTERACTION, &Dict::new()),
+            Decision::NoSecrets
+        );
         // A key management we cannot ask for (the secrets are elsewhere).
-        assert_eq!(decide(WIFI_SECURITY, &hints, ALLOW_INTERACTION, &dict("wpa-eap")), Decision::NoSecrets);
-        assert_eq!(decide(WIFI_SECURITY, &hints, ALLOW_INTERACTION, &Dict::new()), Decision::NoSecrets);
+        assert_eq!(
+            decide(WIFI_SECURITY, &hints, ALLOW_INTERACTION, &dict("wpa-eap")),
+            Decision::NoSecrets
+        );
+        assert_eq!(
+            decide(WIFI_SECURITY, &hints, ALLOW_INTERACTION, &Dict::new()),
+            Decision::NoSecrets
+        );
     }
 
     #[test]

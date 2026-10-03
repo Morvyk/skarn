@@ -28,9 +28,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use skarn_panel_proto::common::Unavailable;
-use skarn_panel_proto::panel::{
-    Domain, Failure, NetworkSettings, PanelHelperConfig, PromptRef, Service, ServiceState,
-};
+use skarn_panel_proto::panel::{Domain, Failure, NetworkSettings, PanelHelperConfig, PromptRef, Service, ServiceState};
 use tokio::sync::watch;
 use tokio::time::Instant;
 

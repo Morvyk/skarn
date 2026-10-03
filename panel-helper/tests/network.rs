@@ -14,8 +14,9 @@ use skarn_panel_proto::BUILD_ID;
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{
     Answer, ConnState, DeviceState, Domain, Event, Failure, ImageSizes, NetDevice, NetDeviceId, NetFailure, NetPrompt,
-    NetRow, NetRowId, NetStatus, NetworkSettings, Object, ObjectRef, PanelHelperConfig, PrimaryLink, PromptId, PromptRef,
-    Req, ReqId, Secret, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, WatchSet, WifiRadio, WifiSecurity,
+    NetRow, NetRowId, NetStatus, NetworkSettings, Object, ObjectRef, PanelHelperConfig, PrimaryLink, PromptId,
+    PromptRef, Req, ReqId, Secret, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, WatchSet, WifiRadio,
+    WifiSecurity,
 };
 use skarn_panel_proto::testing::Peer;
 use skarn_testkit::networkmanager::{ApSpec, FakeNetworkManager, ProfileSpec, WIFI_CAPS, active_state, reason};
@@ -916,7 +917,9 @@ fn a_typed_password_makes_a_system_wide_profile_that_autoconnects() {
     let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
         return;
     };
-    helper.wait("the rows", |r| (r.ready() && r.row("Neighbour").is_some()).then_some(()));
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
     let neighbour = helper.row_id("Neighbour");
     helper.send(ToHelper::NetConnectSecret {
         row: neighbour,
@@ -929,7 +932,10 @@ fn a_typed_password_makes_a_system_wide_profile_that_autoconnects() {
             .map(|_| ())
     });
     let calls = helper.nm().calls();
-    let add = calls.iter().find(|call| call.starts_with("AddAndActivateConnection ")).unwrap();
+    let add = calls
+        .iter()
+        .find(|call| call.starts_with("AddAndActivateConnection "))
+        .unwrap();
     assert!(
         add.contains("ssid=Neighbour")
             && add.contains("key-mgmt=wpa-psk")
@@ -938,9 +944,15 @@ fn a_typed_password_makes_a_system_wide_profile_that_autoconnects() {
             && add.contains("permissions=none"),
         "{add}"
     );
-    assert!(helper.nm().profile_secret_is("Neighbour", TEST_PASSWORD), "NetworkManager holds it, system-wide");
+    assert!(
+        helper.nm().profile_secret_is("Neighbour", TEST_PASSWORD),
+        "NetworkManager holds it, system-wide"
+    );
     assert_eq!(helper.nm().profile_autoconnect("Neighbour"), Some(true));
-    assert!(helper.replica.prompts.is_empty(), "no prompt: the right password went in with the profile");
+    assert!(
+        helper.replica.prompts.is_empty(),
+        "no prompt: the right password went in with the profile"
+    );
     for call in &calls {
         assert!(!call.contains(TEST_PASSWORD), "{call}");
     }
@@ -952,9 +964,18 @@ fn a_typed_password_makes_a_system_wide_profile_that_autoconnects() {
         secret: secret(TEST_PASSWORD),
     });
     helper.wait("modern connected", |r| {
-        r.rows.get(&modern).filter(|row| row.conn == ConnState::Activated).map(|_| ())
+        r.rows
+            .get(&modern)
+            .filter(|row| row.conn == ConnState::Activated)
+            .map(|_| ())
     });
-    assert!(helper.nm().calls().iter().any(|call| call.contains("ssid=Modern key-mgmt=sae")));
+    assert!(
+        helper
+            .nm()
+            .calls()
+            .iter()
+            .any(|call| call.contains("ssid=Modern key-mgmt=sae"))
+    );
     helper.finish();
 }
 
@@ -963,14 +984,21 @@ fn an_unusable_password_is_refused_before_networkmanager_is_asked() {
     let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
         return;
     };
-    helper.wait("the rows", |r| (r.ready() && r.row("Neighbour").is_some()).then_some(()));
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
     let neighbour = helper.row_id("Neighbour");
     helper.send(ToHelper::NetConnectSecret {
         row: neighbour,
         secret: secret("short"),
     });
-    helper.wait("the failure", |r| r.rows.get(&neighbour).and_then(|row| row.failure.clone()));
-    assert!(matches!(helper.replica.rows[&neighbour].failure, Some(NetFailure::Rejected(_))));
+    helper.wait("the failure", |r| {
+        r.rows.get(&neighbour).and_then(|row| row.failure.clone())
+    });
+    assert!(matches!(
+        helper.replica.rows[&neighbour].failure,
+        Some(NetFailure::Rejected(_))
+    ));
     assert_eq!(helper.nm().count_calls("AddAndActivateConnection"), 0);
     // A password for a row that is gone is dropped without a word.
     helper.send(ToHelper::NetConnectSecret {
@@ -989,8 +1017,13 @@ fn a_wrong_password_prompts_again_and_the_right_one_connects() {
     let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
         return;
     };
-    helper.wait("the rows", |r| (r.ready() && r.row("Neighbour").is_some()).then_some(()));
-    assert_eq!(helper.replica.status.as_ref().unwrap().agent, skarn_panel_proto::panel::AgentState::Registered);
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
+    assert_eq!(
+        helper.replica.status.as_ref().unwrap().agent,
+        skarn_panel_proto::panel::AgentState::Registered
+    );
     assert_eq!(helper.nm().agents(), ["org.skarn.panel.secret-agent"]);
     let neighbour = helper.row_id("Neighbour");
     helper.send(ToHelper::NetConnectSecret {
@@ -1009,7 +1042,10 @@ fn a_wrong_password_prompts_again_and_the_right_one_connects() {
         secret: secret(TEST_PASSWORD),
     });
     helper.wait("connected", |r| {
-        r.rows.get(&neighbour).filter(|row| row.conn == ConnState::Activated).map(|_| ())
+        r.rows
+            .get(&neighbour)
+            .filter(|row| row.conn == ConnState::Activated)
+            .map(|_| ())
     });
     helper.wait("the prompt to go", |r| r.prompts.is_empty().then_some(()));
     assert!(helper.nm().profile_secret_is("Neighbour", TEST_PASSWORD));
@@ -1023,7 +1059,9 @@ fn cancelling_the_prompt_fails_with_no_secrets_and_forgets_the_new_profile() {
     let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
         return;
     };
-    helper.wait("the rows", |r| (r.ready() && r.row("Neighbour").is_some()).then_some(()));
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
     let neighbour = helper.row_id("Neighbour");
     helper.send(ToHelper::NetConnectSecret {
         row: neighbour,
@@ -1038,12 +1076,21 @@ fn cancelling_the_prompt_fails_with_no_secrets_and_forgets_the_new_profile() {
         }),
         Ok(Answer::Ok)
     );
-    helper.wait("the failure", |r| r.rows.get(&neighbour).and_then(|row| row.failure.clone()));
-    assert_eq!(helper.replica.rows[&neighbour].failure, Some(NetFailure::NoSecrets), "cancelled, not wrong");
+    helper.wait("the failure", |r| {
+        r.rows.get(&neighbour).and_then(|row| row.failure.clone())
+    });
+    assert_eq!(
+        helper.replica.rows[&neighbour].failure,
+        Some(NetFailure::NoSecrets),
+        "cancelled, not wrong"
+    );
     helper.wait("the profile to go", |r| {
         r.rows.get(&neighbour).filter(|row| row.known.is_none()).map(|_| ())
     });
-    assert!(helper.nm().profile("Neighbour").is_none(), "a half-made profile never autoconnects");
+    assert!(
+        helper.nm().profile("Neighbour").is_none(),
+        "a half-made profile never autoconnects"
+    );
     assert_eq!(
         helper.replica.events,
         [Event::NetAttemptFailed {
@@ -1068,7 +1115,9 @@ fn three_wrong_answers_fail_as_a_wrong_password_and_forget_the_new_profile() {
     let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
         return;
     };
-    helper.wait("the rows", |r| (r.ready() && r.row("Neighbour").is_some()).then_some(()));
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
     let neighbour = helper.row_id("Neighbour");
     helper.send(ToHelper::NetConnectSecret {
         row: neighbour,
@@ -1080,9 +1129,13 @@ fn three_wrong_answers_fail_as_a_wrong_password_and_forget_the_new_profile() {
             prompt: PromptRef::Net(prompt.id),
             secret: secret(&format!("wrong-password-{attempt}")),
         });
-        helper.wait("the prompt to go", |r| r.prompts.get(&prompt.id).is_none().then_some(()));
+        helper.wait("the prompt to go", |r| {
+            (!r.prompts.contains_key(&prompt.id)).then_some(())
+        });
     }
-    helper.wait("the failure", |r| r.rows.get(&neighbour).and_then(|row| row.failure.clone()));
+    helper.wait("the failure", |r| {
+        r.rows.get(&neighbour).and_then(|row| row.failure.clone())
+    });
     assert_eq!(helper.replica.rows[&neighbour].failure, Some(NetFailure::WrongPassword));
     helper.wait("the profile to go", |r| {
         r.rows.get(&neighbour).filter(|row| row.known.is_none()).map(|_| ())
@@ -1107,7 +1160,9 @@ fn the_agent_answers_without_a_prompt_when_nobody_may_be_asked() {
     helper.quiet(Duration::from_millis(200));
     assert!(helper.replica.prompts.is_empty());
     // With interaction: a prompt; withdrawn by NetworkManager: gone, and the call ends as withdrawn.
-    let call = helper.nm().ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
+    let call = helper
+        .nm()
+        .ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
     let prompt = helper.wait("the prompt", |r| r.prompts.values().next().cloned());
     assert!(!prompt.retry);
     helper.nm().cancel_agent("HomeNet", "802-11-wireless-security");
@@ -1115,9 +1170,13 @@ fn the_agent_answers_without_a_prompt_when_nobody_may_be_asked() {
     assert_eq!(call.wait(), Err("AgentCanceled".into()));
 
     // A second request for the same profile replaces the first, which is withdrawn.
-    let first = helper.nm().ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
+    let first = helper
+        .nm()
+        .ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
     let first_prompt = helper.wait("a prompt", |r| r.prompts.values().next().cloned());
-    let second = helper.nm().ask_agent("HomeNet", "802-11-wireless-security", REQUEST_NEW);
+    let second = helper
+        .nm()
+        .ask_agent("HomeNet", "802-11-wireless-security", REQUEST_NEW);
     assert_eq!(first.wait(), Err("AgentCanceled".into()));
     let second_prompt = helper.wait("the replacement", |r| {
         r.prompts.values().find(|prompt| prompt.id != first_prompt.id).cloned()
@@ -1146,22 +1205,32 @@ fn one_prompt_is_shown_three_wait_and_the_next_request_is_refused() {
     helper.wait("the status", |r| r.ready().then_some(()));
     let calls: Vec<_> = ["A", "B", "C", "D"]
         .iter()
-        .map(|name| helper.nm().ask_agent(name, "802-11-wireless-security", ALLOW_INTERACTION))
+        .map(|name| {
+            helper
+                .nm()
+                .ask_agent(name, "802-11-wireless-security", ALLOW_INTERACTION)
+        })
         .collect();
     helper.wait("the first prompt", |r| (r.prompts.len() == 1).then_some(()));
     helper.quiet(Duration::from_millis(300));
     assert_eq!(helper.replica.prompts.len(), 1, "one at a time");
-    let refused = helper.nm().ask_agent("E", "802-11-wireless-security", ALLOW_INTERACTION);
+    let refused = helper
+        .nm()
+        .ask_agent("E", "802-11-wireless-security", ALLOW_INTERACTION);
     assert_eq!(refused.wait(), Err("NoSecrets".into()), "beyond the queue");
-    assert!(calls.iter().all(|call| call.finished().is_none()), "the four are still held");
+    assert!(
+        calls.iter().all(|call| call.finished().is_none()),
+        "the four are still held"
+    );
     // Cancelling the one shown shows the next.
     let first = helper.replica.prompts.values().next().unwrap().id;
-    helper.request(Req::PromptDecision {
-        prompt: PromptRef::Net(first),
-        accept: false,
-        trust: false,
-    })
-    .unwrap();
+    helper
+        .request(Req::PromptDecision {
+            prompt: PromptRef::Net(first),
+            accept: false,
+            trust: false,
+        })
+        .unwrap();
     helper.wait("the next prompt", |r| {
         (r.prompts.len() == 1 && !r.prompts.contains_key(&first)).then_some(())
     });
@@ -1175,12 +1244,16 @@ fn a_locked_session_answers_no_secrets_and_withdraws_what_was_shown() {
         return;
     };
     helper.wait("the status", |r| r.ready().then_some(()));
-    let shown = helper.nm().ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
+    let shown = helper
+        .nm()
+        .ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
     helper.wait("the prompt", |r| (!r.prompts.is_empty()).then_some(()));
     helper.send(ToHelper::LockState { locked: true });
     helper.wait("the prompt to go", |r| r.prompts.is_empty().then_some(()));
     assert_eq!(shown.wait(), Err("UserCanceled".into()));
-    let later = helper.nm().ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
+    let later = helper
+        .nm()
+        .ask_agent("HomeNet", "802-11-wireless-security", ALLOW_INTERACTION);
     assert_eq!(later.wait(), Err("NoSecrets".into()));
     assert!(helper.replica.prompts.is_empty());
     helper.finish();
@@ -1207,10 +1280,15 @@ fn the_agent_follows_its_configuration_and_the_daemon() {
     helper.wait("disabled", |r| {
         r.status
             .as_ref()
-            .is_some_and(|s| s.agent == skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Disabled))
+            .is_some_and(|s| {
+                s.agent
+                    == skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Disabled)
+            })
             .then_some(())
     });
-    skarn_testkit::wait_until("the agent to unregister", WAIT, || helper.nm().agents().is_empty().then_some(()));
+    skarn_testkit::wait_until("the agent to unregister", WAIT, || {
+        helper.nm().agents().is_empty().then_some(())
+    });
     helper.finish();
 
     // A refused registration (not in a session) is retried and says why.
@@ -1223,7 +1301,12 @@ fn the_agent_follows_its_configuration_and_the_daemon() {
     helper.wait("refused", |r| {
         r.status
             .as_ref()
-            .is_some_and(|s| s.agent == skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::NoSession))
+            .is_some_and(|s| {
+                s.agent
+                    == skarn_panel_proto::panel::AgentState::NotRegistered(
+                        skarn_panel_proto::panel::AgentWhy::NoSession,
+                    )
+            })
             .then_some(())
     });
     helper.nm().refuse_agents(false);
@@ -1266,13 +1349,26 @@ fn a_hidden_network_is_added_with_the_hidden_flag_and_no_access_point() {
             .cloned()
     });
     let calls = helper.nm().calls();
-    let add = calls.iter().find(|call| call.starts_with("AddAndActivateConnection ")).unwrap();
+    let add = calls
+        .iter()
+        .find(|call| call.starts_with("AddAndActivateConnection "))
+        .unwrap();
     assert!(
-        add.contains("ssid=Ghost") && add.contains("key-mgmt=wpa-psk") && add.contains("hidden=true") && add.ends_with("ap=/"),
+        add.contains("ssid=Ghost")
+            && add.contains("key-mgmt=wpa-psk")
+            && add.contains("hidden=true")
+            && add.ends_with("ap=/"),
         "{add}"
     );
-    assert_eq!(helper.nm().profile_bool("Ghost", "802-11-wireless", "hidden"), Some(true));
-    helper.wait("connected", |r| r.row("Ghost").filter(|row| row.conn == ConnState::Activated).map(|_| ()));
+    assert_eq!(
+        helper.nm().profile_bool("Ghost", "802-11-wireless", "hidden"),
+        Some(true)
+    );
+    helper.wait("connected", |r| {
+        r.row("Ghost")
+            .filter(|row| row.conn == ConnState::Activated)
+            .map(|_| ())
+    });
     assert!(helper.replica.row("Ghost").unwrap().hidden);
 
     // An open hidden network: no security section, no secret.
@@ -1289,7 +1385,13 @@ fn a_hidden_network_is_added_with_the_hidden_flag_and_no_access_point() {
             .find(|call| call.starts_with("AddAndActivateConnection ssid=Quiet"))
             .cloned()
     });
-    assert!(helper.nm().calls().iter().any(|call| call.contains("ssid=Quiet key-mgmt=- secret=none") && call.contains("hidden=true")));
+    assert!(
+        helper
+            .nm()
+            .calls()
+            .iter()
+            .any(|call| call.contains("ssid=Quiet key-mgmt=- secret=none") && call.contains("hidden=true"))
+    );
     // A hidden network whose profile exists is activated, not added twice.
     helper.nm().add_profile(ProfileSpec::wifi("Known").hidden());
     helper.wait("the profile", |r| r.row("Known").map(|_| ()));
@@ -1300,8 +1402,89 @@ fn a_hidden_network_is_added_with_the_hidden_flag_and_no_access_point() {
         secret: None,
     });
     skarn_testkit::wait_until("the activation", WAIT, || {
-        helper.nm().calls().iter().find(|call| call.starts_with("ActivateConnection Known")).cloned()
+        helper
+            .nm()
+            .calls()
+            .iter()
+            .find(|call| call.starts_with("ActivateConnection Known"))
+            .cloned()
     });
     assert_eq!(helper.nm().count_calls("AddAndActivateConnection"), adds);
     helper.finish();
+}
+
+/// What the helper logged, at every level, while this test binary ran.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+/// 05 §4.2 rule 2: a whole connect with a recognisable password (typed first, refused, answered at
+/// the prompt) leaves it nowhere: not in the log at any level, not in what the fake saw as text.
+#[test]
+fn a_password_is_in_no_log_and_in_no_call_text() {
+    const TYPED: &str = "unique-typed-secret-4711";
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(captured.clone())
+        .finish();
+    // Global: the helper runs on a thread of its own.
+    let _ = tracing::subscriber::set_global_default(subscriber);
+
+    let Some(mut helper) = Harness::start(true, true, lab_with_passwords) else {
+        return;
+    };
+    helper.wait("the rows", |r| {
+        (r.ready() && r.row("Neighbour").is_some()).then_some(())
+    });
+    let neighbour = helper.row_id("Neighbour");
+    helper.send(ToHelper::NetConnectSecret {
+        row: neighbour,
+        secret: secret(TYPED),
+    });
+    let prompt = helper.wait("the prompt", |r| r.prompts.values().next().cloned());
+    helper.send(ToHelper::PromptSecret {
+        prompt: PromptRef::Net(prompt.id),
+        secret: secret(TEST_PASSWORD),
+    });
+    helper.wait("connected", |r| {
+        r.rows
+            .get(&neighbour)
+            .filter(|row| row.conn == ConnState::Activated)
+            .map(|_| ())
+    });
+    // A secret for a prompt that is gone is dropped without a word.
+    helper.send(ToHelper::PromptSecret {
+        prompt: PromptRef::Net(prompt.id),
+        secret: secret(TYPED),
+    });
+    helper.quiet(Duration::from_millis(300));
+    let calls = helper.nm().calls().join("\n");
+    helper.finish();
+
+    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    assert!(!log.is_empty(), "the capture works: the helper logged something");
+    for password in [TYPED, TEST_PASSWORD] {
+        assert!(!log.contains(password), "a password is in the helper's log");
+        assert!(!calls.contains(password), "a password is in what the fake recorded");
+    }
 }

@@ -416,7 +416,12 @@ impl FakeNetworkManager {
     /// profile that does not exist is asked about as a made-up Wi-Fi profile.
     pub fn ask_agent(&self, profile: &str, setting: &str, flags: u32) -> AgentCall {
         let outcome: Arc<Mutex<Option<Result<bool, String>>>> = Arc::default();
-        let (name, setting, shared, done) = (profile.to_owned(), setting.to_owned(), self.inner.clone(), outcome.clone());
+        let (name, setting, shared, done) = (
+            profile.to_owned(),
+            setting.to_owned(),
+            self.inner.clone(),
+            outcome.clone(),
+        );
         self.service.spawn(async move {
             let (path, dict) = {
                 let world = shared.w();

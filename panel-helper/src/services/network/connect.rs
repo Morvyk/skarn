@@ -60,7 +60,8 @@ impl State<'_> {
         let _ = server.remove::<SecretAgent, _>(PATH).await;
         if let Err(err) = server.at(PATH, SecretAgent { tx }).await {
             tracing::warn!("network: cannot serve the secret agent: {err}");
-            self.agent = skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Refused);
+            self.agent =
+                skarn_panel_proto::panel::AgentState::NotRegistered(skarn_panel_proto::panel::AgentWhy::Refused);
             return;
         }
         let body = (IDENTIFIER, 0u32);
@@ -267,7 +268,11 @@ impl State<'_> {
             return;
         }
         let Ok(text) = std::str::from_utf8(secret.expose()) else {
-            self.fail_row(&meta.key, &meta.name, Failure::Invalid("the password is not text".into()));
+            self.fail_row(
+                &meta.key,
+                &meta.name,
+                Failure::Invalid("the password is not text".into()),
+            );
             self.republish(cache);
             return;
         };
@@ -307,7 +312,8 @@ impl State<'_> {
                 device.kind == skarn_panel_proto::panel::DeviceKind::Wifi
                     && !matches!(
                         device.state,
-                        skarn_panel_proto::panel::DeviceState::Unmanaged | skarn_panel_proto::panel::DeviceState::Unavailable
+                        skarn_panel_proto::panel::DeviceState::Unmanaged
+                            | skarn_panel_proto::panel::DeviceState::Unavailable
                     )
             })
             .and_then(|device| self.model.device_paths.get(&device.id).cloned());
@@ -337,12 +343,16 @@ impl State<'_> {
                 ObjectPath::try_from("/").map_err(|err| Failure::Failed(err.to_string())),
             );
             match body {
-                (Ok(profile), Ok(device), Ok(none)) => {
-                    nm::call(self.bus, model::MANAGER_PATH, model::MANAGER, "ActivateConnection", &(profile, device, none))
-                        .await
-                        .map(|_| None)
-                        .map_err(requests::failure_of)
-                }
+                (Ok(profile), Ok(device), Ok(none)) => nm::call(
+                    self.bus,
+                    model::MANAGER_PATH,
+                    model::MANAGER,
+                    "ActivateConnection",
+                    &(profile, device, none),
+                )
+                .await
+                .map(|_| None)
+                .map_err(requests::failure_of),
                 _ => Err(Failure::Invalid("bad path".into())),
             }
         } else {
@@ -357,7 +367,9 @@ impl State<'_> {
                 kind: skarn_panel_proto::panel::RowKind::Wifi,
                 device_rsn: false,
             };
-            let text = secret.as_ref().and_then(|secret| std::str::from_utf8(secret.expose()).ok());
+            let text = secret
+                .as_ref()
+                .and_then(|secret| std::str::from_utf8(secret.expose()).ok());
             requests::add_and_activate(self, &meta, text, true).await.map(Some)
         };
         match result {
