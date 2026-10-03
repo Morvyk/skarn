@@ -89,6 +89,7 @@ use crate::{
 mod effects;
 mod golden;
 mod net;
+mod net_popup;
 
 pub(crate) use golden::configure as configure_goldens;
 
@@ -350,6 +351,7 @@ pub(crate) fn run(
             preview_lock(renderer, decorations, &output, dir, report)?;
             preview_mixer(renderer, decorations, &output, dir, report)?;
             net::preview_net(renderer, decorations, &output, dir, report)?;
+            net_popup::run(renderer, decorations, &output, dir, report)?;
             preview_wallpaper(renderer, decorations, &output, dir, report)?;
             preview_task_preview(renderer, decorations, &output, dir, report)?;
             preview_control_centre(renderer, decorations, &output, dir, report)?;

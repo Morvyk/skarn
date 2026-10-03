@@ -106,6 +106,14 @@ fn part_of(part: WidgetId, id: u64) -> WidgetId {
     tab_id(part, id as usize)
 }
 
+/// The widget of row `id` (a click on it opens the details): for the preview's scenes.
+pub fn row_widget(id: NetRowId) -> WidgetId {
+    part_of(ROW, id.0)
+}
+
+/// The footer's "Saved networks" button: for the preview's scenes.
+pub const SAVED_BUTTON: WidgetId = SAVED;
+
 /// What a widget of the popup is, as last laid out.
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
