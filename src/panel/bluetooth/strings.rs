@@ -179,8 +179,8 @@ pub fn connect_title(name: &str) -> String {
     format!("{name} wants to connect")
 }
 
-pub fn service_title(name: &str, service: &str) -> String {
-    format!("{name} wants to use {service}")
+pub fn service_hint(name: &str, service: &str) -> String {
+    format!("Allow {name} to use {service}?")
 }
 
 pub fn confirm_hint(name: &str) -> String {

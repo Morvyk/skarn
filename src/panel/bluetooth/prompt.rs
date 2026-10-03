@@ -127,9 +127,9 @@ pub fn words(prompt: &BtPrompt) -> Words {
             Some(strings::ACCEPT_TRUST),
         ),
         BtPromptKind::AuthorizeService { service } => (
-            strings::service_title(name, service),
+            strings::connect_title(name),
             None,
-            strings::authorize_hint(name),
+            strings::service_hint(name, service),
             strings::REJECT,
             Some(strings::ACCEPT),
             Some(strings::ACCEPT_TRUST),
@@ -567,7 +567,8 @@ mod tests {
             },
             false,
         ));
-        assert_eq!(service.title, "JBL Flip 6 wants to use audio playback");
+        assert_eq!(service.title, "JBL Flip 6 wants to connect");
+        assert_eq!(service.hint, "Allow JBL Flip 6 to use audio playback?");
         let display = words(&prompt(BtPromptKind::DisplayPin { pin: "0000".into() }, true));
         assert_eq!((display.code.as_deref(), display.accept), (Some("0000"), None));
         assert!(words(&prompt(BtPromptKind::EnterPin, true))

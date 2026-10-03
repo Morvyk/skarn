@@ -21,7 +21,8 @@ use crate::panel::{
 use skarn_panel_proto::{
     common::Unavailable,
     panel::{
-        AgentState, AgentWhy, Airplane, BtDeviceId, BtFailure, BtOp, BtRfkill, BtStatus, Object, Service, ServiceState,
+        AgentState, AgentWhy, Airplane, BtDeviceId, BtFailure, BtOp, BtPromptKind, BtRfkill, BtStatus, Object, Service,
+        ServiceState,
     },
 };
 
@@ -193,6 +194,76 @@ pub(crate) fn preview_bt(
         clicks: Vec::new(),
         present: &["bluetooth:switch", "bluetooth:scan"],
         absent: &["bluetooth:message"],
+    })?;
+    let with_prompt = |kind: BtPromptKind, local: bool| {
+        let mut objects = fixtures_bt::objects();
+        objects.push(Object::BtPrompt(fixtures_bt::prompt(kind, local)));
+        objects
+    };
+    run(Scene {
+        base: "panel-bt-pair-confirm",
+        objects: with_prompt(
+            BtPromptKind::Confirm {
+                passkey: "004242".into(),
+            },
+            true,
+        ),
+        state: None,
+        clicks: Vec::new(),
+        present: &[
+            "bluetooth:prompt",
+            "bluetooth:prompt:code",
+            "bluetooth:prompt:accept",
+            "bluetooth:prompt:reject",
+        ],
+        absent: &["bluetooth:switch"],
+    })?;
+    run(Scene {
+        base: "panel-bt-pair-passkey-entry",
+        objects: with_prompt(BtPromptKind::EnterPasskey, true),
+        state: None,
+        clicks: Vec::new(),
+        present: &["bluetooth:prompt:field", "bluetooth:prompt:accept"],
+        absent: &["bluetooth:prompt:code"],
+    })?;
+    run(Scene {
+        base: "panel-bt-pair-display-passkey",
+        objects: with_prompt(
+            BtPromptKind::DisplayPasskey {
+                passkey: "123456".into(),
+                entered: 2,
+            },
+            true,
+        ),
+        state: None,
+        clicks: Vec::new(),
+        present: &["bluetooth:prompt:code", "bluetooth:prompt:reject"],
+        absent: &["bluetooth:prompt:accept"],
+    })?;
+    run(Scene {
+        base: "panel-bt-pair-pin",
+        objects: with_prompt(BtPromptKind::EnterPin, true),
+        state: None,
+        clicks: Vec::new(),
+        present: &["bluetooth:prompt:field"],
+        absent: &["bluetooth:prompt:code"],
+    })?;
+    run(Scene {
+        base: "panel-bt-pair-authorize",
+        objects: with_prompt(
+            BtPromptKind::AuthorizeService {
+                service: "audio playback".into(),
+            },
+            false,
+        ),
+        state: None,
+        clicks: Vec::new(),
+        present: &[
+            "bluetooth:prompt:accept",
+            "bluetooth:prompt:trust",
+            "bluetooth:prompt:reject",
+        ],
+        absent: &[],
     })?;
     run(Scene {
         base: "panel-bt-notrunning",
