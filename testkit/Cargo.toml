@@ -21,7 +21,7 @@ futures-util = { version = "0.3", default-features = false }
 tempfile = { version = "3", default-features = false }
 # The inhibitor pipes, the parent-death signal of the daemons, the socket's peer. The version
 # Skarn uses.
-rustix = { version = "1", default-features = false, features = ["std", "pipe", "process", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "pipe", "process", "fs", "time"] }
 # The private PipeWire's test stream and the tests' registry client (the portal's version).
 pipewire = { version = "0.10.1", default-features = false }
 
