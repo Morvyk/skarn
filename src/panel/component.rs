@@ -283,7 +283,9 @@ pub enum Intent {
     /// Locks the session with the panel's own lock screen (the power grid's Lock tile; Sleep and
     /// Hibernate set `then`), then asks logind for `then` ([`Skarn::panel_lock_then`]). A lock
     /// that skarn-auth refuses (contract A11) tells the user and does nothing more.
-    Lock { then: Option<skarn_panel_proto::panel::PowerAction> },
+    Lock {
+        then: Option<skarn_panel_proto::panel::PowerAction>,
+    },
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -540,6 +542,8 @@ pub struct PanelUi {
     pub(crate) applying: bool,
     /// What [`Intent::Watch`] last asked for, joined with the components' [`Component::watch`].
     pub(crate) watch: WatchSet,
+    /// The last Bluetooth prompt the panel opened the popup for (bt_* block, 05 §2.8.3).
+    pub(crate) bt_prompt_seen: u64,
     /// The intents applied, in order, for the tests.
     #[cfg(test)]
     pub(crate) applied: Vec<Intent>,
@@ -568,6 +572,7 @@ impl Default for PanelUi {
             desk_dirty: true,
             applying: false,
             watch: WatchSet::empty(),
+            bt_prompt_seen: 0,
             #[cfg(test)]
             applied: Vec::new(),
             #[cfg(test)]

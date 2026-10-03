@@ -29,6 +29,7 @@
 pub mod list;
 pub mod model;
 pub mod notify;
+pub mod prompt;
 pub mod sort;
 pub mod strings;
 
@@ -41,7 +42,7 @@ use std::{
 
 use skarn_panel_proto::{
     common::DomainSet,
-    panel::{BtDevice, BtDeviceId, BtOp, BtRfkill, Req, Service, ServiceState, WatchSet},
+    panel::{BtDevice, BtDeviceId, BtOp, BtPrompt, BtRfkill, PromptId, Req, Service, ServiceState, WatchSet},
 };
 use smithay::{
     input::{keyboard::Keysym, pointer::CursorIcon},
@@ -58,7 +59,7 @@ use super::{
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
     config::ShowInBar,
     core::{model::PanelModel, ReplyTarget},
-    host::{AnchorSpec, AnchorState, MouseButton},
+    host::{AnchorSpec, AnchorState, KeyboardMode, MouseButton},
     placeholder::Placeholder,
     theme::PanelText,
 };
@@ -263,6 +264,24 @@ impl Component for Bluetooth {
         if face.dim() || self.view.stale {
             glyph = glyph.color(theme.subtext);
         }
+        // The accent dot of a waiting prompt: always drawn, transparent when off (L45).
+        let waiting = !self.view.prompts.is_empty();
+        let dot = rect(
+            place.rect.loc.x + place.rect.size.w / 2 + 6,
+            place.rect.loc.y + place.rect.size.h / 2 - 12,
+            8,
+            8,
+        );
+        paint.frame.fill(
+            (BLUETOOTH, 9),
+            dot,
+            if waiting {
+                theme.accent
+            } else {
+                crate::decor::Rgba::rgba(0, 0, 0, 0)
+            },
+            [4.0; 4],
+        );
         bar::button(
             paint,
             BLUETOOTH,
@@ -315,10 +334,14 @@ impl Component for Bluetooth {
 
     fn tooltip(&self, cx: &Cx<'_>, _widget: WidgetId) -> Option<String> {
         let face = self.face(cx.world);
-        let mut lines = vec![match face {
+        let mut lines = Vec::new();
+        if let Some(prompt) = self.view.prompts.first() {
+            lines.push(strings::tooltip_prompt(&prompt.name));
+        }
+        lines.push(match face {
             Face::Unavailable => strings::TOOLTIP_UNAVAILABLE.to_owned(),
             _ => strings::TOOLTIP.to_owned(),
-        }];
+        });
         match face {
             Face::Unavailable => {}
             Face::Off if self.view.adapters.is_empty() => lines.push(strings::TOOLTIP_NO_ADAPTER.to_owned()),
@@ -398,6 +421,10 @@ enum Part {
     ScanAgain,
     CopyCommand,
     TurnOn,
+    PromptField,
+    PromptAccept(PromptId),
+    PromptTrust(PromptId),
+    PromptReject(PromptId),
     Row(BtDeviceId),
     Action(BtDeviceId),
     Trust(BtDeviceId),
@@ -417,6 +444,8 @@ enum Body {
     Card(strings::Message),
     /// The header and a card under it: Bluetooth is off.
     Off(strings::Message),
+    /// The pairing card: bluetoothd waits for the user.
+    Prompt(BtPrompt),
     /// The header and the lists.
     Lists,
 }
@@ -435,6 +464,11 @@ pub struct BluetoothPopup {
     focused: Cell<Option<WidgetId>>,
     /// The program of the "Bluetooth settings" button; `None`: it is not installed, no button.
     settings: Option<Vec<String>>,
+    /// The pairing card's field and its idle timer (`prompt.rs`).
+    card: prompt::Card,
+    /// `OnClick` when a nearby device's prompt was waiting as the popup opened: no key typed
+    /// elsewhere may land here (05 §2.8.3).
+    keyboard: KeyboardMode,
 }
 
 impl std::fmt::Debug for BluetoothPopup {
@@ -461,6 +495,11 @@ impl BluetoothPopup {
         let command = &cx.config.bluetooth.settings_command;
         let argv = command.argv_or(crate::panel::config::DEFAULT_BLUETOOTH_SETTINGS_COMMAND);
         let settings = (command.is_custom() || installed(&argv[0])).then_some(argv);
+        let keyboard = if view.prompts.iter().any(|prompt| !prompt.local) {
+            KeyboardMode::OnClick
+        } else {
+            KeyboardMode::OnOpen
+        };
         BluetoothPopup {
             open,
             view,
@@ -469,6 +508,8 @@ impl BluetoothPopup {
             parts: RefCell::new(HashMap::new()),
             focused: Cell::new(None),
             settings,
+            card: prompt::Card::default(),
+            keyboard,
         }
     }
 
@@ -480,6 +521,9 @@ impl BluetoothPopup {
         let Some(status) = &self.view.status else {
             return Body::Card(strings::unavailable(None).expect("no status is not ready"));
         };
+        if let Some(prompt) = self.prompt() {
+            return Body::Prompt(prompt.clone());
+        }
         if !status.hardware && self.view.adapters.is_empty() {
             return Body::Card(strings::no_adapter());
         }
@@ -656,6 +700,7 @@ impl PanelPopup for BluetoothPopup {
             Body::Off(message) => {
                 (self.header_height() + Self::card_height(&message, cx, lcx, POPUP_WIDTH)).max(POPUP_MIN_HEIGHT)
             }
+            Body::Prompt(prompt) => self.prompt_height(&prompt, cx, lcx, POPUP_WIDTH).max(POPUP_MIN_HEIGHT),
             Body::Lists => {
                 let content = list::content_height(&self.items(cx));
                 (self.header_height() + content + PAD).clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
@@ -700,6 +745,7 @@ impl PanelPopup for BluetoothPopup {
                     self.note(TURN_ON, Part::TurnOn);
                 }
             }
+            Body::Prompt(prompt) => self.draw_prompt(&mut frame, &ctx, cx, lcx, &prompt, size.w),
             Body::Lists => {
                 self.header(&mut frame, &ctx, cx, lcx, size.w);
                 let items = self.items(cx);
@@ -728,6 +774,12 @@ impl PanelPopup for BluetoothPopup {
         let by_key = matches!(how, PanelActivation::Key(_));
         if !pressed {
             return Vec::new();
+        }
+        if matches!(
+            part,
+            Part::PromptAccept(_) | Part::PromptTrust(_) | Part::PromptReject(_) | Part::PromptField
+        ) {
+            return self.prompt_activate(cx, part, pressed);
         }
         let helper = |body: Req| Intent::Helper {
             body,
@@ -789,6 +841,7 @@ impl PanelPopup for BluetoothPopup {
                 self.confirm = None;
                 Vec::new()
             }
+            Part::PromptField | Part::PromptAccept(_) | Part::PromptTrust(_) | Part::PromptReject(_) => Vec::new(),
             Part::ForgetYes(device) => {
                 self.confirm = None;
                 self.expanded = None;
@@ -798,7 +851,10 @@ impl PanelPopup for BluetoothPopup {
         }
     }
 
-    fn key(&mut self, _cx: &Cx<'_>, key: &UiKey) -> (bool, Vec<Intent>) {
+    fn key(&mut self, cx: &Cx<'_>, key: &UiKey) -> (bool, Vec<Intent>) {
+        if let Some(intents) = self.prompt_key(cx, key) {
+            return (true, intents);
+        }
         match key.modified {
             // Escape closes what is open inside the popup first, then the popup.
             Keysym::Escape if self.confirm.is_some() => {
@@ -834,6 +890,14 @@ impl PanelPopup for BluetoothPopup {
             },
             _ => (false, Vec::new()),
         }
+    }
+
+    fn paste(&mut self, cx: &Cx<'_>, text: String) -> bool {
+        self.prompt_paste(cx, &text)
+    }
+
+    fn keyboard(&self) -> KeyboardMode {
+        self.keyboard
     }
 
     fn model_changed(&mut self, model: &PanelModel, world: &World) -> bool {
@@ -882,6 +946,10 @@ impl PanelPopup for BluetoothPopup {
                             }),
                     );
                 }
+                return anchors;
+            }
+            Body::Prompt(prompt) => {
+                anchors.extend(self.prompt_anchors(&prompt));
                 return anchors;
             }
             Body::Lists => anchors.extend(self.header_anchors(cx)),
@@ -942,11 +1010,16 @@ impl PanelPopup for BluetoothPopup {
     }
 
     fn next_change(&self, now: Duration) -> Option<Duration> {
-        // Only a busy device's spinner moves: nothing animates while nothing is busy.
-        self.view.devices.iter().any(|device| device.op != BtOp::Idle).then(|| {
+        // Only a busy device's spinner moves (and a typed PIN's idle clear is due at its time):
+        // nothing animates while nothing is busy.
+        let spinner = self.view.devices.iter().any(|device| device.op != BtOp::Idle).then(|| {
             let step = Duration::from_millis(SPIN_MS);
             Duration::from_nanos(((now.as_nanos() / step.as_nanos() + 1) * step.as_nanos()) as u64)
-        })
+        });
+        match (self.card.next_change(), spinner) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn closed(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {

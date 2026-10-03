@@ -118,6 +118,10 @@ impl Skarn {
         }
         self.panel_apply_intents(intents, None);
         self.panel_toasts_model_changed();
+        // A Bluetooth prompt a nearby device caused opens the popup (bt_* block).
+        if changed.contains(skarn_panel_proto::common::DomainSet::BLUETOOTH) {
+            self.panel_bt_prompt_open();
+        }
         // The lock screen's (CMP.14): logind's `Lock`, the sleep notice, the unlock attempts.
         self.panel_lock_events(&events);
         // The polkit dialog's (CMP.15): a request to show, PAM's prompts, the results.
@@ -543,7 +547,12 @@ impl Skarn {
 
     /// Opens popup `id` above `origin` on `output`, or closes it if it is the open one there.
     /// False when no component has that popup (it is closed only).
-    fn panel_toggle_popup(&mut self, id: &PopupId, output: &str, origin: Option<(ShellId, WidgetId)>) -> bool {
+    pub(crate) fn panel_toggle_popup(
+        &mut self,
+        id: &PopupId,
+        output: &str,
+        origin: Option<(ShellId, WidgetId)>,
+    ) -> bool {
         let same = self
             .panel
             .ui
@@ -1105,10 +1114,7 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("the panel's actions");
-        for (action, feature) in [
-            (r#"{"volume":"+5"}"#, "audio"),
-            (r#"{"toggle-mute":"input"}"#, "audio"),
-        ] {
+        for (action, feature) in [(r#"{"volume":"+5"}"#, "audio"), (r#"{"toggle-mute":"input"}"#, "audio")] {
             let action: Action = action.parse().unwrap();
             let err = run(&mut h, &action).unwrap_err();
             assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported, "{action}");

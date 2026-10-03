@@ -156,6 +156,58 @@ pub fn unnamed_heading(count: usize) -> String {
     format!("Unnamed devices ({count})")
 }
 
+// ---- the pairing card ----
+pub const CANCEL: &str = "Cancel";
+pub const REJECT: &str = "Reject";
+pub const ACCEPT: &str = "Accept";
+pub const ACCEPT_TRUST: &str = "Accept and trust";
+pub const ENTER_HINT: &str = "Press Enter when done.";
+pub const PASSKEY_PLACEHOLDER: &str = "Code";
+pub const PIN_PLACEHOLDER: &str = "PIN";
+
+/// The title of a pairing the user started.
+pub fn pair_title(name: &str) -> String {
+    format!("Pair with {name}")
+}
+
+/// The title of a pairing a nearby device started.
+pub fn remote_title(name: &str) -> String {
+    format!("{name} wants to pair with this computer")
+}
+
+pub fn connect_title(name: &str) -> String {
+    format!("{name} wants to connect")
+}
+
+pub fn service_title(name: &str, service: &str) -> String {
+    format!("{name} wants to use {service}")
+}
+
+pub fn confirm_hint(name: &str) -> String {
+    format!("Make sure this code is shown on {name}.")
+}
+
+pub fn type_passkey_hint(name: &str) -> String {
+    format!("Type the code shown on {name}.")
+}
+
+pub fn type_pin_hint(name: &str) -> String {
+    format!("Type the PIN for {name}.")
+}
+
+pub fn display_hint(name: &str) -> String {
+    format!("Type this code on {name}, then press Enter.")
+}
+
+pub fn authorize_hint(name: &str) -> String {
+    format!("Allow {name} to use this computer\u{2019}s Bluetooth?")
+}
+
+/// The first line of the bar button's tooltip while a prompt waits.
+pub fn tooltip_prompt(name: &str) -> String {
+    format!("{name} is waiting for you")
+}
+
 // ---- the buttons ----
 pub const CONNECT: &str = "Connect";
 pub const DISCONNECT: &str = "Disconnect";
