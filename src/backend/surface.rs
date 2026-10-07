@@ -1007,6 +1007,13 @@ fn render_frame(
         surface.damage.submitted();
         // Whether the frame shows the lock, for `locked` once it is on screen.
         surface.lock_queued = content.lock;
+    } else {
+        // Nothing changed on screen, so no frame is queued and no flip will report this one: the
+        // feedback the surfaces asked for with their commits is answered now (their update was
+        // not shown, there was nothing to show), or it waits for the next frame that is queued and
+        // a client that paces itself on it (a browser sends its next frame once the last one was
+        // reported) stops until the pointer moves.
+        take_presentation_feedback(context.space, &output, context.cursor_status, &states).discarded();
     }
 
     Ok(RenderOutcome {

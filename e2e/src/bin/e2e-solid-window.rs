@@ -63,6 +63,10 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::WpPresentation,
+    wp_presentation_feedback::{self, WpPresentationFeedback},
+};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
@@ -121,6 +125,7 @@ struct State {
     /// solid square of SIZE pixels at buffer scale SCALE whose hotspot is its middle.
     cursor: Option<([u8; 3], u32, i32)>,
     cursor_surface: Option<(WlSurface, ShmBuffer)>,
+    presentation: Option<WpPresentation>,
 }
 
 /// The popup of the `popup` command.
@@ -273,6 +278,7 @@ fn run(args: &[String]) -> Result<(), String> {
         compositor: compositor.clone(),
         cursor: arg_value(args, "--cursor").map(parse_cursor).transpose()?,
         cursor_surface: None,
+        presentation: globals.bind(&qh, 1..=2, ()).ok(),
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -371,6 +377,16 @@ fn run(args: &[String]) -> Result<(), String> {
                     let line = state.effects.kde_blur(&compositor, &surface, &qh, &wl::KdeBlur::parse(rest)?);
                     surface.commit();
                     emit(line);
+                }
+                "feedback" => {
+                    // A commit with no change that asks for presentation feedback and a frame
+                    // callback, as a client pacing itself on them does: the report says how each
+                    // ended (`feedback`: `presented` or `discarded`; `frame-done`).
+                    if let Some(presentation) = &state.presentation {
+                        presentation.feedback(&surface, &qh, ());
+                    }
+                    surface.frame(&qh, ());
+                    surface.commit();
                 }
                 "popup" => open_popup(&mut state, &compositor, &wm_base, &xdg_surface, rest, &qh)?,
                 "quit" => state.closed = true,
@@ -754,9 +770,29 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<WpPresentationFeedback, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented { .. } => emit(json!({ "event": "feedback", "kind": "presented" })),
+            wp_presentation_feedback::Event::Discarded => emit(json!({ "event": "feedback", "kind": "discarded" })),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore WpPresentation);
+
 impl Dispatch<WlCallback, ()> for State {
     fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_callback::Event::Done { .. } = event {
+            emit(json!({ "event": "frame-done" }));
             if let Some(colour) = state.awaiting_frame.take() {
                 state.colour = colour;
                 state.paint(qh);

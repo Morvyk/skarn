@@ -279,3 +279,38 @@ scenario! {
         client_cursor_at_scale(true, 48, 2)
     }
 }
+
+scenario! {
+    /// RD-7: a commit that changes nothing on screen still gets its frame callback and its
+    /// presentation feedback, the pointer still. A client that paces itself on them (a browser
+    /// waits for the feedback of a frame before it draws the next) would otherwise stop until
+    /// something else made the output draw, which is the pointer moving.
+    fn rd7_a_commit_that_changes_nothing_still_gets_its_feedback() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let (mut client, window) = open(&s, "rd-feedback", &[]);
+        let (x, y) = middle(&window);
+        s.ctl().pointer_move(x, y);
+        s.ctl().wait_idle();
+        for round in 0..5 {
+            let before = client.json_lines().len();
+            client.send_line("feedback");
+            let seen = |lines: &[serde_json::Value], what: &str| {
+                lines.iter().skip(before).any(|line| line["event"] == what)
+            };
+            let deadline = Instant::now() + BOUND;
+            while Instant::now() < deadline {
+                let lines = client.json_lines();
+                if seen(&lines, "frame-done") && seen(&lines, "feedback") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lines = client.json_lines();
+            assert!(seen(&lines, "frame-done"), "round {round}: no frame callback within {BOUND:?} without motion");
+            assert!(seen(&lines, "feedback"), "round {round}: no presentation feedback within {BOUND:?} without motion");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+}
