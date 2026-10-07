@@ -563,7 +563,7 @@ fn a_device_that_goes_takes_its_expansion_with_it() {
 
 // ---- the pairing card (BT.3) ----
 
-use skarn_panel_proto::panel::{BtPrompt, BtPromptKind, PromptId, PromptRef};
+use skarn_panel_proto::panel::{BtPromptKind, PromptId, PromptRef};
 
 fn with_prompt(kind: BtPromptKind, local: bool) -> Vec<Object> {
     let mut objects = fixtures_bt::objects();

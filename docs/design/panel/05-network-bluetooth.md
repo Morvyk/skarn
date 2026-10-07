@@ -1748,3 +1748,82 @@ Tests: yes, `e2e/tests/panel.rs` (the first panel scenario, PN-50, PN-55) and th
 `EACCES`. The harness therefore sets `SKARN_PANEL_DUMPABLE=1`, which skips the hardening; the
 binary test `the_helper_is_not_dumpable_unless_the_seam_says_so` checks both modes (and that
 `comm`, `stat`, `status` and `cmdline` stay readable).
+
+## BT log
+
+What the Bluetooth lane (BT.1 helper and `FakeBluez`, BT.2 popup, BT.3 agent and pairing) built, and
+where it differs from the text above.
+
+**Built as designed:** `FakeBluez` (`testkit/src/bluez.rs`: adapters, devices, per-caller discovery
+sessions that end with their caller, scripted pairing for every agent method, `stop`/`start_again`,
+rfkill file, `RSSI` and error names as BlueZ spells them; interface XML written by hand, none
+copied); the helper service (`services/bluetooth/{mod, model, discovery, hardware, requests, bluez,
+agent}.rs`) with presence by `NameOwnerChanged` and a retry back-off, the model of the shared object
+cache, the discovery lifecycle on a pure state machine (open starts, close stops after 1.5 s, the
+cap, locked, pairing, adapter changes), the 45 s freshness rule, the 5 dB RSSI throttle, power with
+rfkill unblock first, connect/disconnect/forget/trust/pair, failure mapping and one
+`BtAttemptFailed` per attempt; the pairing agent (`Agent1` at `/org/skarn/panel/agent`, registered
+with `KeyboardDisplay` then `DisplayYesNo`, default agent, held calls, queue of one shown and three
+waiting, replacement per device, 55 s timeout, `Cancel`, locked-session refusal); the popup and the
+pairing card (`src/panel/bluetooth/`); the comparators (`sort.rs`, with the table of 5.1); the
+secrets path (the typed PIN or passkey is a `Secret` from the field to the one D-Bus reply;
+`PromptSecret` for a prompt that is gone is dropped and logged without content); 13 helper test
+groups against the fake (`panel-helper/tests/bluetooth.rs`), the e2e scenarios NB-10 to NB-16.
+
+**Differences and decisions**
+
+* **`named`** also treats a *Name* that is only the address (dashes or colons, any case) as
+  unnamed, not just the alias; "Name present and non-empty" alone would have listed such a device
+  among the named ones.
+* **Which unpaired devices are listed:** only while our scan runs, only if heard of within 45 s, where
+  "heard of" is an `InterfacesAdded`, any property change, or, when the scan starts, an RSSI BlueZ
+  still holds. Devices with an operation or a prompt are always listed (the prompt names them).
+* **`BtScan { on: false }`** stops the scan and keeps it stopped (`scan_capped`) until "Scan again"
+  or the popup closing and opening again.
+* **A discovery session of ours is stopped when a pairing starts** and started again afterwards,
+  as the wizard does; `StartDiscovery` answering `InProgress` counts as holding the session.
+* **Only the prompt that shows is replicated** (`BtPrompt`); the waiting ones are queued in the
+  helper, with their timers running.
+* **A display prompt ends with its pairing** (the helper removes prompts of a device when its
+  operation finishes), or on `Cancel()`, or after 55 s. Closing one with the card's Cancel calls
+  `CancelPairing`.
+* **The agent only serves the owner of `org.bluez`** (its unique name, read at each start): a call
+  from any other connection is rejected. Accept and trust sets `Trusted` from the agent.
+* **`[panel.bluetooth] settings_command`** exists (the design only lists it for the network table, the
+  brief for both): `""` is `blueman-manager` when installed, else the button is hidden; a named
+  command shows the button without a lookup. In the settings inventory, `config.example.toml` and
+  `PANEL.md`.
+* **The airplane button** in the header sends `NetSetAirplane`, which routes to the Network service
+  (it writes `RFKILL_OP_CHANGE_ALL` for Wi-Fi, Bluetooth and mobile data): the button is shown only
+  while that service is `Ready`. The Bluetooth switch clears a soft block by itself (a write of the
+  Bluetooth type), which NB-15 covers.
+* **Idle cost:** the header's "Searching for devices..." is static text; only a device with an
+  operation under way shows a spinner, and only that animates (every 100 ms), so an open popup that
+  is scanning repaints nothing by itself. A typed PIN's 30 s idle clear is asked for with
+  `next_change`.
+* **No tooltips inside the popup:** the host names tooltips only for bar widgets; the bar button's
+  tooltip lists the connected devices with batteries and, while a prompt waits, names it first.
+* **A prompt-opened popup closes on an outside click** (`Dismiss::Outside`, the host's only mode for
+  popups today); the prompt stays with the helper and the button's dot stays lit, and the card is
+  there again when the popup is reopened. `KeyboardMode::OnClick` is set from the prompt that was
+  waiting when the popup opened (also for a popup the user opened by hand meanwhile, which is safe).
+  The popup opens by itself once per prompt id, only with no other popup open, an unlocked session
+  and a bar.
+* **Failure notifications** go through `Skarn::notify` while the popup is closed, one per event; the
+  helper raises one event per attempt, so the "at most one per 5 s" rule is not repeated in Skarn.
+* **The subtitle** does not say "Connected" (the section heading does, as KDE's rows); a failed
+  attempt shows its words in the subtitle and a red alert glyph.
+* **Rows are one focus stop each**; the action button is a hit, not a stop (Enter on the row does
+  what the button does).
+* **Test seams added:** `bluetooth::Timing` / `spec_with` (grace, freshness, retry, scan cap, prompt
+  timeout), `FakeBluez::set_display_delay`, and the tests' global tracing sink for the log-grep.
+* **NB-0a/NB-0b** and the NB.0 stub test (`serve.rs`) were adjusted for a real service: with no system
+  bus the Bluetooth service reports `NoSystemBus` and publishes a status object.
+
+**Not verified here (needs the real machine; `docs/NETBT-TTY-CHECKLIST.md` BT1 to BT18):** the
+real bluetoothd's RSSI throttling and device expiry, `Device1.Pair()` with real devices and every
+agent method on real hardware, whether a real bluetoothd accepts `KeyboardDisplay` and
+`RequestDefaultAgent` next to Blueman or `bluetoothctl`, `StartDiscovery` called twice by one caller
+(the fake answers `InProgress`), the helper's reading of the real `/dev/rfkill` as a pollable
+device (the seam file path is tested with inotify; the device path with `AsyncFd` is not), what
+BlueZ does with `Powered = true` right after the soft unblock, and blueman-manager's start.
