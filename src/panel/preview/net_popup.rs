@@ -22,8 +22,8 @@ use crate::panel::{
 use skarn_panel_proto::{
     common::Unavailable,
     panel::{
-        AgentState, AgentWhy, Airplane, ConnState, Connectivity, Domain, NetFailure, NetRow, NetRowId, NetStatus,
-        Object, PrimaryLink, Service, ServiceState, WifiRadio, WifiSecurity,
+        AgentState, AgentWhy, Airplane, ConnState, Connectivity, Domain, NetFailure, NetPrompt, NetRow, NetRowId,
+        NetStatus, Object, PrimaryLink, PromptId, SecretKind, Service, ServiceState, WifiRadio, WifiSecurity,
     },
 };
 
@@ -37,12 +37,16 @@ struct Spec {
     /// Rows to open (clicked) in order, then widgets to click.
     open_rows: Vec<NetRowId>,
     click: Vec<WidgetId>,
+    /// Text pasted into the field the clicks focused.
+    paste: Option<&'static str>,
     /// `(anchor key, expected label)`; a `None` label only needs the anchor to be there.
     anchors: Vec<(&'static str, Option<&'static str>)>,
     /// Anchors that must not be there.
     absent: Vec<&'static str>,
     /// Whether the popup is open (the bar scene is not).
     popup: bool,
+    /// A row is cut by the scroll viewport's edge: its primitives outside it make no element.
+    cut: bool,
 }
 
 impl Spec {
@@ -54,9 +58,11 @@ impl Spec {
             stale: false,
             open_rows: Vec::new(),
             click: Vec::new(),
+            paste: None,
             anchors: Vec::new(),
             absent: Vec::new(),
             popup: true,
+            cut: false,
         }
     }
 }
@@ -83,6 +89,7 @@ pub(crate) fn run(
 
     let mut details = Spec::new("panel-net-details", full.clone());
     details.open_rows = vec![NetRowId(1)];
+    details.cut = true;
     details.anchors = vec![
         ("network:row:5", Some("Wired connection 1 · Connected · 1 Gbit/s")),
         ("network:row:1", Some("HomeNet · Connected · 866 Mbit/s")),
@@ -219,7 +226,7 @@ pub(crate) fn run(
     stale.anchors = vec![("network:row:1", Some("HomeNet · Connected · 866 Mbit/s"))];
 
     let mut bar = Spec::new("panel-net-bar", {
-        let mut objects = full;
+        let mut objects = full.clone();
         objects[0] = Object::NetStatus(NetStatus {
             connectivity: Connectivity::Limited,
             ..NetStatus {
@@ -232,8 +239,58 @@ pub(crate) fn run(
     bar.popup = false;
     bar.anchors = vec![("network", Some("wifi"))];
 
+    // The password card: asked for a first connection, with a password that is too short; and
+    // NetworkManager asking again after a wrong one, with a password long enough.
+    let mut password = Spec::new("panel-net-password", full.clone());
+    password.click = vec![popup::action_widget(NetRowId(3))];
+    password.paste = Some("abc");
+    password.anchors = vec![
+        (
+            "network:prompt",
+            Some("Password for Neighbour · Type the password, then press Enter"),
+        ),
+        ("network:prompt:field", Some("•••")),
+        ("network:prompt:connect", None),
+        ("network:prompt:cancel", None),
+    ];
+    let mut retry = Spec::new("panel-net-password-retry", {
+        let mut objects = full.clone();
+        objects.push(Object::NetPrompt(NetPrompt {
+            id: PromptId(1),
+            row: Some(NetRowId(3)),
+            name: "Neighbour".into(),
+            kind: SecretKind::WifiPsk,
+            retry: true,
+            expires_in_s: 100,
+        }));
+        objects
+    });
+    retry.paste = Some("not-the-password");
+    retry.anchors = vec![
+        (
+            "network:prompt",
+            Some("Password for Neighbour · Wrong password, try again"),
+        ),
+        ("network:prompt:field", Some("••••••••••••••••")),
+    ];
+    let mut hidden = Spec::new("panel-net-hidden", full.clone());
+    hidden.click = vec![popup::HIDDEN_BUTTON];
+    hidden.paste = Some("Ghost");
+    hidden.anchors = vec![
+        ("network:hidden:ssid", Some("Ghost")),
+        ("network:hidden:security:wpa", None),
+        ("network:hidden:field", None),
+        ("network:hidden:connect", None),
+        ("network:back", None),
+    ];
+    hidden.absent = vec!["network:row:1"];
+
     for spec in [
         list,
+        details,
+        password,
+        retry,
+        hidden,
         failed,
         saved,
         portal,
@@ -248,6 +305,16 @@ pub(crate) fn run(
         scene(renderer, decorations, output, dir, report, spec)?;
     }
     Ok(())
+}
+
+/// `text` pasted into the focused field of the open popup.
+fn paste(scene: &mut BarScene, popup_surface: ShellId, text: &str) {
+    let ui = &mut scene.ui;
+    let cx = ui.world.cx(fixtures::OUTPUT, Some(NETWORK));
+    if let Some(open) = ui.popup.as_mut() {
+        open.popup.paste(&cx, text.to_owned());
+    }
+    ui.bump(&mut scene.host, popup_surface);
 }
 
 /// A click on `widget` of the open popup.
@@ -313,6 +380,7 @@ fn scene(
     let mut popup_surface = None;
     if spec.popup {
         let surface = scene.open_popup(PopupId::Network);
+        scene.ui.bump(&mut scene.host, surface);
         scene.settle(&mut deco);
         // The popup was made from the component's view, which is the model's.
         for row in &spec.open_rows {
@@ -321,6 +389,10 @@ fn scene(
         }
         for widget in &spec.click {
             click(&mut scene, surface, *widget);
+            scene.settle(&mut deco);
+        }
+        if let Some(text) = spec.paste {
+            paste(&mut scene, surface, text);
             scene.settle(&mut deco);
         }
         surfaces.push(surface);
@@ -332,7 +404,7 @@ fn scene(
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
     report.check(
         &format!("{name}: elements"),
-        whole,
+        whole || spec.cut,
         "one element per primitive but missing icons",
     );
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);

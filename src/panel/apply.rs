@@ -642,6 +642,8 @@ impl Skarn {
         if let Some(bar) = bar {
             ui.bump(&mut self.panel.host, bar);
         }
+        // A popup that wants a field focused as it opens (a prompt's password card) gets it.
+        ui.bump(&mut self.panel.host, surface);
         // CMP.13: what it wants done as it opens.
         let intents = match ui.popup.as_mut() {
             Some(open) => {

@@ -115,6 +115,14 @@ pub fn row_widget(id: NetRowId) -> WidgetId {
     part_of(ROW, id.0)
 }
 
+/// A row's button (Connect, Disconnect, Cancel): for the preview's scenes.
+pub fn action_widget(id: NetRowId) -> WidgetId {
+    part_of(ACTION, id.0)
+}
+
+/// The footer's "Connect to hidden network" button: for the preview's scenes.
+pub const HIDDEN_BUTTON: WidgetId = HIDDEN;
+
 /// The footer's "Saved networks" button: for the preview's scenes.
 pub const SAVED_BUTTON: WidgetId = SAVED;
 
@@ -222,6 +230,8 @@ pub struct NetworkPopup {
     /// The password card and the hidden-network form.
     form: Form,
     keyboard: KeyboardMode,
+    /// The scroll viewport's top and bottom at the last list layout: what is outside it is not drawn.
+    view_y: Cell<(i32, i32)>,
 }
 
 /// What the password card is for.
@@ -285,6 +295,11 @@ fn row_glyph(row: &NetRow, device: Option<&NetDevice>, frame: usize) -> &'static
 
 impl NetworkPopup {
     pub fn new(open: Rc<Cell<bool>>, view: NetView, keyboard: KeyboardMode) -> NetworkPopup {
+        let form = Form::default();
+        if !view.prompts.is_empty() {
+            // Opened by a prompt: the field is waiting for the password.
+            form.focus_field();
+        }
         NetworkPopup {
             open,
             view,
@@ -294,8 +309,9 @@ impl NetworkPopup {
             confirm: None,
             parts: RefCell::default(),
             focus: Cell::new(None),
-            form: Form::default(),
+            form,
             keyboard,
+            view_y: Cell::new((i32::MIN, i32::MAX)),
         }
     }
 
@@ -887,7 +903,12 @@ impl NetworkPopup {
         let value_x = x + DETAIL_LABEL_W;
         let value_w = width - PAD - ROW_PADDING - value_x;
         let mut at = y + DETAIL_PAD;
+        let (view_top, view_bottom) = self.view_y.get();
         for (index, detail) in lines.iter().enumerate() {
+            if at + DETAIL_LINE <= view_top || at >= view_bottom {
+                at += DETAIL_LINE;
+                continue;
+            }
             let id = part_of(DETAIL, row.id.0 * 64 + index as u64);
             draw.frame.text(
                 (id, 0),
@@ -921,8 +942,11 @@ impl NetworkPopup {
             at += DETAIL_LINE;
         }
         let mut height = 2 * DETAIL_PAD + lines.len() as i32 * DETAIL_LINE;
+        let controls_in_view = at + 4 + BUTTON_H > view_top && at + 4 < view_bottom;
         match self.controls(row, draw.cx) {
             Controls::None => {}
+            Controls::Settings if !controls_in_view => height += CONTROLS_H,
+            Controls::Known if !controls_in_view => height += CONTROLS_H,
             Controls::Settings => {
                 let id = part_of(ROW_SETTINGS, row.id.0);
                 button(
@@ -1087,6 +1111,7 @@ impl NetworkPopup {
             };
             let mut y = top;
             let (view_top, view_bottom) = (viewport.loc.y, viewport.loc.y + viewport.size.h);
+            self.view_y.set((view_top, view_bottom));
             for item in items {
                 // Only what is in view is drawn (an element per primitive, and nothing cut away).
                 let height = match item {
@@ -1275,7 +1300,7 @@ impl NetworkPopup {
     // ---- the footer --------------------------------------------------------------------------
 
     fn footer(&self, draw: &mut Draw<'_, '_>, y: i32, width: i32) {
-        let r = rect(PAD, y + (FOOTER_H - BUTTON_H) / 2, 168, BUTTON_H);
+        let r = rect(PAD, y + (FOOTER_H - BUTTON_H) / 2, 140, BUTTON_H);
         button(
             draw.frame,
             &draw.ctx,
@@ -1287,9 +1312,9 @@ impl NetworkPopup {
         );
         self.note(Part::SavedPage, SAVED);
         let hidden = rect(
-            PAD + 168 + 8,
+            PAD + 140 + 8,
             y + (FOOTER_H - BUTTON_H) / 2,
-            width - 2 * PAD - 168 - 8,
+            width - 2 * PAD - 140 - 8,
             BUTTON_H,
         );
         button(
