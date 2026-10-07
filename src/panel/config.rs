@@ -290,12 +290,13 @@ impl PanelConfig {
                 self.network.settings_command.as_str()
             ),
             format!(
-                "panel.bluetooth: enable={} show_in_bar={} agent={} scan_timeout_seconds={} hide_unnamed={}",
+                "panel.bluetooth: enable={} show_in_bar={} agent={} scan_timeout_seconds={} hide_unnamed={} settings_command={:?}",
                 self.bluetooth.enable,
                 self.bluetooth.show_in_bar.as_str(),
                 self.bluetooth.agent,
                 self.bluetooth.scan_timeout_seconds,
-                self.bluetooth.hide_unnamed
+                self.bluetooth.hide_unnamed,
+                self.bluetooth.settings_command.as_str()
             ),
             format!("panel.system_monitor: gpu={}", self.system_monitor.gpu.as_str()),
         ]
@@ -1239,6 +1240,9 @@ pub struct BluetoothConfig {
     /// Hide devices BlueZ knows only by their address (KDE's behaviour) instead of listing them
     /// below the named ones.
     pub hide_unnamed: bool,
+    /// The "Bluetooth settings" button's command as shell words; `""` is `blueman-manager` when it
+    /// is installed (the button is hidden when it is not).
+    pub settings_command: SettingsCommand,
 }
 
 impl Default for BluetoothConfig {
@@ -1249,6 +1253,7 @@ impl Default for BluetoothConfig {
             agent: true,
             scan_timeout_seconds: 600,
             hide_unnamed: false,
+            settings_command: SettingsCommand::default(),
         }
     }
 }
@@ -1263,6 +1268,9 @@ pub struct SettingsCommand(String);
 /// What the "Network settings" button runs when `settings_command` is empty.
 pub const DEFAULT_SETTINGS_COMMAND: &str = "nm-connection-editor";
 
+/// What the "Bluetooth settings" button runs when `[panel.bluetooth] settings_command` is empty.
+pub const DEFAULT_BLUETOOTH_SETTINGS_COMMAND: &str = "blueman-manager";
+
 impl SettingsCommand {
     /// The command as written.
     pub fn as_str(&self) -> &str {
@@ -1274,6 +1282,14 @@ impl SettingsCommand {
         match shell_words(&self.0) {
             Ok(words) if !words.is_empty() => words,
             _ => vec![DEFAULT_SETTINGS_COMMAND.to_owned()],
+        }
+    }
+
+    /// The program and its arguments; `default` when none is configured.
+    pub fn argv_or(&self, default: &str) -> Vec<String> {
+        match shell_words(&self.0) {
+            Ok(words) if !words.is_empty() => words,
+            _ => vec![default.to_owned()],
         }
     }
 
@@ -1403,7 +1419,7 @@ pub struct PanelConfigDiff {
     pub launcher: bool,
     /// What the components read when they next need it: the toasts' timing
     /// (`toast_min_seconds`, `toast_max_seconds`, `honour_app_timeout`, `critical_in_dnd`),
-    /// `[panel.mixer]`, `[panel.network] settings_command`, `[panel.bluetooth] hide_unnamed`,
+    /// `[panel.mixer]`, `[panel.network] settings_command`, `[panel.bluetooth] hide_unnamed` and `settings_command`,
     /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
     /// filters offers before the helper sees them, A21).
     pub components: bool,
@@ -1531,6 +1547,7 @@ fn component_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
         &panel.mixer,
         &panel.network.settings_command,
         panel.bluetooth.hide_unnamed,
+        &panel.bluetooth.settings_command,
         panel.wallpaper.fill,
         panel.wallpaper.transition_ms,
         &panel.clipboard.ignore_apps,
@@ -1653,7 +1670,7 @@ mod tests {
                 "network": {"enable": true, "show_in_bar": "auto", "scan_seconds": 10, "agent": true,
                             "settings_command": ""},
                 "bluetooth": {"enable": true, "show_in_bar": "auto", "agent": true, "scan_timeout_seconds": 600,
-                              "hide_unnamed": false},
+                              "hide_unnamed": false, "settings_command": ""},
                 "system_monitor": {"gpu": "auto"},
                 "effects": effects
             })
@@ -2065,6 +2082,7 @@ show_in_bar = "never"
 agent = false
 scan_timeout_seconds = 3600
 hide_unnamed = true
+settings_command = "blueman-manager --tray"
 
 [panel.system_monitor]
 gpu = "nvidia"
@@ -2491,6 +2509,7 @@ gpu = "nvidia"
             (&[("panel.bluetooth.agent", json!(false))], "helper"),
             (&[("panel.bluetooth.scan_timeout_seconds", json!(120))], "helper"),
             (&[("panel.bluetooth.hide_unnamed", json!(true))], "components"),
+            (&[("panel.bluetooth.settings_command", json!("blueman-manager"))], "components"),
             (&[("decorations.icon_theme", json!("Papirus"))], "helper"),
             (&[("lock.lock_on_sleep", json!(false))], "helper"),
             (&[("lock.lock_on_logind_request", json!(false))], "helper"),

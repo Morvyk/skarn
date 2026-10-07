@@ -118,13 +118,20 @@ impl Skarn {
         }
         self.panel_apply_intents(intents, None);
         self.panel_toasts_model_changed();
+        // A Bluetooth prompt a nearby device caused opens the popup (bt_* block).
+        if changed.contains(skarn_panel_proto::common::DomainSet::BLUETOOTH) {
+            self.panel_bt_prompt_open();
+        }
         // The lock screen's (CMP.14): logind's `Lock`, the sleep notice, the unlock attempts.
         self.panel_lock_events(&events);
         // The polkit dialog's (CMP.15): a request to show, PAM's prompts, the results.
         self.panel_polkit_events(&events);
         for event in events {
-            if let PanelEvent::NotificationArrived { id, replaced } = event {
-                self.panel_notification_arrived(id, replaced);
+            match event {
+                PanelEvent::NotificationArrived { id, replaced } => self.panel_notification_arrived(id, replaced),
+                // The Bluetooth popup says it itself while it is open (bt_* block).
+                PanelEvent::BtAttemptFailed { name, op, failure } => self.panel_bt_attempt_failed(&name, op, &failure),
+                _ => {}
             }
         }
         self.panel_apply();
@@ -540,7 +547,12 @@ impl Skarn {
 
     /// Opens popup `id` above `origin` on `output`, or closes it if it is the open one there.
     /// False when no component has that popup (it is closed only).
-    fn panel_toggle_popup(&mut self, id: &PopupId, output: &str, origin: Option<(ShellId, WidgetId)>) -> bool {
+    pub(crate) fn panel_toggle_popup(
+        &mut self,
+        id: &PopupId,
+        output: &str,
+        origin: Option<(ShellId, WidgetId)>,
+    ) -> bool {
         let same = self
             .panel
             .ui
@@ -1102,10 +1114,7 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("the panel's actions");
-        for (action, feature) in [
-            (r#"{"volume":"+5"}"#, "audio"),
-            (r#"{"toggle-mute":"input"}"#, "audio"),
-        ] {
+        for (action, feature) in [(r#"{"volume":"+5"}"#, "audio"), (r#"{"toggle-mute":"input"}"#, "audio")] {
             let action: Action = action.parse().unwrap();
             let err = run(&mut h, &action).unwrap_err();
             assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported, "{action}");

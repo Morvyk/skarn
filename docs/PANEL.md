@@ -219,7 +219,49 @@ hide them and tune them ([the keys below](#panelnetwork)); the design is
   for that reason: `/proc/<pid>/environ` and its memory are hidden from your other processes, while
   `comm`, `stat` and `status` stay readable.
 
-Until the packages that build the popups' lists land, the popups show the state card only.
+#### The Bluetooth popup
+
+A 400 px card above the button, drawn from the helper's view of BlueZ (`org.bluez`):
+
+* **Header.** The Bluetooth switch (with the adapter's name and `hciN` under it), what the scan is
+  doing ("Searching for devices..." while the popup holds a discovery session, a **Scan again**
+  button once the cap ended it), an airplane button when rfkill is readable and the Network service
+  is running (it switches Wi-Fi, Bluetooth and mobile data together), and the **Bluetooth settings**
+  button, which runs `[panel.bluetooth] settings_command` (blueman-manager when it is installed;
+  hidden when nothing is). A line under it says when pairing requests are handled by another
+  program (`agent = false`, or another agent holds the default).
+* **Lists.** *Connected*, then *Paired devices* (connected first, then by name, case-insensitive),
+  then *Nearby devices*, which update while the popup is open: devices with a name first, then, below
+  a divider ("Unnamed devices (n)"), the ones BlueZ knows only by their address (`hide_unnamed = true`
+  hides those, as KDE does); each group by signal, strongest first. A nearby device that has not been
+  heard of for 45 s leaves the list. Blocked devices are never listed.
+* **Rows.** A glyph for the kind of device (computer, phone, headphones, headset, audio device,
+  keyboard, mouse, game controller, drawing tablet, camera, printer, scanner, watch and other
+  wearables, health devices, toys, modems, network devices), the name, and under it the kind, the
+  battery when BlueZ reports one ("80% battery") and, for a nearby device, the signal. The button at
+  the right is the default action: **Connect**, **Disconnect** or **Pair**; a spinner stands in for it
+  while an attempt runs, and a failed attempt says why in the subtitle with a red mark. A click on the
+  row opens its details (address, adapter, services, the **Trust** switch and **Forget**, which asks
+  first); Enter does the default action, Right and Left open and close the details, Delete asks to
+  forget, Escape closes the question, then the details, then the popup.
+* **Pairing.** Pairing a device starts from its Pair button; the popup becomes a card: for numeric
+  comparison the six digits and "Make sure this code is shown on the device" with **Cancel** and
+  **Pair**; for a PIN or a passkey a masked field (a dot per character, paste allowed, zeroed after 30 s
+  without a key) and **Pair**; for a keyboard, the code to type on it with dots for the digits already
+  typed. When it works the device is trusted and connected, as KDE does. A request that a nearby
+  device starts (a phone pairing with the computer, or a paired device asking for a service) **opens
+  the popup by itself without taking the keyboard** (no key you type into another window can land in
+  it; click the card to use the keyboard there) with Reject, Accept and Accept and trust; the
+  button shows a dot while a request waits. An unanswered request is rejected after 55 seconds, and
+  none is shown while the session is locked.
+* **Discovery** runs only while the popup is open (the helper stops 1.5 s after it closes), on the
+  first powered adapter, for at most `scan_timeout_seconds`, and BlueZ ends it by itself if the helper
+  dies. Skarn never starts `bluetoothd`: without it the card says so and offers
+  `systemctl enable --now bluetooth` to copy.
+* **A failed attempt** while the popup is closed raises one notification ("Could not connect to
+  ..."); a successful one raises none.
+* The popup's tooltips (hovering the bar button) list the connected devices with their batteries;
+  there are no tooltips inside the popup.
 
 ### Clock and calendar
 
@@ -486,6 +528,7 @@ The Bluetooth button and popup, and BlueZ's client and pairing agent in the help
 | `agent` | `true` | register the pairing agent and ask to be the default one, so that a phone's pairing request reaches the popup; `false` leaves pairing to another program (Blueman); applies on reload |
 | `scan_timeout_seconds` | `600` | the longest one open popup scans for devices, 30 to 3600, or 0 until the popup closes; then "Scan again" |
 | `hide_unnamed` | `false` | `true` hides devices BlueZ knows only by their address (KDE's behaviour); `false` lists them below the named ones |
+| `settings_command` | `""` | what the popup's "Bluetooth settings" button runs, as shell words; `""` is `blueman-manager` when it is installed, and the button is hidden when it is not |
 
 ### `[panel.system_monitor]`
 
@@ -798,6 +841,9 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 | The right password is refused | the service checks the account with `pam_unix`: try `su` with the same password; a custom `pam_service` or `pam_config_dir` is checked as it is written |
 | Authentication service restarting | skarn-auth was killed; it returns in a second or two and the field resumes; the lock never opens by itself |
 | No polkit dialog | another agent is registered (the control centre says so), you are not in a logind session, or `polkit_agent = false` |
+| "The Bluetooth service is not running" or "Bluetooth is not installed" | `systemctl enable --now bluetooth` (and install `bluez` and `bluez-utils`); Skarn never starts the daemon |
+| No Bluetooth pairing request reaches the popup | another agent (Blueman, `bluetoothctl`'s) is the default, or `[panel.bluetooth] agent = false`: the popup says "handled by another program" |
+| The Bluetooth switch does nothing | a hardware switch is off (the card says so); a soft block is cleared by the switch through `/dev/rfkill` (the session user needs write access, which logind's ACL gives) |
 | No volume, "Audio unavailable" | no PipeWire on the session, or the helper cannot reach it; `volume` and `toggle-mute` answer `unsupported` (`audio`) |
 | The weather says to set a place, or is stale | no place, coordinates or IP lookup; or no `curl`, no network, or `SKARN_PANEL_OFFLINE` set |
 | The calendar starts on Monday whatever I set | `first_weekday` is not honoured yet |

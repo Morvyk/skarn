@@ -10,6 +10,7 @@ use skarn_panel_proto::{
     panel::{BtAdapter, BtDevice, BtPrompt, BtStatus, Domain},
 };
 
+use super::sort;
 use crate::panel::core::model::PanelModel;
 
 /// The `Bluetooth` domain as the component draws from it.
@@ -50,6 +51,13 @@ impl BtView {
     /// The devices that are connected.
     pub fn connected(&self) -> usize {
         self.devices.iter().filter(|device| device.connected).count()
+    }
+
+    /// The devices that are connected, by name.
+    pub fn connected_devices(&self) -> Vec<&BtDevice> {
+        let mut devices: Vec<&BtDevice> = self.devices.iter().filter(|device| device.connected).collect();
+        devices.sort_by(|a, b| sort::paired_compare(a, b));
+        devices
     }
 
     /// Whether any adapter is powered.

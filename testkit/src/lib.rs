@@ -11,9 +11,8 @@
 //!   into a sink.
 //! * The fakes: [`FakeLogind`] and [`FakePolkit`] (system bus), [`FakeAgentHelper`] (polkit's
 //!   agent-helper socket), [`FakeSniItem`] (a tray item with its menu), [`FakeMpris`] (a media
-//!   player) and [`NotifyClient`] (an application sending notifications). [`bluez`] and
-//!   [`networkmanager`] are the places of `org.bluez` and NetworkManager's fakes (packages BT.1
-//!   and NET.1); until then they hold the names and the real-bus guard.
+//!   player) and [`NotifyClient`] (an application sending notifications), and [`FakeBluez`] (`org.bluez`,
+//!   package BT.1; [`networkmanager`] is the place of NetworkManager's fake, package NET.1).
 //!
 //! Every fake runs its own zbus connection on a tokio runtime of its own, records what it
 //! receives in order (as text that never contains a secret), and goes away with its bus names
@@ -45,6 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use agent_helper::{FakeAgentHelper, HelperSession, HelperVerdict};
+pub use bluez::{AdapterSpec, DeviceSpec, DeviceView, FakeBluez, PairScript};
 pub use bus::{BusKind, BusOptions, PrivateBus, RealSystemBus, refuse_real_system_bus};
 pub use logind::{FakeLogind, Inhibitor};
 pub use mpris::{FakeMpris, MprisOptions};

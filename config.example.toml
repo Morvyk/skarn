@@ -1116,6 +1116,10 @@ scan_timeout_seconds = 600
 # in the nearby list. true hides them (KDE's behaviour).
 hide_unnamed = false
 
+# What the popup's "Bluetooth settings" button runs, as shell words. "" is
+# blueman-manager when it is installed; the button is hidden when it is not.
+settings_command = ""
+
 
 # ---------------------------------------------------------------------------
 # [panel.system_monitor]: the control centre's system readings.

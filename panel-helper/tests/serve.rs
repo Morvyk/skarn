@@ -483,6 +483,11 @@ fn the_network_and_bluetooth_stubs_publish_their_state() {
         let Some(ServiceState::Unavailable { reason, detail }) = state else {
             panic!("{service:?}: {states:?}");
         };
+        if service == Service::Bluetooth {
+            // BT.1: a real service; this helper has no system bus.
+            assert_eq!(*reason, Unavailable::NoSystemBus);
+            continue;
+        }
         assert_eq!(*reason, Unavailable::Failed);
         assert!(detail.contains("not implemented"), "{detail}");
     }
@@ -508,9 +513,8 @@ fn the_network_and_bluetooth_stubs_publish_their_state() {
     ] {
         helper.send(ToHelper::Request { req, body });
         let reply = loop {
-            match helper.recv() {
-                ToSkarn::Done { .. } => {}
-                other => break other,
+            if let reply @ ToSkarn::Reply { .. } = helper.recv() {
+                break reply;
             }
         };
         assert_eq!(
