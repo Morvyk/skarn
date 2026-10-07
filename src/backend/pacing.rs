@@ -1,0 +1,578 @@
+//! Frame pacing: when the render that follows a page flip starts, why the pointer image was
+//! refused the cursor plane, and the once-a-second `skarn::frames` summary an output writes
+//! while it draws.
+//!
+//! # The render after a flip
+//!
+//! A frame is queued as soon as it is rendered and the display shows it at the next vblank, so a
+//! render must be *done* before that vblank to be shown at it. The render after a flip used to
+//! start at a fixed 0.6 of a frame, which leaves 1.7 ms at 240 Hz: a render that costs more
+//! (building the element list, the damage, the frame callbacks and the atomic commit of a 4K
+//! output) is committed after the vblank and shown at the one after, and since the next render
+//! only starts after that flip, the output settles at every second or fourth vblank: 120 or 60
+//! frames a second, which is a pointer that moves at 60 Hz on a 240 Hz display. [`Cost`] keeps
+//! what a render of the output recently took (from the timer to the committed frame) and
+//! [`repaint_delay`] starts it that much (and a margin) before the next vblank, never later than
+//! the 0.6 it always had and never before the vblank that has just passed.
+//!
+//! # The summary
+//!
+//! `RUST_LOG=skarn::frames=debug` writes one line per output per second while it draws (nothing
+//! while it is idle): the display's refresh rate, how many frames the display showed (`flips`),
+//! how many renders ran and how they ended, how many of the frames only moved the pointer on the
+//! cursor plane (`cursor_plane_only`), the pointer motion events that arrived, the time between
+//! flips, what a render cost, the flips that came a frame late, the vblanks the throttle held
+//! back, and when the pointer was drawn but kept off the cursor plane, why ([`cursor_refusal`]).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::damage::{Primary, Wake};
+
+/// The latest the render after a flip starts, as a fraction of a frame after the flip: time for
+/// the clients that answer the frame callbacks to commit before the render looks.
+pub const LATEST_START: f64 = 0.6;
+
+/// The time the render is started ahead of what it is expected to cost, for the commit that
+/// follows it and the timer's own lateness.
+pub const MARGIN: Duration = Duration::from_micros(500);
+
+/// How many times the estimated cost is kept free before the vblank.
+const HEADROOM: f64 = 1.5;
+
+/// How long a window of the summary is.
+pub const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
+
+static POINTER_MOTION: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a pointer motion event (for the summary: how many arrive in a second).
+pub fn count_pointer_motion() {
+    POINTER_MOTION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What a render of one output recently took, from the moment its timer fired to the frame
+/// being committed: a rise is taken at once, a fall slowly, so one cheap frame in a run of
+/// expensive ones does not make the next render late.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    estimate: Duration,
+}
+
+impl Cost {
+    /// Takes a render that took `sample` into account.
+    pub fn record(&mut self, sample: Duration) {
+        self.estimate = if sample >= self.estimate {
+            sample
+        } else {
+            (self.estimate * 7 + sample) / 8
+        };
+    }
+
+    /// What the next render is expected to take.
+    pub fn estimate(&self) -> Duration {
+        self.estimate
+    }
+}
+
+/// How long after a flip (`since_vblank` ago) the next render starts, for a display that shows a
+/// frame every `frame` and a render that is expected to take `cost`: late enough that what the
+/// clients commit in answer to the flip makes it ([`LATEST_START`] of a frame after the flip
+/// at the most), early enough that the frame is committed before the next vblank, and never in
+/// the past (zero: now).
+pub fn repaint_delay(frame: Duration, cost: Duration, since_vblank: Duration) -> Duration {
+    let latest = frame.mul_f64(LATEST_START);
+    let lead = cost.mul_f64(HEADROOM) + MARGIN;
+    let start = latest.min(frame.saturating_sub(lead));
+    start.saturating_sub(since_vblank.min(frame))
+}
+
+/// Why the pointer image was drawn into the primary plane instead of going on the cursor plane;
+/// what the frame can tell of it (the DRM compositor's own refusals are logged by Smithay at
+/// `info`, `failed to test cursor plane`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorRefusal {
+    /// Direct scanout is off (`SKARN_DISABLE_DIRECT_SCANOUT`, the display brightness scene).
+    PlanesOff,
+    /// The image is not drawn at its pixel size at the output's scale, which the plane's copy needs.
+    SizeNotExact,
+    /// The image is bigger than the cursor plane the device reports.
+    BiggerThanPlane,
+    /// A client's cursor surface that could not be converted to the output's encoding is drawn
+    /// as a surface, which the plane does not take.
+    ClientSurface,
+    /// Part of the image is outside the output, where a driver may refuse a plane.
+    PartlyOffOutput,
+    /// Nothing above: the DRM compositor or the driver refused the plane (a failed test commit,
+    /// the copy of the image).
+    PlaneRefused,
+}
+
+impl CursorRefusal {
+    /// The word the summary writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            CursorRefusal::PlanesOff => "planes-off",
+            CursorRefusal::SizeNotExact => "size-not-exact",
+            CursorRefusal::BiggerThanPlane => "bigger-than-plane",
+            CursorRefusal::ClientSurface => "client-surface-not-converted",
+            CursorRefusal::PartlyOffOutput => "partly-off-output",
+            CursorRefusal::PlaneRefused => "plane-refused",
+        }
+    }
+}
+
+/// What is known of the pointer image of a frame whose pointer did not go on the cursor plane.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorCheck {
+    /// The frame was allowed to use the cursor plane (not [`CursorRefusal::PlanesOff`]).
+    pub planes_allowed: bool,
+    /// The image is the compositor's named one (else a client's surface).
+    pub named: bool,
+    /// A client's `wl_shm` cursor was converted to the output's encoding.
+    pub converted: bool,
+    /// Whether the named image is drawn at its pixel size ([`super::render_elements::fits_cursor_plane`]).
+    pub exact_size: bool,
+    /// The image's size in pixels and the largest buffer of the cursor plane.
+    pub size: (u32, u32),
+    pub plane_max: Option<(u32, u32)>,
+    /// The image's rectangle (x, y, width, height, physical pixels) and the output's size.
+    pub rect: (i32, i32, i32, i32),
+    pub output: (i32, i32),
+}
+
+/// The first reason found why the pointer cannot go on the cursor plane, checked in the order of
+/// how often it is the one.
+pub fn cursor_refusal(check: &CursorCheck) -> CursorRefusal {
+    if !check.planes_allowed {
+        return CursorRefusal::PlanesOff;
+    }
+    if check.named && !check.exact_size {
+        return CursorRefusal::SizeNotExact;
+    }
+    if !check.named && !check.converted {
+        return CursorRefusal::ClientSurface;
+    }
+    if check
+        .plane_max
+        .is_some_and(|(w, h)| check.size.0 > w || check.size.1 > h)
+    {
+        return CursorRefusal::BiggerThanPlane;
+    }
+    let (x, y, w, h) = check.rect;
+    if x < 0 || y < 0 || x + w > check.output.0 || y + h > check.output.1 {
+        return CursorRefusal::PartlyOffOutput;
+    }
+    CursorRefusal::PlaneRefused
+}
+
+/// What one render did, for the summary.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderNote {
+    pub wake: Wake,
+    /// A frame was queued.
+    pub rendered: bool,
+    pub primary: Primary,
+    /// The pointer went on the cursor plane in the frame.
+    pub cursor_plane: bool,
+    /// The pointer was drawn, and why it was not on the cursor plane when it was not.
+    pub pointer: bool,
+    pub refusal: Option<CursorRefusal>,
+    /// From the render's timer to the committed frame.
+    pub cost: Duration,
+}
+
+/// The counters of one output's current window of the summary.
+#[derive(Debug, Default)]
+pub struct FrameRates {
+    started: Option<Instant>,
+    last_flip: Option<Instant>,
+    motion_at_start: u64,
+    flips: u64,
+    interval_total: Duration,
+    interval_max: Duration,
+    late_flips: u64,
+    throttled: u64,
+    renders: u64,
+    frames: u64,
+    empty: u64,
+    deferred: u64,
+    cursor_plane_frames: u64,
+    cursor_plane_only: u64,
+    primary_frames: u64,
+    pointer_frames: u64,
+    cost_total: Duration,
+    cost_max: Duration,
+    refusals: [u64; 6],
+    after_flip: u64,
+    /// When a repaint was first asked for since the last render started (`None`: none waits).
+    requested: Option<Instant>,
+    wait_max: Duration,
+    /// When the frame in flight was queued, and the longest a frame took to be shown.
+    queued: Option<Instant>,
+    flight_max: Duration,
+}
+
+impl FrameRates {
+    /// Something asked for a repaint (a commit, the pointer): the first one since the last render
+    /// starts the clock of the wait for it.
+    pub fn requested(&mut self, now: Instant) {
+        self.requested.get_or_insert(now);
+    }
+
+    /// A frame was queued for the display.
+    pub fn queued(&mut self, now: Instant) {
+        self.queued = Some(now);
+    }
+
+    /// A render ran.
+    pub fn render(&mut self, now: Instant, note: &RenderNote) {
+        self.open(now);
+        self.renders += 1;
+        if let Some(requested) = self.requested.take() {
+            // The wait ends where the render began, not where it ended.
+            self.wait_max = self.wait_max.max(now.saturating_duration_since(requested).saturating_sub(note.cost));
+        }
+        if note.wake == Wake::AfterFlip {
+            self.after_flip += 1;
+        }
+        if !note.rendered {
+            self.empty += 1;
+            return;
+        }
+        self.frames += 1;
+        self.cost_total += note.cost;
+        self.cost_max = self.cost_max.max(note.cost);
+        if note.cursor_plane {
+            self.cursor_plane_frames += 1;
+            if note.primary != Primary::Painted {
+                self.cursor_plane_only += 1;
+            }
+        }
+        if note.primary == Primary::Painted {
+            self.primary_frames += 1;
+        }
+        if note.pointer {
+            self.pointer_frames += 1;
+            if let (false, Some(reason)) = (note.cursor_plane, note.refusal) {
+                self.refusals[reason as usize] += 1;
+            }
+        }
+    }
+
+    /// A render found a flip in flight and left the frame to the one after it.
+    pub fn deferred(&mut self, now: Instant) {
+        self.open(now);
+        self.deferred += 1;
+    }
+
+    /// A page flip completed `frame` after the one before it was expected. `throttled`: the
+    /// vblank came too early and was held back.
+    pub fn flip(&mut self, now: Instant, frame: Duration, throttled: bool) {
+        self.open(now);
+        if throttled {
+            self.throttled += 1;
+            return;
+        }
+        self.flips += 1;
+        if let Some(queued) = self.queued.take() {
+            self.flight_max = self.flight_max.max(now.saturating_duration_since(queued));
+        }
+        if let Some(last) = self.last_flip {
+            let interval = now.saturating_duration_since(last);
+            self.interval_total += interval;
+            self.interval_max = self.interval_max.max(interval);
+            if interval > frame.mul_f64(1.5) {
+                self.late_flips += 1;
+            }
+        }
+        self.last_flip = Some(now);
+    }
+
+    fn open(&mut self, now: Instant) {
+        if self.started.is_none() {
+            self.started = Some(now);
+            self.motion_at_start = POINTER_MOTION.load(Ordering::Relaxed);
+        }
+    }
+
+    /// The line for the window that began at `started`, when [`SUMMARY_INTERVAL`] has passed;
+    /// the window starts over.
+    pub fn take_summary(&mut self, now: Instant, output: &str, refresh_mhz: i32) -> Option<String> {
+        let started = self.started?;
+        let window = now.saturating_duration_since(started);
+        if window < SUMMARY_INTERVAL {
+            return None;
+        }
+        let seconds = window.as_secs_f64();
+        let per_second = |count: u64| count as f64 / seconds;
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let motion = POINTER_MOTION.load(Ordering::Relaxed).saturating_sub(self.motion_at_start);
+        let intervals = self.flips.saturating_sub(1).max(1);
+        let reasons: Vec<String> = [
+            CursorRefusal::PlanesOff,
+            CursorRefusal::SizeNotExact,
+            CursorRefusal::BiggerThanPlane,
+            CursorRefusal::ClientSurface,
+            CursorRefusal::PartlyOffOutput,
+            CursorRefusal::PlaneRefused,
+        ]
+        .into_iter()
+        .filter(|reason| self.refusals[*reason as usize] > 0)
+        .map(|reason| format!("{}={}", reason.name(), self.refusals[reason as usize]))
+        .collect();
+        let line = format!(
+            "{output}: {:.0} flips/s of {:.1} Hz, {:.0} renders/s ({} empty, {} after-flip, {} deferred), \
+             {:.0} cursor-plane frames/s ({:.0} cursor-plane-only), {:.0} primary frames/s, {} pointer frames, \
+             {:.0} motion events/s, flip interval avg {:.2} max {:.2} ms, {} late, {} throttled vblanks, \
+             render cost avg {:.2} max {:.2} ms, longest wait for a repaint {:.2} ms, longest flight {:.2} ms, \
+             pointer off the plane: {}",
+            per_second(self.flips),
+            f64::from(refresh_mhz) / 1000.0,
+            per_second(self.renders),
+            self.empty,
+            self.after_flip,
+            self.deferred,
+            per_second(self.cursor_plane_frames),
+            per_second(self.cursor_plane_only),
+            per_second(self.primary_frames),
+            self.pointer_frames,
+            per_second(motion),
+            ms(self.interval_total) / intervals as f64,
+            ms(self.interval_max),
+            self.late_flips,
+            self.throttled,
+            ms(self.cost_total) / self.frames.max(1) as f64,
+            ms(self.cost_max),
+            ms(self.wait_max),
+            ms(self.flight_max),
+            if reasons.is_empty() { "none".to_owned() } else { reasons.join(" ") },
+        );
+        // The next window starts with the next event; the flip that closes this one is the
+        // first interval of the next.
+        let (last_flip, requested, queued) = (self.last_flip, self.requested, self.queued);
+        *self = FrameRates::default();
+        self.last_flip = last_flip;
+        self.requested = requested;
+        self.queued = queued;
+        Some(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F240: Duration = Duration::from_micros(4167);
+    const F60: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn a_cheap_render_starts_as_late_as_it_always_did() {
+        // 0.6 of a frame: at 60 Hz 10 ms, with the flip just seen.
+        let delay = repaint_delay(F60, Duration::from_micros(800), Duration::ZERO);
+        assert_eq!(delay, F60.mul_f64(0.6));
+        assert_eq!(repaint_delay(F240, Duration::from_micros(100), Duration::ZERO), F240.mul_f64(0.6));
+    }
+
+    #[test]
+    fn a_render_that_costs_a_third_of_a_frame_starts_before_the_old_time() {
+        // 1.4 ms at 240 Hz: 0.6 of a frame is 2.5 ms and leaves 1.67 ms, which a render that costs
+        // 1.4 ms and its commit do not fit in; it starts at 4.17 - 1.5 * 1.4 - 0.5 = 1.57 ms.
+        let delay = repaint_delay(F240, Duration::from_micros(1400), Duration::ZERO);
+        assert!(delay < F240.mul_f64(0.6), "{delay:?}");
+        assert!(delay + Duration::from_micros(1400) + MARGIN < F240, "{delay:?}");
+    }
+
+    #[test]
+    fn a_render_that_costs_a_frame_starts_at_once() {
+        assert_eq!(repaint_delay(F240, F240, Duration::ZERO), Duration::ZERO);
+        assert_eq!(repaint_delay(F240, F240 * 3, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_time_since_the_flip_counts() {
+        // The flip event was handled 1 ms after the vblank: the timer is 1 ms shorter.
+        let cost = Duration::from_micros(400);
+        let at_once = repaint_delay(F240, cost, Duration::ZERO);
+        let later = repaint_delay(F240, cost, Duration::from_millis(1));
+        assert_eq!(at_once - later, Duration::from_millis(1));
+        // Past the start: now. A flip event handled a whole frame late too.
+        assert_eq!(repaint_delay(F240, cost, F240), Duration::ZERO);
+        assert_eq!(repaint_delay(F240, cost, F240 * 5), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_cost_rises_at_once_and_falls_slowly() {
+        let mut cost = Cost::default();
+        cost.record(Duration::from_millis(2));
+        assert_eq!(cost.estimate(), Duration::from_millis(2));
+        cost.record(Duration::from_millis(1));
+        assert!(cost.estimate() > Duration::from_micros(1800), "{:?}", cost.estimate());
+        for _ in 0..60 {
+            cost.record(Duration::from_millis(1));
+        }
+        assert!(cost.estimate() < Duration::from_micros(1010), "{:?}", cost.estimate());
+        cost.record(Duration::from_millis(4));
+        assert_eq!(cost.estimate(), Duration::from_millis(4));
+    }
+
+    /// The frame loop at 240 Hz as a model: each render starts `delay` after the vblank that
+    /// showed the previous frame and is shown at the first vblank after it is committed.
+    fn frames_per_second(frame: Duration, cost: Duration, adaptive: bool) -> f64 {
+        let mut estimate = Cost::default();
+        let mut vblank = Duration::ZERO;
+        let mut shown = 0u32;
+        while vblank < Duration::from_secs(1) {
+            let delay = if adaptive {
+                repaint_delay(frame, estimate.estimate(), Duration::ZERO)
+            } else {
+                frame.mul_f64(LATEST_START)
+            };
+            let committed = vblank + delay + cost;
+            // The first vblank at or after the commit.
+            let mut next = vblank + frame;
+            while next < committed {
+                next += frame;
+            }
+            estimate.record(cost);
+            vblank = next;
+            shown += 1;
+        }
+        f64::from(shown)
+    }
+
+    #[test]
+    fn a_render_that_costs_more_than_the_fixed_lead_halves_the_frame_rate_and_the_estimate_keeps_it() {
+        // 2.4 ms at 240 Hz (a 4K output's element list, damage, callbacks and commit).
+        let cost = Duration::from_micros(2400);
+        let fixed = frames_per_second(F240, cost, false);
+        let adaptive = frames_per_second(F240, cost, true);
+        assert!(fixed < 130.0, "the fixed 0.6 shows {fixed} frames a second");
+        assert!(adaptive > 230.0, "the estimate shows {adaptive} frames a second");
+        // A cheap render is shown every vblank either way.
+        assert!(frames_per_second(F240, Duration::from_micros(500), false) > 230.0);
+        assert!(frames_per_second(F240, Duration::from_micros(500), true) > 230.0);
+        // And the estimate never costs a 60 Hz output its rate.
+        assert!(frames_per_second(F60, Duration::from_millis(3), true) > 58.0);
+    }
+
+    fn check() -> CursorCheck {
+        CursorCheck {
+            planes_allowed: true,
+            named: true,
+            converted: false,
+            exact_size: true,
+            size: (36, 36),
+            plane_max: Some((64, 64)),
+            rect: (100, 100, 36, 36),
+            output: (3840, 2160),
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_first_reason() {
+        assert_eq!(cursor_refusal(&check()), CursorRefusal::PlaneRefused);
+        assert_eq!(
+            cursor_refusal(&CursorCheck { planes_allowed: false, ..check() }),
+            CursorRefusal::PlanesOff
+        );
+        assert_eq!(
+            cursor_refusal(&CursorCheck { exact_size: false, ..check() }),
+            CursorRefusal::SizeNotExact
+        );
+        assert_eq!(
+            cursor_refusal(&CursorCheck { size: (96, 96), ..check() }),
+            CursorRefusal::BiggerThanPlane
+        );
+        assert_eq!(
+            cursor_refusal(&CursorCheck { named: false, converted: false, ..check() }),
+            CursorRefusal::ClientSurface
+        );
+        assert_eq!(
+            cursor_refusal(&CursorCheck { named: false, converted: true, ..check() }),
+            CursorRefusal::PlaneRefused
+        );
+        for rect in [(-4, 100, 36, 36), (100, -1, 36, 36), (3820, 100, 36, 36), (100, 2150, 36, 36)] {
+            assert_eq!(
+                cursor_refusal(&CursorCheck { rect, ..check() }),
+                CursorRefusal::PartlyOffOutput,
+                "{rect:?}"
+            );
+        }
+        // An unknown plane size never refuses by size.
+        assert_eq!(
+            cursor_refusal(&CursorCheck { plane_max: None, size: (512, 512), ..check() }),
+            CursorRefusal::PlaneRefused
+        );
+    }
+
+    fn rendered(cursor_plane: bool, primary: Primary) -> RenderNote {
+        RenderNote {
+            wake: Wake::AfterFlip,
+            rendered: true,
+            primary,
+            cursor_plane,
+            pointer: true,
+            refusal: (!cursor_plane).then_some(CursorRefusal::SizeNotExact),
+            cost: Duration::from_micros(1500),
+        }
+    }
+
+    #[test]
+    fn the_summary_counts_a_second_of_frames() {
+        let start = Instant::now();
+        let mut rates = FrameRates::default();
+        for n in 0..240u32 {
+            let now = start + F240 * n;
+            rates.flip(now, F240, false);
+            rates.render(now, &rendered(true, Primary::Untouched));
+        }
+        rates.render(start + Duration::from_millis(500), &rendered(false, Primary::Painted));
+        rates.render(start + Duration::from_millis(600), &RenderNote { rendered: false, ..rendered(true, Primary::Untouched) });
+        assert!(rates.take_summary(start + Duration::from_millis(900), "DP-1", 240_016).is_none(), "not a second yet");
+        let line = rates
+            .take_summary(start + Duration::from_millis(1000), "DP-1", 240_016)
+            .expect("a second passed");
+        assert!(line.starts_with("DP-1: 240 flips/s of 240.0 Hz"), "{line}");
+        assert!(line.contains("242 renders/s (1 empty, 242 after-flip, 0 deferred)"), "{line}");
+        assert!(line.contains("240 cursor-plane frames/s (240 cursor-plane-only)"), "{line}");
+        assert!(line.contains("flip interval avg 4.17 max 4.17 ms"), "{line}");
+        assert!(line.contains("0 late"), "{line}");
+        assert!(line.contains("render cost avg 1.50 max 1.50 ms"), "{line}");
+        assert!(line.ends_with("pointer off the plane: size-not-exact=1"), "{line}");
+        assert!(line.contains("longest wait for a repaint 0.00 ms, longest flight 0.00 ms"), "{line}");
+        // The next window starts empty.
+        assert!(rates.take_summary(start + Duration::from_secs(3), "DP-1", 240_016).is_none());
+    }
+
+    #[test]
+    fn the_wait_for_a_repaint_and_the_flight_of_a_frame_are_the_longest_seen() {
+        let start = Instant::now();
+        let mut rates = FrameRates::default();
+        // Asked for at 0, the render ended at 4 ms after 1.5 ms of work: a wait of 2.5 ms.
+        rates.requested(start);
+        rates.requested(start + Duration::from_millis(2));
+        rates.render(start + Duration::from_millis(4), &rendered(true, Primary::Untouched));
+        rates.queued(start + Duration::from_millis(4));
+        rates.flip(start + Duration::from_millis(9), F240, false);
+        let line = rates
+            .take_summary(start + Duration::from_secs(2), "DP-1", 240_016)
+            .expect("a second passed");
+        assert!(line.contains("longest wait for a repaint 2.50 ms, longest flight 5.00 ms"), "{line}");
+    }
+
+    #[test]
+    fn late_flips_and_throttled_vblanks_are_counted() {
+        let start = Instant::now();
+        let mut rates = FrameRates::default();
+        rates.flip(start, F240, false);
+        rates.flip(start + F240 * 2, F240, false);
+        rates.flip(start + F240 * 2 + Duration::from_millis(1), F240, true);
+        rates.deferred(start + F240 * 2);
+        let line = rates
+            .take_summary(start + Duration::from_secs(1), "DP-1", 240_016)
+            .expect("a second passed");
+        assert!(line.contains("1 late"), "{line}");
+        assert!(line.contains("1 throttled vblanks"), "{line}");
+        assert!(line.contains("1 deferred"), "{line}");
+    }
+}

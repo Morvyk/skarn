@@ -565,6 +565,16 @@ pub fn surface_tree_elements(
     .collect()
 }
 
+/// A client's cursor image resampled to the physical size it has on one output and converted to
+/// the output's encoding, drawn 1:1 so the DRM compositor can copy it to the cursor plane.
+#[derive(Clone)]
+pub struct ClientCursor {
+    pub buffer: MemoryRenderBuffer,
+    /// The buffer's size in pixels and the logical size to draw it at.
+    pub px: Size<i32, BufferCoords>,
+    pub logical: Size<i32, Logical>,
+}
+
 /// Builds the render elements for the pointer at `location` (output-local logical coordinates).
 ///
 /// A hidden cursor yields nothing; a named cursor is drawn with the compositor's own image
@@ -580,7 +590,7 @@ pub fn pointer_elements(
     cursor_status: &CursorImageStatus,
     frame: &CursorFrame,
     cursor_buffer: &MemoryRenderBuffer,
-    client_cursor: Option<&MemoryRenderBuffer>,
+    client_cursor: Option<&ClientCursor>,
     location: Point<f64, Logical>,
     scale: Scale<f64>,
     output_color: &OutputColorState,
@@ -603,7 +613,13 @@ pub fn pointer_elements(
                 .to_physical(scale)
                 .to_i32_round::<i32>();
             match client_cursor {
-                Some(converted) => encoded_cursor_element(renderer, converted, position, None, output_color),
+                Some(converted) => encoded_cursor_element(
+                    renderer,
+                    &converted.buffer,
+                    position,
+                    Some((converted.px, converted.logical)),
+                    output_color,
+                ),
                 None => surface_tree_elements(renderer, surface, position, scale, Kind::Cursor, output_color),
             }
         }
@@ -652,7 +668,7 @@ fn cursor_icon(status: &CursorImageStatus) -> CursorIcon {
 /// The image was picked for this scale ([`Cursor::icon`]), so it is drawn 1:1 in physical
 /// pixels: the hotspot is in image pixels, and `src`/`size` map the whole texture to its
 /// physical size (rounded to whole logical pixels at fractional scales).
-fn named_cursor_placement(
+pub(crate) fn named_cursor_placement(
     frame: &CursorFrame,
     location: Point<f64, Logical>,
     scale: Scale<f64>,

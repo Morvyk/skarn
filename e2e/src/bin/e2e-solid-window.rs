@@ -7,7 +7,7 @@
 //!                  [--request-activation] [--request-activation-after MS]
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
 //!                  [--text TEXT] [--alpha A] [--bg-effect X,Y,W,H[;…] | --bg-effect-null]
-//!                  [--kde-blur [X,Y,W,H[;…]]]
+//!                  [--kde-blur [X,Y,W,H[;…]]] [--click-colour RRGGBB [--click-via-frame]]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. With
@@ -21,6 +21,11 @@
 //! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does;
 //! `--text` writes TEXT in black over the colour, 48 px high from (24, 24), for the OCR scenario
 //! (only the letters of `SKARN`, the digits 1 to 3 and spaces: [`GLYPHS`]).
+//!
+//! `--click-colour` repaints the window in that colour when a pointer button is pressed on it (and
+//! prints `click-painted`); `--cursor COLOUR,SIZE,SCALE` sets a solid square cursor (SIZE pixels at
+//! buffer scale SCALE, hotspot in its middle) when the pointer enters (`cursor-set`); with `--click-via-frame` the click only asks for a frame callback and the
+//! repaint is committed when it fires, as a toolkit's frame clock does.
 //!
 //! The blur flags ask the compositor for the effect behind the window, before its first commit:
 //! `--bg-effect` makes an `ext_background_effect_surface_v1` with that blur region (surface-local
@@ -50,13 +55,17 @@ use skarn_e2e::wl::{self, ShmBuffer, StdinLines, arg_value, emit, has_flag};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_keyboard::WlKeyboard, wl_pointer,
-    wl_pointer::WlPointer, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm,
+    wl_pointer::WlPointer, wl_callback::{self, WlCallback}, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm,
     wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::wp::presentation_time::client::{
+    wp_presentation::WpPresentation,
+    wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -104,6 +113,19 @@ struct State {
     text: Option<String>,
     /// What the buffer holds, for `patch`.
     canvas: Vec<u8>,
+    /// `--click-colour`: the colour the window repaints in when a pointer button is pressed on it.
+    click_colour: Option<[u8; 3]>,
+    /// `--click-via-frame`: the repaint waits for a frame callback requested by the click (what a
+    /// toolkit's frame clock does) instead of being committed at once.
+    click_via_frame: bool,
+    /// A frame callback is outstanding, and the colour to paint when it fires.
+    awaiting_frame: Option<[u8; 3]>,
+    compositor: WlCompositor,
+    /// `--cursor COLOUR,SIZE,SCALE`: the cursor the window sets when the pointer enters it, a
+    /// solid square of SIZE pixels at buffer scale SCALE whose hotspot is its middle.
+    cursor: Option<([u8; 3], u32, i32)>,
+    cursor_surface: Option<(WlSurface, ShmBuffer)>,
+    presentation: Option<WpPresentation>,
 }
 
 /// The popup of the `popup` command.
@@ -174,6 +196,15 @@ impl State {
     }
 }
 
+/// `COLOUR,SIZE,SCALE` of `--cursor`.
+fn parse_cursor(text: &str) -> Result<([u8; 3], u32, i32), String> {
+    let mut parts = text.split(',');
+    let colour = wl::parse_colour(parts.next().unwrap_or(""))?;
+    let size = parts.next().and_then(|part| part.parse().ok()).ok_or("--cursor: bad size")?;
+    let scale = parts.next().and_then(|part| part.parse().ok()).ok_or("--cursor: bad scale")?;
+    Ok((colour, size, scale))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -241,6 +272,13 @@ fn run(args: &[String]) -> Result<(), String> {
         token: None,
         text: arg_value(args, "--text").map(str::to_owned),
         canvas: Vec::new(),
+        click_colour: arg_value(args, "--click-colour").map(wl::parse_colour).transpose()?,
+        click_via_frame: has_flag(args, "--click-via-frame"),
+        awaiting_frame: None,
+        compositor: compositor.clone(),
+        cursor: arg_value(args, "--cursor").map(parse_cursor).transpose()?,
+        cursor_surface: None,
+        presentation: globals.bind(&qh, 1..=2, ()).ok(),
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -339,6 +377,16 @@ fn run(args: &[String]) -> Result<(), String> {
                     let line = state.effects.kde_blur(&compositor, &surface, &qh, &wl::KdeBlur::parse(rest)?);
                     surface.commit();
                     emit(line);
+                }
+                "feedback" => {
+                    // A commit with no change that asks for presentation feedback and a frame
+                    // callback, as a client pacing itself on them does: the report says how each
+                    // ended (`feedback`: `presented` or `discarded`; `frame-done`).
+                    if let Some(presentation) = &state.presentation {
+                        presentation.feedback(&surface, &qh, ());
+                    }
+                    surface.frame(&qh, ());
+                    surface.commit();
                 }
                 "popup" => open_popup(&mut state, &compositor, &wm_base, &xdg_surface, rest, &qh)?,
                 "quit" => state.closed = true,
@@ -722,12 +770,67 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<WpPresentationFeedback, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented { .. } => emit(json!({ "event": "feedback", "kind": "presented" })),
+            wp_presentation_feedback::Event::Discarded => emit(json!({ "event": "feedback", "kind": "discarded" })),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore WpPresentation);
+
+impl Dispatch<WlCallback, ()> for State {
+    fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_callback::Event::Done { .. } = event {
+            emit(json!({ "event": "frame-done" }));
+            if let Some(colour) = state.awaiting_frame.take() {
+                state.colour = colour;
+                state.paint(qh);
+                emit(json!({ "event": "click-painted" }));
+            }
+        }
+    }
+}
+
 impl Dispatch<WlPointer, ()> for State {
-    fn event(_: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(this: &mut Self, pointer: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_pointer::Event::Enter {
-                surface_x, surface_y, ..
-            } => emit(json!({ "event": "pointer-enter", "x": surface_x, "y": surface_y })),
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                emit(json!({ "event": "pointer-enter", "x": surface_x, "y": surface_y }));
+                if let Some((colour, size, scale)) = this.cursor {
+                    if this.cursor_surface.is_none() {
+                        let surface = this.compositor.create_surface(qh, ());
+                        let pixels = wl::tinted(size, size, colour, None, Some(0xff));
+                        let buffer = ShmBuffer::new(&this.shm, qh, size, size, wl_shm::Format::Argb8888, &pixels)
+                            .expect("cannot make a cursor buffer");
+                        surface.set_buffer_scale(scale);
+                        surface.attach(Some(&buffer.buffer), 0, 0);
+                        surface.damage_buffer(0, 0, size as i32, size as i32);
+                        surface.commit();
+                        this.cursor_surface = Some((surface, buffer));
+                    }
+                    if let Some((surface, _)) = &this.cursor_surface {
+                        let hotspot = (size as i32 / scale) / 2;
+                        pointer.set_cursor(serial, Some(surface), hotspot, hotspot);
+                        emit(json!({ "event": "cursor-set" }));
+                    }
+                }
+            }
             wl_pointer::Event::Leave { .. } => emit(json!({ "event": "pointer-leave" })),
             wl_pointer::Event::Button { button, state, .. } => {
                 let state = match state {
@@ -735,6 +838,18 @@ impl Dispatch<WlPointer, ()> for State {
                     _ => "released",
                 };
                 emit(json!({ "event": "button", "button": button, "state": state }));
+                if let (Some(colour), "pressed") = (this.click_colour, state) {
+                    if this.click_via_frame {
+                        // Ask for a frame callback with an empty commit and paint when it is due.
+                        this.awaiting_frame = Some(colour);
+                        this.surface.frame(qh, ());
+                        this.surface.commit();
+                    } else {
+                        this.colour = colour;
+                        this.paint(qh);
+                        emit(json!({ "event": "click-painted" }));
+                    }
+                }
             }
             _ => {}
         }

@@ -387,6 +387,50 @@ fn fallback_image() -> Image {
     }
 }
 
+/// The size a client's cursor image is drawn at on an output of `output_scale`: its logical size
+/// (the buffer's pixels over its buffer scale, whole units) and the physical pixels that is.
+///
+/// The cursor plane shows a buffer at exactly its own size, so a client's image (24 px at buffer
+/// scale 1 from an X11 program, 48 px at scale 2 from a Wayland one) is resampled to that physical
+/// size on the CPU ([`resample_argb8888`]) and the element is drawn 1:1. The physical size is
+/// what the element's logical size rounds to at the output's scale, which is what lets the DRM
+/// compositor take the copy.
+pub fn client_cursor_sizes(buffer: (i32, i32), buffer_scale: i32, output_scale: f64) -> ((i32, i32), (i32, i32)) {
+    let scale = f64::from(buffer_scale.max(1));
+    let logical = |pixels: i32| (f64::from(pixels) / scale).round().max(1.0) as i32;
+    let physical = |logical: i32| (f64::from(logical) * output_scale).round().max(1.0) as i32;
+    let logical = (logical(buffer.0), logical(buffer.1));
+    (logical, (physical(logical.0), physical(logical.1)))
+}
+
+/// `pixels` (premultiplied `ARGB8888`, tightly packed, `size` wide and high) resampled to `to` with
+/// bilinear filtering; a copy when the sizes match.
+pub fn resample_argb8888(pixels: &[u8], size: (i32, i32), to: (i32, i32)) -> Vec<u8> {
+    let (sw, sh) = (size.0.max(1) as usize, size.1.max(1) as usize);
+    let (dw, dh) = (to.0.max(1) as usize, to.1.max(1) as usize);
+    if (sw, sh) == (dw, dh) || pixels.len() < sw * sh * 4 {
+        return pixels.to_vec();
+    }
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    let at = |x: usize, y: usize, channel: usize| f32::from(pixels[(y * sw + x) * 4 + channel]);
+    for y in 0..dh {
+        let fy = (((y as f32 + 0.5) * sh as f32 / dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, wy) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..dw {
+            let fx = (((x as f32 + 0.5) * sw as f32 / dw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, wx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            for channel in 0..4 {
+                let top = at(x0, y0, channel) * (1.0 - wx) + at(x1, y0, channel) * wx;
+                let bottom = at(x0, y1, channel) * (1.0 - wx) + at(x1, y1, channel) * wx;
+                out.push((top * (1.0 - wy) + bottom * wy).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +484,50 @@ mod tests {
         // The animation wraps around after 150 ms.
         assert_eq!(shape.frame_index(DEFAULT_SIZE, 1.0, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
         assert_eq!(cursor.frame(1.0, Duration::from_millis(120)).index, 1);
+    }
+
+    #[test]
+    fn a_client_cursor_is_drawn_at_the_physical_size_its_logical_size_rounds_to() {
+        // An X11 program's 24 px image at buffer scale 1 on a 1.5 output: 36 px.
+        assert_eq!(client_cursor_sizes((24, 24), 1, 1.5), ((24, 24), (36, 36)));
+        // A Wayland client's 48 px at scale 2: the same 24 logical, 36 physical.
+        assert_eq!(client_cursor_sizes((48, 48), 2, 1.5), ((24, 24), (36, 36)));
+        // 32 px at scale 1 on 1.25: 40 px.
+        assert_eq!(client_cursor_sizes((32, 32), 1, 1.25), ((32, 32), (40, 40)));
+        // Odd buffers at scale 2 round to whole logical units; never zero.
+        assert_eq!(client_cursor_sizes((47, 3), 2, 1.0), ((24, 2), (24, 2)));
+        assert_eq!(client_cursor_sizes((1, 1), 4, 1.0), ((1, 1), (1, 1)));
+        // The physical size is what `fits_cursor_plane` accepts.
+        for (px, scale, output) in [(24, 1, 1.5), (48, 2, 1.5), (32, 1, 1.25), (64, 2, 1.75), (24, 1, 2.0)] {
+            let (_, physical) = client_cursor_sizes((px, px), scale, output);
+            assert!(crate::backend::render_elements::fits_cursor_plane(physical.0 as u32, output), "{px} {scale} {output}");
+        }
+    }
+
+    #[test]
+    fn resampling_keeps_a_flat_image_flat_and_a_copy_a_copy() {
+        let flat: Vec<u8> = (0..24 * 24).flat_map(|_| [10u8, 20, 30, 255]).collect();
+        let bigger = resample_argb8888(&flat, (24, 24), (36, 36));
+        assert_eq!(bigger.len(), 36 * 36 * 4);
+        assert!(bigger.chunks_exact(4).all(|px| px == [10, 20, 30, 255]));
+        let smaller = resample_argb8888(&flat, (24, 24), (18, 18));
+        assert_eq!(smaller.len(), 18 * 18 * 4);
+        assert!(smaller.chunks_exact(4).all(|px| px == [10, 20, 30, 255]));
+        let copy = resample_argb8888(&flat, (24, 24), (24, 24));
+        assert_eq!(copy, flat);
+    }
+
+    #[test]
+    fn resampling_blends_neighbours_and_keeps_the_corners() {
+        // 2x1: black then white (opaque), to 4x1.
+        let two = [0u8, 0, 0, 255, 255, 255, 255, 255];
+        let four = resample_argb8888(&two, (2, 1), (4, 1));
+        let reds: Vec<u8> = four.chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(reds[0], 0, "{reds:?}");
+        assert_eq!(reds[3], 255, "{reds:?}");
+        assert!(reds[1] > 0 && reds[1] < reds[2] && reds[2] < 255, "{reds:?}");
+        assert!(four.chunks_exact(4).all(|px| px[3] == 255));
+        // A short buffer is returned as it is rather than read past its end.
+        assert_eq!(resample_argb8888(&[1, 2, 3], (2, 2), (4, 4)), vec![1, 2, 3]);
     }
 }
