@@ -1827,3 +1827,78 @@ agent method on real hardware, whether a real bluetoothd accepts `KeyboardDispla
 (the fake answers `InProgress`), the helper's reading of the real `/dev/rfkill` as a pollable
 device (the seam file path is tested with inotify; the device path with `AsyncFd` is not), what
 BlueZ does with `Powered = true` right after the soft unblock, and blueman-manager's start.
+## NET log
+
+What packages NET.1 (the helper service and the NetworkManager fake), NET.2 (the Wi-Fi and Ethernet
+popup) and NET.3 (passwords, the secret agent, hidden networks, failures, the end-to-end scenarios)
+built, and where they differ from the text above.
+
+**Built as designed:** the presence cycle without polling (`NameHasOwner`, `ListActivatableNames`,
+`NameOwnerChanged`; a failed load retries after 1, 2, 4 ... 30 s); one `GetManagedObjects` and one
+signal stream for the cache plus the two signals the cache cannot carry (`Device.StateChanged`,
+`Settings.Connection.Updated`); the pure model (AP grouping by SSID with the active or strongest as
+reference, profile matching with BSSID and interface, the stale-AP rule, the security classifier, the
+hysteresis, the state-reason table of all 64 values, the sanitiser); the settings dictionary of a
+new profile (system-wide, `autoconnect`, no IP sections, the secret borrowed); the scan scheduler on
+a clock it is given; the requests; airplane mode as `rfkill` writes; the secret agent with its
+queue (one shown, three waiting, replacement by profile and setting, 100 s, `NoSecrets` without
+interaction, for VPN and other settings and while locked); `NetConnectSecret` and
+`NetConnectHidden`; the deletion of a profile made by an attempt that failed for good; failure
+events once per attempt; `FakeNetworkManager` with the activation state machine, the wrong-password
+sequence, the agent callbacks, scans and their throttle, autoconnect, cable and radio, `stop()` and
+`start_again()`.
+
+**Differences from the text above**
+
+* **The password card is docked at the bottom of the popup**, above the footer, not inside the row:
+  the list is a scroll view whose rows may be cut by its edge, and a text field with a caret needs
+  the text measure of the layout, which a scroll closure does not have. The row that asked stays
+  expanded and the card names the network. The agent's prompts use the same card.
+* **Hidden-network security is three buttons** (Open, WPA/WPA2, WPA3), not a dropdown; the footer has
+  "Saved networks…" and "Connect to hidden network…".
+* **The password length is validated by count in the popup** (the kit's `SecretEdit` does not expose
+  its content): WPA and WPA3 accept 8 to 64 characters, and the helper checks that 64 are hex.
+* **`NetStatus.secrets_stored` is an approximation**: `GetSettings` never says whether a secret
+  exists, so it is true for a Wi-Fi profile whose password flags say NetworkManager owns it.
+* **One row per Ethernet device**, named after its active or first available wired profile, else the
+  interface: stable across a cable unplug and replug.
+* **A hidden saved profile is activated, not duplicated**, when `NetConnectHidden` names its SSID.
+* **A prompt that opens the popup while no popup is open** needs two small additions to the shared
+  panel code: `Intent::OpenPopup { id }` (opens on the first output's bar, does nothing while a popup
+  is open) and `PanelPopup::focus_request()` (a widget to focus after the next layout, applied by
+  `PanelUi::bump`). BT.3 can use both. The Network popup builds with `KeyboardMode::OnClick` when the
+  prompt opened it.
+* **Failure notifications** go through `Skarn::panel_net_failed` (`network/notify.rs`), called from
+  the events loop in `apply.rs`; the limiter is process-global (`Mutex<Limiter>`), which is right for
+  one compositor.
+* The preview scenes are `panel-net-list`, `-details`, `-failed`, `-saved`, `-password`,
+  `-password-retry`, `-hidden`, `-bar` and `panel-net-empty-*` (portal and agent line, Wi-Fi off,
+  airplane, scanning, nothing found, not installed, stale); the NB.0 scene `panel-net-popup` (not
+  running) stays. The NB.0 glyph code point for "wifi alert" was `nf-md-wifi_off`; it is
+  `nf-md-wifi_alert` (U+F16B5). Every glyph the popup draws was looked up in the font's own `post`
+  and `cmap` tables and seen in the preview PNGs.
+
+**Spike 1: does `Settings.Connection.Update` drop stored secrets?** Not answerable without the real
+daemon, so the code is safe either way. `GetSettings` never returns a secret, and an `Update` that
+omits a system-owned one may or may not keep it. `requests::set_autoconnect` therefore reads the
+password setting with `GetSecrets` when the profile's `psk-flags` say NetworkManager owns the secret
+(open, wired and agent-owned profiles have nothing to carry) and puts it back into the same `Update`;
+the value lives in that function's frame and in the D-Bus message, never in a log or a reply.
+`FakeNetworkManager::keep_secrets_on_update` models both daemons; the helper test
+`the_autoconnect_switch_keeps_the_stored_password_either_way` runs against each and checks that the
+password survives. If row NB7 of the checklist shows that the real daemon keeps secrets, the
+`GetSecrets` call can be dropped (one `if` in `set_autoconnect`) and §4.2 rule 8 holds again without
+an exception.
+
+**Shared files touched** (so the Bluetooth lane can merge): `panel-helper/tests/serve.rs` (the
+Network half of `the_network_and_bluetooth_stubs_publish_their_state`); `src/panel/component.rs`
+(`Intent::OpenPopup`, `PanelPopup::focus_request`, the focus step in `bump`); `src/panel/apply.rs`
+(the `OpenPopup` arm, one `bump` of a freshly opened popup, the `NetAttemptFailed` arm of the events
+loop); `src/panel/preview.rs` (`mod net_popup;` and its one call); `e2e/tests/network_bluetooth.rs`
+(NB-0a's message and the `network` module; BT.3 appends below it); the goldens `panel-net-popup-*`
+and `panel-bt-popup-*` (their bars show the new unavailable glyph); `testkit/Cargo.toml` (rustix
+`time`).
+
+**What only real hardware can show:** the wrong-password sequence on the real daemon (row NB6),
+spike 1 (row NB7), polkit's answers (NB18), signal levels against `nmcli`, captive portals, and the
+prompt that opens the popup without the keyboard on the real compositor (NB16).

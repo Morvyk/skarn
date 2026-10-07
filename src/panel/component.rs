@@ -222,6 +222,10 @@ pub enum Intent {
     TogglePopup { id: PopupId, output: String },
     /// Closes the open popup.
     ClosePopup,
+    /// Opens popup `id` on the first output's bar when no popup is open; nothing when one is (a
+    /// prompt of the network or Bluetooth agent that arrives while the user is elsewhere, 05
+    /// §2.5: it never closes what the user opened).
+    OpenPopup { id: PopupId },
     /// Opens `model` as a menu of `owner` on `output`, above `anchor` (output-local); an empty
     /// `anchor` from a bar widget: above that widget.
     Menu {
@@ -477,6 +481,12 @@ pub trait PanelPopup {
     fn opened(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
         Vec::new()
     }
+
+    /// A widget it wants the keyboard focus on after its next layout (a password field that just
+    /// appeared); asked once after every change ([`PanelUi::bump`]), and the request is spent.
+    fn focus_request(&mut self) -> Option<WidgetId> {
+        None
+    }
 }
 
 /// What a surface of the host is to the panel.
@@ -599,6 +609,13 @@ impl PanelUi {
     pub(crate) fn bump(&mut self, host: &mut ShellHost, id: ShellId) {
         *self.revisions.entry(id).or_default() += 1;
         host.invalidate(id);
+        if let Some(open) = self.popup.as_mut().filter(|open| open.id == id) {
+            if let Some(widget) = open.popup.focus_request() {
+                if let Some(state) = host.state_mut(id) {
+                    state.focused = Some(widget);
+                }
+            }
+        }
     }
 
     /// Every bar is laid out again.

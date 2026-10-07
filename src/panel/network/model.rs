@@ -53,7 +53,7 @@ mod tests {
     use skarn_panel_proto::panel::{NetRowId, Object, ObjectRef};
 
     use super::*;
-    use crate::panel::core::model::{tests_support::net_row, Staged};
+    use crate::panel::core::model::{Staged, tests_support::net_row};
 
     #[test]
     fn the_view_is_the_replica_in_id_order_and_follows_its_state() {

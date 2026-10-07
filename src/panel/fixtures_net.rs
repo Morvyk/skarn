@@ -156,6 +156,92 @@ pub fn rows() -> Vec<NetRow> {
     ]
 }
 
+/// The Ethernet device with its cable in and a gigabit link.
+pub fn ethernet_device() -> NetDevice {
+    NetDevice {
+        state: DeviceState::Activated,
+        carrier: Some(true),
+        speed_mbps: Some(1000),
+        ..devices()[1].clone()
+    }
+}
+
+/// The Ethernet row of a connected cable.
+pub fn ethernet_row() -> NetRow {
+    NetRow {
+        id: NetRowId(5),
+        device: ETHERNET,
+        kind: RowKind::Wired,
+        name: "Wired connection 1".into(),
+        ssid: Vec::new(),
+        signal: 0,
+        security: WifiSecurity::None,
+        in_range: true,
+        hidden: false,
+        known: Some(KnownProfile {
+            uuid: "6f1f0c84-0a6b-4e53-8d57-000000000005".into(),
+            id: "Wired connection 1".into(),
+            autoconnect: true,
+            last_used: Some(1_790_517_000),
+            secrets_stored: false,
+        }),
+        conn: ConnState::Activated,
+        failure: None,
+        active: Some(ActiveInfo {
+            ipv4: vec!["192.168.1.40/24".into()],
+            gateway4: Some("192.168.1.1".into()),
+            dns: vec!["192.168.1.1".into()],
+            link_mbps: Some(1000),
+            iface: "eno1".into(),
+            hw_address: "00:11:22:33:44:66".into(),
+            ..ActiveInfo::default()
+        }),
+    }
+}
+
+/// The Ethernet row of a cable that is out: no profile is available, so none is shown.
+pub fn ethernet_row_unplugged() -> NetRow {
+    NetRow {
+        in_range: false,
+        known: None,
+        conn: ConnState::Idle,
+        active: None,
+        name: "eno1".into(),
+        ..ethernet_row()
+    }
+}
+
+/// A saved network that is out of range: only the Saved networks page lists it.
+pub fn office_row() -> NetRow {
+    NetRow {
+        known: Some(KnownProfile {
+            uuid: "6f1f0c84-0a6b-4e53-8d57-000000000006".into(),
+            id: "Office".into(),
+            autoconnect: false,
+            last_used: Some(1_789_000_000),
+            secrets_stored: true,
+        }),
+        in_range: false,
+        signal: 0,
+        ..wifi_row(6, "Office", 0, WifiSecurity::Wpa2Psk)
+    }
+}
+
+/// The objects of a machine with a connected cable too: the status (primary link: wired), both
+/// devices, the Wi-Fi rows, the Ethernet row and a saved network out of range.
+pub fn objects_with_ethernet() -> Vec<Object> {
+    let mut objects = vec![Object::NetStatus(NetStatus {
+        primary: PrimaryLink::Wired,
+        ..status()
+    })];
+    objects.push(Object::NetDevice(devices()[0].clone()));
+    objects.push(Object::NetDevice(ethernet_device()));
+    objects.extend(rows().into_iter().map(Object::NetRow));
+    objects.push(Object::NetRow(ethernet_row()));
+    objects.push(Object::NetRow(office_row()));
+    objects
+}
+
 /// The whole domain as the helper publishes it: the status, the devices and the rows.
 pub fn objects() -> Vec<Object> {
     let mut objects = vec![Object::NetStatus(status())];

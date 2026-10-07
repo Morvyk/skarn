@@ -11,8 +11,6 @@
 
 use std::sync::Arc;
 
-use smithay::utils::{Logical, Size};
-
 use super::{component::Cx, theme::PanelText};
 use crate::ui::kit::{
     layout::LayoutCx,
@@ -161,10 +159,5 @@ impl Placeholder {
         };
         button(frame, &ctx, action, button_rect, label, ButtonKind::Secondary, true);
         Some(button_rect)
-    }
-
-    /// The card's size at `width`.
-    pub fn size(&self, cx: &Cx<'_>, lcx: &mut LayoutCx<'_, '_>, width: i32) -> Size<i32, Logical> {
-        (width, self.height(cx, lcx, width)).into()
     }
 }

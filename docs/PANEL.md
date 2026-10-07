@@ -262,6 +262,66 @@ A 400 px card above the button, drawn from the helper's view of BlueZ (`org.blue
   ..."); a successful one raises none.
 * The popup's tooltips (hovering the bar button) list the connected devices with their batteries;
   there are no tooltips inside the popup.
+#### The Network popup (Wi-Fi and Ethernet)
+
+The popup is 400 px wide and as tall as its list needs (560 px at most, then it scrolls). Its header
+has the **Wi-Fi switch** (dimmed, with "Turned off by a hardware switch", when a hardware switch has
+the radio off), the **airplane mode** toggle (one `rfkill` write for Wi-Fi, Bluetooth and WWAN; shown
+only when `/dev/rfkill` can be read), **rescan**, and **Network settings**, which runs
+`nm-connection-editor` or `settings_command` (hidden when neither exists). The list has KDE's two
+sections, **Connected** (connected, connecting, disconnecting) and **Available**, ordered as
+Plasma's applet orders them: activated first, then connecting, then known networks before unknown
+ones, wired before Wi-Fi, the most recently used first, the stronger signal first, then the name
+(case-insensitive). Every Ethernet device has a row ("Cable unplugged" when the cable is out); a saved
+network that is out of range is not listed there but on the **Saved networks** page.
+
+* **Rows.** A signal glyph (four levels) with a lock for a secured network, the name, a subtitle (the
+  security of an unknown network, "Saved · Last used …" of a known one, "Connected · 866 Mbit/s", the
+  progress of a connection being made, or the failure in the negative colour), and a button:
+  Connect, Disconnect, Cancel. A click on the row expands its **details** (IPv4, gateway, DNS,
+  speed, signal, security, band and channel, BSSID, MAC address, interface; a right click on a value
+  copies it) and, for a saved network, **Connect automatically** (NetworkManager's `autoconnect`,
+  which it honours itself at login and when the network comes into range) and **Forget** (asks first).
+  While a row is expanded the list does not move; changes to it show when the row closes.
+* **Joining a secured network.** Connect opens the password card at the bottom of the popup: a
+  masked field (a dot per character, **no reveal button**, paste allowed), the length rule of the
+  security (WPA and WPA3: 8 to 63 characters or 64 hex digits; WEP: 5 or 13 characters or 10 or 26 hex
+  digits) and Enter or Connect. The password goes in the new profile NetworkManager makes, which is
+  **system-wide and autoconnects**; NetworkManager stores the password in its own root-owned profile
+  and Skarn keeps none. **A wrong password** asks again in the same card ("Wrong password, try
+  again"), the way NetworkManager asks its secret agent; cancelling, or three wrong answers, fails
+  the attempt and **deletes the half-made profile**, so it never autoconnects. Enterprise (802.1X)
+  networks that have a profile are connected like any other (the card asks for the password); one with
+  no profile is listed with a **Network settings** button, because creating EAP profiles is the
+  editor's job.
+* **Hidden networks.** "Connect to hidden network…" asks for the name, the security (Open, WPA/WPA2,
+  WPA3) and the password, and makes a profile with `hidden = true`; a saved profile of that name is
+  used instead of a second one.
+* **States** the list area shows instead of a list: NetworkManager not installed or not running (with
+  a button that copies `systemctl enable --now NetworkManager`), no system bus, Wi-Fi off, airplane
+  mode, looking for networks, no networks found, no network devices, the helper restarting (rows
+  dimmed and every control off). A line under the header says when the secret agent is not Skarn's
+  ("Password prompts are handled by another program"), and a bar offers **Log in** when NetworkManager
+  says the network is behind a captive portal (only `http` and `https` addresses are opened).
+* **Prompts.** When NetworkManager asks for a secret (a wrong password on an autoconnect the user
+  started, an 802.1X password) while the popup is closed, the popup opens by itself if no other popup
+  is open and **does not take the keyboard until it is clicked**; otherwise the button shows an accent
+  dot and the card waits. At most one prompt shows, three more wait; a request that arrives without
+  permission to ask the user (autoconnect at login) is answered "no secrets" and never prompts, and
+  none is shown or accepted while the session is locked. A prompt left alone for 100 seconds is
+  answered and removed.
+* **Failures** are told on the row; with the popup closed one notification says "Could not connect to
+  *name*" with the reason, at most one per kind every five seconds. A success and your own cancel
+  raise nothing.
+* **The password** is never in a log, an argument, an environment variable, the clipboard history or
+  a notification; the field is zeroed on submit, on cancel, when the popup closes and after 30 seconds
+  without a key.
+* **Keyboard.** Tab and the arrows move between the controls; on a row, Enter connects or
+  disconnects and Space expands; Delete asks to forget a saved network; Escape closes, innermost
+  first, the password card, the forget question, the expanded row, the page, the popup.
+* **Scans.** One when the popup opens and, with `scan_seconds`, every that many seconds while it
+  stays open, never sooner than NetworkManager's own 10 s limit, never while a device is connecting,
+  and none after it closes or while the session is locked.
 
 ### Clock and calendar
 
@@ -844,6 +904,10 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 | "The Bluetooth service is not running" or "Bluetooth is not installed" | `systemctl enable --now bluetooth` (and install `bluez` and `bluez-utils`); Skarn never starts the daemon |
 | No Bluetooth pairing request reaches the popup | another agent (Blueman, `bluetoothctl`'s) is the default, or `[panel.bluetooth] agent = false`: the popup says "handled by another program" |
 | The Bluetooth switch does nothing | a hardware switch is off (the card says so); a soft block is cleared by the switch through `/dev/rfkill` (the session user needs write access, which logind's ACL gives) |
+| "NetworkManager is not running" or "not installed" | the daemon is not on the system bus (the helper never starts it): `systemctl enable --now NetworkManager`, or install it |
+| No password prompt after a wrong password | `[panel.network] agent = false`, or another secret agent (nm-applet, KDE's) holds the registration: the popup says "Password prompts are handled by another program"; the first connection to a secured network still works |
+| Wi-Fi networks do not refresh | the popup scans every `scan_seconds` while open (NetworkManager refuses sooner than 10 s); `0` scans only on open and on the rescan button |
+| The airplane toggle is missing | `/dev/rfkill` cannot be read by your user (it needs the uaccess ACL that logind sets up on a seat) |
 | No volume, "Audio unavailable" | no PipeWire on the session, or the helper cannot reach it; `volume` and `toggle-mute` answer `unsupported` (`audio`) |
 | The weather says to set a place, or is stale | no place, coordinates or IP lookup; or no `curl`, no network, or `SKARN_PANEL_OFFLINE` set |
 | The calendar starts on Monday whatever I set | `first_weekday` is not honoured yet |

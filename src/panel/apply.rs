@@ -131,6 +131,7 @@ impl Skarn {
                 PanelEvent::NotificationArrived { id, replaced } => self.panel_notification_arrived(id, replaced),
                 // The Bluetooth popup says it itself while it is open (bt_* block).
                 PanelEvent::BtAttemptFailed { name, op, failure } => self.panel_bt_attempt_failed(&name, op, &failure),
+                PanelEvent::NetAttemptFailed { name, failure } => self.panel_net_failed(&name, &failure),
                 _ => {}
             }
         }
@@ -450,6 +451,14 @@ impl Skarn {
                     self.panel_toggle_popup(id, output, origin);
                 }
                 Intent::ClosePopup => self.panel_close_popup(),
+                Intent::OpenPopup { id } => {
+                    if self.panel.ui.popup.is_none() {
+                        let output = self.panel.ui.bars().next().map(|(_, output)| output.to_owned());
+                        if let Some(output) = output {
+                            self.panel_toggle_popup(id, &output, None);
+                        }
+                    }
+                }
                 Intent::Menu {
                     owner,
                     model,
@@ -644,6 +653,8 @@ impl Skarn {
         if let Some(bar) = bar {
             ui.bump(&mut self.panel.host, bar);
         }
+        // A popup that wants a field focused as it opens (a prompt's password card) gets it.
+        ui.bump(&mut self.panel.host, surface);
         // CMP.13: what it wants done as it opens.
         let intents = match ui.popup.as_mut() {
             Some(open) => {
