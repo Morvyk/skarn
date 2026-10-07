@@ -205,3 +205,77 @@ scenario! {
         Ok(())
     }
 }
+
+/// The bounding box (x0, y0, x1, y1 exclusive) of the pixels of `shown` that differ from the same
+/// place in `base`.
+fn changed_box(base: &Image, shown: &Image) -> Option<(u32, u32, u32, u32)> {
+    assert_eq!((base.width, base.height), (shown.width, shown.height));
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..shown.height {
+        for x in 0..shown.width {
+            if base.pixel(x, y) != shown.pixel(x, y) {
+                found = Some(match found {
+                    None => (x, y, x + 1, y + 1),
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// A client's cursor image of `size` px at buffer scale `scale` on a 1.5 output is drawn at its
+/// logical size, 36 physical pixels for 24 logical, with the hotspot on the pointer: resampled on
+/// the CPU to the physical size, which is what lets it go on the cursor plane.
+fn client_cursor_at_scale(hdr: bool, size: u32, scale: i32) -> Result<(), Skip> {
+    gate()?;
+    let mut builder = SessionBuilder::new().no_outputs();
+    builder = if hdr {
+        builder.hdr_output(OUT, 1920, 1080, 60)
+    } else {
+        builder.output(OUT, 1920, 1080, 60)
+    };
+    let config = if hdr { "\n[outputs.HEADLESS-1]\nhdr = \"on\"\n" } else { "" };
+    let s = builder
+        .scale(OUT, 1.5)
+        .config(&format!("[panel.wallpaper]\nenable = false\n{config}"))
+        .start()?;
+    let spec = format!("00ff00,{size},{scale}");
+    let client = s.solid_window_with("rd-cursor", [40, 120, 200], &["--size", "900x600", "--cursor", &spec]);
+    let window = s.wait_window(|w| w.app_id == "rd-cursor" && w.visible);
+    s.park_pointer();
+    s.ctl().wait_idle();
+    let (x, y) = middle(&window);
+    let around = LogicalRect::new((x as i32) - 40, (y as i32) - 40, 80, 80);
+    let base = s.readback(OUT, Some(around));
+    s.ctl().pointer_move(x, y);
+    client.wait_json(|line| line["event"] == "cursor-set");
+    s.ctl().wait_idle();
+    let shown = s.readback(OUT, Some(around));
+    let (x0, y0, x1, y1) = changed_box(&base, &shown).expect("the client's cursor did not appear");
+    let logical = (size as i32 / scale) as f64;
+    let physical = (logical * 1.5).round() as u32;
+    assert!(
+        x1 - x0 == physical && y1 - y0 == physical,
+        "{size} px at scale {scale} drawn {}x{} px, wanted {physical}x{physical} (hdr {hdr})",
+        x1 - x0,
+        y1 - y0
+    );
+    // The hotspot is the middle of the image: the pointer is at the middle of the box.
+    let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
+    let (px, py) = ((x - f64::from(around.x)) * 1.5, (y - f64::from(around.y)) * 1.5);
+    assert!((cx - px).abs() <= 1.5 && (cy - py).abs() <= 1.5, "centre ({cx}, {cy}), pointer ({px}, {py})");
+    Ok(())
+}
+
+scenario! {
+    /// RD-6: a client's cursor (an X11 program's 24 px at buffer scale 1, a Wayland client's 48 px
+    /// at scale 2) is drawn at 36 physical pixels on a 1.5 output with its hotspot on the pointer,
+    /// in SDR and in HDR.
+    fn rd6_a_clients_cursor_is_drawn_at_the_output_scale() -> Result<(), Skip> {
+        client_cursor_at_scale(false, 24, 1)?;
+        client_cursor_at_scale(false, 48, 2)?;
+        client_cursor_at_scale(true, 24, 1)?;
+        client_cursor_at_scale(true, 48, 2)
+    }
+}

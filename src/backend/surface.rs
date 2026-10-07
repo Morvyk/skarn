@@ -97,7 +97,8 @@ use super::{
     padding::Padding,
     overlay::{overlay_elements, OverlayContext},
     render_elements::{
-        output_elements, padded_index, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement,
+        output_elements, padded_index, pointer_elements, surface_tree_elements, ClientCursor, OutputContent,
+        SkarnRenderElement,
     },
     sink::{OutputSink, SinkFrame},
 };
@@ -199,14 +200,15 @@ struct CursorCache {
 /// The CPU-converted copy of a client's `wl_shm` cursor buffer in one output's encoding.
 ///
 /// A single entry (a seat shows one cursor surface at a time), keyed by the surface, the
-/// buffer, the buffer's commit (object ids are reused once destroyed) and the colour state;
-/// replaced as soon as any of them changes.
+/// buffer, the buffer's commit (object ids are reused once destroyed), the colour state and the
+/// output's scale; replaced as soon as any of them changes.
 struct ClientCursorCache {
     surface: ObjectId,
     buffer: ObjectId,
     commit: CommitCounter,
     state: OutputColorState,
-    converted: MemoryRenderBuffer,
+    scale: u64,
+    converted: ClientCursor,
 }
 
 /// The pixels of a `wl_shm` `ARGB8888`/`XRGB8888` buffer as a tightly packed `ARGB8888`
@@ -453,21 +455,27 @@ impl SurfaceData {
             .clone()
     }
 
-    /// A client cursor `surface` converted on the CPU to this output's encoding, so it can go
-    /// on the cursor plane like the compositor's own image (cached per buffer commit).
+    /// A client cursor `surface` resampled on the CPU to the physical size it has at the output's
+    /// scale and converted to this output's encoding, so it can go on the cursor plane like the
+    /// compositor's own image (cached per buffer commit).
     ///
-    /// `None` when the surface needs no conversion (it is drawn as a surface tree, which is
-    /// eligible for the cursor plane as is), when it cannot be converted here (dma-buf
-    /// buffers, non-sRGB descriptions, subsurfaces: those are composited) or when the
-    /// surface has no buffer.
-    pub fn client_cursor_buffer(&mut self, surface: &WlSurface) -> Option<MemoryRenderBuffer> {
+    /// The plane shows a buffer at exactly its own size, and a client's image almost never has
+    /// that: an X11 program's 24 px at buffer scale 1, a Wayland client's 48 px at scale 2, on an
+    /// output at 1.5, are drawn at 36 px, and a scaled element is composited into the primary
+    /// plane, so every pointer movement over such a window redrew a part of the screen.
+    ///
+    /// `None` when the surface needs nothing (an sRGB image on an output that shows it as it is,
+    /// at the output's scale: it is drawn as a surface tree, which the plane takes as is), when it
+    /// cannot be converted here (dma-buf buffers, non-sRGB descriptions, subsurfaces, a transform:
+    /// those are composited) or when the surface has no buffer.
+    pub fn client_cursor_buffer(&mut self, surface: &WlSurface, output_scale: f64) -> Option<ClientCursor> {
         let state = self.color.state;
         if !surface.alive() {
             return None;
         }
-        let (buffer, commit, scale, transform) = with_states(surface, |states| {
+        let (buffer, commit, scale, transform, passthrough) = with_states(surface, |states| {
             let source = ColorManagementState::surface_description_in(states).unwrap_or(ImageDescription::SDR_SRGB);
-            if state.is_passthrough(&source) || source != ImageDescription::SDR_SRGB {
+            if source != ImageDescription::SDR_SRGB {
                 return None;
             }
             let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().ok()?;
@@ -477,14 +485,23 @@ impl SurfaceData {
                 renderer_state.current_commit(),
                 renderer_state.buffer_scale(),
                 renderer_state.buffer_transform(),
+                state.is_passthrough(&source),
             ))
         })?;
-        if !get_children(surface).is_empty() {
+        if transform != Transform::Normal || !get_children(surface).is_empty() {
+            return None;
+        }
+        if passthrough && f64::from(scale) == output_scale {
             return None;
         }
         let key = (surface.id(), buffer.id());
         if let Some(cache) = self.client_cursor_cache.as_ref() {
-            if cache.surface == key.0 && cache.buffer == key.1 && cache.commit == commit && cache.state == state {
+            if cache.surface == key.0
+                && cache.buffer == key.1
+                && cache.commit == commit
+                && cache.state == state
+                && cache.scale == output_scale.to_bits()
+            {
                 return Some(cache.converted.clone());
             }
         }
@@ -496,19 +513,26 @@ impl SurfaceData {
             tight_argb8888(bytes, &data).map(|pixels| (pixels, data.width, data.height))
         })
         .ok()??;
-        let converted = MemoryRenderBuffer::from_slice(
-            &convert_argb8888(&pixels, &state),
-            Fourcc::Argb8888,
-            (width, height),
-            scale.max(1),
-            transform,
-            None,
-        );
+        let (logical, physical) = crate::cursor::client_cursor_sizes((width, height), scale, output_scale);
+        let resampled = crate::cursor::resample_argb8888(&pixels, (width, height), physical);
+        let converted = ClientCursor {
+            buffer: MemoryRenderBuffer::from_slice(
+                &convert_argb8888(&resampled, &state),
+                Fourcc::Argb8888,
+                physical,
+                1,
+                Transform::Normal,
+                None,
+            ),
+            px: physical.into(),
+            logical: logical.into(),
+        };
         self.client_cursor_cache = Some(ClientCursorCache {
             surface: key.0,
             buffer: key.1,
             commit,
             state,
+            scale: output_scale.to_bits(),
             converted: converted.clone(),
         });
         Some(converted)
@@ -727,7 +751,7 @@ fn render_frame(
 
     let mut custom: Vec<SkarnRenderElement> = Vec::new();
     let pointer_location = context.pointer_location;
-    let mut client_cursor: Option<MemoryRenderBuffer> = None;
+    let mut client_cursor: Option<ClientCursor> = None;
     let mut pointer_shown = false;
     let mut pointer_check: Option<CursorCheck> = None;
     let output_size = output.current_mode().map(|mode| (mode.size.w, mode.size.h)).unwrap_or_default();
@@ -735,7 +759,7 @@ fn render_frame(
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
         let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
         if let CursorImageStatus::Surface(cursor_surface) = context.cursor_status {
-            client_cursor = surface.client_cursor_buffer(cursor_surface);
+            client_cursor = surface.client_cursor_buffer(cursor_surface, scale.x);
         }
         let pointer = pointer_elements(
             renderer,

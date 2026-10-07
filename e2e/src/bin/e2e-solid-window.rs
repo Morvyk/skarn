@@ -23,7 +23,8 @@
 //! (only the letters of `SKARN`, the digits 1 to 3 and spaces: [`GLYPHS`]).
 //!
 //! `--click-colour` repaints the window in that colour when a pointer button is pressed on it (and
-//! prints `click-painted`); with `--click-via-frame` the click only asks for a frame callback and the
+//! prints `click-painted`); `--cursor COLOUR,SIZE,SCALE` sets a solid square cursor (SIZE pixels at
+//! buffer scale SCALE, hotspot in its middle) when the pointer enters (`cursor-set`); with `--click-via-frame` the click only asks for a frame callback and the
 //! repaint is committed when it fires, as a toolkit's frame clock does.
 //!
 //! The blur flags ask the compositor for the effect behind the window, before its first commit:
@@ -115,6 +116,11 @@ struct State {
     click_via_frame: bool,
     /// A frame callback is outstanding, and the colour to paint when it fires.
     awaiting_frame: Option<[u8; 3]>,
+    compositor: WlCompositor,
+    /// `--cursor COLOUR,SIZE,SCALE`: the cursor the window sets when the pointer enters it, a
+    /// solid square of SIZE pixels at buffer scale SCALE whose hotspot is its middle.
+    cursor: Option<([u8; 3], u32, i32)>,
+    cursor_surface: Option<(WlSurface, ShmBuffer)>,
 }
 
 /// The popup of the `popup` command.
@@ -183,6 +189,15 @@ impl State {
             old.buffer.destroy();
         }
     }
+}
+
+/// `COLOUR,SIZE,SCALE` of `--cursor`.
+fn parse_cursor(text: &str) -> Result<([u8; 3], u32, i32), String> {
+    let mut parts = text.split(',');
+    let colour = wl::parse_colour(parts.next().unwrap_or(""))?;
+    let size = parts.next().and_then(|part| part.parse().ok()).ok_or("--cursor: bad size")?;
+    let scale = parts.next().and_then(|part| part.parse().ok()).ok_or("--cursor: bad scale")?;
+    Ok((colour, size, scale))
 }
 
 fn main() -> ExitCode {
@@ -255,6 +270,9 @@ fn run(args: &[String]) -> Result<(), String> {
         click_colour: arg_value(args, "--click-colour").map(wl::parse_colour).transpose()?,
         click_via_frame: has_flag(args, "--click-via-frame"),
         awaiting_frame: None,
+        compositor: compositor.clone(),
+        cursor: arg_value(args, "--cursor").map(parse_cursor).transpose()?,
+        cursor_surface: None,
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -749,11 +767,34 @@ impl Dispatch<WlCallback, ()> for State {
 }
 
 impl Dispatch<WlPointer, ()> for State {
-    fn event(this: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(this: &mut Self, pointer: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_pointer::Event::Enter {
-                surface_x, surface_y, ..
-            } => emit(json!({ "event": "pointer-enter", "x": surface_x, "y": surface_y })),
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                emit(json!({ "event": "pointer-enter", "x": surface_x, "y": surface_y }));
+                if let Some((colour, size, scale)) = this.cursor {
+                    if this.cursor_surface.is_none() {
+                        let surface = this.compositor.create_surface(qh, ());
+                        let pixels = wl::tinted(size, size, colour, None, Some(0xff));
+                        let buffer = ShmBuffer::new(&this.shm, qh, size, size, wl_shm::Format::Argb8888, &pixels)
+                            .expect("cannot make a cursor buffer");
+                        surface.set_buffer_scale(scale);
+                        surface.attach(Some(&buffer.buffer), 0, 0);
+                        surface.damage_buffer(0, 0, size as i32, size as i32);
+                        surface.commit();
+                        this.cursor_surface = Some((surface, buffer));
+                    }
+                    if let Some((surface, _)) = &this.cursor_surface {
+                        let hotspot = (size as i32 / scale) / 2;
+                        pointer.set_cursor(serial, Some(surface), hotspot, hotspot);
+                        emit(json!({ "event": "cursor-set" }));
+                    }
+                }
+            }
             wl_pointer::Event::Leave { .. } => emit(json!({ "event": "pointer-leave" })),
             wl_pointer::Event::Button { button, state, .. } => {
                 let state = match state {
