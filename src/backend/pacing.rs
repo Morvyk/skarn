@@ -204,13 +204,34 @@ pub struct FrameRates {
     cost_max: Duration,
     refusals: [u64; 6],
     after_flip: u64,
+    /// When a repaint was first asked for since the last render started (`None`: none waits).
+    requested: Option<Instant>,
+    wait_max: Duration,
+    /// When the frame in flight was queued, and the longest a frame took to be shown.
+    queued: Option<Instant>,
+    flight_max: Duration,
 }
 
 impl FrameRates {
+    /// Something asked for a repaint (a commit, the pointer): the first one since the last render
+    /// starts the clock of the wait for it.
+    pub fn requested(&mut self, now: Instant) {
+        self.requested.get_or_insert(now);
+    }
+
+    /// A frame was queued for the display.
+    pub fn queued(&mut self, now: Instant) {
+        self.queued = Some(now);
+    }
+
     /// A render ran.
     pub fn render(&mut self, now: Instant, note: &RenderNote) {
         self.open(now);
         self.renders += 1;
+        if let Some(requested) = self.requested.take() {
+            // The wait ends where the render began, not where it ended.
+            self.wait_max = self.wait_max.max(now.saturating_duration_since(requested).saturating_sub(note.cost));
+        }
         if note.wake == Wake::AfterFlip {
             self.after_flip += 1;
         }
@@ -253,6 +274,9 @@ impl FrameRates {
             return;
         }
         self.flips += 1;
+        if let Some(queued) = self.queued.take() {
+            self.flight_max = self.flight_max.max(now.saturating_duration_since(queued));
+        }
         if let Some(last) = self.last_flip {
             let interval = now.saturating_duration_since(last);
             self.interval_total += interval;
@@ -300,7 +324,8 @@ impl FrameRates {
             "{output}: {:.0} flips/s of {:.1} Hz, {:.0} renders/s ({} empty, {} after-flip, {} deferred), \
              {:.0} cursor-plane frames/s ({:.0} cursor-plane-only), {:.0} primary frames/s, {} pointer frames, \
              {:.0} motion events/s, flip interval avg {:.2} max {:.2} ms, {} late, {} throttled vblanks, \
-             render cost avg {:.2} max {:.2} ms, pointer off the plane: {}",
+             render cost avg {:.2} max {:.2} ms, longest wait for a repaint {:.2} ms, longest flight {:.2} ms, \
+             pointer off the plane: {}",
             per_second(self.flips),
             f64::from(refresh_mhz) / 1000.0,
             per_second(self.renders),
@@ -318,13 +343,17 @@ impl FrameRates {
             self.throttled,
             ms(self.cost_total) / self.frames.max(1) as f64,
             ms(self.cost_max),
+            ms(self.wait_max),
+            ms(self.flight_max),
             if reasons.is_empty() { "none".to_owned() } else { reasons.join(" ") },
         );
         // The next window starts with the next event; the flip that closes this one is the
         // first interval of the next.
-        let last_flip = self.last_flip;
+        let (last_flip, requested, queued) = (self.last_flip, self.requested, self.queued);
         *self = FrameRates::default();
         self.last_flip = last_flip;
+        self.requested = requested;
+        self.queued = queued;
         Some(line)
     }
 }
@@ -510,8 +539,25 @@ mod tests {
         assert!(line.contains("0 late"), "{line}");
         assert!(line.contains("render cost avg 1.50 max 1.50 ms"), "{line}");
         assert!(line.ends_with("pointer off the plane: size-not-exact=1"), "{line}");
+        assert!(line.contains("longest wait for a repaint 0.00 ms, longest flight 0.00 ms"), "{line}");
         // The next window starts empty.
         assert!(rates.take_summary(start + Duration::from_secs(3), "DP-1", 240_016).is_none());
+    }
+
+    #[test]
+    fn the_wait_for_a_repaint_and_the_flight_of_a_frame_are_the_longest_seen() {
+        let start = Instant::now();
+        let mut rates = FrameRates::default();
+        // Asked for at 0, the render ended at 4 ms after 1.5 ms of work: a wait of 2.5 ms.
+        rates.requested(start);
+        rates.requested(start + Duration::from_millis(2));
+        rates.render(start + Duration::from_millis(4), &rendered(true, Primary::Untouched));
+        rates.queued(start + Duration::from_millis(4));
+        rates.flip(start + Duration::from_millis(9), F240, false);
+        let line = rates
+            .take_summary(start + Duration::from_secs(2), "DP-1", 240_016)
+            .expect("a second passed");
+        assert!(line.contains("longest wait for a repaint 2.50 ms, longest flight 5.00 ms"), "{line}");
     }
 
     #[test]

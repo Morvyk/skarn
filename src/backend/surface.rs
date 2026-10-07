@@ -521,6 +521,7 @@ impl SurfaceData {
             return false;
         }
         self.needs_repaint = true;
+        self.rates.requested(std::time::Instant::now());
         if self.is_busy() {
             return false;
         }
@@ -978,6 +979,7 @@ fn render_frame(
             elements,
         })?;
         surface.pending_frame = true;
+        surface.rates.queued(std::time::Instant::now());
         surface.damage.submitted();
         // Whether the frame shows the lock, for `locked` once it is on screen.
         surface.lock_queued = content.lock;
@@ -1493,7 +1495,14 @@ impl Skarn {
         };
 
         // Throttle vblanks that arrive implausibly early (seen on some drivers after a modeset).
-        if let Some(last) = surface.last_presentation_time {
+        // Not with variable refresh rate: a frame is shown when it is committed, at any time after
+        // the shortest interval, so how far apart two flips are says nothing of a display that runs
+        // too fast.
+        let vrr_on = surface
+            .sink
+            .drm()
+            .is_some_and(|drm_output| drm_output.with_compositor(|compositor| compositor.vrr_enabled()));
+        if let Some(last) = surface.last_presentation_time.filter(|_| !vrr_on) {
             let remaining = frame_duration.saturating_sub(Time::elapsed(&last, presented_at));
             if remaining > frame_duration / 2 {
                 surface.rates.flip(std::time::Instant::now(), frame_duration, true);
