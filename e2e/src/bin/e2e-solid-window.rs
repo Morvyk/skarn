@@ -7,7 +7,7 @@
 //!                  [--request-activation] [--request-activation-after MS]
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
 //!                  [--text TEXT] [--alpha A] [--bg-effect X,Y,W,H[;…] | --bg-effect-null]
-//!                  [--kde-blur [X,Y,W,H[;…]]]
+//!                  [--kde-blur [X,Y,W,H[;…]]] [--click-colour RRGGBB [--click-via-frame]]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. With
@@ -21,6 +21,10 @@
 //! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does;
 //! `--text` writes TEXT in black over the colour, 48 px high from (24, 24), for the OCR scenario
 //! (only the letters of `SKARN`, the digits 1 to 3 and spaces: [`GLYPHS`]).
+//!
+//! `--click-colour` repaints the window in that colour when a pointer button is pressed on it (and
+//! prints `click-painted`); with `--click-via-frame` the click only asks for a frame callback and the
+//! repaint is committed when it fires, as a toolkit's frame clock does.
 //!
 //! The blur flags ask the compositor for the effect behind the window, before its first commit:
 //! `--bg-effect` makes an `ext_background_effect_surface_v1` with that blur region (surface-local
@@ -50,7 +54,7 @@ use skarn_e2e::wl::{self, ShmBuffer, StdinLines, arg_value, emit, has_flag};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_keyboard::WlKeyboard, wl_pointer,
-    wl_pointer::WlPointer, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm,
+    wl_pointer::WlPointer, wl_callback::{self, WlCallback}, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm,
     wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
@@ -104,6 +108,13 @@ struct State {
     text: Option<String>,
     /// What the buffer holds, for `patch`.
     canvas: Vec<u8>,
+    /// `--click-colour`: the colour the window repaints in when a pointer button is pressed on it.
+    click_colour: Option<[u8; 3]>,
+    /// `--click-via-frame`: the repaint waits for a frame callback requested by the click (what a
+    /// toolkit's frame clock does) instead of being committed at once.
+    click_via_frame: bool,
+    /// A frame callback is outstanding, and the colour to paint when it fires.
+    awaiting_frame: Option<[u8; 3]>,
 }
 
 /// The popup of the `popup` command.
@@ -241,6 +252,9 @@ fn run(args: &[String]) -> Result<(), String> {
         token: None,
         text: arg_value(args, "--text").map(str::to_owned),
         canvas: Vec::new(),
+        click_colour: arg_value(args, "--click-colour").map(wl::parse_colour).transpose()?,
+        click_via_frame: has_flag(args, "--click-via-frame"),
+        awaiting_frame: None,
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -722,8 +736,20 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<WlCallback, ()> for State {
+    fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_callback::Event::Done { .. } = event {
+            if let Some(colour) = state.awaiting_frame.take() {
+                state.colour = colour;
+                state.paint(qh);
+                emit(json!({ "event": "click-painted" }));
+            }
+        }
+    }
+}
+
 impl Dispatch<WlPointer, ()> for State {
-    fn event(_: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(this: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_pointer::Event::Enter {
                 surface_x, surface_y, ..
@@ -735,6 +761,18 @@ impl Dispatch<WlPointer, ()> for State {
                     _ => "released",
                 };
                 emit(json!({ "event": "button", "button": button, "state": state }));
+                if let (Some(colour), "pressed") = (this.click_colour, state) {
+                    if this.click_via_frame {
+                        // Ask for a frame callback with an empty commit and paint when it is due.
+                        this.awaiting_frame = Some(colour);
+                        this.surface.frame(qh, ());
+                        this.surface.commit();
+                    } else {
+                        this.colour = colour;
+                        this.paint(qh);
+                        emit(json!({ "event": "click-painted" }));
+                    }
+                }
             }
             _ => {}
         }
