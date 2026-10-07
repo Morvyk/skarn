@@ -915,7 +915,7 @@ impl PanelPopup for BluetoothPopup {
         }
         if self
             .confirm
-            .is_some_and(|id| self.device(id).is_none_or(|device| !device.paired))
+            .is_some_and(|id| !self.device(id).is_some_and(|device| device.paired))
         {
             self.confirm = None;
         }
