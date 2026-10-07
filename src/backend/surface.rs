@@ -90,7 +90,8 @@ use smithay::{
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
-    damage::{DamageStats, ElementWatch, FrameNote, Scissored, Wake},
+    damage::{DamageStats, ElementWatch, FrameNote, Primary, Scissored, Wake},
+    pacing::{self, CursorCheck, CursorRefusal, RenderNote},
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
     padding::Padding,
@@ -296,6 +297,10 @@ pub struct SurfaceData {
     /// The primary plane's damage bag as of the last frame the accounting read.
     primary_commit: Option<CommitCounter>,
     last_presentation_time: Option<Time<Monotonic>>,
+    /// What a render of this output recently took: when the render after a flip starts.
+    cost: super::pacing::Cost,
+    /// The counters of the `skarn::frames` summary.
+    rates: super::pacing::FrameRates,
     vblank_throttle_timer: Option<RegistrationToken>,
     repaint_timer: Option<RegistrationToken>,
     /// A frame was queued and its page flip has not completed yet.
@@ -347,7 +352,8 @@ impl SurfaceData {
             disable_direct_scanout,
             extra_frame_flags,
             color,
-            brightness_scene: None,            vrr,
+            brightness_scene: None,
+            vrr,
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
             damage: DamageStats::default(),
@@ -358,6 +364,8 @@ impl SurfaceData {
             cursor_size_warned: None,
             primary_commit: None,
             last_presentation_time: None,
+            cost: Default::default(),
+            rates: Default::default(),
             vblank_throttle_timer: None,
             repaint_timer: None,
             pending_frame: false,
@@ -369,6 +377,39 @@ impl SurfaceData {
             power: PowerState::default(),
             lock_queued: None,
             lock_presented: (0, false),
+        }
+    }
+
+    /// Takes a finished render into the cost estimate and the `skarn::frames` counters.
+    fn cost_of_render(&mut self, entered: std::time::Instant, outcome: &RenderOutcome, wake: Wake) {
+        let now = std::time::Instant::now();
+        let cost = now.saturating_duration_since(entered);
+        if outcome.rendered {
+            self.cost.record(cost);
+        }
+        self.rates.render(
+            now,
+            &RenderNote {
+                wake,
+                rendered: outcome.rendered,
+                primary: outcome.primary,
+                cursor_plane: outcome.cursor_plane,
+                pointer: outcome.pointer,
+                refusal: outcome.refusal,
+                cost,
+            },
+        );
+        self.log_frames(now);
+    }
+
+    /// Writes the `skarn::frames` summary when a second of it is complete.
+    fn log_frames(&mut self, now: std::time::Instant) {
+        if !tracing::enabled!(target: "skarn::frames", tracing::Level::DEBUG) {
+            return;
+        }
+        let refresh = self.output.current_mode().map(|mode| mode.refresh).unwrap_or(0);
+        if let Some(line) = self.rates.take_summary(now, &self.output.name(), refresh) {
+            tracing::debug!(target: "skarn::frames", "{line}");
         }
     }
 
@@ -601,6 +642,12 @@ struct RenderOutcome {
     /// Blur jobs waited for the next turn (the per-turn budget): the frame after this one owes them a
     /// repaint, or their backdrops stay a frame stale until something else draws.
     blur_deferred: bool,
+    /// What the frame did to the planes, for the `skarn::frames` summary.
+    cursor_plane: bool,
+    primary: Primary,
+    pointer: bool,
+    /// Why the pointer was drawn into the primary plane, when it was.
+    refusal: Option<CursorRefusal>,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -621,6 +668,8 @@ struct RenderContext<'a> {
     blur: &'a BlurConfig,
     /// The monotonic time of the render.
     now: Duration,
+    /// The largest buffer of the device's cursor plane.
+    cursor_plane_max: Option<(u32, u32)>,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -679,6 +728,8 @@ fn render_frame(
     let pointer_location = context.pointer_location;
     let mut client_cursor: Option<MemoryRenderBuffer> = None;
     let mut pointer_shown = false;
+    let mut pointer_check: Option<CursorCheck> = None;
+    let output_size = output.current_mode().map(|mode| (mode.size.w, mode.size.h)).unwrap_or_default();
     if output_geometry.to_f64().contains(pointer_location) {
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
         let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
@@ -696,6 +747,38 @@ fn render_frame(
             &color_state,
         );
         pointer_shown = !pointer.is_empty();
+        if pointer_shown {
+            // What is known of the image, to say why it is not on the cursor plane when it is not.
+            let (size, rect, exact_size) = match context.cursor_status {
+                CursorImageStatus::Named(_) => {
+                    let (at, _, _) = crate::backend::render_elements::named_cursor_placement(
+                        context.cursor_frame,
+                        cursor_position,
+                        scale,
+                    );
+                    let (w, h) = (context.cursor_frame.width, context.cursor_frame.height);
+                    (
+                        (w, h),
+                        (at.x, at.y, w as i32, h as i32),
+                        crate::backend::render_elements::fits_cursor_plane(w, scale.x),
+                    )
+                }
+                _ => {
+                    let at = cursor_position.to_physical(scale).to_i32_round::<i32>();
+                    ((0, 0), (at.x, at.y, 0, 0), true)
+                }
+            };
+            pointer_check = Some(CursorCheck {
+                planes_allowed: true,
+                named: matches!(context.cursor_status, CursorImageStatus::Named(_)),
+                converted: client_cursor.is_some(),
+                exact_size,
+                size,
+                plane_max: context.cursor_plane_max,
+                rect,
+                output: output_size,
+            });
+        }
         // An image the plane cannot take is composited: say so once, since it costs the pointer its
         // plane (`docs/ARCHITECTURE.md`, "Damage and frame accounting").
         if matches!(context.cursor_status, CursorImageStatus::Named(_)) && pointer_shown {
@@ -837,6 +920,16 @@ fn render_frame(
         .current_mode()
         .map(|mode| u64::try_from(mode.size.w).unwrap_or(0) * u64::try_from(mode.size.h).unwrap_or(0))
         .unwrap_or(0);
+    // Why the pointer is in the primary plane's frame, when it is (KMS only: a headless sink has no
+    // planes to refuse it).
+    let refusal = match pointer_check {
+        Some(mut check) if !planes.cursor_plane && surface.sink.drm().is_some() => {
+            check.planes_allowed = flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
+                && surface.color.brightness == 1.0;
+            Some(pacing::cursor_refusal(&check))
+        }
+        _ => None,
+    };
     surface.damage.render(&FrameNote {
         output: &output.name(),
         output_px,
@@ -896,6 +989,10 @@ fn render_frame(
         content,
         output_changed_surfaces,
         blur_deferred,
+        cursor_plane: planes.cursor_plane,
+        primary: planes.primary,
+        pointer: pointer_shown,
+        refusal,
     })
 }
 
@@ -1078,6 +1175,8 @@ impl Skarn {
 
     /// Renders one frame for the CRTC and queues it for scanout.
     pub fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Time<Monotonic>, wake: Wake) {
+        // What this render costs is counted from here: the timer fired, the frame is not committed.
+        let entered = std::time::Instant::now();
         let Some(output) = self
             .backend
             .devices
@@ -1131,10 +1230,15 @@ impl Skarn {
             // A page flip is still in flight; the vblank handler schedules the next render.
             surface.needs_repaint = true;
             surface.damage.wakeups.deferred += 1;
+            surface.rates.deferred(entered);
             return;
         }
 
         let started = std::time::Instant::now();
+        let cursor_plane_max = device.kms.as_ref().map(|kms| {
+            let size = kms.drm_output_manager.device().cursor_size();
+            (size.w, size.h)
+        });
         let context = RenderContext {
             space: &self.space,
             pointer_location: self.pointer.current_location(),
@@ -1147,6 +1251,7 @@ impl Skarn {
             panel: &mut self.panel,
             blur: self.effects.blur(),
             now: now.into(),
+            cursor_plane_max,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);
@@ -1155,6 +1260,7 @@ impl Skarn {
             Ok(outcome) => {
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 surface.consecutive_errors = 0;
+                surface.cost_of_render(entered, &outcome, wake);
                 surface.color.hdr_content = outcome.content.hdr_content;
                 surface.color.set_fullscreen_content(outcome.content.fullscreen);
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
@@ -1390,6 +1496,7 @@ impl Skarn {
         if let Some(last) = surface.last_presentation_time {
             let remaining = frame_duration.saturating_sub(Time::elapsed(&last, presented_at));
             if remaining > frame_duration / 2 {
+                surface.rates.flip(std::time::Instant::now(), frame_duration, true);
                 static WARN_ONCE: Once = Once::new();
                 WARN_ONCE.call_once(|| {
                     warn!("display running faster than expected, throttling vblanks and disabling HwClock")
@@ -1433,6 +1540,8 @@ impl Skarn {
         };
         surface.last_presentation_time = Some(presented_at);
         surface.pending_frame = false;
+        surface.rates.flip(std::time::Instant::now(), frame_duration, false);
+        surface.log_frames(std::time::Instant::now());
 
         // A colour state change requested while the flip was in flight (or a connector
         // property check after a reset) is applied now that no frame is pending.
@@ -1507,8 +1616,19 @@ impl Skarn {
             return;
         }
         let next_frame_target = presented_at + frame_duration;
-        let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6);
-        trace!(?crtc, ?repaint_delay, "scheduling repaint after vblank");
+        // Late enough for the clients' answers to the frame callbacks, early enough that what this
+        // output's renders cost leaves the frame committed before the next vblank (`pacing`). The
+        // time since the vblank counts: the flip event is handled after it.
+        let cost = self
+            .backend
+            .devices
+            .get(&node)
+            .and_then(|device| device.surfaces.get(&crtc))
+            .map(|surface| surface.cost.estimate())
+            .unwrap_or_default();
+        let since_vblank = Time::elapsed(&presented_at, self.clock.now());
+        let repaint_delay = pacing::repaint_delay(frame_duration, cost, since_vblank);
+        trace!(?crtc, ?repaint_delay, ?cost, "scheduling repaint after vblank");
         self.schedule_render_after(node, crtc, repaint_delay, next_frame_target, Wake::AfterFlip);
     }
 }

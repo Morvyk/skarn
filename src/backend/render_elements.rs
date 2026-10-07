@@ -652,7 +652,7 @@ fn cursor_icon(status: &CursorImageStatus) -> CursorIcon {
 /// The image was picked for this scale ([`Cursor::icon`]), so it is drawn 1:1 in physical
 /// pixels: the hotspot is in image pixels, and `src`/`size` map the whole texture to its
 /// physical size (rounded to whole logical pixels at fractional scales).
-fn named_cursor_placement(
+pub(crate) fn named_cursor_placement(
     frame: &CursorFrame,
     location: Point<f64, Logical>,
     scale: Scale<f64>,

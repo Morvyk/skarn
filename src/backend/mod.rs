@@ -28,6 +28,7 @@ pub mod device;
 pub mod hdr;
 pub mod headless;
 pub mod overlay;
+pub mod pacing;
 pub mod padding;
 pub mod render_elements;
 pub mod scanner;

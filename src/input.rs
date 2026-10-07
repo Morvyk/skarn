@@ -951,6 +951,7 @@ impl Skarn {
     }
 
     fn deliver_motion_relative(&mut self, delta: Point<f64, Logical>, delta_unaccel: Point<f64, Logical>, utime: u64) {
+        crate::backend::pacing::count_pointer_motion();
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         let old_location = pointer.current_location();
@@ -1085,6 +1086,7 @@ impl Skarn {
     /// constraint is activated when the pointer enters its region, the decorations' hover
     /// updates.
     fn move_pointer_to(&mut self, location: Point<f64, Logical>, time: u32) -> Result<(), PointerLocked> {
+        crate::backend::pacing::count_pointer_motion();
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         if self.active_pointer_constraint().map(|constraint| constraint.locked).unwrap_or(false) {
