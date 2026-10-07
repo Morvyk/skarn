@@ -767,6 +767,73 @@ it also freezes the pointer over an idle fullscreen window under `vrr = "auto"`,
 pipelines (`ScenePipeline`, `SceneView`) build their lists with the same function but are not padded: a popup
 appearing over a captured window redraws it in the capture's own trackers.
 
+## Frame pacing, the pointer and presentation feedback (src/backend/pacing.rs, surface.rs)
+
+**The loop.** A request for a repaint (`request_repaint`: a commit, pointer motion, anything that
+changes state) renders at once when nothing is in flight; otherwise it only marks the output
+(`needs_repaint`) and the page flip (`frame_finish`) starts the next render. A frame with something to
+show is queued as soon as it is rendered and the display shows it at its next vblank, so the render after
+a flip has to be *committed* before the next vblank, not merely started.
+
+**When the render after a flip starts** (`pacing::repaint_delay`). It used to start at a fixed 0.6 of a
+frame after the flip, which leaves 1.7 ms at 240 Hz: a render that costs more (the element list, the
+damage, the frame callbacks and the atomic commit of a 4K output) is committed after the vblank and shown
+at the one after, and the next render only starts once that flip is in, so the output settles at every
+second or fourth vblank: 120 or 60 frames a second, a pointer that moves at 60 Hz on a 240 Hz display.
+Each output now keeps what its renders recently took, from the render's timer to the committed frame
+(`Cost`: a rise is taken at once, a fall slowly), and the render starts `1.5 * cost + 0.5 ms` before the
+next vblank, never later than the old 0.6 (clients still get their time after the frame callbacks) and
+counted from the vblank's own timestamp, not from when the flip event was handled. A 60 Hz output with a
+cheap render starts where it always did. The model is in the tests of `pacing.rs` (a 2.4 ms render at 240
+Hz: 120 frames a second with the fixed start, 240 with the estimate).
+The page-flip *throttle* (`frame_finish`: a vblank that comes less than half a frame after the last one is
+held back, the `display running faster than expected` warning) is not applied with VRR on, where a frame
+is shown when it is committed and the spacing of two flips says nothing about the display.
+
+**The pointer.** Moving the pointer asks for a repaint; the render takes the position at that moment (so
+the 500 to 1000 motion events a second are one position per frame) and a frame in which only the cursor
+plane moved is an atomic commit of the cursor plane (`frame="planes"` in the damage log), with no primary
+redraw. The pointer is on the plane when the DRM compositor can copy its element to a cursor buffer:
+`Kind::Cursor`, at most the plane's size, drawn 1:1 (its size in pixels is the buffer's), a shm or memory
+buffer in the plane's format. The compositor's own image fits (`fits_cursor_plane`), and since the
+HDR conversion is on the CPU so does a client's `wl_shm` cursor, **resampled on the CPU to the physical
+size it has at the output's scale** (`cursor::client_cursor_sizes`, `resample_argb8888`,
+`SurfaceData::client_cursor_buffer`): an X11 program's 24 px at buffer scale 1 or a Wayland client's 48 px at
+scale 2 on a 1.5 output are 36 physical pixels, and a scaled element is never copied to the plane. Before
+that the pointer was composited into the primary plane (`cursor_plane=false`) from the moment it entered
+such a window, so each motion redrew a part of the screen. The log lines with `pointer=false` are frames
+in which the pointer was not drawn at all (hidden by a client, or on another output); they are not
+refusals.
+
+**Presentation feedback of an empty frame.** A render that finds nothing to show queues no frame, so no
+flip reports the feedback (`wp_presentation`) the surfaces asked for with their commits. It used to wait
+for the next queued frame, and a client that sends its next frame once the last one was reported stopped
+until the pointer moved. The feedback of an empty frame is now answered at once (`discarded`: nothing was
+shown). Frame callbacks were always sent by an empty frame.
+
+**The summary** (`RUST_LOG=skarn::frames=debug`). One line per output per second while it draws, nothing
+while idle:
+
+```text
+DP-1: 240 flips/s of 240.0 Hz, 242 renders/s (1 empty, 240 after-flip, 0 deferred), 238 cursor-plane
+  frames/s (238 cursor-plane-only), 3 primary frames/s, 241 pointer frames, 930 motion events/s, flip
+  interval avg 4.17 max 4.40 ms, 0 late, 0 throttled vblanks, render cost avg 0.80 max 1.60 ms, longest
+  wait for a repaint 4.30 ms, longest flight 4.20 ms, pointer off the plane: none
+```
+
+`flips/s` is what the display showed; `cursor-plane-only` the frames in which only the cursor plane
+changed; `late` the flips that came more than 1.5 frames after the one before; `throttled vblanks` the
+ones held back; `render cost` is timer to committed frame; `longest wait for a repaint` is from the first
+request since the last render to the start of that render; `longest flight` from queueing a frame to its
+flip; `pointer off the plane` names why the pointer was drawn into the primary plane
+(`planes-off`, `size-not-exact`, `bigger-than-plane`, `client-surface-not-converted`,
+`partly-off-output`, or `plane-refused`: the DRM compositor or the driver said no; Smithay logs those at
+`info` as `failed to test cursor plane`, and the first frame after an output powers on does so once).
+`e2e/tests/redraw.rs` (RD-1 to RD-7) holds the headless scenarios: a click the client answers, a repaint
+behind a frame callback, commits at every phase of the loop, a commit after pointer motion, the frame
+rate of a moving pointer on a 240 Hz HDR output, the client cursor's size and hotspot, and the feedback
+of an empty frame. What a real KMS device does is in [FRAMES-TTY-CHECKLIST.md](FRAMES-TTY-CHECKLIST.md).
+
 ## Window, layer and panel effects (src/effects, src/render/blur)
 
 Opacity and blur by rule. The user-facing guide is `docs/EFFECTS.md`; the design is

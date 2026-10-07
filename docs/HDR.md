@@ -125,8 +125,12 @@ SDR white level and the transfer curve used to decode SDR content.
   output's encoding (8-bit PQ for the ARGB8888 cursor buffer) and the element is
   tagged as already encoded, so it is correct both on the cursor plane and when
   composited. A client's `wl_shm` cursor surface is converted on the CPU the same
-  way (cached per buffer) and keeps the cursor plane; only a dma-buf client cursor,
-  which cannot be converted on the CPU, is composited instead.
+  way and keeps the cursor plane: it is first resampled to the physical size it has
+  at the output's scale (24 px at buffer scale 1 and 48 px at scale 2 are both 36
+  pixels at 1.5; the plane shows a buffer 1:1 and never scales), then converted, and
+  cached per buffer commit and scale. Only a dma-buf client cursor, which cannot be
+  converted on the CPU, is composited instead. `RUST_LOG=skarn::frames=debug` says
+  why the pointer is off the plane when it is (docs/ARCHITECTURE.md, "Frame pacing").
 
 All constants and matrices live in `src/color/math.rs` with a CPU reference
 implementation that the GLSL mirrors; unit tests pin PQ/sRGB round trips and the
