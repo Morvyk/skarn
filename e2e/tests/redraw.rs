@@ -167,3 +167,41 @@ scenario! {
         Ok(())
     }
 }
+
+/// The user's output at its real rate: 3840x2160 at 240 Hz, scale 1.5, HDR.
+fn fast_session() -> Result<Session, Skip> {
+    SessionBuilder::new()
+        .no_outputs()
+        .hdr_output(OUT, 3840, 2160, 240)
+        .scale(OUT, 1.5)
+        .config("[panel.wallpaper]\nenable = false\n\n[outputs.HEADLESS-1]\nhdr = \"on\"\n")
+        .start()
+}
+
+scenario! {
+    /// RD-5: a pointer that keeps moving gets a frame every refresh of a 240 Hz output, not every
+    /// second or fourth: the render after a flip starts early enough, by what a render costs, to
+    /// be committed before the next vblank. Prints the rate (`--nocapture`).
+    fn rd5_a_moving_pointer_is_shown_at_the_refresh_rate() -> Result<(), Skip> {
+        gate()?;
+        let s = fast_session()?;
+        s.park_pointer();
+        s.ctl().wait_idle();
+        let before = s.ctl().frame_counters(OUT);
+        let started = Instant::now();
+        let mut step = 0u32;
+        while started.elapsed() < Duration::from_secs(2) {
+            // A sweep back and forth over the middle of the output, a step every millisecond.
+            let t = f64::from(step % 1500) / 1500.0;
+            s.ctl().pointer_move(200.0 + 2000.0 * t, 700.0 + 200.0 * (t * 6.28).sin());
+            step += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        let after = s.ctl().frame_counters(OUT);
+        let rate = (after.presented - before.presented) as f64 / seconds;
+        eprintln!("presented {:.0} frames a second for {step} moves", rate);
+        assert!(rate > 200.0, "a 240 Hz output showed {rate:.0} frames a second under a moving pointer");
+        Ok(())
+    }
+}
