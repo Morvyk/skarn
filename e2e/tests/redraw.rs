@@ -193,7 +193,7 @@ scenario! {
         while started.elapsed() < Duration::from_secs(2) {
             // A sweep back and forth over the middle of the output, a step every millisecond.
             let t = f64::from(step % 1500) / 1500.0;
-            s.ctl().pointer_move(200.0 + 2000.0 * t, 700.0 + 200.0 * (t * 6.28).sin());
+            s.ctl().pointer_move(200.0 + 2000.0 * t, 700.0 + 200.0 * (t * std::f64::consts::TAU).sin());
             step += 1;
             std::thread::sleep(Duration::from_millis(1));
         }
