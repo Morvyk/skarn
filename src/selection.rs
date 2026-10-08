@@ -97,9 +97,6 @@ use smithay::{
         SelectionHandler, SelectionSource, SelectionTarget,
     },
 };
-// The tests' own compositor delegates data-control as Smithay does.
-#[cfg(test)]
-use smithay::{delegate_data_control, delegate_ext_data_control};
 use tracing::{debug, warn};
 
 use crate::{

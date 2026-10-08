@@ -27,7 +27,7 @@ use rustix::{
     pipe::{pipe_with, PipeFlags},
 };
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_seat,
+    delegate_compositor, delegate_seat,
     input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState},
     reexports::{
         calloop::{EventLoop, LoopHandle},
@@ -307,6 +307,27 @@ struct TestState {
     handle: LoopHandle<'static, TestState>,
     /// The client selections, as Skarn offers them to X clients: (target, mime types).
     client_selections: Vec<(SelectionTarget, Option<Vec<String>>)>,
+    /// What the persistence is told and asks of this compositor.
+    keep: Keep,
+    seat: Seat<TestState>,
+}
+
+/// The compositor side of the persistence ([`persist::PersistHost`]) in the tests.
+#[derive(Default)]
+struct Keep {
+    /// What is kept of a selection; none: nothing (most tests).
+    limits: Option<persist::Limits>,
+    /// Whether the primary selection is kept too.
+    primary: bool,
+    /// The app that owns the selection, and the apps never kept.
+    app_id: Option<String>,
+    ignore_apps: Vec<String>,
+    /// What the X owner would answer, by mime type.
+    x11: HashMap<String, Vec<u8>>,
+    /// What Skarn took over, by target: the mime types and the bytes of each.
+    taken: Vec<(SelectionTarget, Vec<(Vec<String>, Vec<u8>)>)>,
+    /// The targets cleared because the owner went and nothing was kept.
+    lost: Vec<SelectionTarget>,
 }
 
 impl CompositorHandler for TestState {
@@ -346,6 +367,7 @@ impl SelectionHandler for TestState {
     type SelectionUserData = SkarnSelection;
 
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        persist::selection_changed(self, ty, source.clone());
         self.client_selections
             .push((ty, source.map(|source| source.mime_types())));
     }
@@ -367,6 +389,74 @@ impl SelectionHandler for TestState {
     }
 }
 
+impl persist::PersistHost for TestState {
+    fn persist(&mut self) -> &mut persist::Persist {
+        &mut self.selection.persist
+    }
+
+    fn persist_handle(&self) -> LoopHandle<'static, TestState> {
+        self.handle.clone()
+    }
+
+    fn persist_limits(&self, target: SelectionTarget) -> Option<persist::Limits> {
+        self.keep
+            .limits
+            .filter(|_| target == SelectionTarget::Clipboard || self.keep.primary)
+    }
+
+    fn persist_wanted(&self, _target: SelectionTarget, _owner: &persist::PersistOwner, mime_types: &[String]) -> bool {
+        persist::persistable(mime_types, self.keep.app_id.as_deref(), &self.keep.ignore_apps)
+    }
+
+    fn persist_request(
+        &mut self,
+        target: SelectionTarget,
+        owner: &persist::PersistOwner,
+        mime_type: &str,
+        fd: OwnedFd,
+    ) -> bool {
+        match owner {
+            persist::PersistOwner::Client { .. } => match target {
+                SelectionTarget::Clipboard => request_data_device_client_selection(&self.seat, mime_type.to_owned(), fd).is_ok(),
+                SelectionTarget::Primary => {
+                    smithay::wayland::selection::primary_selection::request_primary_client_selection(
+                        &self.seat,
+                        mime_type.to_owned(),
+                        fd,
+                    )
+                    .is_ok()
+                }
+            },
+            persist::PersistOwner::X11 { .. } => match self.keep.x11.get(mime_type) {
+                Some(bytes) => {
+                    let bytes: Arc<[u8]> = Arc::from(bytes.as_slice());
+                    self.selection.writers().spawn(&self.handle, fd, bytes)
+                }
+                None => false,
+            },
+        }
+    }
+
+    fn persist_take(&mut self, target: SelectionTarget, selection: OwnedSelection) {
+        let entries = selection
+            .entries
+            .iter()
+            .map(|(mimes, bytes)| (mimes.clone(), bytes.to_vec()))
+            .collect();
+        self.keep.taken.push((target, entries));
+        let selection = self.selection.admit(selection).unwrap();
+        offer_owned(&self.dh, &self.seat, target, selection);
+    }
+
+    fn persist_lost(&mut self, target: SelectionTarget) {
+        self.keep.lost.push(target);
+        match target {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.dh, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.dh, &self.seat),
+        }
+    }
+}
+
 impl DataDeviceHandler for TestState {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device
@@ -374,28 +464,25 @@ impl DataDeviceHandler for TestState {
 }
 impl ClientDndGrabHandler for TestState {}
 impl ServerDndGrabHandler for TestState {}
-delegate_data_device!(TestState);
 
 impl PrimarySelectionHandler for TestState {
     fn primary_selection_state(&self) -> &PrimarySelectionState {
         self.selection.primary()
     }
 }
-delegate_primary_selection!(TestState);
 
 impl ExtDataControlHandler for TestState {
     fn data_control_state(&self) -> &ExtDataControlState {
         &self.selection.ext_control
     }
 }
-delegate_ext_data_control!(TestState);
 
 impl WlrDataControlHandler for TestState {
     fn data_control_state(&self) -> &WlrDataControlState {
         &self.selection.wlr_control
     }
 }
-delegate_data_control!(TestState);
+delegate_selections!(TestState);
 
 /// The display and event loop serving [`TestState`].
 struct Harness {
@@ -425,6 +512,8 @@ impl Harness {
             selection,
             handle: event_loop.handle(),
             client_selections: Vec::new(),
+            keep: Keep::default(),
+            seat: seat.clone(),
         };
         Harness {
             display,
