@@ -511,7 +511,8 @@ impl State {
         self.offset = self.offset.max(bottom - viewport).min(top).clamp(0, max);
     }
 
-    /// The rows that intersect the viewport, and one either side.
+    /// The rows that intersect the viewport, and one above it (a row wholly below it is not
+    /// drawn: it would be cut away).
     fn visible(&self, metrics: &Metrics) -> std::ops::Range<usize> {
         let viewport = self.geometry().list.size.h;
         let count = metrics.tops.len();
@@ -519,7 +520,7 @@ impl State {
             .tops
             .partition_point(|top| *top <= self.offset)
             .saturating_sub(2);
-        let last = metrics.tops.partition_point(|top| *top < self.offset + viewport) + 1;
+        let last = metrics.tops.partition_point(|top| *top < self.offset + viewport);
         first.min(count)..last.min(count)
     }
 
@@ -1955,8 +1956,8 @@ mod tests {
         // the app id's last word.
         assert!(texts.contains(&"firefox · 1 minute ago"), "{texts:?}");
         assert!(texts.contains(&"konsole · 2 minutes ago"), "{texts:?}");
-        // An entry of no known application has the time alone.
-        assert!(texts.contains(&"3 minutes ago") && texts.contains(&"5 minutes ago"), "{texts:?}");
+        // An entry of no known application (the picture's) has the time alone.
+        assert!(texts.contains(&"3 minutes ago"), "{texts:?}");
     }
 
     #[test]
