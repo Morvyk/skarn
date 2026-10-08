@@ -538,6 +538,18 @@ pub fn clipboard_image_caption(width: u32, height: u32, mime: &str, bytes: u64) 
     format!("{width}×{height} · {format} · {}", byte_size(bytes))
 }
 
+/// When an entry of the history was copied, as a person says it: "just now", "2 minutes ago",
+/// "yesterday", then a date. `now` and `then` are Unix milliseconds, `offset_s` the local time's
+/// distance from UTC.
+pub fn clipboard_age(now_ms: i64, then_ms: i64, offset_s: i32) -> String {
+    super::network::strings::last_used(now_ms.div_euclid(1000), then_ms.div_euclid(1000), offset_s)
+}
+
+/// The meta line of a row: "Firefox · 2 minutes ago".
+pub fn clipboard_meta(app: &str, age: &str) -> String {
+    format!("{app} · {age}")
+}
+
 /// What a file row of the history leaves out: "+3 more".
 pub fn clipboard_more(count: u32) -> String {
     format!("+{count} more")

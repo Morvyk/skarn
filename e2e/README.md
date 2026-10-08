@@ -335,7 +335,7 @@ scenario! {
   compare with golden images of Qt text.
 * **Tools**: `tools::require_tool("wl-copy")?` before using one.
 * **Clients**: `s.solid_window(app_id, rgb)` and `s.solid_window_with(…, &["--icon-colour",
-  "00ff00"])` (`e2e-solid-window`), `s.spawn(&["e2e-x11-window", …])`, `e2e-pq-window` for PQ
+  "00ff00"])` (`e2e-solid-window`), `s.spawn(&["e2e-x11-window", …])`, `e2e-x11-clip` (an X11 clipboard owner and reader, INCR included), `e2e-pq-window` for PQ
   content, and `probes` for `e2e-probe` (ext-foreign-toplevel-list, wlr-foreign-toplevel,
   ext-workspace, session lock, idle, toplevel export, output capture). A binary of this crate is
   found by its name; each documents its options at the top of `src/bin/<name>.rs`.

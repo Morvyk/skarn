@@ -467,6 +467,11 @@ pub enum Req {
         accept: bool,
         trust: bool,
     },
+    /// Appended with the IPC's `clipboard-entry`: the forms of an entry as `ClipboardRestore`
+    /// answers them, without making it the clipboard or moving it to the top.
+    ClipboardRead {
+        entry: ClipId,
+    },
 }
 
 /// A successful reply.
@@ -1920,7 +1925,8 @@ impl Validate for Req {
             | Req::BtCancelPairing { .. }
             | Req::BtForget { .. }
             | Req::BtSetTrusted { .. }
-            | Req::PromptDecision { .. } => Ok(()),
+            | Req::PromptDecision { .. }
+            | Req::ClipboardRead { .. } => Ok(()),
         }
     }
 }
@@ -3035,6 +3041,7 @@ pub(crate) mod samples {
                 accept: false,
                 trust: false,
             },
+            Req::ClipboardRead { entry: ClipId(8) },
         ]
     }
 
@@ -3957,6 +3964,7 @@ mod tests {
             .unwrap()[0],
             43
         );
+        assert_eq!(encode(&Req::ClipboardRead { entry: ClipId(1) }).unwrap()[0], 44);
         assert_eq!(
             encode(&ToHelper::PromptSecret {
                 prompt: PromptRef::Net(PromptId(1)),
@@ -4242,6 +4250,7 @@ mod tests {
         "052b2a0301",
         "052c2b01070101",
         "052d2b00040000",
+        "052e2c08",
         "0601a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "0701a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
         "0804010a746578742f706c61696e01056b6974747901050001",

@@ -73,6 +73,11 @@ actions:
   type TEXT, key CHORD [--press|--release] [--binds], click [BUTTON], move X Y,
   move-by DX DY, scroll DY [DX]
 
+clipboard (the `clipboard` class; the history needs the panel):
+  clipboard-history (clips) [--limit N] [--offset N] [--kind KIND] [TEXT…]
+  clipboard-entry ID [--mime TYPE] [-o -]   the content: text, or any form to stdout with -o -
+  clipboard-copy ID, clipboard-delete ID, clipboard-clear, clipboard-set TEXT|-
+
 capture:
   screenshot [TARGET] [--edit] [--cursor] [-o FILE|-] [--save] [--clipboard] [--notify]
              [--decorations] [--hide-caller]
@@ -149,7 +154,7 @@ pub fn run(args: &[String], ctx: &mut Context<'_>) -> u8 {
             if fd && ctx.stdout_is_terminal {
                 return usage_error(
                     ctx,
-                    "screenshot -o - writes a PNG to stdout, which is a terminal; redirect it or give -o FILE",
+                    "-o - writes the content to stdout, which is a terminal; redirect it (or, for a screenshot, give -o FILE)",
                 );
             }
             let mut client = match connect(ctx, &options, timeout) {
@@ -520,6 +525,105 @@ mod tests {
         assert!(action(&["focus-workspace", "bogus"]).is_err());
         assert!(action(&["frobnicate"]).is_err());
         assert!(action(&["spawn", "kitty", "bogus=1"]).is_err());
+    }
+
+    #[test]
+    fn the_clipboard_commands_build_their_requests() {
+        use crate::model::ClipboardKind;
+        use crate::request::{ClipboardEntryParams, ClipboardHistoryParams};
+
+        let Command::Call { request, fd } = command(&[
+            "clipboard-history", "--limit", "5", "--offset", "10", "--kind", "image", "some", "words",
+        ]) else {
+            panic!("a call");
+        };
+        assert!(!fd);
+        assert_eq!(
+            request,
+            Request::ClipboardHistory(ClipboardHistoryParams {
+                limit: 5,
+                offset: 10,
+                kind: Some(ClipboardKind::Image),
+                text: Some("some words".into()),
+            })
+        );
+        assert!(matches!(command(&["clips"]), Command::Call { request: Request::ClipboardHistory(_), .. }));
+        let bad = |line: &[&str]| {
+            let args: Vec<String> = line.iter().map(|arg| arg.to_string()).collect();
+            parse::command(&args, &mut io::empty()).unwrap_err()
+        };
+        assert!(bad(&["clipboard-history", "--limit", "0"]).contains("limit"));
+        assert!(bad(&["clipboard-history", "--kind", "video"]).contains("unknown kind"));
+        assert!(bad(&["clipboard-copy", "abc"]).contains("not a clipboard entry id"));
+        assert!(bad(&["clipboard-copy"]).contains("ID"));
+
+        // `-o -` sends stdout as the descriptor; a file is the shell's business.
+        let Command::Call { request, fd } = command(&["clipboard-entry", "7", "--mime", "image/png", "-o", "-"]) else {
+            panic!("a call");
+        };
+        assert!(fd);
+        assert_eq!(
+            request,
+            Request::ClipboardEntry(ClipboardEntryParams {
+                id: 7,
+                mime: Some("image/png".into()),
+                fd: true
+            })
+        );
+        let Command::Call { request, fd } = command(&["clipboard-entry", "7"]) else {
+            panic!("a call");
+        };
+        assert!(!fd && matches!(request, Request::ClipboardEntry(ClipboardEntryParams { fd: false, .. })));
+        assert!(bad(&["clipboard-entry", "7", "-o", "out.png"]).contains("-o -"));
+
+        assert!(matches!(command(&["clipboard-clear"]), Command::Call { request: Request::ClipboardClear(_), .. }));
+        assert!(matches!(command(&["clipboard-delete", "3"]), Command::Call { request: Request::ClipboardDelete(_), .. }));
+        let Command::Call { request, .. } = command(&["clipboard-set", "hello"]) else {
+            panic!("a call");
+        };
+        assert_eq!(request.params(), json!({"text": "hello"}));
+        // `-` reads stdin.
+        let args: Vec<String> = ["clipboard-set", "-"].iter().map(|arg| arg.to_string()).collect();
+        let Command::Call { request, .. } = parse::command(&args, &mut io::Cursor::new(b"from stdin\nline two")).unwrap() else {
+            panic!("a call");
+        };
+        assert_eq!(request.params(), json!({"text": "from stdin\nline two"}));
+        // They need no `fd`-less timeout exception: the helper answers within seconds.
+        assert_eq!(timeout_of(&["clipboard-entry", "1"]), Some(DEFAULT_TIMEOUT));
+    }
+
+    #[test]
+    fn the_clipboard_history_reads_as_lines() {
+        let reply = json!({
+            "entries": [
+                {"id": 9, "kind": "text", "mime": "text/plain;charset=utf-8", "bytes": 2048, "app_id": "firefox",
+                 "preview": "two\nlines"},
+                {"id": 8, "kind": "image", "mime": "image/png", "bytes": 3_000_000, "width": 640, "height": 480},
+                {"id": 7, "kind": "files", "mime": "text/uri-list", "count": 3, "files": ["/home/u/a.txt"]},
+            ],
+            "total": 9,
+            "offset": 0,
+        });
+        let request = Request::ClipboardHistory(Default::default());
+        let text = human::reply(&request, reply).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "9  text (2.0 KiB)  firefox  two ⏎ lines");
+        assert_eq!(lines[1], "8  image 640x480 (2.9 MiB)");
+        assert_eq!(lines[2], "7  files (3)  /home/u/a.txt");
+        assert_eq!(lines[3], "(3 of 9; --offset 3 for more)");
+        let empty = human::reply(&request, json!({"entries": [], "total": 0, "offset": 0})).unwrap();
+        assert_eq!(empty, "No clipboard entries");
+        // With `-o -` the content went to stdout, and nothing may follow it.
+        let entry = Request::ClipboardEntry(crate::request::ClipboardEntryParams { id: 1, mime: None, fd: true });
+        assert_eq!(human::reply(&entry, json!({"entry": {"id": 1}, "mime": "image/png", "bytes": 3})).unwrap(), "");
+        let entry = Request::ClipboardEntry(crate::request::ClipboardEntryParams { id: 1, mime: None, fd: false });
+        assert_eq!(human::reply(&entry, json!({"entry": {"id": 1}, "text": "the text"})).unwrap(), "the text");
+        let event = Event::ClipboardChanged {
+            change: crate::event::ClipboardChange::Cleared,
+            id: 0,
+            entry: None,
+        };
+        assert_eq!(human::event_line(&event).unwrap(), "Clipboard history cleared");
     }
 
     #[test]

@@ -118,6 +118,8 @@ const IMAGE_MAX_H: i32 = 160;
 /// A file row: the icon's side, and the gap between rows.
 const FILE_ICON: i32 = 32;
 const FILE_GAP: i32 = 4;
+/// The line under what a row holds: the application's icon, its name and when it was copied.
+const META_ICON: i32 = 12;
 /// A colour's swatch.
 const SWATCH: (i32, i32) = (36, 24);
 /// A link's icon.
@@ -165,6 +167,43 @@ pub struct History {
     pub synced: bool,
     /// The helper that sent it is gone (the entries are its last word).
     pub stale: bool,
+    /// The applications the entries came from, by their window's app id.
+    pub sources: Vec<SourceApp>,
+}
+
+/// An application that copied entries: its name and icon from its desktop entry when the apps
+/// domain has one, else the app id's last word and no icon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceApp {
+    pub app_id: String,
+    pub name: String,
+    pub icon: IconRef,
+}
+
+impl SourceApp {
+    /// `app_id` among `model`'s desktop entries (as the task bar finds a window's: the entry's id
+    /// or its `StartupWMClass`, without regard to case).
+    fn of(app_id: &str, model: &PanelModel) -> SourceApp {
+        let found = model.apps().find(|app| {
+            app.id.0.eq_ignore_ascii_case(app_id)
+                || app
+                    .startup_wm_class
+                    .as_deref()
+                    .is_some_and(|class| class.eq_ignore_ascii_case(app_id))
+        });
+        match found {
+            Some(app) => SourceApp {
+                app_id: app_id.to_owned(),
+                name: app.name.clone(),
+                icon: app.icon.clone(),
+            },
+            None => SourceApp {
+                app_id: app_id.to_owned(),
+                name: app_id.rsplit('.').next().unwrap_or(app_id).to_owned(),
+                icon: IconRef::None,
+            },
+        }
+    }
 }
 
 impl History {
@@ -173,11 +212,18 @@ impl History {
         let mut entries: Vec<ClipEntry> = model.clip_entries().cloned().collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.id));
         let replica = model.domain(Domain::Clipboard);
+        let mut sources: Vec<SourceApp> = Vec::new();
+        for app_id in entries.iter().filter_map(|entry| entry.source_app.as_deref()) {
+            if !sources.iter().any(|source| source.app_id == app_id) {
+                sources.push(SourceApp::of(app_id, model));
+            }
+        }
         History {
             entries,
             enabled,
             synced: replica.synced,
             stale: replica.stale,
+            sources,
         }
     }
 
@@ -396,7 +442,7 @@ impl State {
                     None => (estimate_paragraph(&text, fonts.caption, inner, TEXT_LINES).lines, true),
                 };
                 return (
-                    2 * ROW_PAD + i32::from(lines.max(1)) * line_height(fonts.caption),
+                    2 * ROW_PAD + i32::from(lines.max(1)) * line_height(fonts.caption) + self.meta_height(),
                     estimated,
                 );
             }
@@ -410,7 +456,12 @@ impl State {
             ClipKind::Color { .. } => SWATCH.1.max(fonts.body_line),
             ClipKind::Link { .. } => LINK_ICON.max(fonts.body_line),
         };
-        (2 * ROW_PAD + body, false)
+        (2 * ROW_PAD + body + self.meta_height(), false)
+    }
+
+    /// What the meta line adds to a row.
+    fn meta_height(&self) -> i32 {
+        ROW_GAP + self.fonts.get().caption_line
     }
 
     /// The rows' metrics, made when they are not there for the current entries and width (or were
@@ -460,7 +511,8 @@ impl State {
         self.offset = self.offset.max(bottom - viewport).min(top).clamp(0, max);
     }
 
-    /// The rows that intersect the viewport, and one either side.
+    /// The rows that intersect the viewport, and one above it (a row wholly below it is not
+    /// drawn: it would be cut away).
     fn visible(&self, metrics: &Metrics) -> std::ops::Range<usize> {
         let viewport = self.geometry().list.size.h;
         let count = metrics.tops.len();
@@ -468,7 +520,7 @@ impl State {
             .tops
             .partition_point(|top| *top <= self.offset)
             .saturating_sub(2);
-        let last = metrics.tops.partition_point(|top| *top < self.offset + viewport) + 1;
+        let last = metrics.tops.partition_point(|top| *top < self.offset + viewport);
         first.min(count)..last.min(count)
     }
 
@@ -873,8 +925,72 @@ impl State {
         }
     }
 
-    /// What one row holds, in `r` (the row less its padding).
+    /// What one row holds, in `r` (the row less its padding): the entry, then the meta line.
     fn content(
+        &self,
+        frame: &mut Frame,
+        cx: &Cx<'_>,
+        measure: &mut TextMeasure<'_>,
+        id: WidgetId,
+        entry: &ClipEntry,
+        r: Rect,
+    ) {
+        let meta = self.meta_height();
+        let body = rect(r.loc.x, r.loc.y, r.size.w, (r.size.h - meta).max(0));
+        self.body(frame, cx, measure, id, entry, body);
+        self.meta(frame, cx, measure, id, entry, rect(r.loc.x, r.loc.y + body.size.h + ROW_GAP, r.size.w, meta - ROW_GAP));
+    }
+
+    /// The meta line of a row: where the entry came from and how long ago.
+    fn meta(
+        &self,
+        frame: &mut Frame,
+        cx: &Cx<'_>,
+        measure: &mut TextMeasure<'_>,
+        id: WidgetId,
+        entry: &ClipEntry,
+        r: Rect,
+    ) {
+        let theme = cx.theme;
+        let fonts = self.fonts.get();
+        let age = strings::clipboard_age(cx.now.unix_ms, entry.copied_unix_ms, cx.now.utc_offset_s);
+        let source = entry
+            .source_app
+            .as_deref()
+            .and_then(|app_id| self.history.sources.iter().find(|source| source.app_id == app_id));
+        let mut x = r.loc.x;
+        if let Some(source) = source {
+            if let IconRef::Name(name) = &source.icon {
+                let icon = rect(x, r.loc.y + (r.size.h - META_ICON) / 2, META_ICON, META_ICON);
+                frame.icon(
+                    (id, 40),
+                    icon,
+                    &IconSource {
+                        name: Some(name.clone()),
+                        ..IconSource::default()
+                    },
+                );
+                x += META_ICON + ROW_GAP;
+            }
+        }
+        let width = (r.loc.x + r.size.w - x).max(0);
+        let text = match source {
+            Some(source) => strings::clipboard_meta(&source.name, &age),
+            None => age,
+        };
+        let text = elide_middle(&text, width, &mut |text| measure.width(text, fonts.caption));
+        frame.text(
+            (id, 41),
+            rect(x, r.loc.y, width, r.size.h),
+            &text,
+            fonts.caption,
+            theme.subtext,
+            Align::Start,
+        );
+    }
+
+    /// What one row holds, in `r` (the row less its padding and meta line).
+    fn body(
         &self,
         frame: &mut Frame,
         cx: &Cx<'_>,
@@ -1304,14 +1420,11 @@ mod tests {
 
     /// The fixture's history, newest first, usable.
     fn history() -> History {
-        let mut entries = fixtures::clipboard_entries();
-        entries.reverse();
-        History {
-            entries,
-            enabled: true,
-            synced: true,
-            stale: false,
-        }
+        let mut model = fixtures::model();
+        fixtures::with_clipboard(&mut model);
+        let history = History::from_model(&model, true);
+        assert_eq!(history.entries[0].id, ClipId(6), "newest first");
+        history
     }
 
     fn state() -> State {
@@ -1430,14 +1543,17 @@ mod tests {
             .map(|(at, height)| (state.history.entries[*at].id.0, *height))
             .collect();
         let cap = fonts.caption_line;
+        // Every row ends with the meta line: where it came from and how long ago.
+        let meta = ROW_GAP + cap;
+        assert_eq!(state.meta_height(), meta);
         // Newest first: a word, four lines of code (estimated), the picture (160 tall: 400 wide
         // gives 225), three files and "+2 more", the colour, the link.
-        assert_eq!(heights[0], (6, 16 + line_height(fonts.caption)));
+        assert_eq!(heights[0], (6, 16 + line_height(fonts.caption) + meta));
         assert_eq!(heights[1].0, 5);
-        assert_eq!(heights[2], (4, 16 + IMAGE_MAX_H + ROW_GAP + cap));
-        assert_eq!(heights[3], (3, 16 + 3 * FILE_ICON + 2 * FILE_GAP + ROW_GAP + cap));
-        assert_eq!(heights[4], (2, 16 + SWATCH.1.max(fonts.body_line)));
-        assert_eq!(heights[5], (1, 16 + LINK_ICON.max(fonts.body_line)));
+        assert_eq!(heights[2], (4, 16 + IMAGE_MAX_H + ROW_GAP + cap + meta));
+        assert_eq!(heights[3], (3, 16 + 3 * FILE_ICON + 2 * FILE_GAP + ROW_GAP + cap + meta));
+        assert_eq!(heights[4], (2, 16 + SWATCH.1.max(fonts.body_line) + meta));
+        assert_eq!(heights[5], (1, 16 + LINK_ICON.max(fonts.body_line) + meta));
         // Rows are four apart.
         for at in 1..metrics.tops.len() {
             assert_eq!(
@@ -1813,6 +1929,68 @@ mod tests {
             .collect();
         assert!(images.contains(&images::key(fixtures::CLIP_IMAGE)), "{images:?}");
         assert!(images.contains(&images::key(fixtures::CLIP_FILE_THUMB)), "{images:?}");
+    }
+
+    #[test]
+    fn a_row_says_where_it_came_from_and_how_long_ago() {
+        use crate::ui::kit::Prim;
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the clipboard meta lines");
+        h.set_wall_clock(fixtures::UNIX_MS, 0);
+        open(&mut h, (300.0, 100.0));
+        let id = h.state.panel.ui.popup.as_ref().map(|open| open.id).expect("open");
+        h.state.panel_ensure_layouts();
+        let frame = h.state.panel.host.frame(id).expect("laid out");
+        let texts: Vec<&str> = frame
+            .prims
+            .iter()
+            .filter_map(|prim| match prim {
+                Prim::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        // The fixture copied entry 6 a minute before "now" in Firefox, and entry 5 two minutes
+        // before in Konsole; the apps domain has neither desktop entry by that id, so the name is
+        // the app id's last word.
+        assert!(texts.contains(&"firefox · 1 minute ago"), "{texts:?}");
+        assert!(texts.contains(&"konsole · 2 minutes ago"), "{texts:?}");
+        // An entry of no known application (the picture's) has the time alone.
+        assert!(texts.contains(&"3 minutes ago"), "{texts:?}");
+    }
+
+    #[test]
+    fn sources_are_found_by_desktop_id_or_wm_class_and_named_else_by_their_last_word() {
+        let mut model = fixtures::model();
+        let mut apps: Vec<_> = model.apps().cloned().collect();
+        let known = apps.pop().expect("the fixture has apps");
+        let source = SourceApp::of(&known.id.0.to_uppercase(), &model);
+        assert_eq!((source.name.as_str(), &source.icon), (known.name.as_str(), &known.icon), "by id, any case");
+        let none = SourceApp::of("org.example.Unlisted", &model);
+        assert_eq!((none.name.as_str(), &none.icon), ("Unlisted", &IconRef::None));
+        let bare = SourceApp::of("firefox", &model);
+        assert_eq!(bare.app_id, "firefox");
+        // A `StartupWMClass` finds it too.
+        let mut classed = known.clone();
+        classed.id = skarn_panel_proto::panel::AppId("net.example.Classed".into());
+        classed.name = "Classed".into();
+        classed.startup_wm_class = Some("Weird-Class".into());
+        model
+            .stage(crate::panel::core::model::Staged::Upsert(skarn_panel_proto::panel::Object::App(classed)))
+            .unwrap();
+        model.apply_done().unwrap();
+        assert_eq!(SourceApp::of("weird-class", &model).name, "Classed");
+    }
+
+    #[test]
+    fn ages_are_said_as_a_person_would() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(strings::clipboard_age(now, now - 5_000, 0), "just now");
+        assert_eq!(strings::clipboard_age(now, now - 120_000, 0), "2 minutes ago");
+        assert_eq!(strings::clipboard_age(now, now - 3_600_000, 0), "1 hour ago");
+        assert_eq!(strings::clipboard_age(now, now + 60_000, 0), "just now", "a clock that went back");
+        assert_eq!(strings::clipboard_meta("Firefox", "2 minutes ago"), "Firefox · 2 minutes ago");
     }
 
     #[test]

@@ -55,3 +55,9 @@
 {"id":48,"ok":{"lease":1,"state":"reverted","remaining_ms":0,"message":"reverted by the editor"}}
 {"id":49,"ok":{"lease":1,"state":"previewing","remaining_ms":15000,"message":""}}
 {"id":50,"ok":{"chord":"Super+l","clear":false,"reason":""}}
+{"id":51,"ok":{"entries":[{"id":412,"kind":"image","mime":"image/png","bytes":2202009,"width":1920,"height":1080,"count":null,"app_id":"org.gimp.GIMP","copied_unix_ms":1790517910000,"preview":null,"files":[]}],"total":1,"offset":0}}
+{"id":52,"ok":{"entry":{"id":412,"kind":"image","mime":"image/png","bytes":2202009,"width":1920,"height":1080,"count":null,"app_id":"org.gimp.GIMP","copied_unix_ms":1790517910000,"preview":null,"files":[]},"mime":"image/png","mimes":["image/png"],"bytes":2202009,"text":null}}
+{"id":53,"ok":{}}
+{"id":54,"ok":{}}
+{"id":55,"ok":{}}
+{"id":56,"ok":{}}

@@ -29,6 +29,7 @@
 pub mod actions;
 pub mod admission;
 pub mod binds;
+pub mod clipboard;
 pub mod config;
 pub mod conn;
 pub mod host;
@@ -152,7 +153,7 @@ pub(crate) struct Job {
     /// The request it answers, once the server knows it (after the arm returned `Pending`).
     request: Option<Option<RequestId>>,
     /// A completion that came before the request was known.
-    early: Option<Reply>,
+    pub(crate) early: Option<Reply>,
     /// Part of a `batch`, which does not wait for it: its completion is dropped.
     detached: bool,
 }
@@ -235,6 +236,8 @@ pub struct IpcState {
     pub(crate) output_previews: output_settings::OutputPreviews,
     pub(crate) chord_capture: Option<chord_capture::Capture>,
     pub(crate) captured_buttons: std::collections::HashSet<u32>,
+    /// The clipboard history's requests waiting for the helper.
+    pub(crate) clipboard: clipboard::IpcClipboard,
 }
 
 impl IpcState {
@@ -273,6 +276,7 @@ impl IpcState {
             output_previews: output_settings::OutputPreviews::default(),
             chord_capture: None,
             captured_buttons: Default::default(),
+            clipboard: Default::default(),
         }
     }
 
@@ -435,6 +439,12 @@ impl Dispatcher for Skarn {
             Request::Screenshot(params) => return self.ipc_screenshot(conn, peer, params, fd),
             Request::PickColor(_) => return self.ipc_pick_color(conn, peer),
             Request::PickWindow(_) => return self.ipc_pick_window(conn, peer),
+            Request::ClipboardHistory(params) => return Handled::Done(self.ipc_clipboard_history(params)),
+            Request::ClipboardEntry(params) => return self.ipc_clipboard_entry(conn, params, fd),
+            Request::ClipboardCopy(params) => return self.ipc_clipboard_copy(conn, params.id),
+            Request::ClipboardDelete(params) => return self.ipc_clipboard_delete(conn, params.id),
+            Request::ClipboardClear(_) => return self.ipc_clipboard_clear(conn),
+            Request::ClipboardSet(params) => return Handled::Done(self.ipc_clipboard_set(params)),
             request => request.method(),
         };
         server::unsupported(feature)
@@ -464,6 +474,10 @@ impl Dispatcher for Skarn {
         features.push("runtime-binds");
         features.push("software-brightness");
         features.extend(["configure-output", "output-settings", "output-preview", "identify-outputs"]);
+        // The history lives in the panel helper.
+        if self.ipc_clipboard_enabled() {
+            features.push("clipboard-history");
+        }
         features.into_iter().map(str::to_owned).collect()
     }
 
@@ -631,6 +645,15 @@ impl Skarn {
         }
         if build(Topic::Input) {
             update.input = Some(self.ipc_input_devices());
+        }
+        if wanted.contains(Topic::Clipboard) {
+            let generation = self.panel.core.clipboard_gen;
+            if std::mem::replace(&mut self.ipc.clipboard.seen, generation) != generation
+                || full.contains(Topic::Clipboard)
+                || marked.contains(Topic::Clipboard)
+            {
+                update.clipboard = Some(self.ipc_clipboard_entries());
+            }
         }
         update
     }

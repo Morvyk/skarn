@@ -15,7 +15,7 @@ use skarn_ipc::{Class, ClassSet};
 pub struct IpcConfig {
     /// Serve the socket.
     pub enable: bool,
-    /// The classes unsandboxed programs of the user may use (02 §12.3). Default: all nine
+    /// The classes unsandboxed programs of the user may use (02 §12.3). Default: all ten
     /// (RQ-IPC-14).
     pub allow: ClassSet,
     /// Flatpak and Snap application ids that may use the `read` class (if `allow` has it);
@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(parse("").unwrap().ipc, default);
         assert_eq!(parse("[ipc]\n").unwrap().ipc, default);
         assert!(default.enable && default.audit);
-        assert_eq!(default.allow, ClassSet::ALL, "RQ-IPC-14: all nine classes");
+        assert_eq!(default.allow, ClassSet::ALL, "RQ-IPC-14: all ten classes");
         assert!(!default.admits_sandboxed(Some("org.example.App")));
         assert!(!default.admits_sandboxed(None));
     }

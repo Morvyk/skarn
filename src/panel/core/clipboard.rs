@@ -44,9 +44,11 @@ use super::{
     images::{Copied, CopyError},
     NotConnected, ProtocolError, ReplyTarget,
 };
+use skarn_ipc::{ErrorBody, ErrorCode};
 use crate::{
     client::{client_role, ClientRole},
     hooks::ClipboardOwner,
+    ipc::JobId,
     panel::config::ClipboardConfig,
     selection::{OwnedSelection, MAX_OWNED_BYTES},
     state::{KeyboardFocusTarget, Skarn},
@@ -198,7 +200,7 @@ impl Skarn {
     }
 
     /// Who `client` is, for an offer.
-    fn clip_source(&self, client: Option<&Client>) -> ClipSource {
+    pub(crate) fn clip_source(&self, client: Option<&Client>) -> ClipSource {
         let Some(client) = client else {
             return ClipSource::default();
         };
@@ -226,7 +228,7 @@ impl Skarn {
     }
 
     /// The app id of the X11 window with the keyboard focus, if one has it.
-    fn focused_x11_app_id(&self) -> Option<String> {
+    pub(crate) fn focused_x11_app_id(&self) -> Option<String> {
         match self.keyboard_focus()? {
             KeyboardFocusTarget::Window(window) if window.x11_surface().is_some() => {
                 Some(crate::window::app_id(&window))
@@ -289,18 +291,22 @@ impl Skarn {
     }
 
     /// The helper answered a restore with `entries` (each form's mime types) and one memfd per
-    /// entry: they are copied, then offered, unless something newer came meanwhile.
-    pub(super) fn panel_clipboard_content(&mut self, entries: Vec<Vec<String>>, fds: Vec<OwnedFd>) {
+    /// entry: they are copied, then offered, unless something newer came meanwhile. `job`: the IPC
+    /// request that asked for it, answered once the clipboard has it (or why not).
+    pub(crate) fn panel_clipboard_content(&mut self, entries: Vec<Vec<String>>, fds: Vec<OwnedFd>, job: Option<JobId>) {
         let feed = &mut self.panel.core.clipboard;
         feed.restores += 1;
         let (restore, serial) = (feed.restores, feed.serial);
         let link = self.panel.core.link_serial();
         self.panel_copy_memfds(fds, MAX_OWNED_BYTES as u64, move |state: &mut Skarn, copied: Copied| {
-            state.panel_clipboard_copied(entries, copied, restore, serial, link);
+            let result = state.panel_clipboard_copied(entries, copied, restore, serial, link);
+            if let Some(job) = job {
+                state.ipc_clipboard_copied(job, result);
+            }
         });
     }
 
-    /// A restore's memfds were copied (or not).
+    /// A restore's memfds were copied (or not): whether the entry is on the clipboard now.
     fn panel_clipboard_copied(
         &mut self,
         entries: Vec<Vec<String>>,
@@ -308,7 +314,8 @@ impl Skarn {
         restore: u64,
         serial: u64,
         link: Option<u64>,
-    ) {
+    ) -> Result<(), ErrorBody> {
+        let io = |message: String| ErrorBody::new(ErrorCode::IoError, message);
         let bytes = match copied {
             Ok(bytes) => bytes,
             // Mapping it could fault when the helper shrinks it (01 §4.5).
@@ -316,24 +323,30 @@ impl Skarn {
                 if let Some(link) = link.filter(|link| self.panel.core.link_serial() == Some(*link)) {
                     self.panel_protocol_error(link, ProtocolError::Clipboard(err));
                 }
-                return;
+                return Err(io(format!("cannot put the entry back: {err}")));
             }
             Err(err) => {
                 warn!("cannot put a clipboard history entry back: {err}");
-                return;
+                return Err(io(format!("cannot put the entry back: {err}")));
             }
         };
         let feed = &self.panel.core.clipboard;
         if !self.panel.enabled || restore != feed.restores || serial != feed.serial {
             debug!("a clipboard history entry overtaken by a newer one or a new selection; not put back");
-            return;
+            return Err(ErrorBody::new(
+                ErrorCode::Cancelled,
+                "something else was copied meanwhile; the entry was not put back",
+            ));
         }
         let selection = OwnedSelection {
             id: 0,
             entries: entries.into_iter().zip(bytes).collect(),
         };
         // A refused one is logged by the selection.
-        self.restore_owned_selection(selection);
+        match self.restore_owned_selection(selection) {
+            0 => Err(ErrorBody::new(ErrorCode::TooLarge, "the clipboard refused the entry")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1275,5 +1288,626 @@ mod tests {
         assert!(offered
             .iter()
             .all(|mime| !mime.is_empty() && mime.len() <= bounds::STRING));
+    }
+
+    /*
+     * The IPC's clipboard methods (src/ipc/clipboard.rs)
+     */
+
+    use serde_json::{json, Value};
+    use skarn_ipc::{
+        model::ClipboardKind,
+        request::{ClipboardEntryParams, ClipboardHistoryParams, ClipboardSetParams},
+        wire::ReplyResult,
+        ErrorCode,
+    };
+    use skarn_panel_proto::{
+        common::IconRef,
+        panel::{ClipEntry, ClipKind, Domain, Failure, FileItem, Object},
+    };
+
+    use crate::ipc::{server::Handled, ConnId};
+
+    fn text_entry(id: u64, text: &str, app: Option<&str>) -> ClipEntry {
+        ClipEntry {
+            id: ClipId(id),
+            kind: ClipKind::Text {
+                preview: text.into(),
+                bytes: text.len() as u64,
+            },
+            search_text: text.to_lowercase(),
+            copied_unix_ms: 1_700_000_000_000 + id as i64,
+            source_app: app.map(str::to_owned),
+        }
+    }
+
+    fn files_entry(id: u64, paths: &[&str], more: u32) -> ClipEntry {
+        ClipEntry {
+            id: ClipId(id),
+            kind: ClipKind::Files {
+                items: paths
+                    .iter()
+                    .map(|path| FileItem {
+                        name: path.rsplit('/').next().unwrap().into(),
+                        path: (*path).into(),
+                        icon: IconRef::Name("text-plain".into()),
+                        exists: true,
+                        thumb: None,
+                    })
+                    .collect(),
+                more,
+            },
+            search_text: paths.join(" ").to_lowercase(),
+            copied_unix_ms: 1_700_000_000_000 + id as i64,
+            source_app: Some("org.kde.dolphin".into()),
+        }
+    }
+
+    fn image_entry(id: u64) -> ClipEntry {
+        ClipEntry {
+            id: ClipId(id),
+            kind: ClipKind::Image {
+                thumb: None,
+                width: 640,
+                height: 480,
+                mime: "image/png".into(),
+                bytes: 4096,
+            },
+            search_text: String::new(),
+            copied_unix_ms: 1_700_000_000_000 + id as i64,
+            source_app: Some("org.gimp.GIMP".into()),
+        }
+    }
+
+    /// The helper publishes the whole clipboard domain.
+    fn publish(h: &mut Harness, peer: &mut Peer, seq: u64, entries: Vec<ClipEntry>) {
+        let mut messages = vec![ToSkarn::Snapshot {
+            domain: Domain::Clipboard,
+        }];
+        messages.extend(entries.into_iter().map(|entry| ToSkarn::Upsert(Object::ClipEntry(entry))));
+        messages.push(ToSkarn::Done { seq });
+        for message in &messages {
+            peer.send(message, Vec::new()).unwrap();
+        }
+        received(h, peer);
+    }
+
+    /// The history of the tests: a text, a file list, a picture, a link and a long text.
+    fn history() -> Vec<ClipEntry> {
+        vec![
+            text_entry(1, "hello world", Some("org.example.Editor")),
+            files_entry(2, &["/home/u/a.txt", "/home/u/b.txt"], 3),
+            image_entry(3),
+            ClipEntry {
+                id: ClipId(4),
+                kind: ClipKind::Link {
+                    url: "https://example.org/".into(),
+                },
+                search_text: "https://example.org/".into(),
+                copied_unix_ms: 1_700_000_000_004,
+                source_app: None,
+            },
+            text_entry(5, &"x".repeat(1000), None),
+        ]
+    }
+
+    /// The reply of a request, running the compositor until it is there.
+    fn ipc_answer(h: &mut Harness, peer: &mut Peer, handled: Handled) -> Result<Value, skarn_ipc::ErrorBody> {
+        let job = match handled {
+            Handled::Done(result) => return result,
+            Handled::Pending(job) => job,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(reply) = h.state.ipc.jobs.get(&job).and_then(|entry| entry.early.clone()) {
+                return match reply.result {
+                    ReplyResult::Ok(value) => Ok(value),
+                    ReplyResult::Error(error) => Err(error),
+                };
+            }
+            assert!(Instant::now() < deadline, "the request was never answered");
+            received(h, peer);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The last request of the helper that Skarn sent, with its id.
+    fn helper_request(h: &mut Harness, peer: &mut Peer) -> (skarn_panel_proto::panel::ReqId, Req) {
+        let sent = received(h, peer);
+        sent.into_iter()
+            .rev()
+            .find_map(|(message, _)| match message {
+                ToHelper::Request { req, body } => Some((req, body)),
+                _ => None,
+            })
+            .expect("a request for the helper")
+    }
+
+    fn history_params(json: Value) -> ClipboardHistoryParams {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn entry_ids(reply: &Value) -> Vec<u64> {
+        reply["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_history_lists_newest_first_with_previews_paths_and_pages() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let reply = h.state.ipc_clipboard_history(&history_params(json!({}))).unwrap();
+        assert_eq!(entry_ids(&reply), [5, 4, 3, 2, 1], "newest first");
+        assert_eq!((reply["total"].as_u64(), reply["offset"].as_u64()), (Some(5), Some(0)));
+        let entries = reply["entries"].as_array().unwrap();
+        // The long text is previewed in 256 characters, and its size is the whole.
+        assert_eq!(entries[0]["preview"].as_str().unwrap().chars().count(), 256);
+        assert_eq!(entries[0]["bytes"], 1000);
+        assert_eq!(entries[0]["kind"], "text");
+        assert_eq!(entries[0]["mime"], "text/plain;charset=utf-8");
+        assert_eq!(entries[1]["kind"], "link");
+        assert_eq!(entries[1]["preview"], "https://example.org/");
+        // A picture: size in pixels and bytes, no pixels and no preview.
+        assert_eq!(entries[2]["kind"], "image");
+        assert_eq!(entries[2]["width"], 640);
+        assert_eq!(entries[2]["height"], 480);
+        assert_eq!(entries[2]["preview"], Value::Null);
+        assert_eq!(entries[2]["mime"], "image/png");
+        // Files: the paths known, and how many there are.
+        assert_eq!(entries[3]["kind"], "files");
+        assert_eq!(entries[3]["files"], json!(["/home/u/a.txt", "/home/u/b.txt"]));
+        assert_eq!(entries[3]["count"], 5);
+        assert_eq!(entries[3]["app_id"], "org.kde.dolphin");
+        assert_eq!(entries[4]["app_id"], "org.example.Editor");
+        assert_eq!(entries[4]["copied_unix_ms"], 1_700_000_000_001i64);
+
+        // Paging.
+        let page = h
+            .state
+            .ipc_clipboard_history(&history_params(json!({"limit": 2, "offset": 1})))
+            .unwrap();
+        assert_eq!(entry_ids(&page), [4, 3]);
+        assert_eq!((page["total"].as_u64(), page["offset"].as_u64()), (Some(5), Some(1)));
+        let past = h.state.ipc_clipboard_history(&history_params(json!({"offset": 9}))).unwrap();
+        assert_eq!((entry_ids(&past), past["total"].as_u64()), (vec![], Some(5)));
+    }
+
+    #[test]
+    fn the_history_filters_by_kind_and_text() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let ids = |h: &mut Harness, params: Value| -> (Vec<u64>, u64) {
+            let reply = h.state.ipc_clipboard_history(&history_params(params)).unwrap();
+            (entry_ids(&reply), reply["total"].as_u64().unwrap())
+        };
+        assert_eq!(ids(&mut h, json!({"kind": "files"})), (vec![2], 1));
+        assert_eq!(ids(&mut h, json!({"kind": "image"})), (vec![3], 1));
+        assert_eq!(ids(&mut h, json!({"kind": "colour"})), (vec![], 0));
+        assert_eq!(ids(&mut h, json!({"text": "HELLO"})), (vec![1], 1), "without regard to case");
+        assert_eq!(ids(&mut h, json!({"text": "b.txt"})), (vec![2], 1), "paths too");
+        assert_eq!(ids(&mut h, json!({"text": "gimp"})), (vec![3], 1), "the application too");
+        // "x" is in the long text and in the editor's name (example).
+        assert_eq!(ids(&mut h, json!({"text": "x", "kind": "text", "limit": 1})), (vec![5], 2));
+        // The filter applies before the page.
+        assert_eq!(ids(&mut h, json!({"kind": "text", "limit": 1, "offset": 1})), (vec![1], 2));
+    }
+
+    #[test]
+    fn bad_history_params_are_invalid_params() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        for params in [json!({"limit": 0}), json!({"limit": 501}), json!({"text": "x".repeat(257)})] {
+            let error = h.state.ipc_clipboard_history(&history_params(params)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidParams);
+        }
+        assert!(serde_json::from_value::<ClipboardHistoryParams>(json!({"bogus": 1})).is_err());
+    }
+
+    #[test]
+    fn without_the_panel_or_its_history_there_is_none() {
+        let Some(mut h) = Harness::new() else {
+            return;
+        };
+        // [general] panel = false: the store lives in the helper.
+        let error = h
+            .state
+            .ipc_clipboard_history(&ClipboardHistoryParams::default())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert_eq!(error.data.as_ref().unwrap()["feature"], "clipboard-history");
+        assert!(error.data.as_ref().unwrap()["reason"].as_str().unwrap().contains("panel"));
+        assert!(!h.state.ipc_clipboard_enabled());
+        let entry = ClipboardEntryParams {
+            id: 1,
+            mime: None,
+            fd: false,
+        };
+        for handled in [
+            h.state.ipc_clipboard_entry(ConnId(1), &entry, None),
+            h.state.ipc_clipboard_copy(ConnId(1), 1),
+            h.state.ipc_clipboard_delete(ConnId(1), 1),
+            h.state.ipc_clipboard_clear(ConnId(1)),
+        ] {
+            let Handled::Done(Err(error)) = handled else {
+                panic!("answered at once");
+            };
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(error.data.as_ref().unwrap()["feature"], "clipboard-history");
+        }
+        // The text is another matter: Skarn owns the clipboard itself.
+        h.state
+            .ipc_clipboard_set(&ClipboardSetParams {
+                text: "no panel needed".into(),
+            })
+            .unwrap();
+        assert!(h.state.owned_selection(SelectionTarget::Clipboard).is_some());
+
+        h.add_output("A", (1280, 720), (0, 0));
+        let mut peer = connected(&mut h);
+        received(&mut h, &mut peer);
+        assert!(h.state.ipc_clipboard_enabled());
+        h.state.panel.config.clipboard.enable = false;
+        let error = h
+            .state
+            .ipc_clipboard_history(&ClipboardHistoryParams::default())
+            .unwrap_err();
+        assert!(error.data.as_ref().unwrap()["reason"].as_str().unwrap().contains("enable"));
+        assert!(!h.state.ipc_clipboard_enabled());
+    }
+
+    #[test]
+    fn an_unknown_entry_is_no_such_clipboard_entry() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let entry = ClipboardEntryParams {
+            id: 99,
+            mime: None,
+            fd: false,
+        };
+        for handled in [
+            h.state.ipc_clipboard_entry(ConnId(1), &entry, None),
+            h.state.ipc_clipboard_copy(ConnId(1), 99),
+            h.state.ipc_clipboard_delete(ConnId(1), 99),
+        ] {
+            let Handled::Done(Err(error)) = handled else {
+                panic!("answered at once");
+            };
+            assert_eq!(error.code, ErrorCode::NoSuchClipboardEntry);
+            assert_eq!(error.data.unwrap()["id"], 99);
+        }
+    }
+
+    #[test]
+    fn a_texts_content_comes_inline_and_nothing_else_changes() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let params = ClipboardEntryParams {
+            id: 1,
+            mime: None,
+            fd: false,
+        };
+        let handled = h.state.ipc_clipboard_entry(ConnId(1), &params, None);
+        assert!(matches!(handled, Handled::Pending(_)));
+        let (req, body) = helper_request(&mut h, &mut peer);
+        assert_eq!(body, Req::ClipboardRead { entry: ClipId(1) }, "a read, not a restore");
+        let forms = vec![TEXT_MIME_TYPES.iter().map(|mime| mime.to_string()).collect::<Vec<_>>()];
+        let reply = ToSkarn::Reply {
+            req,
+            result: Ok(Answer::ClipboardContent { entries: forms }),
+        };
+        peer.send(&reply, vec![sealed_memfd("hello world, in full".as_bytes()).unwrap()])
+            .unwrap();
+        let reply = ipc_answer(&mut h, &mut peer, handled).unwrap();
+        assert_eq!(reply["text"], "hello world, in full");
+        assert_eq!(reply["mime"], "text/plain;charset=utf-8");
+        assert_eq!(reply["bytes"], 20);
+        assert_eq!(reply["mimes"].as_array().unwrap().len(), TEXT_MIME_TYPES.len());
+        assert_eq!(reply["entry"]["id"], 1);
+        assert!(
+            h.state.owned_selection(SelectionTarget::Clipboard).is_none(),
+            "not put on the clipboard"
+        );
+    }
+
+    #[test]
+    fn a_file_list_has_two_forms_and_the_mime_picks_one() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let forms = vec![vec!["text/uri-list".to_string()], vec![UTF8.to_string()]];
+        let ask = |h: &mut Harness, peer: &mut Peer, mime: Option<&str>| {
+            let params = ClipboardEntryParams {
+                id: 2,
+                mime: mime.map(str::to_owned),
+                fd: false,
+            };
+            let handled = h.state.ipc_clipboard_entry(ConnId(1), &params, None);
+            let (req, _) = helper_request(h, peer);
+            let reply = ToSkarn::Reply {
+                req,
+                result: Ok(Answer::ClipboardContent { entries: forms.clone() }),
+            };
+            let list = sealed_memfd(b"file:///home/u/a.txt\r\nfile:///home/u/b.txt\r\n").unwrap();
+            let paths = sealed_memfd(b"/home/u/a.txt\n/home/u/b.txt\n").unwrap();
+            peer.send(&reply, vec![list, paths]).unwrap();
+            ipc_answer(h, peer, handled)
+        };
+        let main = ask(&mut h, &mut peer, None).unwrap();
+        assert_eq!(main["mime"], "text/uri-list");
+        assert!(main["text"].as_str().unwrap().starts_with("file:///home/u/a.txt"));
+        assert_eq!(main["mimes"], json!(["text/uri-list", UTF8]));
+        let plain = ask(&mut h, &mut peer, Some(UTF8)).unwrap();
+        assert_eq!(plain["text"], "/home/u/a.txt\n/home/u/b.txt\n");
+        let error = ask(&mut h, &mut peer, Some("image/png")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert_eq!(error.data.unwrap()["field"], "params.mime");
+    }
+
+    #[test]
+    fn a_picture_needs_an_fd_and_is_written_to_it_before_the_reply() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let params = ClipboardEntryParams {
+            id: 3,
+            mime: None,
+            fd: false,
+        };
+        let Handled::Done(Err(error)) = h.state.ipc_clipboard_entry(ConnId(1), &params, None) else {
+            panic!("refused at once");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert_eq!(error.data.unwrap()["field"], "params.fd");
+        assert!(
+            received(&mut h, &mut peer)
+                .iter()
+                .all(|(message, _)| !matches!(message, ToHelper::Request { .. })),
+            "the helper is not asked"
+        );
+
+        let png = vec![0x89u8; (1 << 20) + 17];
+        let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let params = ClipboardEntryParams { fd: true, ..params };
+        let handled = h.state.ipc_clipboard_entry(ConnId(1), &params, Some(write));
+        let (req, _) = helper_request(&mut h, &mut peer);
+        let reply = ToSkarn::Reply {
+            req,
+            result: Ok(Answer::ClipboardContent {
+                entries: vec![vec!["image/png".into()]],
+            }),
+        };
+        peer.send(&reply, vec![sealed_memfd(&png).unwrap()]).unwrap();
+        // The reply waits for the whole write, which waits for the reader to drain the pipe.
+        rustix::fs::fcntl_setfl(&read, OFlags::NONBLOCK).unwrap();
+        let mut written = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read_available(read.as_fd(), &mut written).is_some() {
+            assert!(Instant::now() < deadline, "no end of the pipe ({} bytes)", written.len());
+            turn(&mut h);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(written.len(), png.len());
+        assert!(written == png);
+        let reply = ipc_answer(&mut h, &mut peer, handled).unwrap();
+        assert_eq!(reply["bytes"], png.len());
+        assert_eq!(reply["text"], Value::Null);
+        assert_eq!(reply["mime"], "image/png");
+        assert_eq!(reply["entry"]["width"], 640);
+    }
+
+    #[test]
+    fn text_over_a_mebibyte_needs_an_fd() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let params = ClipboardEntryParams {
+            id: 5,
+            mime: None,
+            fd: false,
+        };
+        let handled = h.state.ipc_clipboard_entry(ConnId(1), &params, None);
+        let (req, _) = helper_request(&mut h, &mut peer);
+        let reply = ToSkarn::Reply {
+            req,
+            result: Ok(Answer::ClipboardContent {
+                entries: vec![vec![UTF8.into()]],
+            }),
+        };
+        let big = sealed_memfd(&vec![b'a'; ClipboardEntryParams::INLINE_MAX + 1]).unwrap();
+        peer.send(&reply, vec![big]).unwrap();
+        let error = ipc_answer(&mut h, &mut peer, handled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn a_helper_that_lost_the_entry_is_no_such_entry() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let params = ClipboardEntryParams {
+            id: 1,
+            mime: None,
+            fd: false,
+        };
+        let handled = h.state.ipc_clipboard_entry(ConnId(1), &params, None);
+        let (req, _) = helper_request(&mut h, &mut peer);
+        let gone = ToSkarn::Reply {
+            req,
+            result: Err(Failure::Gone),
+        };
+        peer.send(&gone, Vec::new()).unwrap();
+        let error = ipc_answer(&mut h, &mut peer, handled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NoSuchClipboardEntry);
+        assert_eq!(error.data.unwrap()["id"], 1);
+    }
+
+    #[test]
+    fn copying_an_entry_puts_it_on_the_clipboard_and_answers_when_it_is_there() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        let mut manager = TestClient::connect(&mut h);
+        publish(&mut h, &mut peer, 1, history());
+        let handled = h.state.ipc_clipboard_copy(ConnId(1), 1);
+        let (req, body) = helper_request(&mut h, &mut peer);
+        assert_eq!(body, Req::ClipboardRestore { entry: ClipId(1) });
+        let forms: Vec<String> = TEXT_MIME_TYPES.iter().map(|mime| mime.to_string()).collect();
+        let reply = ToSkarn::Reply {
+            req,
+            result: Ok(Answer::ClipboardContent {
+                entries: vec![forms.clone()],
+            }),
+        };
+        peer.send(&reply, vec![sealed_memfd(b"hello world").unwrap()]).unwrap();
+        ipc_answer(&mut h, &mut peer, handled).unwrap();
+        let owned = h.state.owned_selection(SelectionTarget::Clipboard).unwrap();
+        assert_eq!(owned.mime_types(), forms);
+        manager.sync(&mut h);
+        assert_eq!(manager.read(&mut h, UTF8), b"hello world");
+        assert!(clipboard_messages(&mut h, &mut peer).is_empty(), "not recorded again");
+    }
+
+    #[test]
+    fn a_copy_overtaken_by_a_new_selection_is_cancelled() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let handled = h.state.ipc_clipboard_copy(ConnId(1), 3);
+        let (req, _) = helper_request(&mut h, &mut peer);
+        let big = vec![7u8; INLINE_COPY as usize + 1];
+        let reply = ToSkarn::Reply {
+            req,
+            result: Ok(Answer::ClipboardContent {
+                entries: vec![vec!["image/png".into()]],
+            }),
+        };
+        peer.send(&reply, vec![sealed_memfd(&big).unwrap()]).unwrap();
+        turn(&mut h);
+        assert!(h.state.panel_copy_text("newer"));
+        let error = ipc_answer(&mut h, &mut peer, handled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(h
+            .state
+            .owned_selection(SelectionTarget::Clipboard)
+            .unwrap()
+            .bytes(UTF8)
+            .is_some());
+    }
+
+    #[test]
+    fn deleting_and_clearing_answer_when_the_helper_has() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let handled = h.state.ipc_clipboard_delete(ConnId(1), 2);
+        let (req, body) = helper_request(&mut h, &mut peer);
+        assert_eq!(body, Req::ClipboardDelete { entry: ClipId(2) });
+        peer.send(&ToSkarn::Reply { req, result: Ok(Answer::Ok) }, Vec::new())
+            .unwrap();
+        assert_eq!(ipc_answer(&mut h, &mut peer, handled).unwrap(), json!({}));
+
+        let handled = h.state.ipc_clipboard_clear(ConnId(1));
+        let (req, body) = helper_request(&mut h, &mut peer);
+        assert_eq!(body, Req::ClipboardWipe);
+        let failed = ToSkarn::Reply {
+            req,
+            result: Err(Failure::Failed("disk".into())),
+        };
+        peer.send(&failed, Vec::new()).unwrap();
+        let error = ipc_answer(&mut h, &mut peer, handled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+    }
+
+    #[test]
+    fn a_request_to_a_helper_that_goes_away_fails() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let handled = h.state.ipc_clipboard_clear(ConnId(1));
+        let _ = helper_request(&mut h, &mut peer);
+        drop(peer);
+        let job = match handled {
+            Handled::Pending(job) => job,
+            Handled::Done(result) => panic!("{result:?}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state.ipc.jobs.get(&job).is_some_and(|entry| entry.early.is_none()) {
+            assert!(Instant::now() < deadline, "never failed");
+            turn(&mut h);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reply = h.state.ipc.jobs[&job].early.clone().unwrap();
+        let ReplyResult::Error(error) = reply.result else {
+            panic!("an error");
+        };
+        assert_eq!(error.code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn setting_text_makes_skarn_the_owner_and_the_history_records_it() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        let set = ClipboardSetParams {
+            text: "from a script".into(),
+        };
+        h.state.ipc_clipboard_set(&set).unwrap();
+        let owned = h.state.owned_selection(SelectionTarget::Clipboard).unwrap();
+        assert_eq!(&owned.bytes(UTF8).unwrap()[..], b"from a script");
+        let (_, mime_types, source) = offer(&mut h, &mut peer);
+        assert_eq!(mime_types, TEXT_MIME_TYPES);
+        assert_eq!(source, ClipSource::default());
+        let error = h
+            .state
+            .ipc_clipboard_set(&ClipboardSetParams {
+                text: "x".repeat(ClipboardSetParams::MAX_BYTES + 1),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn the_topic_carries_metadata_never_contents() {
+        let Some((mut h, mut peer)) = setup() else {
+            return;
+        };
+        publish(&mut h, &mut peer, 1, history());
+        let entries = h.state.ipc_clipboard_entries();
+        assert_eq!(entries.iter().map(|entry| entry.id).collect::<Vec<_>>(), [5, 4, 3, 2, 1]);
+        for entry in &entries {
+            assert_eq!(entry.preview, None, "no preview in events");
+            assert!(entry.files.is_empty(), "no paths in events");
+        }
+        let files = entries.iter().find(|entry| entry.kind == ClipboardKind::Files).unwrap();
+        assert_eq!(files.count, Some(5));
+        assert_eq!(files.app_id.as_deref(), Some("org.kde.dolphin"));
+        let text = serde_json::to_string(&entries).unwrap();
+        assert!(!text.contains("hello world") && !text.contains("a.txt") && !text.contains("example.org"));
+        // The generation moves with the domain, so the topic is built again.
+        let before = h.state.panel.core.clipboard_gen;
+        publish(&mut h, &mut peer, 2, Vec::new());
+        assert!(h.state.panel.core.clipboard_gen > before);
+        assert!(h.state.ipc_clipboard_entries().is_empty());
     }
 }

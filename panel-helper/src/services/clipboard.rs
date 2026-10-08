@@ -1437,6 +1437,14 @@ impl Store {
 
     /// `ClipboardRestore`: one sealed memfd per form, then the entry moves to the top.
     async fn restore(&mut self, cx: &ServiceCx, id: ClipId) -> Result<(Answer, Vec<OwnedFd>), Failure> {
+        let answer = self.read(id).await?;
+        self.move_to_top(cx, id, None);
+        Ok(answer)
+    }
+
+    /// `ClipboardRead`: the forms of an entry, as a restore answers them, and nothing else
+    /// changes.
+    async fn read(&self, id: ClipId) -> Result<(Answer, Vec<OwnedFd>), Failure> {
         let kept = self.entries.get(&id).ok_or(Failure::Gone)?.clone();
         let blobs = self.blobs.clone();
         let made = blocking(move || -> io::Result<(Vec<Vec<String>>, Vec<OwnedFd>)> {
@@ -1460,10 +1468,7 @@ impl Store {
         })
         .await;
         match made {
-            Some(Ok((entries, fds))) => {
-                self.move_to_top(cx, id, None);
-                Ok((Answer::ClipboardContent { entries }, fds))
-            }
+            Some(Ok((entries, fds))) => Ok((Answer::ClipboardContent { entries }, fds)),
             Some(Err(err)) => Err(Failure::Failed(format!("cannot read the entry: {err}"))),
             None => Err(Failure::Failed("cannot read the entry".into())),
         }
@@ -1736,6 +1741,10 @@ async fn answer(cx: &ServiceCx, store: Option<&mut Store>, request: Request) {
     };
     match body {
         Req::ClipboardRestore { entry } => match store.restore(cx, entry).await {
+            Ok((answer, fds)) => reply.send_with_fds(Ok(answer), fds),
+            Err(failure) => reply.send(Err(failure)),
+        },
+        Req::ClipboardRead { entry } => match store.read(entry).await {
             Ok((answer, fds)) => reply.send_with_fds(Ok(answer), fds),
             Err(failure) => reply.send(Err(failure)),
         },
@@ -2628,6 +2637,39 @@ mod tests {
             helper.request(Req::ClipboardDelete { entry: top.id }).0,
             Err(Failure::Gone)
         );
+        helper.finish();
+    }
+
+    /// The IPC's `clipboard-entry`: a read answers the forms a restore does, and neither moves
+    /// the entry nor changes its id; a deleted or unknown entry is `Gone`.
+    #[test]
+    fn a_read_answers_the_forms_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut helper = Helper::start(dir.path(), Some(settings(false)));
+        let first = helper.copy_text(1, "one");
+        let png = helper.copy(2, &["image/png"], &png(8, 8));
+        let (result, fds) = helper.request(Req::ClipboardRead { entry: first.id });
+        assert_eq!(
+            result,
+            Ok(Answer::ClipboardContent {
+                entries: vec![TEXT_MIME_TYPES.iter().map(|mime| (*mime).to_owned()).collect()]
+            })
+        );
+        assert_eq!(read_memfd(fds.into_iter().next().unwrap()), b"one");
+        let (result, fds) = helper.request(Req::ClipboardRead { entry: png.id });
+        assert_eq!(
+            result,
+            Ok(Answer::ClipboardContent {
+                entries: vec![vec!["image/png".to_owned()]]
+            })
+        );
+        assert_eq!(read_memfd(fds.into_iter().next().unwrap())[..4], [0x89, b'P', b'N', b'G']);
+        // Nothing moved: no entry was published again (a restore publishes the new id).
+        assert!(
+            !helper.any(|msg| matches!(msg, ToSkarn::Upsert(Object::ClipEntry(_)) | ToSkarn::Remove(_))),
+            "a read changes nothing"
+        );
+        assert_eq!(helper.request(Req::ClipboardRead { entry: ClipId(999) }).0, Err(Failure::Gone));
         helper.finish();
     }
 

@@ -672,6 +672,71 @@ pub struct InputDevice {
     pub capabilities: Vec<String>,
 }
 
+/// What a clipboard history entry holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardKind {
+    /// Plain text.
+    #[default]
+    Text,
+    /// A picture (stored as PNG).
+    Image,
+    /// Files and folders (a `text/uri-list`).
+    Files,
+    /// Text that is a single web address.
+    Link,
+    /// Text that is exactly a colour (`#rrggbb`, `rgb()`, …).
+    Colour,
+    /// A kind added later.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ClipboardKind {
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipboardKind::Text => "text",
+            ClipboardKind::Image => "image",
+            ClipboardKind::Files => "files",
+            ClipboardKind::Link => "link",
+            ClipboardKind::Colour => "colour",
+            ClipboardKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// An entry of the clipboard history (the `clipboard` class). Never carries pixels. In events
+/// `preview` is `null` and `files` empty: they say what was copied, which the events do not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardEntry {
+    /// Increasing: the newest entry has the largest id. Copying an entry again (or putting it
+    /// back) gives it a new id.
+    pub id: u64,
+    pub kind: ClipboardKind,
+    /// What its main form is offered as: `"text/plain;charset=utf-8"`, `"image/png"`,
+    /// `"text/uri-list"`.
+    pub mime: String,
+    /// The size of the content (text and images; 0 for files).
+    pub bytes: u64,
+    /// Images only, in pixels.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Files only: how many files and folders the copy names.
+    pub count: Option<u32>,
+    /// The application that copied it, when known.
+    pub app_id: Option<String>,
+    /// When it was copied, in milliseconds of the Unix epoch (wall-clock time, unlike the
+    /// monotonic `*_ms` of the other objects).
+    pub copied_unix_ms: i64,
+    /// A text preview of at most 256 characters (the colour or address, for those kinds);
+    /// `null` for images and files, and in events.
+    pub preview: Option<String>,
+    /// Files only: the paths of the first files (at most five); `count` says how many there are.
+    pub files: Vec<String>,
+}
+
 /// What `version` answers (and `hello`, with the permissions).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -683,7 +748,7 @@ pub struct Version {
     pub ipc: ProtocolVersion,
     /// Optional capabilities present in this build and session (02 §5): `workspaces`,
     /// `screenshot`, `pick-color`, `pick-window`, `dpms`, `virtual-keyboard`, `virtual-pointer`,
-    /// `typing`, `icons`, `x11-icons`, `runtime-binds`, `configure-output`.
+    /// `typing`, `icons`, `x11-icons`, `runtime-binds`, `configure-output`, `clipboard-history`.
     pub features: Vec<String>,
 }
 

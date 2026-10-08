@@ -29,11 +29,14 @@ pub enum Class {
     Exec,
     /// Ending or leaving the session.
     Session,
+    /// The clipboard history: everything the user copied, and putting it back. Unlike the others,
+    /// not a capability a sandboxed peer can be given.
+    Clipboard,
 }
 
 impl Class {
     /// Every class, in wire order.
-    pub const ALL: [Class; 9] = [
+    pub const ALL: [Class; 10] = [
         Class::Read,
         Class::Cursor,
         Class::Window,
@@ -43,6 +46,7 @@ impl Class {
         Class::Binds,
         Class::Exec,
         Class::Session,
+        Class::Clipboard,
     ];
 
     /// The wire name (`"read"`, …).
@@ -57,6 +61,7 @@ impl Class {
             Class::Binds => "binds",
             Class::Exec => "exec",
             Class::Session => "session",
+            Class::Clipboard => "clipboard",
         }
     }
 
@@ -176,7 +181,7 @@ mod tests {
         set.insert(Class::Read);
         assert!(set.contains(Class::Read) && set.contains(Class::Session) && !set.contains(Class::Input));
         assert_eq!(set.iter().collect::<Vec<_>>(), [Class::Read, Class::Session]);
-        assert_eq!(ClassSet::ALL.iter().count(), 9);
+        assert_eq!(ClassSet::ALL.iter().count(), 10);
         assert!(ClassSet::ALL.contains_all(set));
         assert_eq!(set.missing_from(Class::Read.into()), Class::Session.into());
         set.remove(Class::Read);

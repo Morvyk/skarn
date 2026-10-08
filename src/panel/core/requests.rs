@@ -56,6 +56,10 @@ pub enum ReplyTarget {
     ClipboardRestore {
         entry: ClipId,
     },
+    /// The IPC's clipboard methods wait for the helper (`src/ipc/clipboard.rs`).
+    IpcClipboard {
+        job: crate::ipc::JobId,
+    },
     Wallpaper {
         output: String,
         generation: u64,

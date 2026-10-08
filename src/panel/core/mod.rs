@@ -288,6 +288,8 @@ pub struct PanelCore {
     controls: Controls,
     /// Domains changed since the UI last took them.
     changed: DomainSet,
+    /// Counts the changes of the clipboard domain, for the IPC's `clipboard` topic.
+    pub(crate) clipboard_gen: u64,
     events: Vec<PanelEvent>,
     /// Something new for the UI this turn.
     news: bool,
@@ -341,6 +343,7 @@ impl Default for PanelCore {
             requests: Requests::default(),
             controls: Controls::default(),
             changed: DomainSet::empty(),
+            clipboard_gen: 0,
             events: Vec::new(),
             news: false,
             watch: WatchSet::empty(),
@@ -552,6 +555,7 @@ impl Skarn {
         core.cannot_run = false;
         core.helper.stop(&self.handle, panel_helper_process);
         core.changed |= core.model.clear();
+        core.clipboard_gen += 1;
         core.controls.clear();
         core.services.clear();
         core.watch = WatchSet::empty();
@@ -911,6 +915,7 @@ impl Skarn {
         core.inbox.clear();
         core.turn_started = None;
         core.changed |= core.model.mark_stale();
+        core.clipboard_gen += 1;
         for target in core.requests.take_all() {
             core.fail(target, ReqFailure::HelperGone);
         }
@@ -1168,6 +1173,8 @@ impl Skarn {
         // The D-Bus activations answered or failed are Skarn's, not the UI's: a failed one
         // starts its entry's argv.
         self.panel_launch_replies();
+        // The IPC's clipboard requests are answered the same way.
+        self.ipc_clipboard_replies();
 
         // 3. The UI hears of the turn once, whatever the number of messages.
         if std::mem::take(&mut self.panel.core.news) {
@@ -1242,6 +1249,9 @@ impl Skarn {
                 if applied.changed.contains(DomainSet::PREFS) {
                     core.images.wallpaper_dirty = true;
                 }
+                if applied.changed.contains(DomainSet::CLIPBOARD) {
+                    core.clipboard_gen += 1;
+                }
                 if !applied.changed.is_empty() {
                     core.changed |= applied.changed;
                     core.news = true;
@@ -1273,7 +1283,19 @@ impl Skarn {
             ToSkarn::Reply { req, result } => {
                 // A restore's memfds, one per entry, are the clipboard feed's.
                 let mut restore = None;
+                let mut ipc_clipboard = None;
                 match core.requests.answer(req) {
+                    // The IPC's clipboard requests: a read or a copy gets the forms, and the
+                    // others (a delete, a failure) come back as events for the IPC to take.
+                    Answered::Pending(ReplyTarget::IpcClipboard { job }) => match result {
+                        Ok(skarn_panel_proto::panel::Answer::ClipboardContent { entries }) => {
+                            ipc_clipboard = Some((job, entries));
+                        }
+                        result => core.push_event(PanelEvent::Reply {
+                            target: ReplyTarget::IpcClipboard { job },
+                            result,
+                        }),
+                    },
                     Answered::Pending(ReplyTarget::Control(key)) => {
                         // A slider whose value the helper refuses would otherwise just not move.
                         if let Err(failure) = &result {
@@ -1307,10 +1329,11 @@ impl Skarn {
                     Answered::Late => debug!(req = req.0, "a reply after its deadline; dropped"),
                     Answered::Unknown => return Err(ProtocolError::UnknownReply(req)),
                 }
-                match restore {
-                    Some(entries) => self.panel_clipboard_content(entries, fds),
+                match (restore, ipc_clipboard) {
+                    (Some(entries), _) => self.panel_clipboard_content(entries, fds, None),
+                    (None, Some((job, entries))) => self.ipc_clipboard_content(job, entries, fds),
                     // Any other reply's fds (a late restore's) are closed.
-                    None => drop(fds),
+                    (None, None) => drop(fds),
                 }
                 Ok(false)
             }

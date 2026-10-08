@@ -1141,6 +1141,21 @@ reader drains it, at most 32 at once, given up after 30 s, never a blocking writ
 `XwmHandler::send_selection` serves an owned selection before asking Wayland clients, because
 Smithay drops an fd a handler refuses.
 
+**Persistence (`src/selection/persist.rs`).** Smithay does not tell the handler when a
+selection's source dies, so every selection device and source goes through `SelectionHooks`, which
+notes the source a `set_selection` names and hears of its destruction. When a client or X client
+takes a selection, `Persist` reads every offered type through non-blocking pipes in the loop
+(`persist_max_mib` in all, 5 s, never offering secrets or `ignore_apps`); the owner's source being
+destroyed while it is the selection makes Skarn the owner (`SkarnSelection::Owned`, not recorded
+again by the history) with what was read, or clears the selection when nothing was kept. A
+`set_selection(null)` or any newer selection forgets the copy, so a deliberate clear is respected.
+For X11 the XWM's `cleared_selection` and Xwayland exiting do the same. Smithay's XWM bridges INCR in
+both directions and maps `UTF8_STRING`/`TEXT` to the text mime types; `STRING` is not bridged. Two
+flaws of its INCR are worked around by `Skarn::relay_read`: every read between an X client and a
+Wayland one goes through a pipe of Skarn's, read whole (up to 256 MiB, 30 s) and then written as an
+owned selection is, which takes the 4-byte size the XWM leaves at the head of an inbound INCR
+transfer off (`strip_incr_header`) and keeps a slow Wayland owner from ending an outbound one early.
+
 ## Client roles (src/client.rs)
 
 Every client Skarn inserts carries a `ClientState` whose `ClientRole` is chosen by the code that

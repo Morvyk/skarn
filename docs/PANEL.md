@@ -382,6 +382,37 @@ applications in `ignore_apps` (KeePassXC by default); a copy from a Flatpak appl
 unless `record_sandboxed` is false. The history is kept on disk, **unencrypted**, unless `persist` is
 false (see [Files](#files-the-panel-keeps)).
 
+Each row ends with a line saying which application copied it (its desktop entry's name and icon
+when the apps list has one, else the last word of its app id) and how long ago ("2 minutes ago",
+"yesterday", then a date). A file list shows each file's icon (or a thumbnail), name and path, middle-elided.
+The history is also a script's: `skarn msg clipboard-history`, `clipboard-entry`, `clipboard-copy` and
+the `clipboard` event topic, behind the `clipboard` IPC class ([IPC.md](IPC.md#clipboard-history)).
+
+#### Persistence and the X11 bridge
+
+What is copied outlives the application that copied it, as `wl-clip-persist` does, and needs no
+tool of its own. While the owner of the clipboard is alive Skarn reads every type it offers
+(non-blocking, 5 s at most, up to `persist_max_mib` in all); when the owner goes away (the
+application exits or crashes, or lets go of its selection source) Skarn becomes the owner and serves
+the same bytes in the same types until another application copies. An application that clears the
+clipboard on purpose while it runs is obeyed: only an owner that went away is replaced. Offers a
+password manager marks secret (`x-kde-passwordManagerHint`) and the applications of `ignore_apps`
+are not read and go with their owner, as do types over the limit (a type is dropped, not cut).
+`persist_primary = true` does the same for the selected text. This works without the panel
+(`persist_max_mib` and `persist_primary` are read from `[panel.clipboard]` regardless of
+`[general] panel`); `persist_max_mib = 0` turns it off. The copy is held in memory only, for the
+current selection only.
+
+X11 applications share both selections with Wayland ones through XWayland: a copy in either is
+pasteable in the other and recorded in the history, and choosing an entry in the manager is pasteable
+in X11 applications. Text crosses as `text/plain;charset=utf-8` and `text/plain` (`UTF8_STRING`
+and `TEXT`), other types by their mime names (`image/png`, `text/uri-list`,
+`x-special/gnome-copied-files`); big transfers use INCR in both directions (Skarn works around two
+flaws of Smithay's XWM there by reading each transfer whole before passing it on). Not bridged: the
+Latin-1 `STRING` target (an X client offering only that is not seen by Wayland clients, and Wayland text
+is not offered as `STRING`). An X owner that exits is persisted like a Wayland one; the XWM cannot tell
+an X client that cleared the selection from one that exited, so it is treated as exited.
+
 ### Wallpaper and its picker
 
 With `[panel.wallpaper] enable` Skarn draws the wallpaper itself, below the background layer: a
@@ -541,6 +572,8 @@ must come out absolute.
 | `max_item_mib` | `32` | the largest copy recorded, 1 to 256 MiB |
 | `ignore_apps` | `["org.keepassxc.KeePassXC"]` | app ids whose copies are never recorded |
 | `record_sandboxed` | `true` | record what Flatpak applications copy |
+| `persist_max_mib` | `32` | keep a copy of the clipboard for when its owner goes away, up to this many MiB for all its types; `0` keeps nothing (0 to 256). Not the history's `persist`, which is the disk |
+| `persist_primary` | `false` | keep the primary selection the same way |
 
 ### `[panel.wallpaper]`
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde_json::{json, Value};
 use skarn_ipc::{
     model::{
-        Anchor, BindOn, BindSource, BlurSource, DecorationMode, Effects, HdrInfo, IconSourceKind, KeyboardHolder, Mode,
+        Anchor, BindOn, ClipboardEntry, BindSource, BlurSource, DecorationMode, Effects, HdrInfo, IconSourceKind, KeyboardHolder, Mode,
         Peer, PidSource, Power, Rect, SandboxInfo, Size, VrrInfo, WindowIcon, X11Info,
     },
     Action, Replica,
@@ -1023,6 +1023,108 @@ fn changed_fields_names_every_field() {
         app_id: Some("a".into()),
         on: Some(BindOn::Release),
     });
+    check_fields(ClipboardEntry {
+        id: 1,
+        kind: skarn_ipc::model::ClipboardKind::Image,
+        mime: "image/png".into(),
+        bytes: 2,
+        width: Some(3),
+        height: Some(4),
+        count: Some(5),
+        app_id: Some("a".into()),
+        copied_unix_ms: 6,
+        preview: Some("p".into()),
+        files: vec!["/f".into()],
+    });
+}
+
+fn clip(id: u64) -> ClipboardEntry {
+    ClipboardEntry {
+        id,
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: id,
+        copied_unix_ms: 1000 + id as i64,
+        ..ClipboardEntry::default()
+    }
+}
+
+#[test]
+fn the_clipboard_topic_sends_entries_removals_and_a_clear() {
+    let mut publisher = Publisher::default();
+    let mut sinks = BTreeMap::from([(ConnId(1), Buffer::default())]);
+    let now = Instant::now();
+    publisher.subscribe(ConnId(1), None, Topic::Clipboard.into(), true);
+    let update = |entries: Vec<ClipboardEntry>| Update {
+        clipboard: Some(entries),
+        ..Update::default()
+    };
+    end_turn(&mut publisher, update(vec![clip(2), clip(1)]), &mut sinks, now);
+    let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+    assert!(buffer.read().unwrap().get("ok").is_some());
+    let snapshot = buffer.read().unwrap();
+    assert_eq!(snapshot["event"], "clipboard-snapshot");
+    assert_eq!(snapshot["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(buffer.read().unwrap()["snapshot"], true);
+
+    // A new entry, then the oldest removed.
+    end_turn(&mut publisher, update(vec![clip(3), clip(2), clip(1)]), &mut sinks, now);
+    end_turn(&mut publisher, update(vec![clip(3), clip(2)]), &mut sinks, now);
+    let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+    let added = buffer.read().unwrap();
+    assert_eq!((added["event"].as_str(), added["change"].as_str(), added["id"].as_u64()), (Some("clipboard-changed"), Some("added"), Some(3)));
+    assert_eq!(added["entry"]["id"], 3);
+    assert_eq!(buffer.read().unwrap()["event"], "done");
+    let removed = buffer.read().unwrap();
+    assert_eq!((removed["change"].as_str(), removed["id"].as_u64(), removed["entry"].clone()), (Some("removed"), Some(1), Value::Null));
+    assert_eq!(buffer.read().unwrap()["event"], "done");
+
+    // Everything gone at once: each removal, then one `cleared`.
+    end_turn(&mut publisher, update(vec![]), &mut sinks, now);
+    let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+    let lines: Vec<Value> = std::iter::from_fn(|| buffer.read()).collect();
+    let changes: Vec<&str> = lines.iter().filter_map(|line| line["change"].as_str()).collect();
+    assert_eq!(changes, ["removed", "removed", "cleared"]);
+    assert_eq!(lines.last().unwrap()["event"], "done");
+
+    // Nobody follows the topic any more: nothing is kept.
+    publisher.remove(ConnId(1));
+    assert!(publisher.model().clipboard.is_empty());
+}
+
+#[test]
+fn a_clipboard_reader_behind_gets_the_entries_it_missed_and_a_replica_agrees() {
+    let mut publisher = Publisher::default();
+    let mut sinks = BTreeMap::from([(ConnId(1), Buffer::default())]);
+    let now = Instant::now();
+    publisher.subscribe(ConnId(1), None, Topic::Clipboard.into(), true);
+    let update = |entries: Vec<ClipboardEntry>| Update {
+        clipboard: Some(entries),
+        ..Update::default()
+    };
+    end_turn(&mut publisher, update(vec![clip(1)]), &mut sinks, now);
+    let mut replica = Replica::new();
+    let drain = |sinks: &mut BTreeMap<ConnId, Buffer>, replica: &mut Replica| {
+        let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+        while let Some(line) = buffer.read() {
+            if line.get("event").is_some() {
+                replica.apply(&serde_json::from_value(line).unwrap());
+            }
+        }
+    };
+    drain(&mut sinks, &mut replica);
+    assert_eq!(replica.clipboard.keys().copied().collect::<Vec<_>>(), [1]);
+    sinks.get_mut(&ConnId(1)).unwrap().push(vec![b' '; EVENT_SOFT_LIMIT], false, now);
+
+    // Behind: 2 and 3 arrive, 3 goes again, 1 goes.
+    end_turn(&mut publisher, update(vec![clip(3), clip(2), clip(1)]), &mut sinks, now);
+    end_turn(&mut publisher, update(vec![clip(2)]), &mut sinks, now);
+    assert!(publisher.in_pending(ConnId(1)));
+    let buffer = sinks.get_mut(&ConnId(1)).unwrap();
+    buffer.lines.retain(|line| line.len() < EVENT_SOFT_LIMIT);
+    buffer.bytes = 0;
+    end_turn(&mut publisher, Update::default(), &mut sinks, now);
+    drain(&mut sinks, &mut replica);
+    assert_eq!(replica.clipboard.keys().copied().collect::<Vec<_>>(), [2]);
 }
 
 /// 02 §10.4's budget: with 100 windows and nothing changed, a turn costs at most 20 µs.

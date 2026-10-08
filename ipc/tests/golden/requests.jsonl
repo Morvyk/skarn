@@ -50,3 +50,9 @@
 {"id":48,"method":"revert-output-preview","params":{"lease":1}}
 {"id":49,"method":"output-preview-status","params":{"lease":1}}
 {"id":50,"method":"capture-chord","params":{}}
+{"id":51,"method":"clipboard-history","params":{"limit":20,"offset":0,"kind":"image","text":"cat"}}
+{"id":52,"method":"clipboard-entry","params":{"id":412,"mime":"image/png","fd":true}}
+{"id":53,"method":"clipboard-copy","params":{"id":412}}
+{"id":54,"method":"clipboard-delete","params":{"id":412}}
+{"id":55,"method":"clipboard-clear","params":{}}
+{"id":56,"method":"clipboard-set","params":{"text":"hello"}}

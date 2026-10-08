@@ -741,10 +741,10 @@ path = ["ipc", "allow"]
 kind = "list"
 page = "IPC & security"
 label = "Allow"
-help = "What programs of your user may do through it. Classes:   read     windows, workspaces, outputs, layers, keyboard, binds, config, events   cursor   the pointer position and what is under it   window   focus, move, resize, close windows; switch workspaces and layouts   output   turn outputs off and on, change modes and scales at runtime   input    move and click the pointer, press keys, type text   capture  screenshots and the colour picker (also subject to [capture] clients)   binds    key bindings a program registers for itself   exec     start programs, reload this file   session  exit Skarn, switch virtual terminals A program running as your user can edit this file and start programs anyway; a stricter set limits what a misbehaving script can do by accident:"
-sample = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+help = "What programs of your user may do through it. Classes:   read     windows, workspaces, outputs, layers, keyboard, binds, config, events   cursor   the pointer position and what is under it   window   focus, move, resize, close windows; switch workspaces and layouts   output   turn outputs off and on, change modes and scales at runtime   input    move and click the pointer, press keys, type text   capture  screenshots and the colour picker (also subject to [capture] clients)   binds    key bindings a program registers for itself   exec     start programs, reload this file   session  exit Skarn, switch virtual terminals   clipboard  the clipboard history: read, copy back, delete (never for sandboxed programs) A program running as your user can edit this file and start programs anyway; a stricter set limits what a misbehaving script can do by accident:"
+sample = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\", \"clipboard\"]"
 source = "src/ipc/config.rs"
-default = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+default = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\", \"clipboard\"]"
 
 [[field]]
 path = ["ipc", "audit"]
@@ -1266,6 +1266,28 @@ help = "Keep the history on disk, in $XDG_STATE_HOME/skarn/panel/clipboard/ (not
 sample = "true"
 source = "src/panel/config.rs"
 default = "true"
+
+[[field]]
+path = ["panel", "clipboard", "persist_max_mib"]
+kind = "integer"
+page = "Panel"
+label = "Keep copies after the app closes (MiB)"
+help = "What Skarn keeps of the clipboard so that it outlives the application that copied it: all the types of one copy, up to this many MiB (0 ... 256). Skarn then owns the clipboard until another application copies. 0 keeps nothing. Copies a password manager marks as secret and apps of ignore_apps are never kept."
+sample = "32"
+source = "src/panel/config.rs"
+default = "32"
+min = 0
+max = 256
+
+[[field]]
+path = ["panel", "clipboard", "persist_primary"]
+kind = "bool"
+page = "Panel"
+label = "Keep the primary selection too"
+help = "Keep the selected text (the middle-click paste) after its application closes, as the clipboard is. Off by default: it changes with every selection."
+sample = "false"
+source = "src/panel/config.rs"
+default = "false"
 
 [[field]]
 path = ["panel", "clipboard", "record_sandboxed"]

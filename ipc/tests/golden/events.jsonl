@@ -36,3 +36,6 @@
 {"event":"shutdown","reason":"exit"}
 {"event":"output-settings-changed"}
 {"event":"chord-capture-progress","modifiers":"Super+Shift"}
+{"event":"clipboard-snapshot","entries":[{"id":412,"kind":"image","mime":"image/png","bytes":2202009,"width":1920,"height":1080,"count":null,"app_id":"org.gimp.GIMP","copied_unix_ms":1790517910000,"preview":null,"files":[]}]}
+{"event":"clipboard-changed","change":"added","id":412,"entry":{"id":412,"kind":"image","mime":"image/png","bytes":2202009,"width":1920,"height":1080,"count":null,"app_id":"org.gimp.GIMP","copied_unix_ms":1790517910000,"preview":null,"files":[]}}
+{"event":"clipboard-changed","change":"removed","id":411,"entry":null}

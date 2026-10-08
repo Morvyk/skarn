@@ -83,6 +83,12 @@ fn reply_round_trip(method: &str, ok: &Value) {
         "pick-window" => PickWindowParams,
         "register-bind" => RegisterBindParams,
         "unregister-bind" => UnregisterBindParams,
+        "clipboard-history" => ClipboardHistoryParams,
+        "clipboard-entry" => ClipboardEntryParams,
+        "clipboard-copy" => ClipboardCopyParams,
+        "clipboard-delete" => ClipboardDeleteParams,
+        "clipboard-clear" => ClipboardClearParams,
+        "clipboard-set" => ClipboardSetParams,
     }
 }
 
@@ -204,6 +210,7 @@ fn every_method_has_its_class() {
             "identify-outputs" | "preview-outputs" | "keep-output-preview" | "revert-output-preview" | "output-preview-status" => Some(Class::Output),
             "screenshot" | "pick-color" => Some(Class::Capture),
             "capture-chord" | "register-bind" | "unregister-bind" => Some(Class::Binds),
+            m if m.starts_with("clipboard-") => Some(Class::Clipboard),
             _ => Some(Class::Read),
         }
     };

@@ -316,7 +316,9 @@ pub fn route(req: &Req) -> Service {
         Req::Mpris { .. } | Req::MprisSetPosition { .. } => Service::Mpris,
         Req::Calc { .. } => Service::Calc,
         Req::WeatherRefresh => Service::Weather,
-        Req::ClipboardRestore { .. } | Req::ClipboardDelete { .. } | Req::ClipboardWipe => Service::Clipboard,
+        Req::ClipboardRestore { .. } | Req::ClipboardRead { .. } | Req::ClipboardDelete { .. } | Req::ClipboardWipe => {
+            Service::Clipboard
+        }
         Req::WallpaperScan | Req::WallpaperThumbs { .. } | Req::WallpaperSet { .. } | Req::WallpaperDecode { .. } => {
             Service::Wallpapers
         }
@@ -702,7 +704,7 @@ fn comm(pid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use skarn_panel_proto::panel::{MprisCmd, PlayerId, PowerAction, PromptId, WallpaperFill};
+    use skarn_panel_proto::panel::{ClipId, MprisCmd, PlayerId, PowerAction, PromptId, WallpaperFill};
 
     use super::*;
 
@@ -712,6 +714,7 @@ mod tests {
         assert_eq!(route(&Req::SetDnd { on: true }), Service::Notifications);
         assert_eq!(route(&Req::WeatherRefresh), Service::Weather);
         assert_eq!(route(&Req::ClipboardWipe), Service::Clipboard);
+        assert_eq!(route(&Req::ClipboardRead { entry: ClipId(1) }), Service::Clipboard);
         assert_eq!(
             route(&Req::Power {
                 action: PowerAction::Suspend

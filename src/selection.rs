@@ -22,7 +22,7 @@
 //! Every new owner of the clipboard, whoever it is, is reported to
 //! [`Skarn::on_clipboard_changed`] (the panel's clipboard history). Smithay does not say which
 //! client set a selection: `wl_data_device` requires the keyboard focus, so it is the focused
-//! client, and the two data-control devices are dispatched through `DataControlSetter`, which
+//! client, and the two data-control devices are dispatched through [`persist::SelectionHooks`], which
 //! notes the client whose request is being handled.
 //!
 //! The panel's text fields paste from the clipboard without waiting for its owner either
@@ -42,7 +42,6 @@ use std::{
 
 use rustix::pipe::{pipe_with, PipeFlags};
 use smithay::{
-    delegate_primary_selection,
     input::{Seat, SeatHandler},
     reexports::{
         calloop::{
@@ -52,46 +51,52 @@ use smithay::{
         },
         wayland_protocols::{
             ext::data_control::v1::server::{
-                ext_data_control_device_v1::ExtDataControlDeviceV1,
+                ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
                 ext_data_control_manager_v1::ExtDataControlManagerV1,
                 ext_data_control_source_v1::ExtDataControlSourceV1,
             },
-            wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+            wp::primary_selection::zv1::server::{
+                zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+                zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+                zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+            },
         },
         wayland_protocols_wlr::data_control::v1::server::{
-            zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+            zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
             zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
             zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
         },
         wayland_server::{
-            backend::ClientId, delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle,
-            GlobalDispatch, Resource,
+            protocol::{
+                wl_data_device::{self, WlDataDevice},
+                wl_data_source::WlDataSource,
+            },
+            Client, DisplayHandle, GlobalDispatch, Resource,
         },
     },
     wayland::selection::{
         data_device::{
             clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
-            set_data_device_focus, set_data_device_selection, DataDeviceHandler, SelectionRequestError,
+            set_data_device_focus, set_data_device_selection, DataDeviceHandler, DataDeviceState, DataDeviceUserData,
+            DataSourceUserData, SelectionRequestError,
         },
         ext_data_control::{
             DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
-            ExtDataControlDeviceUserData, ExtDataControlManagerGlobalData, ExtDataControlManagerUserData,
+            ExtDataControlDeviceUserData, ExtDataControlManagerGlobalData,
             ExtDataControlSourceUserData,
         },
         primary_selection::{
-            clear_primary_selection, current_primary_selection_userdata, set_primary_focus, set_primary_selection,
-            PrimaryDeviceManagerGlobalData, PrimarySelectionHandler, PrimarySelectionState,
+            clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection,
+            set_primary_focus, set_primary_selection, PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData,
+            PrimarySelectionHandler, PrimarySelectionState, PrimarySourceUserData,
         },
         wlr_data_control::{
             DataControlDeviceUserData, DataControlHandler as WlrDataControlHandler, DataControlManagerGlobalData,
-            DataControlManagerUserData, DataControlSourceUserData, DataControlState as WlrDataControlState,
+            DataControlSourceUserData, DataControlState as WlrDataControlState,
         },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
 };
-// The tests' own compositor delegates data-control as Smithay does.
-#[cfg(test)]
-use smithay::{delegate_data_control, delegate_ext_data_control};
 use tracing::{debug, warn};
 
 use crate::{
@@ -101,6 +106,7 @@ use crate::{
     state::Skarn,
 };
 
+pub mod persist;
 #[cfg(test)]
 mod tests;
 
@@ -213,8 +219,8 @@ pub struct SelectionState {
     wlr_control: WlrDataControlState,
     writers: SelectionWriters,
     next_owned: u64,
-    /// The client whose data-control request is being handled (`DataControlSetter`).
-    setter: Option<Client>,
+    /// The selections kept when their owners go away ([`persist`]).
+    persist: persist::Persist,
     /// The panel's pastes being read, and those read.
     pastes: Pastes,
 }
@@ -260,7 +266,7 @@ impl SelectionState {
             wlr_control,
             writers: SelectionWriters::new(WRITE_TIMEOUT),
             next_owned: 1,
-            setter: None,
+            persist: persist::Persist::default(),
             pastes: Pastes::default(),
         }
     }
@@ -384,6 +390,11 @@ pub fn serve_owned<D: 'static>(
     }
 }
 
+/// Writes `bytes` to `fd` from the event loop (a read of a selection Skarn has the bytes of).
+fn serve_owned_bytes<D: 'static>(writers: &SelectionWriters, handle: &LoopHandle<'static, D>, bytes: Arc<[u8]>, fd: OwnedFd) {
+    writers.spawn(handle, fd, bytes);
+}
+
 /*
  * Writers
  */
@@ -413,6 +424,19 @@ impl SelectionWriters {
     /// Returns whether the write was started: with [`MAX_WRITERS`] running, or an fd the loop
     /// cannot poll, `fd` is closed at once and the reader sees EOF.
     pub fn spawn<D: 'static>(&self, handle: &LoopHandle<'static, D>, fd: OwnedFd, bytes: Arc<[u8]>) -> bool {
+        self.spawn_then(handle, fd, bytes, None)
+    }
+
+    /// [`SelectionWriters::spawn`], calling `done` once the write is over: with whether all of
+    /// `bytes` was written (not when the reader went away or it took too long). Not called when
+    /// the write did not start.
+    pub fn spawn_then<D: 'static>(
+        &self,
+        handle: &LoopHandle<'static, D>,
+        fd: OwnedFd,
+        bytes: Arc<[u8]>,
+        done: Option<WriteDone<D>>,
+    ) -> bool {
         if self.live.get() >= MAX_WRITERS {
             warn!("too many selection reads at once; one gets nothing");
             return false;
@@ -425,21 +449,27 @@ impl SelectionWriters {
         let guard = LiveWriter::new(&self.live);
         let mut writer = Writer { bytes, written: 0 };
         let timer: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let done: Rc<Cell<Option<WriteDone<D>>>> = Rc::new(Cell::new(done));
         let source = Generic::new(fd, Interest::WRITE, Mode::Level);
         let inserted = handle.insert_source(source, {
             let handle = handle.clone();
             let timer = timer.clone();
-            move |_, fd, _| {
+            let done = done.clone();
+            move |_, fd, state| {
                 // Dropped with the source, which counts the writer out.
                 let _live = &guard;
                 match writer.write_some(fd.as_fd()) {
                     Ok(false) => Ok(PostAction::Continue),
                     result => {
+                        let complete = matches!(result, Ok(true));
                         if let Err(err) = result {
                             debug!(written = writer.written, "a selection read ended early: {err}");
                         }
                         if let Some(timer) = timer.take() {
                             handle.remove(timer);
+                        }
+                        if let Some(done) = done.take() {
+                            done(state, complete);
                         }
                         Ok(PostAction::Remove)
                     }
@@ -456,9 +486,12 @@ impl SelectionWriters {
         };
         let expiry = handle.insert_source(Timer::from_duration(self.timeout), {
             let handle = handle.clone();
-            move |_, _, _| {
+            move |_, _, state| {
                 debug!("a selection read took too long and was dropped");
                 handle.remove(source);
+                if let Some(done) = done.take() {
+                    done(state, false);
+                }
                 TimeoutAction::Drop
             }
         });
@@ -473,6 +506,9 @@ impl SelectionWriters {
         true
     }
 }
+
+/// What [`SelectionWriters::spawn_then`] calls when the write is over.
+pub type WriteDone<D> = Box<dyn FnOnce(&mut D, bool)>;
 
 /// Counts one writer as live for as long as it is held.
 #[derive(Debug)]
@@ -514,6 +550,24 @@ impl Writer {
         Ok(self.written == self.bytes.len())
     }
 }
+
+/// `bytes` read from an X selection without the size of an INCR announcement Smithay's XWM leaves at
+/// the head of a transfer that used INCR: four bytes (the owner's size, in the host's byte order)
+/// that equal the number of bytes after them, in a transfer too large to have gone in one piece.
+/// Anything else is returned as it is.
+pub fn strip_incr_header(mut bytes: Vec<u8>) -> Vec<u8> {
+    let Some(head) = bytes.first_chunk::<4>() else {
+        return bytes;
+    };
+    let announced = u32::from_ne_bytes(*head) as usize;
+    if bytes.len() - 4 > INCR_MIN && announced == bytes.len() - 4 {
+        bytes.drain(..4);
+    }
+    bytes
+}
+
+/// The smallest transfer from an X client that is taken to have used INCR.
+const INCR_MIN: usize = 64 << 10;
 
 /// The text of `bytes` read from a selection: UTF-8, with a sequence the read cut off at the
 /// limit dropped and anything else invalid replaced.
@@ -570,6 +624,8 @@ impl Skarn {
             return 0;
         };
         let (id, mime_types) = (selection.id, selection.mime_types());
+        // Whoever owned the target has been replaced.
+        persist::forget(self, target);
         offer_owned(&self.display_handle, &self.seat, target, selection.clone());
         // Smithay only tells the handler about client selections, so the X clients are told here.
         crate::xwayland::wayland_selection_changed(self, target, Some(mime_types));
@@ -587,6 +643,7 @@ impl Skarn {
     #[allow(dead_code)] // No caller yet: a screenshot stays on the clipboard until replaced.
     pub fn clear_owned_selection(&mut self, target: SelectionTarget, id: u64) {
         if clear_owned(&self.display_handle, &self.seat, target, id) {
+            persist::forget(self, target);
             crate::xwayland::wayland_selection_changed(self, target, None);
             if target == SelectionTarget::Clipboard {
                 self.on_clipboard_changed(&ClipboardOwner::None);
@@ -602,6 +659,76 @@ impl Skarn {
     /// Serves a read of Skarn's own `selection` without blocking the loop.
     pub fn write_owned_selection(&mut self, selection: &OwnedSelection, mime_type: &str, fd: OwnedFd) {
         serve_owned(&self.selection.writers, &self.handle, selection, mime_type, fd);
+    }
+
+    /// Reads an X selection from `read` (the XWM writes the other end) in the event loop, up to
+    /// [`MAX_OWNED_BYTES`] and [`WRITE_TIMEOUT`], then writes it to `dest` as a selection of Skarn's
+    /// own is written, without the INCR size ([`strip_incr_header`]). A transfer that fails or goes
+    /// over a limit ends `dest`, which its reader sees as the end of the data.
+    pub fn relay_read(&mut self, read: OwnedFd, dest: OwnedFd, from_x11: bool) {
+        if let Err(err) = set_nonblocking(read.as_fd()) {
+            debug!("cannot relay an X selection: {err}");
+            return;
+        }
+        let timer: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut chunk = vec![0; WRITE_CHUNK];
+        let mut dest = Some(dest);
+        let source = Generic::new(read, Interest::READ, Mode::Level);
+        let inserted = self.handle.insert_source(source, {
+            let timer = timer.clone();
+            move |_, fd, state: &mut Skarn| {
+                loop {
+                    match rustix::io::read(fd.as_fd(), &mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            bytes.extend_from_slice(&chunk[..read]);
+                            if bytes.len() > MAX_OWNED_BYTES {
+                                warn!("an X selection too large to relay was dropped");
+                                bytes.clear();
+                                dest = None;
+                                break;
+                            }
+                        }
+                        Err(rustix::io::Errno::AGAIN) => return Ok(PostAction::Continue),
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(err) => {
+                            debug!("an X selection read ended early: {err}");
+                            dest = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(timer) = timer.take() {
+                    state.handle.remove(timer);
+                }
+                if let Some(dest) = dest.take() {
+                    let bytes = std::mem::take(&mut bytes);
+                    let data: Arc<[u8]> = Arc::from(if from_x11 { strip_incr_header(bytes) } else { bytes });
+                    serve_owned_bytes(&state.selection.writers, &state.handle, data, dest);
+                }
+                Ok(PostAction::Remove)
+            }
+        });
+        let source = match inserted {
+            Ok(token) => token,
+            Err(err) => {
+                debug!("cannot relay an X selection: {}", err.error);
+                return;
+            }
+        };
+        let expiry = self.handle.insert_source(Timer::from_duration(WRITE_TIMEOUT), move |_, _, state: &mut Skarn| {
+            debug!("an X selection took too long to relay");
+            state.handle.remove(source);
+            TimeoutAction::Drop
+        });
+        match expiry {
+            Ok(token) => timer.set(Some(token)),
+            Err(err) => {
+                debug!("cannot time an X selection relay: {}", err.error);
+                self.handle.remove(source);
+            }
+        }
     }
 
     /// Reads the clipboard's text for the panel's surface `then` (a paste, 02 §12.10) without
@@ -777,6 +904,7 @@ impl SelectionHandler for Skarn {
     /// A Wayland client took a selection: offer it to the X clients too. Smithay calls this for
     /// `wl_data_device` and both data-control devices, before the seat has the new selection.
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        persist::selection_changed(self, ty, source.clone());
         crate::xwayland::wayland_selection_changed(self, ty, source.as_ref().map(|source| source.mime_types()));
         if ty != SelectionTarget::Clipboard {
             return;
@@ -785,7 +913,7 @@ impl SelectionHandler for Skarn {
             Some(source) => {
                 // A data-control client noted by its dispatch, else `wl_data_device`'s, which
                 // Smithay lets set the selection only while it has the keyboard focus.
-                let client = self.selection.setter.clone().or_else(|| {
+                let client = self.selection.persist.setter().or_else(|| {
                     self.keyboard_focus()
                         .and_then(|focus| focus.surface())
                         .and_then(|surface| surface.client())
@@ -818,7 +946,6 @@ impl PrimarySelectionHandler for Skarn {
         self.selection.primary()
     }
 }
-delegate_primary_selection!(Skarn);
 
 impl ExtDataControlHandler for Skarn {
     fn data_control_state(&self) -> &ExtDataControlState {
@@ -832,52 +959,154 @@ impl WlrDataControlHandler for Skarn {
     }
 }
 
-// Smithay's `delegate_ext_data_control!` and `delegate_data_control!`, except for the devices,
-// which go through `DataControlSetter`.
-delegate_global_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerGlobalData] => ExtDataControlState);
-delegate_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerUserData] => ExtDataControlState);
-delegate_dispatch!(Skarn: [ExtDataControlDeviceV1: ExtDataControlDeviceUserData] => DataControlSetter);
-delegate_dispatch!(Skarn: [ExtDataControlSourceV1: ExtDataControlSourceUserData] => ExtDataControlState);
-delegate_global_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerGlobalData] => WlrDataControlState);
-delegate_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerUserData] => WlrDataControlState);
-delegate_dispatch!(Skarn: [ZwlrDataControlDeviceV1: DataControlDeviceUserData] => DataControlSetter);
-delegate_dispatch!(Skarn: [ZwlrDataControlSourceV1: DataControlSourceUserData] => WlrDataControlState);
-
-/// Dispatches the data-control devices as Smithay does, noting the client whose request is being
-/// handled: a `set_selection` reaches [`SelectionHandler::new_selection`] from inside it, which
-/// does not say who asked, and a clipboard manager setting the clipboard need not have the
-/// keyboard focus.
-pub struct DataControlSetter;
-
-/// `DataControlSetter`'s `Dispatch` of the device `$device` (user data `$data`), which Smithay's
-/// `$state` handles.
-macro_rules! data_control_setter {
-    ($device:ty, $data:ty, $state:ty) => {
-        impl Dispatch<$device, $data, Skarn> for DataControlSetter {
-            fn request(
-                state: &mut Skarn,
-                client: &Client,
-                resource: &$device,
-                request: <$device as Resource>::Request,
-                data: &$data,
-                dh: &DisplayHandle,
-                init: &mut DataInit<'_, Skarn>,
-            ) {
-                let outer = state.selection.setter.replace(client.clone());
-                <$state as Dispatch<$device, $data, Skarn>>::request(state, client, resource, request, data, dh, init);
-                state.selection.setter = outer;
-            }
-
-            fn destroyed(state: &mut Skarn, client: ClientId, resource: &$device, data: &$data) {
-                <$state as Dispatch<$device, $data, Skarn>>::destroyed(state, client, resource, data);
-            }
-        }
+/// Smithay's `delegate_data_device!`, `delegate_primary_selection!`, `delegate_ext_data_control!`
+/// and `delegate_data_control!` for `$state`, except for the devices and the sources, which go
+/// through [`SelectionHooks`] (the source a selection is, and its destruction: [`persist`]).
+macro_rules! delegate_selections {
+    ($state:ty) => {
+        const _: () = {
+        use $crate::selection::persist::SelectionHooks;
+        use ::smithay::reexports::{wayland_protocols as wp, wayland_protocols_wlr as wlr, wayland_server as ws};
+        use ::smithay::wayland::selection as sel;
+        ws::delegate_global_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_device::WlDataDevice: sel::data_device::DataDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_source::WlDataSource: sel::data_device::DataSourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: sel::primary_selection::PrimaryDeviceManagerGlobalData] => sel::primary_selection::PrimarySelectionState);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: ()] => sel::primary_selection::PrimarySelectionState);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1: sel::primary_selection::PrimaryDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1: sel::primary_selection::PrimarySourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerGlobalData] => sel::ext_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerUserData] => sel::ext_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1: sel::ext_data_control::ExtDataControlDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1: sel::ext_data_control::ExtDataControlSourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerGlobalData] => sel::wlr_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerUserData] => sel::wlr_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1: sel::wlr_data_control::DataControlDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1: sel::wlr_data_control::DataControlSourceUserData] => SelectionHooks);
+        };
     };
 }
+#[cfg(test)]
+pub(crate) use delegate_selections;
 
-data_control_setter!(
+delegate_selections!(Skarn);
+
+persist::device_hooks!(WlDataDevice, DataDeviceUserData, DataDeviceState, |request| match request {
+    wl_data_device::Request::SetSelection { source, .. } => {
+        Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+    }
+    _ => None,
+});
+persist::device_hooks!(
+    ZwpPrimarySelectionDeviceV1,
+    PrimaryDeviceUserData,
+    PrimarySelectionState,
+    |request| match request {
+        zwp_primary_selection_device_v1::Request::SetSelection { source, .. } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
+);
+persist::device_hooks!(
     ExtDataControlDeviceV1,
     ExtDataControlDeviceUserData,
-    ExtDataControlState
+    ExtDataControlState,
+    |request| match request {
+        ext_data_control_device_v1::Request::SetSelection { source } => {
+            Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+        }
+        ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
 );
-data_control_setter!(ZwlrDataControlDeviceV1, DataControlDeviceUserData, WlrDataControlState);
+persist::device_hooks!(
+    ZwlrDataControlDeviceV1,
+    DataControlDeviceUserData,
+    WlrDataControlState,
+    |request| match request {
+        zwlr_data_control_device_v1::Request::SetSelection { source } => {
+            Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+        }
+        zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
+);
+persist::source_hooks!(WlDataSource, DataSourceUserData, DataDeviceState);
+persist::source_hooks!(ZwpPrimarySelectionSourceV1, PrimarySourceUserData, PrimarySelectionState);
+persist::source_hooks!(ExtDataControlSourceV1, ExtDataControlSourceUserData, ExtDataControlState);
+persist::source_hooks!(ZwlrDataControlSourceV1, DataControlSourceUserData, WlrDataControlState);
+
+impl persist::PersistHost for Skarn {
+    fn persist(&mut self) -> &mut persist::Persist {
+        &mut self.selection.persist
+    }
+
+    fn persist_handle(&self) -> LoopHandle<'static, Skarn> {
+        self.handle.clone()
+    }
+
+    fn persist_limits(&self, target: SelectionTarget) -> Option<persist::Limits> {
+        let config = &self.panel.config.clipboard;
+        let kept = config.persist_max_mib > 0 && (target == SelectionTarget::Clipboard || config.persist_primary);
+        kept.then_some(persist::Limits {
+            max_bytes: (config.persist_max_mib as usize) << 20,
+            timeout: persist::READ_TIMEOUT,
+        })
+    }
+
+    fn persist_wanted(&self, _target: SelectionTarget, owner: &persist::PersistOwner, mime_types: &[String]) -> bool {
+        let app_id = match owner {
+            persist::PersistOwner::Client { client, .. } => self.clip_source(client.as_ref()).app_id,
+            persist::PersistOwner::X11 { .. } => self.focused_x11_app_id(),
+        };
+        persist::persistable(mime_types, app_id.as_deref(), &self.panel.config.clipboard.ignore_apps)
+    }
+
+    fn persist_request(
+        &mut self,
+        target: SelectionTarget,
+        owner: &persist::PersistOwner,
+        mime_type: &str,
+        fd: OwnedFd,
+    ) -> bool {
+        match owner {
+            persist::PersistOwner::Client { .. } => {
+                let requested = match target {
+                    SelectionTarget::Clipboard => {
+                        request_data_device_client_selection(&self.seat, mime_type.to_owned(), fd).map_err(|_| ())
+                    }
+                    SelectionTarget::Primary => {
+                        request_primary_client_selection(&self.seat, mime_type.to_owned(), fd).map_err(|_| ())
+                    }
+                };
+                requested.is_ok()
+            }
+            persist::PersistOwner::X11 { .. } => {
+                let seat = self.seat.clone();
+                crate::xwayland::wayland_selection_requested(self, target, mime_type.to_owned(), fd, seat);
+                true
+            }
+        }
+    }
+
+    fn persist_take(&mut self, target: SelectionTarget, selection: OwnedSelection) {
+        self.take_selection(target, selection, true);
+    }
+
+    fn persist_lost(&mut self, target: SelectionTarget) {
+        match target {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
+        }
+        crate::xwayland::wayland_selection_changed(self, target, None);
+        if target == SelectionTarget::Clipboard {
+            self.on_clipboard_changed(&ClipboardOwner::None);
+        }
+    }
+}

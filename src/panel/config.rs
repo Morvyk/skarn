@@ -58,6 +58,7 @@ bounded!(toast_min_seconds, f32, "toast_min_seconds", 1.0, 60.0);
 bounded!(toast_max_seconds, f32, "toast_max_seconds", 1.0, 300.0);
 bounded!(clipboard_history_size, u32, "history_size", 1, 1000);
 bounded!(max_item_mib, u32, "max_item_mib", 1, 256);
+bounded!(persist_max_mib, u32, "persist_max_mib", 0, 256);
 bounded!(transition_ms, u32, "transition_ms", 0, 2000);
 bounded!(max_volume, u32, "max_volume", 100, 150);
 bounded!(step, u32, "step", 1, 25);
@@ -261,13 +262,15 @@ impl PanelConfig {
             ),
             format!(
                 "panel.clipboard: enable={} persist={} history_size={} max_item_mib={} ignore_apps={:?} \
-                 record_sandboxed={}",
+                 record_sandboxed={} persist_max_mib={} persist_primary={}",
                 clipboard.enable,
                 clipboard.persist,
                 clipboard.history_size,
                 clipboard.max_item_mib,
                 clipboard.ignore_apps,
-                clipboard.record_sandboxed
+                clipboard.record_sandboxed,
+                clipboard.persist_max_mib,
+                clipboard.persist_primary
             ),
             format!(
                 "panel.wallpaper: enable={} folder={} fill={} transition_ms={}",
@@ -1059,6 +1062,12 @@ pub struct ClipboardConfig {
     pub ignore_apps: Vec<String>,
     /// Record what sandboxed (Flatpak) applications copy.
     pub record_sandboxed: bool,
+    /// What Skarn keeps of a selection to serve it after its owner went away, in MiB for all its
+    /// mime types together; 0: nothing is kept, a selection goes with its owner. 0 ..= 256.
+    #[serde(deserialize_with = "persist_max_mib")]
+    pub persist_max_mib: u32,
+    /// Keep the primary selection too (the clipboard always is, unless `persist_max_mib` is 0).
+    pub persist_primary: bool,
 }
 
 impl Default for ClipboardConfig {
@@ -1070,6 +1079,8 @@ impl Default for ClipboardConfig {
             max_item_mib: 32,
             ignore_apps: vec!["org.keepassxc.KeePassXC".into()],
             record_sandboxed: true,
+            persist_max_mib: 32,
+            persist_primary: false,
         }
     }
 }
@@ -1421,7 +1432,7 @@ pub struct PanelConfigDiff {
     /// (`toast_min_seconds`, `toast_max_seconds`, `honour_app_timeout`, `critical_in_dnd`),
     /// `[panel.mixer]`, `[panel.network] settings_command`, `[panel.bluetooth] hide_unnamed` and `settings_command`,
     /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
-    /// filters offers before the helper sees them, A21).
+    /// filters offers before the helper sees them, A21), `persist_max_mib` and `persist_primary`.
     pub components: bool,
     /// `[idle] lock_after` and `screen_off_after`: re-armed, counting from now (L5).
     pub idle: bool,
@@ -1551,6 +1562,8 @@ fn component_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
         panel.wallpaper.fill,
         panel.wallpaper.transition_ms,
         &panel.clipboard.ignore_apps,
+        panel.clipboard.persist_max_mib,
+        panel.clipboard.persist_primary,
     )
 }
 
@@ -1662,7 +1675,8 @@ mod tests {
                                   "toast_min_seconds": 4.0, "toast_max_seconds": 20.0,
                                   "honour_app_timeout": false, "critical_in_dnd": true},
                 "clipboard": {"enable": true, "persist": true, "history_size": 500, "max_item_mib": 32,
-                              "ignore_apps": ["org.keepassxc.KeePassXC"], "record_sandboxed": true},
+                              "ignore_apps": ["org.keepassxc.KeePassXC"], "record_sandboxed": true,
+                              "persist_max_mib": 32, "persist_primary": false},
                 "wallpaper": {"enable": true, "folder": "$XDG_PICTURES_DIR/Wallpapers", "fill": "cover",
                               "transition_ms": 400},
                 "mixer": {"max_volume": 100, "step": 5},
@@ -1710,6 +1724,7 @@ mod tests {
             ),
             ("panel.clipboard", "history_size", "1", "1000", "0", "1001"),
             ("panel.clipboard", "max_item_mib", "1", "256", "0", "257"),
+            ("panel.clipboard", "persist_max_mib", "0", "256", "-1", "257"),
             ("panel.wallpaper", "transition_ms", "0", "2000", "-1", "2001"),
             ("panel.mixer", "max_volume", "100", "150", "99", "151"),
             ("panel.mixer", "step", "1", "25", "0", "26"),
@@ -2055,6 +2070,8 @@ history_size = 1000
 max_item_mib = 1
 ignore_apps = []
 record_sandboxed = false
+persist_max_mib = 0
+persist_primary = true
 
 [panel.wallpaper]
 enable = false
@@ -2466,6 +2483,8 @@ gpu = "nvidia"
             (&[("panel.wallpaper.fill", json!("stretch"))], "components"),
             (&[("panel.wallpaper.transition_ms", json!(0))], "components"),
             (&[("panel.clipboard.ignore_apps", json!([]))], "components"),
+            (&[("panel.clipboard.persist_max_mib", json!(0))], "components"),
+            (&[("panel.clipboard.persist_primary", json!(true))], "components"),
             (&[("panel.effects.popups.blur", json!(true))], "effects"),
             (&[("panel.effects.bar.opacity", json!(0.9))], "effects"),
             (&[("idle.lock_after", json!(0))], "idle"),

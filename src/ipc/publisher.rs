@@ -35,10 +35,10 @@ use std::{
 
 use serde::Serialize;
 use skarn_ipc::{
-    event::{Event, Topic, TopicSet},
+    event::{ClipboardChange, Event, Topic, TopicSet},
     model::{
-        Bind, CaptureSession, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, SessionState, Window,
-        Workspace,
+        Bind, CaptureSession, ClipboardEntry, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output,
+        SessionState, Window, Workspace,
     },
     request::{SubscribeReply, UnsubscribeReply},
     wire::{to_line, Reply},
@@ -84,6 +84,8 @@ pub struct Update {
     pub capture: Option<Vec<CaptureSession>>,
     pub session: Option<SessionState>,
     pub input: Option<Vec<InputDevice>>,
+    /// The clipboard history's entries, newest first, without their contents.
+    pub clipboard: Option<Vec<ClipboardEntry>>,
 }
 
 /// The windows of an [`Update`].
@@ -113,6 +115,7 @@ pub struct Model {
     pub capture: Vec<CaptureSession>,
     pub session: Option<SessionState>,
     pub input: Vec<InputDevice>,
+    pub clipboard: Vec<ClipboardEntry>,
 }
 
 impl Model {
@@ -132,6 +135,7 @@ impl Model {
                 Topic::Capture => self.capture.clear(),
                 Topic::Session => self.session = None,
                 Topic::Input => self.input.clear(),
+                Topic::Clipboard => self.clipboard.clear(),
                 Topic::Custom => {}
             }
         }
@@ -144,6 +148,7 @@ impl Model {
 pub enum Key {
     Name(String),
     Layer(u64),
+    Clip(u64),
 }
 
 /// The names of the fields of an object that differ (02 §10.3's `changed`).
@@ -181,6 +186,7 @@ fields!(Output; name, description, make, model, serial, pnp_id, physical_size_mm
     overridden);
 fields!(Layer; id, namespace, output, layer, geometry, anchor, exclusive_zone, keyboard_interactivity, focused,
     pid, program, effects);
+fields!(ClipboardEntry; id, kind, mime, bytes, width, height, count, app_id, copied_unix_ms, preview, files);
 fields!(Bind; id, chord, description, source, action, owner, app_id, on, origin, value, default_value);
 
 /// An object of a keyed topic.
@@ -196,7 +202,7 @@ pub trait Object: Clone + PartialEq + Fields {
 fn name(key: &Key) -> String {
     match key {
         Key::Name(name) => name.clone(),
-        Key::Layer(id) => id.to_string(),
+        Key::Layer(id) | Key::Clip(id) => id.to_string(),
     }
 }
 
@@ -288,7 +294,7 @@ impl Object for Layer {
     fn removed(key: &Key) -> Event {
         Event::LayerRemoved {
             id: match key {
-                Key::Layer(id) => *id,
+                Key::Layer(id) | Key::Clip(id) => *id,
                 Key::Name(name) => name.parse().unwrap_or_default(),
             },
         }
@@ -312,6 +318,37 @@ impl Object for Bind {
     }
     fn removed(key: &Key) -> Event {
         Event::BindRemoved { id: name(key) }
+    }
+}
+
+/// Entries of the clipboard history never change under their id: a changed one is sent again.
+impl Object for ClipboardEntry {
+    const TOPIC: Topic = Topic::Clipboard;
+    fn key(&self) -> Key {
+        Key::Clip(self.id)
+    }
+    fn is(&self, key: &Key) -> bool {
+        *key == Key::Clip(self.id)
+    }
+    fn added(&self) -> Event {
+        Event::ClipboardChanged {
+            change: ClipboardChange::Added,
+            id: self.id,
+            entry: Some(self.clone()),
+        }
+    }
+    fn changed(&self, _changed: Vec<String>) -> Event {
+        self.added()
+    }
+    fn removed(key: &Key) -> Event {
+        Event::ClipboardChanged {
+            change: ClipboardChange::Removed,
+            id: match key {
+                Key::Layer(id) | Key::Clip(id) => *id,
+                Key::Name(name) => name.parse().unwrap_or_default(),
+            },
+            entry: None,
+        }
     }
 }
 
@@ -689,6 +726,12 @@ impl Publisher {
         if let Some(binds) = update.binds.take() {
             diff_all(&mut self.model.binds, binds, &mut ups, &mut removes, |_, _, _| false);
         }
+        let clipboard_before = self.model.clipboard.len();
+        let mut clipboard_cleared = false;
+        if let Some(entries) = update.clipboard.take() {
+            clipboard_cleared = clipboard_before > 1 && entries.is_empty();
+            diff_all(&mut self.model.clipboard, entries, &mut ups, &mut removes, |_, _, _| false);
+        }
         diff_one(
             &mut self.model.focus,
             update.focus.take(),
@@ -747,6 +790,16 @@ impl Publisher {
         deltas.append(&mut singles);
         deltas.append(&mut window_removes);
         deltas.append(&mut removes);
+        if clipboard_cleared && self.subscribers.values().any(|sub| sub.topics.contains(Topic::Clipboard)) {
+            self.notifications.push((
+                Topic::Clipboard,
+                line(&Event::ClipboardChanged {
+                    change: ClipboardChange::Cleared,
+                    id: 0,
+                    entry: None,
+                }),
+            ));
+        }
         let notifications = std::mem::take(&mut self.notifications);
         if deltas.is_empty() && notifications.is_empty() {
             return None;
@@ -788,6 +841,7 @@ impl Publisher {
             Topic::Capture => model.capture = update.capture.take().unwrap_or_default(),
             Topic::Session => model.session = update.session.take(),
             Topic::Input => model.input = update.input.take().unwrap_or_default(),
+            Topic::Clipboard => model.clipboard = update.clipboard.take().unwrap_or_default(),
             Topic::Custom => {}
         }
         model.installed.insert(topic);
@@ -1160,6 +1214,12 @@ fn snapshot(model: &Model, topics: TopicSet) -> Vec<Vec<u8>> {
             devices: model.input.clone(),
         }),
     );
+    push(
+        Topic::Clipboard,
+        Some(Event::ClipboardSnapshot {
+            entries: model.clipboard.clone(),
+        }),
+    );
     lines
 }
 
@@ -1192,6 +1252,7 @@ fn flush<S: Sink>(
         Topic::Windows,
         Topic::Layers,
         Topic::Binds,
+        Topic::Clipboard,
     ];
     for topic in upserts {
         for ((_, key), entry) in entries.iter().filter(|((of, _), _)| *of == topic) {
@@ -1203,6 +1264,7 @@ fn flush<S: Sink>(
                 Topic::Workspaces => pending_line(&model.workspaces, key, *new, fields),
                 Topic::Windows => pending_line(&model.windows, key, *new, fields),
                 Topic::Layers => pending_line(&model.layers, key, *new, fields),
+                Topic::Clipboard => pending_line(&model.clipboard, key, *new, fields),
                 _ => pending_line(&model.binds, key, *new, fields),
             };
             if let Some(delta) = delta {
@@ -1261,6 +1323,7 @@ fn flush<S: Sink>(
         Topic::Binds,
         Topic::Workspaces,
         Topic::Outputs,
+        Topic::Clipboard,
     ];
     for topic in removals {
         for ((_, key), entry) in entries.iter().filter(|((of, _), _)| *of == topic) {
@@ -1270,6 +1333,7 @@ fn flush<S: Sink>(
                     Topic::Layers => Layer::removed(key),
                     Topic::Binds => Bind::removed(key),
                     Topic::Workspaces => Workspace::removed(key),
+                    Topic::Clipboard => ClipboardEntry::removed(key),
                     _ => Output::removed(key),
                 };
                 sink.push(line(&event), false, now);
