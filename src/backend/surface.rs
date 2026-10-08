@@ -721,6 +721,9 @@ struct RenderContext<'a> {
     blur: &'a BlurConfig,
     /// The monotonic time of the render.
     now: Duration,
+    /// What is animating, and the instant the frame is for (its target time).
+    anim: &'a crate::anim::Anim,
+    anim_now: Duration,
     /// The largest buffer of the device's cursor plane.
     cursor_plane_max: Option<(u32, u32)>,
 }
@@ -892,6 +895,11 @@ fn render_frame(
         surface.blur.release_all();
     }
     let mut marks = Vec::new();
+    // Only while something animates: an idle output builds the list it always built.
+    let anim_scene = context
+        .anim
+        .is_active_on(&output.name())
+        .then(|| crate::anim::AnimScene::new(context.anim, context.anim_now));
     let (elements, clear_color, content) = {
         let mut blur_scene = blurring.then(|| {
             BlurScene::new(
@@ -914,6 +922,7 @@ fn render_frame(
             shell.as_mut(),
             &mut marks,
             blur_scene.as_mut(),
+            anim_scene.as_ref(),
         )
     };
     // Groups that keep their size, so what appears in front of the windows does not redraw them.
@@ -1330,6 +1339,11 @@ impl Skarn {
         }
 
         let next_commit_deadline = self.pre_repaint(&output, frame_target);
+        // Animations that ended by this frame's time end now; the other outputs' last animated
+        // frame is replaced by the settled one.
+        if self.anim_prune(frame_target.into()) && self.space.outputs().count() > 1 {
+            self.schedule_repaint_all();
+        }
         let now = self.clock.now();
         let cursor_scale = output.current_scale().fractional_scale();
         let cursor_icon = match &self.cursor_status {
@@ -1370,6 +1384,8 @@ impl Skarn {
             panel: &mut self.panel,
             blur: self.effects.blur(),
             now: now.into(),
+            anim: &self.anim,
+            anim_now: frame_target.into(),
             cursor_plane_max,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
@@ -1413,6 +1429,12 @@ impl Skarn {
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
+                // An animation on this output: the next frame is drawn at the refresh, and the
+                // frame after the last animated one is the settled one (the animation is over by
+                // then, so nothing asks for a frame after it).
+                if self.anim.is_active_on(&output.name()) {
+                    delay = Some(delay.map_or(frame_duration, |delay| delay.min(frame_duration)));
+                }
                 // Blur jobs the budget left for this turn: one more frame finishes them.
                 if outcome.blur_deferred {
                     delay = Some(delay.map_or(frame_duration, |delay| delay.min(frame_duration)));

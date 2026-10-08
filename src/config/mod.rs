@@ -86,6 +86,8 @@ pub struct Config {
     pub layer_rule: Vec<crate::effects::config::LayerRule>,
     /// Rules for the native panel's surfaces, matched by kind.
     pub panel_rule: Vec<crate::effects::config::PanelRule>,
+    /// Animations of windows and workspaces (see [`crate::anim`]).
+    pub animations: crate::anim::AnimConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.

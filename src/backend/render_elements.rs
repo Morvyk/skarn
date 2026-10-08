@@ -65,6 +65,7 @@ use tracing::warn;
 
 use super::padding::{Mark, PadElement, Slot};
 use crate::{
+    anim::AnimScene,
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
@@ -294,6 +295,9 @@ smithay::backend::renderer::element::render_elements! {
     /// A pixel that draws nothing, to keep the damage tracker's z-indices where they were
     /// ([`crate::backend::padding`]).
     Pad = PadElement,
+    /// Another element drawn through an animation's map ([`crate::anim`]): a window growing,
+    /// fading or sliding, or a ghost of one that left. Never on a plane.
+    Animated = crate::anim::AnimatedElement,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -307,6 +311,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
             Self::Backdrop(e) => f.debug_tuple("Backdrop").field(e).finish(),
             Self::Pad(e) => f.debug_tuple("Pad").field(e).finish(),
+            Self::Animated(e) => f.debug_tuple("Animated").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -949,6 +954,7 @@ pub fn output_elements(
     shell: Option<&mut ShellScene<'_>>,
     marks: &mut Vec<Mark>,
     blur: Option<&mut BlurScene<'_>>,
+    anim: Option<&AnimScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
     output_elements_with(
@@ -963,6 +969,7 @@ pub fn output_elements(
         shell,
         Some(marks),
         blur,
+        anim,
     )
 }
 
@@ -995,6 +1002,16 @@ pub fn output_elements_at(
     shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell, None)
+}
+
+/// `rect` as the animations' rectangle.
+fn frame_rect(rect: Rectangle<i32, Logical>) -> crate::anim::Rect {
+    crate::anim::Rect::new(
+        f64::from(rect.loc.x),
+        f64::from(rect.loc.y),
+        f64::from(rect.size.w),
+        f64::from(rect.size.h),
+    )
 }
 
 /// A number per window, in the order the display first drew it, that stays with it.
@@ -1103,7 +1120,7 @@ pub fn output_elements_except(
     shell: Option<&mut ShellScene<'_>>,
     marks: Option<&mut Vec<Mark>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None)
+    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None, None)
 }
 
 /// [`output_elements_except`] with the blur: every window and layer surface that is blurred has its
@@ -1123,6 +1140,7 @@ pub fn output_elements_with(
     mut shell: Option<&mut ShellScene<'_>>,
     mut marks: Option<&mut Vec<Mark>>,
     mut blur: Option<&mut BlurScene<'_>>,
+    anim: Option<&AnimScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
@@ -1157,7 +1175,11 @@ pub fn output_elements_with(
         return (elements, view.color, content);
     }
 
-    if let Some(window) = crate::shell::fullscreen_window(output) {
+    // A window whose frame is moving (it just went fullscreen) is drawn with the desktop around it
+    // until it arrives: the list is the covering one only after the animation.
+    let anim = anim.filter(|scene| scene.anim.is_active());
+    let covering = crate::shell::fullscreen_window(output).filter(|window| !anim.is_some_and(|scene| scene.anim.blocks_cover(window)));
+    if let Some(window) = covering {
         content.fullscreen_window = true;
         // An open popup of the panel is drawn over it (a key-opened launcher, 02 Q4); the bar,
         // the toasts and the wallpaper are not.
@@ -1211,11 +1233,21 @@ pub fn output_elements_with(
                 scale,
                 window_alpha_with(&window, EffectsMode::Display, true),
             );
-        elements.extend(window_elements.into_iter().map(|element| {
-            let source = descriptions.get(element.id());
-            content.hdr_content |= source.is_hdr();
-            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
-        }));
+        let window_group: Vec<SkarnRenderElement> = window_elements
+            .into_iter()
+            .map(|element| {
+                let source = descriptions.get(element.id());
+                content.hdr_content |= source.is_hdr();
+                SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+            })
+            .collect();
+        // A covering window that just opened only fades (no scale effect on the direct-scanout path);
+        // while it does it is composited, and it is scanned out again as soon as the fade ends.
+        let window_group = match (anim, space.output_geometry(output)) {
+            (Some(scene), Some(area)) => scene.wrap_window(&window, output, window_group, frame_rect(area), area.loc, scale, area.size.w),
+            _ => window_group,
+        };
+        elements.extend(window_group);
         return (elements, CLEAR_COLOR_FULLSCREEN, content);
     }
 
@@ -1281,8 +1313,30 @@ pub fn output_elements_with(
             EffectsMode::Display,
             blur.as_deref_mut(),
         );
-        if !group.is_empty() {
-            groups.push((window.clone(), group));
+        if group.is_empty() {
+            continue;
+        }
+        let group = match anim {
+            Some(scene) => {
+                let frame = decoration_frame(decorations, space, window)
+                    .map(|(rect, _)| rect)
+                    .or_else(|| space.element_geometry(window));
+                match frame {
+                    Some(frame) => scene.wrap_window(window, output, group, frame_rect(frame), output_geometry.loc, scale, output_geometry.size.w),
+                    None => group,
+                }
+            }
+            None => group,
+        };
+        groups.push((window.clone(), group));
+    }
+    // What left the layout but is still going: closing windows, minimizing ones, the workspace that
+    // was switched away from. In front of the windows, below the layers.
+    if let Some(scene) = anim {
+        let live: Vec<&Window> = groups.iter().map(|(window, _)| window).collect();
+        let ghosts = scene.ghost_groups(output, scale, output_geometry.size.w, &live);
+        for (index, ghost) in ghosts.into_iter().enumerate() {
+            groups.insert(index, ghost);
         }
     }
     // The display keeps windows that do not overlap in the same order whatever was raised last
@@ -1432,6 +1486,71 @@ pub(crate) fn framed_window_elements_blurred(
     }
     elements.extend(backdrop);
     elements
+}
+
+/// The elements `window` is drawn with when its geometry's corner is at `location` (global
+/// logical pixels) and the frame they stand in (the decoration's, else the client's), for a
+/// window that is about to leave the layout (an animation's ghost, [`crate::anim`]). Like
+/// [`framed_window_elements`], but the window need not be in the space, and there is no blur: the
+/// elements hold their own textures and buffers, so they can be drawn after the window is gone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn window_elements_at(
+    window: &Window,
+    location: Point<i32, Logical>,
+    decorations: &mut Decorations,
+    output_geometry: Rectangle<i32, Logical>,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> (Vec<SkarnRenderElement>, Rectangle<i32, Logical>) {
+    let client = Rectangle::new(location, window.geometry().size);
+    let frame = crate::decor::frame_layout_for(decorations.config(), window)
+        .map(|layout| (Rectangle::new(client.loc - layout.client.loc, layout.size), layout));
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_window(window);
+    let render_location = location - window.geometry().loc - output_geometry.loc;
+    let client_clip = frame.as_ref().and_then(|(rect, layout)| {
+        let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
+        let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
+        Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
+    });
+    let window_elements = window_surface_elements(
+        window,
+        renderer,
+        render_location.to_physical_precise_round(scale),
+        scale,
+        window_alpha(window, EffectsMode::Display),
+    );
+    let mut elements: Vec<SkarnRenderElement> = window_elements
+        .into_iter()
+        .map(|element| {
+            let source = descriptions.get(element.id());
+            content.hdr_content |= source.is_hdr();
+            let corner = client_clip.filter(|clip| {
+                let geometry = element.geometry(scale);
+                let tolerance = Rectangle::new(clip.rect.loc - Point::from((1, 1)), clip.rect.size + Size::from((2, 2)));
+                geometry.is_empty() || tolerance.contains_rect(geometry)
+            });
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
+        })
+        .collect();
+    let rect = match frame {
+        Some((rect, layout)) => {
+            elements.extend(decorations.window_elements(
+                renderer,
+                window,
+                &layout,
+                rect.loc,
+                output_geometry.loc,
+                scale,
+                output_color,
+            ));
+            rect
+        }
+        None => client,
+    };
+    (elements, rect)
 }
 
 /// The frame rectangle (global logical) and layout of `window`'s decoration; `None` for

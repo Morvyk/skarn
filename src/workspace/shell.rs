@@ -188,6 +188,7 @@ impl Skarn {
         let name = output.name();
         let changes = self.workspaces.set.output_removed(&name);
         self.apply_workspace_changes(changes);
+        self.anim.output_removed(&name);
         self.workspaces.set.forget_output(&name);
         if self.workspaces.pointer_output.as_ref() == Some(output) {
             self.workspaces.pointer_output = None;
@@ -369,6 +370,8 @@ impl Skarn {
             return;
         }
         let mut touched: Vec<String> = Vec::new();
+        let mut hides: Vec<(WorkspaceId, String)> = Vec::new();
+        let mut shows: Vec<(WorkspaceId, String)> = Vec::new();
         let mut hidden: Vec<Window> = Vec::new();
         let mut focus: Option<WorkspaceId> = None;
         let mut focused_output: Option<String> = None;
@@ -376,11 +379,13 @@ impl Skarn {
         for change in changes {
             match change {
                 Change::Hide { workspace, output } => {
+                    hides.push((workspace, output.clone()));
                     hidden.extend(self.hide_workspace(workspace, &output));
                     touched.push(output);
                     moved_windows = true;
                 }
                 Change::Show { workspace, output } => {
+                    shows.push((workspace, output.clone()));
                     self.show_workspace(workspace, &output);
                     touched.push(output);
                     moved_windows = true;
@@ -403,6 +408,8 @@ impl Skarn {
         }
         touched.sort();
         touched.dedup();
+        // An output that hid one numbered workspace and showed another slides.
+        self.anim_finish_switch(&hides, &shows);
         for output in &touched {
             self.refresh_covering(output);
         }
@@ -485,6 +492,8 @@ impl Skarn {
             .cloned()
             .collect();
         for window in &stacked {
+            // Its picture stays for the slide, if this turns out to be one (`anim_finish_switch`).
+            self.anim_stash_hidden(window, output);
             let location = self.space.element_location(window).unwrap_or_default();
             self.workspaces.set.park(id, window, location - origin);
             shift_saved_geometry(window, Point::default() - origin);

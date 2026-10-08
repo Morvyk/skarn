@@ -387,6 +387,9 @@ impl Skarn {
             .map(|focus| focus.same_window(&window))
             .unwrap_or(false);
         self.minimized.retain(|minimized| minimized.window != window);
+        if !surface.is_override_redirect() {
+            self.anim_window_closing(&window);
+        }
         self.clear_window_state(&window);
         self.space.unmap_elem(&window);
         self.on_window_closed(&window);

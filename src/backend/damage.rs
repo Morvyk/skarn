@@ -321,6 +321,7 @@ fn variant(element: &SkarnRenderElement) -> &'static str {
         SkarnRenderElement::Shadow(_) => "shadow",
         SkarnRenderElement::Backdrop(_) => "backdrop",
         SkarnRenderElement::Pad(_) => "pad",
+        SkarnRenderElement::Animated(_) => "animated",
         SkarnRenderElement::_GenericCatcher(_) => "other",
     }
 }

@@ -968,10 +968,12 @@ impl Skarn {
             return;
         }
         if let Some((_, geometry)) = self.maximized_geometry(window, None) {
+            let from = self.anim_frame_of(window);
             self.save_geometry(window);
             win::set_maximized(window, true, Some(geometry));
             self.map_window(window, geometry.loc, true);
             win::send_configure(window, false);
+            self.anim_frame_changed(window, from, geometry);
             self.on_window_changed(window, WindowChange::STATE);
             self.schedule_repaint_all();
         }
@@ -982,6 +984,7 @@ impl Skarn {
         if !win::is_maximized(window) {
             return;
         }
+        let from = self.anim_frame_of(window);
         let saved = self.take_saved_geometry(window);
         let geometry = saved.or_else(|| self.space.element_bbox(window));
         win::set_maximized(window, false, geometry);
@@ -989,6 +992,9 @@ impl Skarn {
             self.map_window(window, rect.loc, true);
         }
         win::send_configure(window, false);
+        if let Some(rect) = saved {
+            self.anim_frame_changed(window, from, rect);
+        }
         self.on_window_changed(window, WindowChange::STATE);
         self.schedule_repaint_all();
     }
@@ -1027,9 +1033,11 @@ impl Skarn {
         }
         // Tell the client which of its outputs it covers.
         let client_output = win::client_output(window, &output, &self.display_handle).or(wl_output);
+        let from = self.anim_frame_of(window);
         self.save_geometry(window);
         win::set_fullscreen(window, true, Some(geometry), client_output);
         self.map_window(window, geometry.loc, true);
+        self.anim_frame_changed(window, from, geometry);
         // The output shows it alone while its workspace is what the output shows on top.
         self.refresh_covering(&output.name());
         win::send_configure(window, false);
@@ -1044,10 +1052,12 @@ impl Skarn {
             return;
         }
         self.workspaces.set.set_fullscreen(window, false);
+        let from = self.anim_frame_of(window);
         let saved = self.take_saved_geometry(window);
         win::set_fullscreen(window, false, saved, None);
         if let Some(rect) = saved {
             self.map_window(window, rect.loc, true);
+            self.anim_frame_changed(window, from, rect);
         }
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             if let Some(fullscreen) = output.user_data().get::<FullscreenSurface>() {
@@ -1089,6 +1099,8 @@ impl Skarn {
         shift_saved_geometry(window, Point::default() - origin);
         win::set_suspended(window, true);
         win::send_configure(window, false);
+        // It flies to its button on the panel while it is gone from the layout.
+        self.anim_window_minimizing(window);
         self.space.unmap_elem(window);
         with_decoration(window, |deco| {
             deco.hover = None;
@@ -1155,6 +1167,7 @@ impl Skarn {
             // Minimized for a window that took the focus: back as it was.
             self.fullscreen_window_on(window, None, None);
         }
+        self.anim_window_restored(window);
         self.focus_window(window, SERIAL_COUNTER.next_serial());
         debug!("window restored");
     }
@@ -1949,6 +1962,8 @@ impl XdgShellHandler for Skarn {
             self.last_titlebar_click = None;
         }
         if let Some(window) = window {
+            // Before anything of it is taken away: what it shows fades out where it was.
+            self.anim_window_closing(&window);
             let had_focus = self
                 .keyboard_focus()
                 .map(|focus| focus.surface().as_ref() == Some(surface.wl_surface()))

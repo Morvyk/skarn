@@ -220,7 +220,14 @@ impl Skarn {
                     .set
                     .focus(&WorkspaceTarget::Ref(workspace.clone()))
                     .map_err(workspace_error)?;
+                // A step with `+1` or `-1` slides the way it steps, also where it wraps round.
+                let hint = match workspace {
+                    WorkspaceRef::Relative { delta, .. } => Some(delta.signum()),
+                    _ => None,
+                };
+                self.anim.set_hint(hint);
                 self.apply_workspace_changes(changes);
+                self.anim.set_hint(None);
                 Ok(self.focused_reply())
             }
             WorkspaceAction::MoveWindow { id, workspace, follow } => {
