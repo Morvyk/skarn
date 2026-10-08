@@ -168,6 +168,31 @@ scenario! {
     }
 }
 
+scenario! {
+    /// RD-8: a click answered by a commit that carries a commit-timing timestamp (Mesa's EGL on
+    /// Wayland sets one on every swap: Slint and winit windows) shows without the pointer moving.
+    /// The commit is held behind a barrier that only a render releases, and a held commit never
+    /// reached the code that asks for a render: the window stalled until the pointer moved
+    /// (Spectra, a Slint music player).
+    fn rd8_a_click_answered_with_a_timed_commit_shows_without_motion() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let (_client, window) = open(&s, "rd-timed", &["--click-colour", "00ff00", "--commit-timing"]);
+        let out = output(&s);
+        let (x, y) = middle(&window);
+        s.ctl().pointer_move(x, y);
+        s.ctl().wait_idle();
+        let rect = patch(&window, &out);
+        assert!(s.readback(OUT, Some(rect)).all_near(Rgb(40, 120, 200), 0), "the window starts blue");
+
+        s.ctl().pointer_button(BTN_LEFT, Press::Pressed);
+        let took = shows(&s, rect, Rgb(0, 255, 0), BOUND);
+        s.ctl().pointer_button(BTN_LEFT, Press::Released);
+        assert!(took.is_some(), "the timed commit did not show within {BOUND:?} without motion");
+        Ok(())
+    }
+}
+
 /// The user's output at its real rate: 3840x2160 at 240 Hz, scale 1.5, HDR.
 fn fast_session() -> Result<Session, Skip> {
     SessionBuilder::new()

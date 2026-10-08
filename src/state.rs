@@ -66,7 +66,7 @@ use smithay::{
     utils::{Clock, IsAlive, Logical, Monotonic, Point, Serial, Time},
     wayland::{
         buffer::BufferHandler,
-        commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
+        commit_timing::{CommitTimerBarrierStateUserData, CommitTimerStateUserData, CommitTimingManagerState},
         compositor::{
             add_blocker, add_post_commit_hook, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
@@ -1224,6 +1224,22 @@ impl CompositorHandler for Skarn {
         // not run for a commit after the role's object was destroyed (see `crate::dead_roles`).
         add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_pre_commit(surface));
         add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_post_commit(surface));
+        // A commit with a commit-timing timestamp is held by a barrier that only a render
+        // releases (`pre_repaint`), and a held commit never reaches `commit`, which is what asks
+        // for that render: ask now, or the commit waits for whatever repaints next (a client that
+        // times its frames, Mesa's EGL on Wayland, stalls until the pointer moves). This hook runs
+        // before Smithay's, which takes the timestamp; the render runs after both.
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let timed = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<CommitTimerStateUserData>()
+                    .is_some_and(|timer| timer.borrow().timestamp.is_some())
+            });
+            if timed {
+                state.schedule_repaint_for_surface(surface);
+            }
+        });
         // Explicit sync: delay applying a commit until the buffer's acquire point signalled.
         // Buffers without an acquire point fall back to the dma-buf's implicit fences (which do
         // nothing on NVIDIA, see docs/ARCHITECTURE.md).

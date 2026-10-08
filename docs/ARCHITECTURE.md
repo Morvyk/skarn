@@ -811,6 +811,17 @@ for the next queued frame, and a client that sends its next frame once the last 
 until the pointer moved. The feedback of an empty frame is now answered at once (`discarded`: nothing was
 shown). Frame callbacks were always sent by an empty frame.
 
+**Commits held by a commit-timing barrier.** A commit that carries a `wp_commit_timer_v1` timestamp (Mesa's
+EGL sets one on every swap, so Slint, winit and GTK4 windows do) is held behind a Smithay barrier that
+`pre_repaint` releases once the frame target passes the timestamp. A held commit never reaches
+`CompositorHandler::commit`, which is what asks for a repaint, so nothing woke the render loop: the
+window stayed as it was until something else repainted, typically the next pointer motion (Spectra:
+"a click shows only after the mouse moves"). A pre-commit hook in `new_surface` now asks for a repaint
+of the surface's outputs when the pending commit has a timestamp; the render releases the barrier (or,
+for a future timestamp, `pre_repaint` returns the deadline and the empty render arms a timer for it),
+and the released commit asks for its own repaint as any commit does. RD-8 holds it (`e2e-solid-window
+--commit-timing`).
+
 **The summary** (`RUST_LOG=skarn::frames=debug`). One line per output per second while it draws, nothing
 while idle:
 
@@ -829,10 +840,10 @@ flip; `pointer off the plane` names why the pointer was drawn into the primary p
 (`planes-off`, `size-not-exact`, `bigger-than-plane`, `client-surface-not-converted`,
 `partly-off-output`, or `plane-refused`: the DRM compositor or the driver said no; Smithay logs those at
 `info` as `failed to test cursor plane`, and the first frame after an output powers on does so once).
-`e2e/tests/redraw.rs` (RD-1 to RD-7) holds the headless scenarios: a click the client answers, a repaint
+`e2e/tests/redraw.rs` (RD-1 to RD-8) holds the headless scenarios: a click the client answers, a repaint
 behind a frame callback, commits at every phase of the loop, a commit after pointer motion, the frame
-rate of a moving pointer on a 240 Hz HDR output, the client cursor's size and hotspot, and the feedback
-of an empty frame. What a real KMS device does is in [FRAMES-TTY-CHECKLIST.md](FRAMES-TTY-CHECKLIST.md).
+rate of a moving pointer on a 240 Hz HDR output, the client cursor's size and hotspot, the feedback
+of an empty frame, and a click answered by a commit-timing commit. What a real KMS device does is in [FRAMES-TTY-CHECKLIST.md](FRAMES-TTY-CHECKLIST.md).
 
 ## Window, layer and panel effects (src/effects, src/render/blur)
 

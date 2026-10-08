@@ -8,6 +8,7 @@
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
 //!                  [--text TEXT] [--alpha A] [--bg-effect X,Y,W,H[;…] | --bg-effect-null]
 //!                  [--kde-blur [X,Y,W,H[;…]]] [--click-colour RRGGBB [--click-via-frame]]
+//!                  [--commit-timing]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. With
@@ -26,6 +27,10 @@
 //! prints `click-painted`); `--cursor COLOUR,SIZE,SCALE` sets a solid square cursor (SIZE pixels at
 //! buffer scale SCALE, hotspot in its middle) when the pointer enters (`cursor-set`); with `--click-via-frame` the click only asks for a frame callback and the
 //! repaint is committed when it fires, as a toolkit's frame clock does.
+//!
+//! `--commit-timing` sets a `wp_commit_timer_v1` timestamp (a past one) on every commit that paints,
+//! as Mesa's EGL does for the windows of toolkits such as Slint and winit: the compositor holds the
+//! commit behind a barrier that only a render releases.
 //!
 //! The blur flags ask the compositor for the effect behind the window, before its first commit:
 //! `--bg-effect` makes an `ext_background_effect_surface_v1` with that blur region (surface-local
@@ -66,6 +71,9 @@ use wayland_protocols::ext::background_effect::v1::client::{
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation,
     wp_presentation_feedback::{self, WpPresentationFeedback},
+};
+use wayland_protocols::wp::commit_timing::v1::client::{
+    wp_commit_timer_v1::WpCommitTimerV1, wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
 };
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -126,6 +134,8 @@ struct State {
     cursor: Option<([u8; 3], u32, i32)>,
     cursor_surface: Option<(WlSurface, ShmBuffer)>,
     presentation: Option<WpPresentation>,
+    /// `--commit-timing`: the surface's commit timer, which every painting commit sets.
+    commit_timer: Option<WpCommitTimerV1>,
 }
 
 /// The popup of the `popup` command.
@@ -149,6 +159,14 @@ impl State {
         )
     }
 
+    /// `--commit-timing`: the next commit applies at a time long past (second 1 of the monotonic
+    /// clock), that is, as soon as the compositor looks at it.
+    fn set_timestamp(&self) {
+        if let Some(timer) = &self.commit_timer {
+            timer.set_timestamp(0, 1, 0);
+        }
+    }
+
     /// Attaches a buffer of the current size and colour and commits.
     fn paint(&mut self, qh: &QueueHandle<State>) {
         let (width, height) = self.size();
@@ -160,6 +178,7 @@ impl State {
             .expect("cannot make a buffer");
         self.surface.attach(Some(&buffer.buffer), 0, 0);
         self.surface.damage_buffer(0, 0, width as i32, height as i32);
+        self.set_timestamp();
         self.surface.commit();
         if let Some(old) = self.buffer.replace(buffer) {
             old.buffer.destroy();
@@ -189,6 +208,7 @@ impl State {
         self.surface.attach(Some(&buffer.buffer), 0, 0);
         self.surface
             .damage_buffer(x as i32, y as i32, x1.saturating_sub(x) as i32, y1.saturating_sub(y) as i32);
+        self.set_timestamp();
         self.surface.commit();
         if let Some(old) = self.buffer.replace(buffer) {
             old.buffer.destroy();
@@ -279,7 +299,14 @@ fn run(args: &[String]) -> Result<(), String> {
         cursor: arg_value(args, "--cursor").map(parse_cursor).transpose()?,
         cursor_surface: None,
         presentation: globals.bind(&qh, 1..=2, ()).ok(),
+        commit_timer: None,
     };
+    if has_flag(args, "--commit-timing") {
+        let manager: WpCommitTimingManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|err| format!("no wp_commit_timing_manager_v1: {err}"))?;
+        state.commit_timer = Some(manager.get_timer(&surface, &qh, ()));
+    }
 
     // The icon is set before the first commit, so the window has it when it is listed.
     let _icon = match arg_value(args, "--icon-colour") {
@@ -788,6 +815,8 @@ impl Dispatch<WpPresentationFeedback, ()> for State {
 }
 
 delegate_noop!(State: ignore WpPresentation);
+delegate_noop!(State: ignore WpCommitTimingManagerV1);
+delegate_noop!(State: ignore WpCommitTimerV1);
 
 impl Dispatch<WlCallback, ()> for State {
     fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
