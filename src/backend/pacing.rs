@@ -641,7 +641,10 @@ mod tests {
         assert!(line.contains("flip interval avg 4.17 max 4.17 ms"), "{line}");
         assert!(line.contains("0 late"), "{line}");
         assert!(line.contains("render cost avg 1.50 max 1.50 ms"), "{line}");
-        assert!(line.ends_with("pointer off the plane: size-not-exact=1"), "{line}");
+        assert!(
+            line.ends_with("pointer off the plane: size-not-exact=1, fullscreen window composited: none"),
+            "{line}"
+        );
         assert!(line.contains("longest wait for a repaint 0.00 ms, longest flight 0.00 ms"), "{line}");
         // The next window starts empty.
         assert!(rates.take_summary(start + Duration::from_secs(3), "DP-1", 240_016).is_none());

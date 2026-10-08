@@ -854,7 +854,8 @@ while idle:
 DP-1: 240 flips/s of 240.0 Hz, 242 renders/s (1 empty, 240 after-flip, 0 deferred), 238 cursor-plane
   frames/s (238 cursor-plane-only), 3 primary frames/s, 241 pointer frames, 930 motion events/s, flip
   interval avg 4.17 max 4.40 ms, 0 late, 0 throttled vblanks, render cost avg 0.80 max 1.60 ms, longest
-  wait for a repaint 4.30 ms, longest flight 4.20 ms, pointer off the plane: none
+  wait for a repaint 4.30 ms, longest flight 4.20 ms, pointer off the plane: none, fullscreen window
+  composited: none
 ```
 
 `flips/s` is what the display showed; `cursor-plane-only` the frames in which only the cursor plane
@@ -865,6 +866,10 @@ flip; `pointer off the plane` names why the pointer was drawn into the primary p
 (`planes-off`, `size-not-exact`, `bigger-than-plane`, `client-surface-not-converted`,
 `partly-off-output`, or `plane-refused`: the DRM compositor or the driver said no; Smithay logs those at
 `info` as `failed to test cursor plane`, and the first frame after an output powers on does so once).
+`fullscreen window composited` is the same for a fullscreen window that was drawn into the primary plane
+instead of being scanned out: `planes-off`, `covered` (an element in front of it), `colour-conversion` (its
+pixels are not in the output's encoding), `corner-or-opacity`, or `plane-refused` (the buffer or the plane);
+[PERFORMANCE.md](PERFORMANCE.md) lists what decides it.
 `e2e/tests/redraw.rs` (RD-1 to RD-8) holds the headless scenarios: a click the client answers, a repaint
 behind a frame callback, commits at every phase of the loop, a commit after pointer motion, the frame
 rate of a moving pointer on a 240 Hz HDR output, the client cursor's size and hotspot, the feedback
