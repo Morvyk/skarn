@@ -229,6 +229,10 @@ pub struct VulkanRenderer {
     /// Binary semaphores (imported sync fds) the next submit must wait on.
     pending_waits: Vec<vk::Semaphore>,
     upload: Option<UploadBatch>,
+    /// Persistently mapped memory the uploads are staged in.
+    staging: Vec<upload::StagingChunk>,
+    /// Upload command buffers (with the timeline value of their last submit) to record again.
+    upload_cbs: Vec<(vk::CommandBuffer, u64)>,
     dmabuf_textures: HashMap<WeakDmabuf, VulkanTexture>,
     targets: HashMap<WeakDmabuf, Arc<TargetImage>>,
     retire_tx: Sender<Retire>,
@@ -338,6 +342,8 @@ impl VulkanRenderer {
             samplers,
             pending_waits: Vec::new(),
             upload: None,
+            staging: Vec::new(),
+            upload_cbs: Vec::new(),
             dmabuf_textures: HashMap::new(),
             targets: HashMap::new(),
             retire_tx,
@@ -844,6 +850,12 @@ impl Drop for VulkanRenderer {
             }
             for semaphore in self.pending_waits.drain(..) {
                 dev.destroy_semaphore(semaphore, None);
+            }
+            for chunk in self.staging.drain(..) {
+                chunk.destroy(&dev);
+            }
+            for (cb, _) in self.upload_cbs.drain(..) {
+                dev.free_command_buffers(pool, &[cb]);
             }
             // Dropping the caches routes their objects through the channel.
             self.dmabuf_textures.clear();

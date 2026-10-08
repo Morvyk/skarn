@@ -184,6 +184,8 @@ pub struct Result_ {
     /// Mean GPU ns per pass when timing them, `[setup, clear, solid, texture, shadow, backdrop]`.
     pub pass_ns: Option<[u64; 6]>,
     pub chains: f64,
+    /// The first frame (the very first of the process also builds the pipelines of the format), ns.
+    pub first_ns: u64,
     /// The capture pass's GPU time per frame, when a session captures.
     pub capture_ns: Vec<u64>,
 }
@@ -238,6 +240,7 @@ impl Result_ {
             "draws": self.draws,
             "megapixels": self.megapixels,
             "chains": self.chains,
+            "first_frame_ms": self.first_ns as f64 / 1e6,
             "pass_ms": self.pass_ns.map(|p| p.map(|ns| ns as f64 / 1e6)),
         })
     }
@@ -273,6 +276,9 @@ fn print_row(r: &Result_) {
         r.chains,
         r.drawn
     );
+    if r.first_ns > 2_000_000 {
+        println!("{:<28}   first frame {:.2} ms (pipelines of the format, first uploads)", "", r.first_ns as f64 / 1e6);
+    }
     if let Some(p) = r.pass_ns {
         println!(
             "{:<28}   passes mean ms: setup {:.3} clear {:.3} solid {:.3} texture {:.3} shadow {:.3} backdrop {:.3}",
@@ -1036,6 +1042,9 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
         };
         age = 1;
         let (drew, rendered, done) = drew;
+        if frame == 0 {
+            result.first_ns = (done - started).as_nanos() as u64;
+        }
         drop(elements);
 
         let samples = env.renderer.take_gpu_samples();

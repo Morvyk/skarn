@@ -38,6 +38,43 @@ pub(super) struct UploadBatch {
     /// The bytes copied into `staging` so far: the batch is submitted before the next frame, so
     /// this is what the frame being prepared has copied ([`VulkanRenderer::pending_upload_bytes`]).
     pub bytes: usize,
+    /// The staging chunks ([`StagingChunk`]) the batch has bytes in, by index in the renderer's.
+    pub chunks: Vec<usize>,
+}
+
+/// How much staging memory a chunk holds, and how many chunks there can be: uploads of up to a
+/// chunk are copied into persistently mapped memory, bigger ones (a 4K wallpaper) get a buffer of
+/// their own, as before.
+const STAGING_CHUNK: usize = 8 << 20;
+const MAX_STAGING_CHUNKS: usize = 8;
+
+/// A mapped pointer, which only the renderer's thread uses.
+struct Mapped(*mut u8);
+
+// SAFETY: the pointer is only dereferenced by the owner of the renderer, under `&mut`.
+unsafe impl Send for Mapped {}
+
+/// A buffer of host-visible memory that stays mapped, from which the uploads of a batch take their
+/// staging bytes in turn, instead of every upload creating, mapping and freeing a buffer and its
+/// memory (each a call into the driver that costs tens of microseconds). A chunk goes back to use
+/// once the GPU has completed the submit that read from it.
+pub(super) struct StagingChunk {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: Mapped,
+    /// Bytes handed out since the chunk was last reset.
+    used: usize,
+    /// The timeline value of the submit that reads the chunk: `u64::MAX` while its batch is
+    /// recording, 0 when it never was used.
+    busy_until: u64,
+}
+
+impl StagingChunk {
+    /// Destroys the chunk. The device must be idle.
+    pub(super) unsafe fn destroy(self, device: &ash::Device) {
+        device.destroy_buffer(self.buffer, None);
+        device.free_memory(self.memory, None);
+    }
 }
 
 /// Per-surface cache of the texture backing a `wl_shm` buffer, keyed by renderer context.
@@ -71,17 +108,31 @@ impl VulkanRenderer {
             .ok_or(VulkanError::UnsupportedFormat(fourcc))
     }
 
-    /// The recording upload command buffer, started on demand.
+    /// The recording upload command buffer, started on demand: one an earlier batch used and the
+    /// GPU has finished with, else a new one.
     fn upload_command_buffer(&mut self) -> Result<vk::CommandBuffer, VulkanError> {
         if let Some(batch) = &self.upload {
             return Ok(batch.cb);
         }
-        let cb = self.allocate_command_buffer()?;
+        let completed = if self.upload_cbs.is_empty() { 0 } else { self.completed_value()? };
+        let reusable = self.upload_cbs.iter().position(|&(_, value)| value <= completed);
         let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: freshly allocated primary command buffer.
+        let cb = match reusable {
+            Some(index) => {
+                let (cb, _) = self.upload_cbs.swap_remove(index);
+                // SAFETY: the submit that used it has completed (the timeline passed its value).
+                let reset = unsafe { self.device.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) };
+                if let Err(err) = reset {
+                    self.retire_queue.push((self.last_submitted, Retire::CommandBuffer(cb)));
+                    return Err(err.into());
+                }
+                cb
+            }
+            None => self.allocate_command_buffer()?,
+        };
+        // SAFETY: `cb` is a primary command buffer in the initial state.
         if let Err(err) = unsafe { self.device.device.begin_command_buffer(cb, &begin) } {
-            // SAFETY: never submitted.
-            unsafe { self.device.device.free_command_buffers(self.command_pool, &[cb]) };
+            self.retire_queue.push((self.last_submitted, Retire::CommandBuffer(cb)));
             return Err(err.into());
         }
         self.upload = Some(UploadBatch {
@@ -89,8 +140,75 @@ impl VulkanRenderer {
             staging: Vec::new(),
             textures: Vec::new(),
             bytes: 0,
+            chunks: Vec::new(),
         });
         Ok(cb)
+    }
+
+    /// `bytes` of mapped staging memory for the batch being recorded: the buffer, the offset in it
+    /// and the pointer to write through. `None` when the upload is too big for a chunk or all of
+    /// them are busy (the caller makes a buffer of its own).
+    fn staging_alloc(&mut self, bytes: usize) -> Result<Option<(vk::Buffer, usize, *mut u8)>, VulkanError> {
+        if bytes == 0 || bytes > STAGING_CHUNK {
+            return Ok(None);
+        }
+        let align = (self.device.limits.optimal_buffer_copy_offset_alignment as usize).max(16);
+        let round = |n: usize| n.div_ceil(align) * align;
+        let batch = self.upload.as_ref().expect("a batch is recording");
+        // A chunk the batch already writes to.
+        for &index in batch.chunks.iter().rev() {
+            let chunk = &mut self.staging[index];
+            let start = round(chunk.used);
+            if start + bytes <= STAGING_CHUNK {
+                chunk.used = start + bytes;
+                // SAFETY: `start + bytes` is inside the chunk's mapping.
+                return Ok(Some((chunk.buffer, start, unsafe { chunk.ptr.0.add(start) })));
+            }
+        }
+        // One the GPU has finished with, or a new one.
+        let completed = self.completed_value()?;
+        let index = match self.staging.iter().position(|chunk| chunk.busy_until <= completed) {
+            Some(index) => index,
+            None if self.staging.len() < MAX_STAGING_CHUNKS => {
+                let chunk = self.create_staging_chunk()?;
+                self.staging.push(chunk);
+                self.staging.len() - 1
+            }
+            None => return Ok(None),
+        };
+        let chunk = &mut self.staging[index];
+        chunk.used = bytes;
+        chunk.busy_until = u64::MAX;
+        let (buffer, ptr) = (chunk.buffer, chunk.ptr.0);
+        self.upload.as_mut().expect("a batch is recording").chunks.push(index);
+        Ok(Some((buffer, 0, ptr)))
+    }
+
+    fn create_staging_chunk(&self) -> Result<StagingChunk, VulkanError> {
+        let HostBuffer { buffer, memory, .. } = self.create_host_buffer(
+            STAGING_CHUNK as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            &STAGING_MEMORY,
+        )?;
+        let dev = &self.device.device;
+        // SAFETY: host-visible memory of at least `STAGING_CHUNK` bytes, mapped for good.
+        match unsafe { dev.map_memory(memory, 0, STAGING_CHUNK as vk::DeviceSize, vk::MemoryMapFlags::empty()) } {
+            Ok(ptr) => Ok(StagingChunk {
+                buffer,
+                memory,
+                ptr: Mapped(ptr.cast::<u8>()),
+                used: 0,
+                busy_until: 0,
+            }),
+            Err(err) => {
+                // SAFETY: never used.
+                unsafe {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(memory, None);
+                }
+                Err(err.into())
+            }
+        }
     }
 
     /// Submits the pending upload batch, if any.
@@ -110,6 +228,9 @@ impl VulkanRenderer {
                 // Nothing reached the GPU: retire everything after the last successful submit.
                 let value = self.last_submitted;
                 self.retire_queue.push((value, Retire::CommandBuffer(batch.cb)));
+                for &chunk in &batch.chunks {
+                    self.staging[chunk].busy_until = value;
+                }
                 for (buffer, memory) in batch.staging {
                     self.retire_queue.push((value, Retire::Buffer { buffer, memory }));
                 }
@@ -117,7 +238,11 @@ impl VulkanRenderer {
                 return Err(err);
             }
         };
-        self.retire_queue.push((value, Retire::CommandBuffer(batch.cb)));
+        // The command buffer is recorded afresh by a later batch once the GPU is done with it.
+        self.upload_cbs.push((batch.cb, value));
+        for &chunk in &batch.chunks {
+            self.staging[chunk].busy_until = value;
+        }
         for (buffer, memory) in batch.staging {
             self.retire_queue.push((value, Retire::Buffer { buffer, memory }));
         }
@@ -309,17 +434,27 @@ impl VulkanRenderer {
         }
 
         let dev = self.device.device.clone();
-        let mut staging = None;
+        let cb = self.upload_command_buffer()?;
+        // (buffer, offset of the first byte, the memory of a buffer of its own) of the bytes to copy.
+        let mut staging: Option<(vk::Buffer, usize, Option<vk::DeviceMemory>)> = None;
         if total > 0 {
-            let HostBuffer { buffer, memory, .. } =
-                self.create_host_buffer(total as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC, &STAGING_MEMORY)?;
-            // SAFETY: host-visible memory of `total` bytes; unmapped before use by the GPU.
-            let mapped = match dev.map_memory(memory, 0, total as vk::DeviceSize, vk::MemoryMapFlags::empty()) {
-                Ok(ptr) => ptr.cast::<u8>(),
-                Err(err) => {
-                    dev.destroy_buffer(buffer, None);
-                    dev.free_memory(memory, None);
-                    return Err(err.into());
+            let (buffer, base, mapped, memory) = match self.staging_alloc(total)? {
+                Some((buffer, base, mapped)) => (buffer, base, mapped, None),
+                None => {
+                    let HostBuffer { buffer, memory, .. } = self.create_host_buffer(
+                        total as vk::DeviceSize,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        &STAGING_MEMORY,
+                    )?;
+                    // SAFETY: host-visible memory of `total` bytes; unmapped before use by the GPU.
+                    match dev.map_memory(memory, 0, total as vk::DeviceSize, vk::MemoryMapFlags::empty()) {
+                        Ok(ptr) => (buffer, 0, ptr.cast::<u8>(), Some(memory)),
+                        Err(err) => {
+                            dev.destroy_buffer(buffer, None);
+                            dev.free_memory(memory, None);
+                            return Err(err.into());
+                        }
+                    }
                 }
             };
             let mut offset = 0usize;
@@ -331,20 +466,11 @@ impl VulkanRenderer {
                     offset += row_bytes;
                 }
             }
-            dev.unmap_memory(memory);
-            staging = Some((buffer, memory));
-        }
-
-        let cb = match self.upload_command_buffer() {
-            Ok(cb) => cb,
-            Err(err) => {
-                if let Some((buffer, memory)) = staging {
-                    dev.destroy_buffer(buffer, None);
-                    dev.free_memory(memory, None);
-                }
-                return Err(err);
+            if let Some(memory) = memory {
+                dev.unmap_memory(memory);
             }
-        };
+            staging = Some((buffer, base, memory));
+        }
 
         let image = texture.0.image;
         let (old_layout, src_stage, src_access) = if first_upload {
@@ -371,8 +497,8 @@ impl VulkanRenderer {
                 vk::AccessFlags2::TRANSFER_WRITE,
             ),
         );
-        if let Some((buffer, _)) = staging {
-            let mut offset = 0u64;
+        if let Some((buffer, base, _)) = staging {
+            let mut offset = base as u64;
             let regions: Vec<vk::BufferImageCopy> = rects
                 .iter()
                 .map(|rect| {
@@ -419,8 +545,8 @@ impl VulkanRenderer {
         );
 
         let batch = self.upload.as_mut().expect("upload batch exists after upload_command_buffer");
-        if let Some(staging) = staging {
-            batch.staging.push(staging);
+        if let Some((buffer, _, Some(memory))) = staging {
+            batch.staging.push((buffer, memory));
         }
         batch.bytes += total;
         batch.textures.push(texture.clone());
