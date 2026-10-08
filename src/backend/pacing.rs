@@ -22,7 +22,8 @@
 //! how many renders ran and how they ended, how many of the frames only moved the pointer on the
 //! cursor plane (`cursor_plane_only`), the pointer motion events that arrived, the time between
 //! flips, what a render cost, the flips that came a frame late, the vblanks the throttle held
-//! back, and when the pointer was drawn but kept off the cursor plane, why ([`cursor_refusal`]).
+//! back, when the pointer was drawn but kept off the cursor plane, why ([`cursor_refusal`]), and
+//! when a fullscreen window was composited instead of scanned out, why ([`scanout_refusal`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -121,6 +122,68 @@ impl CursorRefusal {
     }
 }
 
+/// Why a fullscreen window was composited into the primary plane instead of being scanned out;
+/// what the element list can tell of it (the DRM compositor's own refusals are logged by Smithay,
+/// `skarn::damage=trace` shows what changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanoutRefusal {
+    /// Direct scanout is off (`SKARN_DISABLE_DIRECT_SCANOUT`, the display brightness scene).
+    PlanesOff,
+    /// Something is in front of the window (an overlay, a panel surface, a popup).
+    Covered,
+    /// The window's pixels are not in the output's encoding (SDR on an HDR output, scRGB): the
+    /// shader converts them.
+    Colour,
+    /// The window is clipped to rounded corners or drawn translucent.
+    CornerOrOpacity,
+    /// Nothing above: the buffer, its format or modifier, or the plane was refused (a failed test
+    /// commit), or the frame is not the window alone.
+    PlaneRefused,
+}
+
+impl ScanoutRefusal {
+    /// The word the summary writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScanoutRefusal::PlanesOff => "planes-off",
+            ScanoutRefusal::Covered => "covered",
+            ScanoutRefusal::Colour => "colour-conversion",
+            ScanoutRefusal::CornerOrOpacity => "corner-or-opacity",
+            ScanoutRefusal::PlaneRefused => "plane-refused",
+        }
+    }
+}
+
+/// What is known of the topmost client surface of a fullscreen output's list.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanoutCheck {
+    /// The frame was allowed to use planes.
+    pub planes_allowed: bool,
+    /// Elements in front of the surface that are not the pointer.
+    pub above: usize,
+    /// The surface's pixels are in the output's encoding.
+    pub passthrough: bool,
+    /// The surface is clipped to rounded corners.
+    pub corner: bool,
+    pub alpha: f32,
+}
+
+/// The first reason found why a fullscreen window is not scanned out, in the order of how often it
+/// is the one.
+pub fn scanout_refusal(check: &ScanoutCheck) -> ScanoutRefusal {
+    if !check.planes_allowed {
+        ScanoutRefusal::PlanesOff
+    } else if check.above > 0 {
+        ScanoutRefusal::Covered
+    } else if !check.passthrough {
+        ScanoutRefusal::Colour
+    } else if check.corner || check.alpha < 1.0 {
+        ScanoutRefusal::CornerOrOpacity
+    } else {
+        ScanoutRefusal::PlaneRefused
+    }
+}
+
 /// What is known of the pointer image of a frame whose pointer did not go on the cursor plane.
 #[derive(Clone, Copy, Debug)]
 pub struct CursorCheck {
@@ -177,6 +240,8 @@ pub struct RenderNote {
     /// The pointer was drawn, and why it was not on the cursor plane when it was not.
     pub pointer: bool,
     pub refusal: Option<CursorRefusal>,
+    /// Why a fullscreen window was composited, when it was.
+    pub scanout: Option<ScanoutRefusal>,
     /// From the render's timer to the committed frame.
     pub cost: Duration,
 }
@@ -203,6 +268,7 @@ pub struct FrameRates {
     cost_total: Duration,
     cost_max: Duration,
     refusals: [u64; 6],
+    scanout_refusals: [u64; 5],
     after_flip: u64,
     /// When a repaint was first asked for since the last render started (`None`: none waits).
     requested: Option<Instant>,
@@ -250,6 +316,9 @@ impl FrameRates {
         }
         if note.primary == Primary::Painted {
             self.primary_frames += 1;
+        }
+        if let Some(reason) = note.scanout {
+            self.scanout_refusals[reason as usize] += 1;
         }
         if note.pointer {
             self.pointer_frames += 1;
@@ -320,12 +389,23 @@ impl FrameRates {
         .filter(|reason| self.refusals[*reason as usize] > 0)
         .map(|reason| format!("{}={}", reason.name(), self.refusals[reason as usize]))
         .collect();
+        let composited: Vec<String> = [
+            ScanoutRefusal::PlanesOff,
+            ScanoutRefusal::Covered,
+            ScanoutRefusal::Colour,
+            ScanoutRefusal::CornerOrOpacity,
+            ScanoutRefusal::PlaneRefused,
+        ]
+        .into_iter()
+        .filter(|reason| self.scanout_refusals[*reason as usize] > 0)
+        .map(|reason| format!("{}={}", reason.name(), self.scanout_refusals[reason as usize]))
+        .collect();
         let line = format!(
             "{output}: {:.0} flips/s of {:.1} Hz, {:.0} renders/s ({} empty, {} after-flip, {} deferred), \
              {:.0} cursor-plane frames/s ({:.0} cursor-plane-only), {:.0} primary frames/s, {} pointer frames, \
              {:.0} motion events/s, flip interval avg {:.2} max {:.2} ms, {} late, {} throttled vblanks, \
              render cost avg {:.2} max {:.2} ms, longest wait for a repaint {:.2} ms, longest flight {:.2} ms, \
-             pointer off the plane: {}",
+             pointer off the plane: {}, fullscreen window composited: {}",
             per_second(self.flips),
             f64::from(refresh_mhz) / 1000.0,
             per_second(self.renders),
@@ -346,6 +426,7 @@ impl FrameRates {
             ms(self.wait_max),
             ms(self.flight_max),
             if reasons.is_empty() { "none".to_owned() } else { reasons.join(" ") },
+            if composited.is_empty() { "none".to_owned() } else { composited.join(" ") },
         );
         // The next window starts with the next event; the flip that closes this one is the
         // first interval of the next.
@@ -469,6 +550,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fullscreen_window_that_is_not_scanned_out_says_why() {
+        let check = ScanoutCheck {
+            planes_allowed: true,
+            above: 0,
+            passthrough: true,
+            corner: false,
+            alpha: 1.0,
+        };
+        assert_eq!(scanout_refusal(&check), ScanoutRefusal::PlaneRefused);
+        assert_eq!(scanout_refusal(&ScanoutCheck { above: 2, ..check }), ScanoutRefusal::Covered);
+        assert_eq!(scanout_refusal(&ScanoutCheck { passthrough: false, ..check }), ScanoutRefusal::Colour);
+        assert_eq!(scanout_refusal(&ScanoutCheck { corner: true, ..check }), ScanoutRefusal::CornerOrOpacity);
+        assert_eq!(scanout_refusal(&ScanoutCheck { alpha: 0.9, ..check }), ScanoutRefusal::CornerOrOpacity);
+        // Planes off wins over everything else.
+        assert_eq!(
+            scanout_refusal(&ScanoutCheck { planes_allowed: false, above: 1, passthrough: false, ..check }),
+            ScanoutRefusal::PlanesOff
+        );
+    }
+
+    #[test]
     fn the_refusal_names_the_first_reason() {
         assert_eq!(cursor_refusal(&check()), CursorRefusal::PlaneRefused);
         assert_eq!(
@@ -513,6 +615,7 @@ mod tests {
             cursor_plane,
             pointer: true,
             refusal: (!cursor_plane).then_some(CursorRefusal::SizeNotExact),
+            scanout: None,
             cost: Duration::from_micros(1500),
         }
     }

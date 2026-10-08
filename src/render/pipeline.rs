@@ -136,6 +136,35 @@ mod tests {
     use crate::color::math::{Rolloff, TfId};
 
     #[test]
+    fn the_cache_file_is_named_after_the_device_and_the_driver() {
+        let mut properties = vk::PhysicalDeviceProperties {
+            vendor_id: 0x10de,
+            device_id: 0x2b85,
+            driver_version: 0x0099_8000,
+            ..Default::default()
+        };
+        properties.pipeline_cache_uuid[0] = 0xab;
+        properties.pipeline_cache_uuid[15] = 0x01;
+        assert_eq!(
+            cache_file_name(&properties),
+            "pipelines-10de-2b85-00998000-ab000000000000000000000000000001.bin"
+        );
+    }
+
+    #[test]
+    fn a_saved_cache_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("skarn-pipeline-cache-test-{}", std::process::id()));
+        let path = dir.join("nested").join("cache.bin");
+        write_atomically(&path, b"first").unwrap();
+        write_atomically(&path, b"second, longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
+        // No temporary file is left behind.
+        let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(leftovers, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn push_constants_are_240_bytes_of_f32() {
         assert_eq!(PushConstants::SIZE, 240);
         assert_eq!(std::mem::align_of::<PushConstants>(), 4);
@@ -820,39 +849,5 @@ impl DescriptorArena {
 impl Default for DescriptorArena {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_cache_file_is_named_after_the_device_and_the_driver() {
-        let mut properties = vk::PhysicalDeviceProperties {
-            vendor_id: 0x10de,
-            device_id: 0x2b85,
-            driver_version: 0x0099_8000,
-            ..Default::default()
-        };
-        properties.pipeline_cache_uuid[0] = 0xab;
-        properties.pipeline_cache_uuid[15] = 0x01;
-        assert_eq!(
-            cache_file_name(&properties),
-            "pipelines-10de-2b85-00998000-ab000000000000000000000000000001.bin"
-        );
-    }
-
-    #[test]
-    fn a_saved_cache_is_replaced_whole() {
-        let dir = std::env::temp_dir().join(format!("skarn-pipeline-cache-test-{}", std::process::id()));
-        let path = dir.join("nested").join("cache.bin");
-        write_atomically(&path, b"first").unwrap();
-        write_atomically(&path, b"second, longer").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
-        // No temporary file is left behind.
-        let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
-        assert_eq!(leftovers, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
