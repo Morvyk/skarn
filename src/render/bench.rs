@@ -188,6 +188,13 @@ pub struct Result_ {
     pub first_ns: u64,
     /// The capture pass's GPU time per frame, when a session captures.
     pub capture_ns: Vec<u64>,
+    /// Queue submits the compositor made for the measured frames (uploads, scene passes, chains,
+    /// the frame itself).
+    pub submits: u64,
+    /// Vulkan objects created while the measured frames were built and drawn.
+    pub created: u64,
+    /// The longest element list.
+    pub elements_max: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -241,6 +248,9 @@ impl Result_ {
             "megapixels": self.megapixels,
             "chains": self.chains,
             "first_frame_ms": self.first_ns as f64 / 1e6,
+            "submits": self.submits,
+            "objects_created": self.created,
+            "elements_max": self.elements_max,
             "pass_ms": self.pass_ns.map(|p| p.map(|ns| ns as f64 / 1e6)),
         })
     }
@@ -313,6 +323,27 @@ struct Env {
 }
 
 impl Env {
+    /// The renderer on `node` (the first render node by default) and an output of 4K.
+    fn open(node: Option<&str>) -> Result<(Env, PathBuf), Box<dyn Error>> {
+        let path = match node {
+            Some(node) => PathBuf::from(node),
+            None => default_render_node().ok_or("no /dev/dri/renderD* node found")?,
+        };
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+        let gbm = GbmDevice::new(drm_fd)?;
+        let renderer = create_renderer(&path)?;
+        let env = Env {
+            renderer,
+            gbm,
+            size: OUTPUT.into(),
+            scale: 1.5,
+            hdr: false,
+            color: OutputColorState::SDR,
+        };
+        Ok((env, path))
+    }
+
     /// Physical pixels of `logical` ones.
     fn px(&self, logical: f64) -> i32 {
         (logical * self.scale).round() as i32
@@ -1029,9 +1060,11 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
         let _ = env.renderer.take_gpu_chains();
         let _ = env.renderer.take_stats();
 
+        let (submits_before, created_before) = (env.renderer.last_submitted, env.renderer.objects_created());
         let started = Instant::now();
         let elements = scene.elements(env, &env.color.clone(), For::Display)?;
         let built = Instant::now();
+        let element_count = elements.len();
         let drew = {
             let mut framebuffer = env.renderer.bind(&mut target)?;
             let output = tracker.render_output(&mut env.renderer, &mut framebuffer, if redraw { 0 } else { age }, &elements, scene.clear)?;
@@ -1047,6 +1080,10 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
         }
         drop(elements);
 
+        let (submits, created) = (
+            env.renderer.last_submitted - submits_before,
+            env.renderer.objects_created() - created_before,
+        );
         let samples = env.renderer.take_gpu_samples();
         let chain_times = env.renderer.take_gpu_chains();
         let stats = env.renderer.take_stats();
@@ -1078,6 +1115,9 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
                 );
             }
             result.frames += 1;
+            result.submits += submits;
+            result.created += created;
+            result.elements_max = result.elements_max.max(element_count);
             result.drawn += usize::from(drew);
             result.gpu_ns.push(gpu);
             result.build_ns.push((built - started).as_nanos() as u64);
@@ -1154,32 +1194,17 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let Some(options) = parse(args)? else {
         return Ok(());
     };
-    let path = match &options.node {
-        Some(node) => PathBuf::from(node),
-        None => default_render_node().ok_or("no /dev/dri/renderD* node found")?,
-    };
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
-    let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
-    let gbm = GbmDevice::new(drm_fd)?;
-    let mut renderer = create_renderer(&path)?;
-    renderer.set_gpu_timing(match (options.cpu_only, options.passes) {
+    let (mut env, path) = Env::open(options.node.as_deref())?;
+    env.renderer.set_gpu_timing(match (options.cpu_only, options.passes) {
         (true, _) => GpuTiming::Off,
         (false, true) => GpuTiming::Passes,
         (false, false) => GpuTiming::Total,
     });
-    println!("renderer benchmark on {} ({})", renderer.device_name(), path.display());
+    println!("renderer benchmark on {} ({})", env.renderer.device_name(), path.display());
     println!(
         "{} frames after {} of warm-up, one frame at a time; ms per frame (gpu: everything the compositor submitted; cpu: build + render; lat: build + render + wait)",
         options.frames, options.warmup
     );
-    let mut env = Env {
-        renderer,
-        gbm,
-        size: OUTPUT.into(),
-        scale: 1.5,
-        hdr: false,
-        color: OutputColorState::SDR,
-    };
     let mut results = Vec::new();
     print_header();
     for &scale in &options.scales {
@@ -1216,4 +1241,117 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("all budgets of {} hold", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Options for a short run of the tests: no output.
+    fn quick(frames: usize) -> Options {
+        Options {
+            scenarios: Vec::new(),
+            frames,
+            warmup: 40,
+            scales: vec![1.5],
+            formats: vec![true],
+            passes: false,
+            cpu_only: false,
+            json: None,
+            check: None,
+            node: None,
+        }
+    }
+
+    fn measure(name: &str, hdr: bool, frames: usize) -> Result_ {
+        let (mut env, _) = Env::open(None).expect("a Vulkan device on a render node");
+        env.renderer.set_gpu_timing(GpuTiming::Total);
+        env.configure(hdr, 1.5);
+        run_scenario(&mut env, name, &quick(frames)).expect("the scenario runs")
+    }
+
+    #[test]
+    fn an_idle_frame_draws_nothing_and_submits_nothing() {
+        for hdr in [true, false] {
+            let result = measure("d-idle", hdr, 30);
+            assert_eq!(result.drawn, 0, "an idle frame had damage");
+            assert_eq!(result.submits, 0, "an idle frame reached the GPU");
+            assert_eq!(result.created, 0, "an idle frame created Vulkan objects");
+            assert_eq!(result.draws, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_cursor_only_frame_is_a_few_small_quads_in_one_submit() {
+        let result = measure("c-cursor", true, 60);
+        assert_eq!(result.drawn, result.frames);
+        // One submit per frame: the frame; nothing else (no scene pass, no chain, no upload).
+        assert_eq!(result.submits, result.frames as u64, "more than the frame itself was submitted");
+        assert_eq!(result.chains, 0.0, "a blur chain ran for a cursor");
+        // The old and the new place of a 24 px pointer, redrawn through the windows under them:
+        // a handful of quads covering a tiny part of the output.
+        assert!(result.draws <= 24.0, "{} draws for a cursor", result.draws);
+        assert!(result.megapixels < 0.02, "{} Mpx for a cursor", result.megapixels);
+    }
+
+    #[test]
+    fn steady_state_frames_create_no_vulkan_objects() {
+        // A typical desktop frame (shm uploads, a dma-buf client, two blur chains) and a game.
+        for name in ["b-desktop", "a-game-windowed", "g-popup"] {
+            let result = measure(name, true, 60);
+            assert_eq!(result.created, 0, "{name} created Vulkan objects in steady state");
+        }
+    }
+
+    #[test]
+    fn the_element_lists_stay_bounded() {
+        // The padding grows the lists to a size that only increases; the desktop of six windows,
+        // a bar and a pointer must not need more than a few dozen elements.
+        let result = measure("b-desktop", false, 30);
+        assert!(result.elements_max <= 40, "{} elements", result.elements_max);
+        let result = measure("i-switcher", false, 30);
+        assert!(result.elements_max <= 80, "{} elements", result.elements_max);
+    }
+
+    #[test]
+    fn a_blurred_desktop_runs_two_chains_per_typical_frame_and_no_more() {
+        let result = measure("b-desktop", true, 60);
+        assert!(result.chains <= 2.0 + 1e-9, "{} chains per frame", result.chains);
+    }
+
+    #[test]
+    fn the_budgets_file_names_scenarios_that_exist() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/perf/budgets.toml"))
+            .expect("tests/perf/budgets.toml");
+        let budgets: Budgets = toml::from_str(&text).expect("a valid budgets file");
+        assert!(!budgets.budget.is_empty());
+        for key in budgets.budget.keys() {
+            let parts: Vec<&str> = key.split('/').collect();
+            assert_eq!(parts.len(), 3, "{key}: scenario/format/scale");
+            assert!(SCENARIOS.iter().any(|(name, _)| *name == parts[0]), "{key}: no such scenario");
+            assert!(matches!(parts[1], "hdr" | "sdr"), "{key}: format");
+            assert!(parts[2].parse::<f64>().is_ok(), "{key}: scale");
+        }
+    }
+
+    /// `cargo test --release -- --ignored perf_`: every scenario of the budgets file against its
+    /// 95th percentiles. Budgets are generous (several times the numbers of the reference GPU), so
+    /// only a real regression, not a busy machine, breaks them.
+    #[test]
+    #[ignore = "timing: run with --release -- --ignored perf_"]
+    fn perf_scenarios_stay_inside_their_budgets() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/perf/budgets.toml")).unwrap();
+        let budgets: Budgets = toml::from_str(&text).unwrap();
+        let (mut env, _) = Env::open(None).expect("a Vulkan device on a render node");
+        env.renderer.set_gpu_timing(GpuTiming::Total);
+        let options = quick(300);
+        let mut results = Vec::new();
+        for key in budgets.budget.keys() {
+            let parts: Vec<&str> = key.split('/').collect();
+            env.configure(parts[1] == "hdr", parts[2].parse().unwrap());
+            results.push(run_scenario(&mut env, parts[0], &options).unwrap());
+        }
+        let broken = violations(&results, &budgets);
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
 }

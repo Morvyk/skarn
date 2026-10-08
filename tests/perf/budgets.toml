@@ -1,0 +1,4 @@
+# Budgets for `skarn --bench-renderer --check tests/perf/budgets.toml` and
+# `cargo test --release -- --ignored perf_` (docs/PERFORMANCE.md).
+[budget."a-game-windowed/hdr/1.5"]
+gpu_p95_ms = 0.4

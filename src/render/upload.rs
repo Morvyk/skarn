@@ -268,6 +268,7 @@ impl VulkanRenderer {
         // SAFETY: valid create info; the buffer is destroyed on every error path.
         unsafe {
             let buffer = dev.create_buffer(&info, None)?;
+            self.device.note_created();
             let reqs = dev.get_buffer_memory_requirements(buffer);
             let Some((memory_type, flags)) = self
                 .device
@@ -333,6 +334,7 @@ impl VulkanRenderer {
         // SAFETY: valid create info; every object is destroyed on the error paths.
         unsafe {
             let image = dev.create_image(&info, None)?;
+            self.device.note_created();
             let reqs = dev.get_image_memory_requirements(image);
             let Some(memory_type) = self
                 .device

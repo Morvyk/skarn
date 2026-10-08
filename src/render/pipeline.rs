@@ -759,6 +759,8 @@ const SETS_PER_POOL: u32 = 256;
 pub struct DescriptorArena {
     pools: Vec<vk::DescriptorPool>,
     current: usize,
+    /// Pools made so far (a frame that needs more sets than ever before makes one).
+    created: u64,
 }
 
 impl DescriptorArena {
@@ -767,6 +769,7 @@ impl DescriptorArena {
         DescriptorArena {
             pools: Vec::new(),
             current: 0,
+            created: 0,
         }
     }
 
@@ -782,6 +785,11 @@ impl DescriptorArena {
         Ok(unsafe { device.create_descriptor_pool(&info, None) }?)
     }
 
+    /// How many pools were made.
+    pub fn pools_created(&self) -> u64 {
+        self.created
+    }
+
     /// Allocates a descriptor set bound to `view`/`sampler` in `layout`.
     pub fn alloc(
         &mut self,
@@ -793,6 +801,7 @@ impl DescriptorArena {
     ) -> Result<vk::DescriptorSet, VulkanError> {
         if self.pools.is_empty() {
             self.pools.push(Self::create_pool(device)?);
+            self.created += 1;
             self.current = 0;
         }
         let set = loop {
@@ -809,6 +818,7 @@ impl DescriptorArena {
                         self.current += 1;
                     } else {
                         self.pools.push(Self::create_pool(device)?);
+                        self.created += 1;
                         self.current = self.pools.len() - 1;
                     }
                 }

@@ -424,6 +424,7 @@ impl VulkanRenderer {
             fence_info = fence_info.push_next(&mut export_info);
         }
         // SAFETY: valid create info.
+        self.device.note_created();
         Ok(unsafe { self.device.device.create_fence(&fence_info, None) }?)
     }
 
@@ -558,6 +559,7 @@ impl VulkanRenderer {
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: valid pool.
+        self.device.note_created();
         let cbs = unsafe { self.device.device.allocate_command_buffers(&info) }?;
         Ok(cbs[0])
     }
@@ -732,6 +734,12 @@ impl VulkanRenderer {
         Ok(oldest_slot(self.slots.iter().map(|slot| slot.value)))
     }
 
+    /// Vulkan objects (images, buffers, fences, semaphores, command buffers, descriptor pools)
+    /// created since the renderer was: a frame in steady state creates none.
+    pub fn objects_created(&self) -> u64 {
+        self.device.created() + self.slots.iter().map(|slot| slot.descriptors.pools_created()).sum::<u64>()
+    }
+
     /// The number of slots in the frame ring (the self test checks that it grows).
     fn frame_slots(&self) -> usize {
         self.slots.len()
@@ -795,6 +803,7 @@ impl VulkanRenderer {
     fn import_sync_fd(&self, fd: OwnedFd) -> Result<vk::Semaphore, VulkanError> {
         let dev = &self.device.device;
         // SAFETY: valid create info; the semaphore is destroyed if the import fails.
+        self.device.note_created();
         let semaphore = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
         let raw = fd.into_raw_fd();
         let info = vk::ImportSemaphoreFdInfoKHR::default()

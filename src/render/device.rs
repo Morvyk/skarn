@@ -66,6 +66,9 @@ pub struct Device {
     pub fence_export_supported: bool,
     /// Whether `SYNC_FD` handles can be imported into binary semaphores.
     pub semaphore_import_supported: bool,
+    /// Vulkan objects (images, buffers, memory, semaphores, fences, command buffers) created since
+    /// the device was: a frame in steady state creates none (`VulkanRenderer::objects_created`).
+    created: std::sync::atomic::AtomicU64,
     debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
 }
 
@@ -137,6 +140,16 @@ fn drm_node_from_major_minor(major: i64, minor: i64) -> Option<DrmNode> {
 }
 
 impl Device {
+    /// Counts a Vulkan object created.
+    pub(crate) fn note_created(&self) {
+        self.created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many objects were counted.
+    pub(crate) fn created(&self) -> u64 {
+        self.created.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Creates the instance, selects a physical device and creates the logical device.
     pub fn new(selector: DeviceSelector<'_>) -> Result<Arc<Device>, VulkanError> {
         // SAFETY: loading libvulkan; the entry is kept alive inside `Device`.
@@ -390,6 +403,7 @@ impl Device {
             name: chosen.name.clone(),
             fence_export_supported,
             semaphore_import_supported,
+            created: std::sync::atomic::AtomicU64::new(0),
             debug,
         }))
     }
