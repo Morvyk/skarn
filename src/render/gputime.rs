@@ -279,7 +279,9 @@ impl FrameTimestamps {
 
     /// Writes the frame's last timestamp.
     pub(super) fn end(&mut self, renderer: &VulkanRenderer, cb: vk::CommandBuffer) {
-        self.kinds.push(self.current);
+        if self.passes {
+            self.kinds.push(self.current);
+        }
         self.write(renderer, cb);
     }
 }
