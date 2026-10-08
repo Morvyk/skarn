@@ -213,6 +213,10 @@ impl ShellScene<'_> {
         if !self.host.visible(&name).band(band) {
             return Vec::new();
         }
+        // A hidden bar (autohide, dodge) is not in the scene: nothing to draw, nothing to damage.
+        if band == Band::Bar && !self.host.bar_drawn(&name, self.now) {
+            return Vec::new();
+        }
         let stack = self.host.stack(band, &name);
         let mut elements = Vec::new();
         for id in stack.iter().rev() {
@@ -255,6 +259,7 @@ impl ShellScene<'_> {
         }
         // What the rules say of the surface, stored by the host: the engine never runs here (§2.6).
         let rule = self.host.opacity(id);
+        let bar_motion = self.host.bar_motion(output, self.theme, now);
         let Some(surface) = self.host.surfaces.get_mut(&id) else {
             return Vec::new();
         };
@@ -263,7 +268,15 @@ impl ShellScene<'_> {
         };
         let since = now.saturating_sub(surface.opened);
         let step = surface.spec.animation.map(|transition| transition.at(since));
-        let animating = surface.spec.animation.is_some_and(|transition| !transition.done(since));
+        let mut animating = surface.spec.animation.is_some_and(|transition| !transition.done(since));
+        // The bar slides and fades with how shown it is, and keeps asking for frames while it
+        // moves (and only then).
+        let (slide, shown) = if surface.spec.band == Band::Bar {
+            animating |= bar_motion.2;
+            (bar_motion.0, bar_motion.1)
+        } else {
+            (0.0, 1.0)
+        };
         let thumbs = Thumbs {
             source,
             capture: pictures.filter(|_| !capture),
@@ -273,10 +286,10 @@ impl ShellScene<'_> {
             origin: rect.loc,
             offset: step.map_or(Point::default(), |step| {
                 Point::from((f64::from(step.offset.0), f64::from(step.offset.1)))
-            }),
+            }) + Point::from((0.0, f64::from(slide))),
             // The open transition's factor times the rule's: the whole card, its shadow and its
             // text fade together (§3.3).
-            opacity: step.map_or(1.0, |step| step.opacity) * rule,
+            opacity: step.map_or(1.0, |step| step.opacity) * rule * shown,
             scale,
             renderer,
             deco,
@@ -286,8 +299,8 @@ impl ShellScene<'_> {
         let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style));
         let mut elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
         if let (Some(blur), Some(fx)) = (blur, surface.fx.as_ref().filter(|fx| fx.blurred())) {
-            let card = physical_rect(rect.loc, laid.frame.bounds(), scale);
-            let alpha = step.map_or(1.0, |step| step.opacity);
+            let card = physical_rect(rect.loc + Point::from((0, slide.round() as i32)), laid.frame.bounds(), scale);
+            let alpha = step.map_or(1.0, |step| step.opacity) * shown;
             let backdrop = backdrop_request(&surface.backdrop, fx, card, surface.spec.corner_radii, alpha, blur);
             if let Some(backdrop) = backdrop {
                 // The last of the surface's elements: behind the frame and behind the shadow, so

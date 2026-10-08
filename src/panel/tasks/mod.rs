@@ -304,7 +304,9 @@ struct Placed {
 /// The bar's card on `cx.output`: the strip along its bottom edge (what the host placed) less
 /// the floating bar's margins.
 fn bar_card(cx: &Cx<'_>) -> Rect {
-    let shape = cx.theme.bar_shape();
+    // A flat bar (under a maximized window) has no margin; the card is the whole strip.
+    let flat = cx.desk.output(cx.output).is_some_and(|output| output.bar_flat);
+    let shape = cx.theme.bar_shape().flattened(if flat { 1.0 } else { 0.0 });
     let (w, h) = cx.desk.output(cx.output).map_or((0, shape.reserved()), |output| {
         (output.logical.size.w, output.logical.size.h)
     });

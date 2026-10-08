@@ -967,6 +967,11 @@ impl Skarn {
         if win::is_override_redirect(window) {
             return;
         }
+        // A reactive bar goes flush before the geometry is worked out, so the window is
+        // configured once, to the area above the flush bar.
+        if let Some((output, _)) = self.output_geometry_for_window(window, None) {
+            self.panel_react_will_maximize(&output);
+        }
         if let Some((_, geometry)) = self.maximized_geometry(window, None) {
             self.save_geometry(window);
             win::set_maximized(window, true, Some(geometry));

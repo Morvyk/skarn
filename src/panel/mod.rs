@@ -11,6 +11,7 @@ pub mod apply;
 pub mod config;
 pub mod core;
 pub mod host;
+pub mod react;
 pub mod stats;
 #[cfg(test)]
 pub(crate) mod testkit;

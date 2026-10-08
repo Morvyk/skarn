@@ -196,7 +196,7 @@ impl ShellHost {
     /// to back, if one shows there (02 §9.1). Surfaces not placed yet are not there: they are
     /// not on screen either.
     pub fn hit(&self, band: Band, output: &str, point: Point<f64, Logical>) -> Option<ShellHit> {
-        if !self.visible(output).band(band) {
+        if !self.visible(output).band(band) || (band == Band::Bar && !self.bar_takes_input(output)) {
             return None;
         }
         self.stack(band, output).into_iter().rev().find_map(|id| {
@@ -802,6 +802,8 @@ impl Skarn {
         if host.is_empty() && self.shell_cursor.is_none() && host.input.hovered.is_none() {
             return;
         }
+        // An autohiding or dodging bar reads the pointer at the output's edge.
+        self.panel_react_pointer(location);
         let now: Duration = self.clock.now().into();
         if let Some(output) = self.panel.host.pressed_output().filter(|_| self.panel.host.dragging()) {
             let point = self.panel_output_local(&output, location);

@@ -42,6 +42,9 @@ pub struct OutputFacts {
     pub lit: bool,
     /// Its shown workspace has a fullscreen window.
     pub fullscreen_shown: bool,
+    /// Its bar is going to be flat (a maximized window is on it, `[panel] reactive_maximized`):
+    /// the components that place things by the bar's card read its margin as 0.
+    pub bar_flat: bool,
 }
 
 /// The compositor's facts for the panel (see the module documentation).
@@ -122,6 +125,7 @@ impl Skarn {
                     scale: output.scale,
                     lit: output.power != Power::Off,
                     fullscreen_shown,
+                    bar_flat: self.panel.host.bar_flat_target(&output.name),
                     name: output.name,
                 }
             })

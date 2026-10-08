@@ -1070,6 +1070,8 @@ mod panel {
             layout,
             json!({
                 "bar": {"x": 8, "y": 666, "width": 1264, "height": 46},
+                "bar_visibility": "shown",
+                "bar_flat": false,
                 "anchors": buttons,
                 "popups": [],
                 "toasts": [],

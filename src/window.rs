@@ -217,6 +217,18 @@ pub fn is_maximized(window: &Window) -> bool {
     }
 }
 
+/// Whether the window is maximized as far as the shell has told it: the pending state, which is
+/// the current one once the client acknowledged. The reactive bar follows this one, so it does not
+/// wait for a client's commit.
+pub fn is_maximized_pending(window: &Window) -> bool {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(toplevel) => {
+            toplevel.with_pending_state(|state| state.states.contains(xdg_toplevel::State::Maximized))
+        }
+        WindowSurface::X11(surface) => surface.is_maximized(),
+    }
+}
+
 /// Whether the window is fullscreen.
 pub fn is_fullscreen(window: &Window) -> bool {
     match window.underlying_surface() {
