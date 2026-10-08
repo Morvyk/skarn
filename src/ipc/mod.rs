@@ -153,7 +153,7 @@ pub(crate) struct Job {
     /// The request it answers, once the server knows it (after the arm returned `Pending`).
     request: Option<Option<RequestId>>,
     /// A completion that came before the request was known.
-    early: Option<Reply>,
+    pub(crate) early: Option<Reply>,
     /// Part of a `batch`, which does not wait for it: its completion is dropped.
     detached: bool,
 }
