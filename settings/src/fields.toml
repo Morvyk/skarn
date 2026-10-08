@@ -1171,6 +1171,30 @@ default = "\"off\""
 choices = ["off", "on", "auto"]
 
 [[field]]
+path = ["panel", "autohide_delay_ms"]
+kind = "integer"
+page = "Panel"
+label = "Hide delay ms"
+help = "With visibility = \"autohide\" or \"dodge\": how long the pointer must have left the bar, and nothing in the panel (a popup, a menu, a tooltip, a toast, a panel surface with the keyboard) be open, before the bar slides away again, 0 ... 10000 milliseconds."
+sample = "400"
+source = "src/panel/config.rs"
+default = "400"
+min = 0
+max = 10000
+
+[[field]]
+path = ["panel", "autohide_hot_zone_px"]
+kind = "integer"
+page = "Panel"
+label = "Reveal zone px"
+help = "With visibility = \"autohide\" or \"dodge\": the height of the strip along the output's bottom edge (the corners included) in which the pointer shows a hidden bar, 1 ... 16 logical pixels. A locked pointer (a game), a pointer held by a drag and a fullscreen window never reveal it."
+sample = "2"
+source = "src/panel/config.rs"
+default = "2"
+min = 1
+max = 16
+
+[[field]]
 path = ["panel", "bluetooth", "agent"]
 kind = "bool"
 page = "Panel"
@@ -1769,6 +1793,28 @@ min = 0
 max = 64
 
 [[field]]
+path = ["panel", "reactive_duration_ms"]
+kind = "integer"
+page = "Panel"
+label = "Transition ms"
+help = "How long the bar takes to stop floating and lose its rounding under a maximized window (reactive_maximized), and to slide in or out (visibility), 0 ... 2000 milliseconds; 0 is at once."
+sample = "180"
+source = "src/panel/config.rs"
+default = "180"
+min = 0
+max = 2000
+
+[[field]]
+path = ["panel", "reactive_maximized"]
+kind = "bool"
+page = "Panel"
+label = "Flat under maximized"
+help = "While a maximized window is on an output's shown workspace, that output's bar stops floating and is not rounded (margin and radius 0, flush with the output's edges, the maximized window filling exactly the area above it), and floats again when none is left. Does nothing with floating = false."
+sample = "true"
+source = "src/panel/config.rs"
+default = "true"
+
+[[field]]
 path = ["panel", "sandbox"]
 kind = "bool"
 page = "Panel"
@@ -1798,6 +1844,17 @@ help = "Be the session's tray (org.kde.StatusNotifierWatcher) and show it. false
 sample = "true"
 source = "src/panel/config.rs"
 default = "true"
+
+[[field]]
+path = ["panel", "visibility"]
+kind = "enum"
+page = "Panel"
+label = "Visibility"
+help = "When the bar shows. \"always\": always, and it reserves its strip from the windows. \"autohide\": hidden until the pointer touches the output's bottom edge; \"dodge\": hidden while any window of the output's shown workspace overlaps it, shown otherwise, and revealed at the edge like autohide. Hidden-capable bars reserve no strip: windows use the whole output and the bar overlays them."
+sample = "\"always\""
+source = "src/panel/config.rs"
+default = "\"always\""
+choices = ["always", "autohide", "dodge"]
 
 [[field]]
 path = ["panel", "wallpaper", "enable"]

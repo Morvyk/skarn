@@ -110,6 +110,69 @@ and the zone is `height`. `margin` and `radius` do nothing with `floating = fals
 window that covers the output hides the bar and reserves no zone, floating or not. The bar, toasts and popups are part of
 what screenshots and screencasts see; the lock screen never is.
 
+### The reactive bar
+
+The bar reacts to the windows. Two settings, `[panel] visibility` and `reactive_maximized`, decide how.
+Each output's bar reacts to the windows of **its own** output's shown workspace; windows on other
+workspaces and minimized windows are not mapped and count for nothing.
+
+**Flat under a maximized window** (`reactive_maximized = true`, the default). While a window
+that is maximized (the xdg state, or an X11 window the shell maximized) is on an output's shown
+workspace, that output's bar stops floating and loses its rounding: margin 0, radius 0, flush with the
+output's sides and bottom edge, drawn as the docked strip. It floats again when none is left. The
+change takes `reactive_duration_ms` (180) and is a time-based ease-out: the margin and the radius
+interpolate, and the card, its shadow and its blur follow the interpolated shape; a change of mind
+half way turns round from where the bar is. Nothing happens for a bar that is flush already
+(`floating = false`, or `margin` and `radius` both 0). The key applies in every `visibility`, whenever
+the bar is shown. There is no tiling model in Skarn, so only the maximized state counts, not a window
+that merely fills the area.
+
+**The work area and the maximized window.** The strip the windows lose (`work_area` in `skarn msg
+outputs`) is a function of the bar's *targets*, never of the animation in between: `height + margin`
+while the bar floats, `height` while it is flat, nothing while `visibility` lets it hide. A maximize
+request flattens the bar's target first and then fits the window, so the window is configured once, to
+exactly the area above the flush bar; the other maximized windows of the output are fitted again
+when the strip changes, and a window that is unmaximized leaves the strip alone because the bar
+grows its margin back only when the *last* maximized window is gone. While the bar glides (180 ms) the
+card, drawn over the windows, may cover the window's last 8 rows (maximizing) or leave them to the
+wallpaper (restoring): no window is resized per frame, which is the price of not resizing clients on
+a timer. There is no ping-pong: the bar follows the windows' *state*, the strip follows the bar's
+target, the windows' size follows the strip, and nothing reads a size back. Toast and popup positions
+follow the target too.
+
+**`visibility = "autohide"`.** The bar is hidden until the pointer touches the output's bottom edge:
+the bottom `autohide_hot_zone_px` (2) rows of the output, corners included (no pointer barrier is
+needed: the pointer is clamped to the output, so it rests in the zone). The bar slides in and fades in
+over `reactive_duration_ms`. It stays while the pointer is over the bar's strip, and `autohide_delay_ms`
+(400) after the pointer left it, and nothing in the panel is open, it slides away again; the pointer
+coming back before the delay ends cancels it. A popup, a menu, a tooltip, a toast or an OSD of the
+panel on that output, or a panel surface holding the keyboard, keeps the bar shown (so the
+keyboard-driven ones, `Super+Space`, `Super+C` and `skarn msg panel-toggle`, show it, and an
+incoming toast shows it for as long as the toast is up). The delay counts from when the last of them
+closes. A hidden bar is not in the scene (nothing is drawn, nothing is damaged, no frame is asked
+for), takes no input (clicks in its place go to the windows below), and is not in screenshots or
+screencasts. The pointer never reveals it while a client holds the pointer locked (a game), while a
+button is held and a grab runs (a window being moved or resized, a drag and drop, a client's menu or
+text selection) or while Skarn's own dialogs (the Alt+Tab switcher, polkit) hold the seat. A
+fullscreen window covers the output and hides the bar as ever (the bar is drawn hidden when it
+returns); the lock screen likewise.
+
+**`visibility = "dodge"`.** The bar is hidden while any window of the output's shown workspace
+overlaps the bar's card (floating, tiled or maximized alike: its frame, titlebar and borders
+included, intersects the rectangle), and shown when none does, with no delay on the way in and the
+usual delay on the way out. The pointer at the edge reveals it temporarily as in autohide. A
+maximized window always overlaps it, so under one the bar is revealed by the pointer only, and then
+it is flat.
+
+**What windows get.** With `autohide` or `dodge` the bar reserves **no strip** in either state:
+windows use the whole output and the bar overlays them while it is shown (a maximized window is
+as high as the output). That is the same for both modes and changes nothing when the bar appears,
+so no window is resized by the bar coming and going. Popups and toasts still keep off where the bar
+would be, so they do not move either.
+
+The state is in `skarn --check-config` (`panel:` line, `visibility=` and the keys after it) and in
+the test control socket's `panel-layout` (`bar_visibility`: `shown` or `hidden`, `bar_flat`).
+
 ## The parts
 
 Every popup opens **above** its button, closes on a click outside it, on a second click of its button
@@ -520,6 +583,11 @@ must come out absolute.
 | `floating` | `true` | a rounded card detached from the output's edges; `false` is the docked strip. Windows follow |
 | `margin` | `8` | the floating bar's gap to the output's sides and bottom edge, 0 to 64 logical pixels (an error outside); the zone is `height + margin`; ignored while docked |
 | `radius` | `14` | the floating bar's corner radius in logical pixels, 0 to 64 (an error outside), cut to half the height; ignored while docked. A fixed value, not derived from `[decorations] corner_radius` |
+| `visibility` | `"always"` | `"always"`, `"autohide"` or `"dodge"` (see [The reactive bar](#the-reactive-bar)); the last two reserve no zone |
+| `reactive_maximized` | `true` | the bar goes flush and square under a maximized window of its output |
+| `reactive_duration_ms` | `180` | that change, and the slide of a hiding bar, 0 to 2000 milliseconds (an error outside); 0 is at once |
+| `autohide_delay_ms` | `400` | how long a hiding bar stays after the pointer left it and nothing is open, 0 to 10000 |
+| `autohide_hot_zone_px` | `2` | the rows along the output's bottom edge that reveal a hidden bar, 1 to 16 logical pixels |
 | `font` | `"JetBrainsMono Nerd Font"` | the panel's font family as `fc-list` shows it; `""` is the monospace font |
 | `font_size` | `13.0` | in logical pixels, 8 to 32 (13 is 10 pt) |
 | `outputs` | `"all"` | `"all"` or a list of output names (1 to 16) that get a bar |

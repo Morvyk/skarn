@@ -50,6 +50,9 @@ macro_rules! bounded {
 bounded!(height, u32, "height", 32, 96);
 bounded!(margin, u32, "margin", 0, 64);
 bounded!(bounded_radius, u32, "radius", 0, 64);
+bounded!(reactive_duration, u32, "reactive_duration_ms", 0, 2000);
+bounded!(autohide_delay, u32, "autohide_delay_ms", 0, 10_000);
+bounded!(hot_zone, u32, "autohide_hot_zone_px", 1, 16);
 
 /// `[panel] radius`: unset follows `[decorations] corner_radius`.
 fn radius<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
@@ -111,6 +114,25 @@ pub struct PanelConfig {
     /// when drawn). Unset: `[decorations] corner_radius`. Ignored while docked.
     #[serde(deserialize_with = "radius")]
     pub radius: Option<u32>,
+    /// When the bar shows: `"always"` (the default; reactive, see `reactive_maximized`),
+    /// `"autohide"` (hidden until the pointer touches the bottom edge) or `"dodge"` (hidden while
+    /// a window overlaps it). Hidden bars reserve no zone: windows use the whole output.
+    pub visibility: PanelVisibility,
+    /// Whether the bar stops floating and loses its rounding (margin and radius 0, flush with
+    /// the output's edges) while a maximized window is on the output's shown workspace.
+    pub reactive_maximized: bool,
+    /// How long the bar takes to change shape and to slide in or out, in milliseconds,
+    /// 0 ..= 2000 (0: at once).
+    #[serde(deserialize_with = "reactive_duration")]
+    pub reactive_duration_ms: u32,
+    /// How long the pointer must have left the bar (and nothing in the panel be open) before an
+    /// autohiding or dodging bar goes away again, in milliseconds, 0 ..= 10000.
+    #[serde(deserialize_with = "autohide_delay")]
+    pub autohide_delay_ms: u32,
+    /// The height of the strip along the output's bottom edge that reveals a hidden bar, in
+    /// logical pixels, 1 ..= 16.
+    #[serde(deserialize_with = "hot_zone")]
+    pub autohide_hot_zone_px: u32,
     /// The font family of the panel's text and Nerd Font glyphs (`""`: fontconfig's monospace).
     /// A family that is not installed is not an error: the panel falls back and logs once.
     pub font: String,
@@ -168,6 +190,11 @@ impl Default for PanelConfig {
             floating: true,
             margin: 8,
             radius: None,
+            visibility: PanelVisibility::Always,
+            reactive_maximized: true,
+            reactive_duration_ms: 180,
+            autohide_delay_ms: 400,
+            autohide_hot_zone_px: 2,
             font: "JetBrainsMono Nerd Font".into(),
             font_size: 13.0,
             outputs: PanelOutputs::All,
@@ -219,7 +246,8 @@ impl PanelConfig {
         };
         vec![
             format!(
-                "panel: {off}position={} height={} floating={} margin={} radius={} font={:?} font_size={} outputs={} workspace_pills={} \
+                "panel: {off}position={} height={} floating={} margin={} radius={} visibility={} reactive_maximized={} \
+                 reactive_duration_ms={} autohide_delay_ms={} autohide_hot_zone_px={} font={:?} font_size={} outputs={} workspace_pills={} \
                  clock_format={:?} clock_tooltip_format={:?} date_format={:?} first_weekday={} polkit_agent={} \
                  sandbox={}",
                 self.position.as_str(),
@@ -227,6 +255,11 @@ impl PanelConfig {
                 self.floating,
                 self.margin,
                 self.radius.map_or_else(|| "decorations".to_owned(), |radius| radius.to_string()),
+                self.visibility.as_str(),
+                self.reactive_maximized,
+                self.reactive_duration_ms,
+                self.autohide_delay_ms,
+                self.autohide_hot_zone_px,
                 self.font,
                 self.font_size,
                 self.outputs,
@@ -374,6 +407,35 @@ impl PanelConfig {
             pam_config_dir: lock.pam_config_dir.as_ref().map(|dir| dir.expand(env)),
             polkit_agent: self.polkit_agent,
         }
+    }
+}
+
+/// `[panel] visibility`: when the bar shows (docs/PANEL.md, "The reactive bar").
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelVisibility {
+    /// Always shown; reserves its zone; reacts to maximized windows.
+    #[default]
+    Always,
+    /// Hidden until the pointer touches the edge; reserves nothing.
+    Autohide,
+    /// Hidden while a window overlaps it; revealed at the edge like `autohide`; reserves nothing.
+    Dodge,
+}
+
+impl PanelVisibility {
+    /// The config spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PanelVisibility::Always => "always",
+            PanelVisibility::Autohide => "autohide",
+            PanelVisibility::Dodge => "dodge",
+        }
+    }
+
+    /// Whether the bar can be hidden (and so reserves no zone).
+    pub fn hides(self) -> bool {
+        self != PanelVisibility::Always
     }
 }
 
@@ -1514,11 +1576,14 @@ impl PanelConfigDiff {
 
 fn layout_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
     (
-        panel.position,
-        panel.height,
-        panel.floating,
-        panel.margin,
-        panel.radius,
+        (panel.position, panel.height, panel.floating, panel.margin, panel.radius),
+        (
+            panel.visibility,
+            panel.reactive_maximized,
+            panel.reactive_duration_ms,
+            panel.autohide_delay_ms,
+            panel.autohide_hot_zone_px,
+        ),
         &panel.font,
         panel.font_size,
         &panel.outputs,
@@ -1681,7 +1746,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
             json!({
-                "position": "bottom", "height": 46, "floating": true, "margin": 8, "radius": null, "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
+                "position": "bottom", "height": 46, "floating": true, "margin": 8, "radius": null,
+                "visibility": "always", "reactive_maximized": true, "reactive_duration_ms": 180,
+                "autohide_delay_ms": 400, "autohide_hot_zone_px": 2,
+                "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
                 "outputs": "all", "workspace_pills": true, "clock_format": "%H:%M",
                 "clock_tooltip_format": "%H:%M:%S", "date_format": "%d/%m/%Y", "first_weekday": "monday",
                 "polkit_agent": true, "sandbox": true,
@@ -1727,6 +1795,9 @@ mod tests {
             ("panel", "height", "32", "96", "31", "97"),
             ("panel", "margin", "0", "64", "-1", "65"),
             ("panel", "radius", "0", "64", "-1", "65"),
+            ("panel", "reactive_duration_ms", "0", "2000", "-1", "2001"),
+            ("panel", "autohide_delay_ms", "0", "10000", "-1", "10001"),
+            ("panel", "autohide_hot_zone_px", "1", "16", "0", "17"),
             ("panel", "font_size", "8.0", "32.0", "7.9", "32.1"),
             ("panel.weather", "refresh_minutes", "5", "180", "4", "181"),
             ("panel.notifications", "history_size", "0", "1000", "-1", "1001"),
@@ -2171,7 +2242,7 @@ gpu = "nvidia"
             }
         }
         assert!(
-            lines[0].starts_with("panel: position=bottom height=40 floating=true margin=8 radius=decorations font=\"Inter\""),
+            lines[0].starts_with("panel: position=bottom height=40 floating=true margin=8 radius=decorations visibility=always reactive_maximized=true reactive_duration_ms=180 autohide_delay_ms=400 autohide_hot_zone_px=2 font=\"Inter\""),
             "{}",
             lines[0]
         );
@@ -2478,6 +2549,11 @@ gpu = "nvidia"
             (&[("panel.floating", json!(false))], "layout"),
             (&[("panel.margin", json!(12))], "layout"),
             (&[("panel.radius", json!(6))], "layout"),
+            (&[("panel.visibility", json!("dodge"))], "layout"),
+            (&[("panel.reactive_maximized", json!(false))], "layout"),
+            (&[("panel.reactive_duration_ms", json!(0))], "layout"),
+            (&[("panel.autohide_delay_ms", json!(0))], "layout"),
+            (&[("panel.autohide_hot_zone_px", json!(4))], "layout"),
             (&[("panel.font", json!("Inter"))], "layout"),
             (&[("panel.font_size", json!(12.0))], "layout"),
             (&[("panel.outputs", json!(["DP-1"]))], "layout"),
