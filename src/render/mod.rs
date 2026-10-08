@@ -313,7 +313,8 @@ impl VulkanRenderer {
         }
 
         let dev = &device.device;
-        let pipelines = PipelineCache::new(dev)?;
+        let mut pipelines = PipelineCache::new(dev)?;
+        pipelines.open_cache(&device);
         let samplers = match Samplers::new(dev) {
             Ok(s) => s,
             Err(err) => {

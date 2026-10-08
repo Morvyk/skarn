@@ -276,7 +276,7 @@ fn print_row(r: &Result_) {
         r.chains,
         r.drawn
     );
-    if r.first_ns > 2_000_000 {
+    if r.first_ns > 500_000 {
         println!("{:<28}   first frame {:.2} ms (pipelines of the format, first uploads)", "", r.first_ns as f64 / 1e6);
     }
     if let Some(p) = r.pass_ns {
@@ -1069,6 +1069,14 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
         }
 
         if measured {
+            if std::env::var("SKARN_BENCH_SLOW").is_ok() && (rendered - started) > Duration::from_micros(800) {
+                eprintln!(
+                    "slow frame {frame}: build {:?} render {:?} wait {:?}",
+                    built - started,
+                    rendered - built,
+                    done - rendered
+                );
+            }
             result.frames += 1;
             result.drawn += usize::from(drew);
             result.gpu_ns.push(gpu);
