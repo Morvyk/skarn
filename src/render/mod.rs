@@ -52,6 +52,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the design.
 
+pub mod bench;
 pub mod selftest;
 
 pub mod blur;
@@ -102,7 +103,7 @@ use upload::UploadBatch;
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
 pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
-pub use gputime::{quantile, GpuSample, GpuTiming};
+pub use gputime::GpuTiming;
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 

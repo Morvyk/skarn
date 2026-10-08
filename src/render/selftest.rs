@@ -151,7 +151,7 @@ fn f16_to_f32(half: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-fn default_render_node() -> Option<PathBuf> {
+pub(super) fn default_render_node() -> Option<PathBuf> {
     let default = PathBuf::from("/dev/dri/renderD128");
     if default.exists() {
         return Some(default);
@@ -3301,7 +3301,7 @@ fn sync_is_signaled(sync: &smithay::backend::renderer::sync::SyncPoint) -> bool 
         .unwrap_or(true)
 }
 
-fn create_renderer(path: &Path) -> Result<VulkanRenderer, Box<dyn Error>> {
+pub(super) fn create_renderer(path: &Path) -> Result<VulkanRenderer, Box<dyn Error>> {
     match DrmNode::from_path(path) {
         Ok(node) => match VulkanRenderer::new(&node) {
             Ok(renderer) => Ok(renderer),

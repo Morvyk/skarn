@@ -3,6 +3,7 @@
 //! Usage:
 //!   skarn                         run the compositor (from a TTY)
 //!   skarn --test-renderer [N]     render + read back a test frame on render node N (no KMS needed)
+//!   skarn --bench-renderer [...]  time the renderer on 4K scenes, offscreen (docs/PERFORMANCE.md)
 //!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
@@ -312,6 +313,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--bench-renderer") => match render::bench::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("renderer benchmark: FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("--ui-preview") => match preview_args(&args[1..]).and_then(|dir| ui::preview::run(dir.as_deref())) {
             Ok(dir) => {
                 eprintln!("ui preview: PASS (PNGs in {})", dir.display());
@@ -350,7 +358,7 @@ fn main() -> ExitCode {
         }
         Some("--help") | Some("-h") => {
             eprintln!(
-                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--bench-renderer [scenario|all] [--frames N] [--json out]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
             );
             eprintln!("       {}", backend::headless::USAGE);
             eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");
