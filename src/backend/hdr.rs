@@ -874,6 +874,16 @@ pub fn describe_state(state: &OutputColorState) -> String {
 /// Swapchain formats tried for HDR, best first.
 const HDR_FORMATS: &[Fourcc] = &[Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010];
 
+/// The swapchain formats to try for HDR, best first: FP16 first, or with `prefer_10bit` the 10-bit
+/// format PQ clients' buffers have.
+fn hdr_formats(prefer_10bit: bool) -> Vec<Fourcc> {
+    let mut formats = HDR_FORMATS.to_vec();
+    if prefer_10bit {
+        formats.sort_by_key(|code| *code != Fourcc::Abgr2101010);
+    }
+    formats
+}
+
 /// Whether `code` is one of the FP16 formats.
 pub fn is_fp16(code: Fourcc) -> bool {
     matches!(code, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f)
@@ -1014,7 +1024,7 @@ impl Skarn {
         let mut new_format: Option<(Fourcc, Vec<Modifier>)> = None;
         if format_change {
             let candidates: Vec<Fourcc> = if want_hdr {
-                HDR_FORMATS.to_vec()
+                hdr_formats(self.backend.options.hdr_10bit)
             } else {
                 vec![surface.color.sdr_format]
             };
@@ -1996,6 +2006,19 @@ mod tests {
         assert!(format_error_is_transient(&FrameError::DrmError(DrmError::DeviceInactive)));
         assert!(!format_error_is_transient(&FrameError::DrmError(DrmError::NoPlane)));
         assert_eq!(ColorChangeReason::Fallback.to_string(), "fallback");
+    }
+
+    #[test]
+    fn the_hdr_swapchain_is_fp16_unless_ten_bit_is_asked_for() {
+        assert_eq!(
+            hdr_formats(false),
+            vec![Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010]
+        );
+        // 10-bit first, the others behind it in their order.
+        assert_eq!(
+            hdr_formats(true),
+            vec![Fourcc::Abgr2101010, Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f]
+        );
     }
 
     #[test]

@@ -102,7 +102,7 @@ use upload::UploadBatch;
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
-pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
+pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, RenderTimes, ShadowParams, VulkanFrame};
 pub use gputime::GpuTiming;
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
@@ -247,6 +247,8 @@ pub struct VulkanRenderer {
     conversion_cache: Option<(ImageDescription, Conversion)>,
     /// What the frames since the last [`VulkanRenderer::take_stats`] drew.
     stats: RenderStats,
+    /// Where the CPU time of the frames went since `take_times`.
+    times: RenderTimes,
     /// How many times a frame or blur chain had to wait on the CPU for the GPU to free its slot
     /// (every slot of a full ring in flight): the no-stall promise of the blur, counted.
     blocked_waits: u64,
@@ -355,6 +357,7 @@ impl VulkanRenderer {
             output_color: OutputColorState::SDR,
             conversion_cache: None,
             stats: RenderStats::default(),
+            times: RenderTimes::default(),
             blocked_waits: 0,
             chain_timer: blur::pass::ChainTimer::new(
                 crate::effects::stats::timing_enabled() || gpu_timing != GpuTiming::Off,
@@ -464,6 +467,12 @@ impl VulkanRenderer {
         Ok(None)
     }
 
+    /// The global queue priority the queue has (`default` when none was granted), for logs and the
+    /// benchmark's header.
+    pub fn global_priority(&self) -> &'static str {
+        device::priority_name(self.device.global_priority)
+    }
+
     /// The DRM render node of the underlying physical device, if it exposes one.
     pub fn render_node(&self) -> Option<DrmNode> {
         self.device.render_node
@@ -509,6 +518,12 @@ impl VulkanRenderer {
     /// figures are that frame's: the measure of how much GPU work a frame cost.
     pub fn take_stats(&mut self) -> RenderStats {
         std::mem::take(&mut self.stats)
+    }
+
+    /// Where the frames' CPU time went since the last call (the stages of a frame, waits
+    /// apart), and starts counting anew. The backend takes it around one output's render.
+    pub fn take_times(&mut self) -> RenderTimes {
+        std::mem::take(&mut self.times)
     }
 
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
@@ -755,10 +770,13 @@ impl VulkanRenderer {
     /// starts recording.
     pub(crate) fn prepare_slot(&mut self, index: usize) -> Result<(), VulkanError> {
         let value = self.slots[index].value;
+        let waiting = std::time::Instant::now();
         if value > 0 && value > self.completed_value()? {
             self.blocked_waits += 1;
+            self.times.blocked += 1;
         }
         self.wait_timeline(value)?;
+        self.times.slot_wait += waiting.elapsed();
         let slot = &mut self.slots[index];
         let dev = &self.device.device;
         // SAFETY: the slot's previous submit has completed (timeline wait above).
@@ -796,7 +814,10 @@ impl VulkanRenderer {
                 }
             }
         }
-        sync.wait().map_err(|_| VulkanError::SyncInterrupted)
+        let waiting = std::time::Instant::now();
+        let waited = sync.wait().map_err(|_| VulkanError::SyncInterrupted);
+        self.times.sync_wait += waiting.elapsed();
+        waited
     }
 
     /// Imports a sync_file into a fresh binary semaphore (temporary import).
@@ -1023,7 +1044,9 @@ impl ImportDma for VulkanRenderer {
         }
         let entry = format::format_entry(format.code).ok_or(VulkanError::UnsupportedFormat(format.code))?;
         let planes = self.formats.planes(entry.vk, format.modifier);
+        let importing = std::time::Instant::now();
         let imported = dmabuf::import_dmabuf(&self.device, dmabuf, entry, planes, format::TEXTURE_USAGE)?;
+        self.times.import += importing.elapsed();
         let texture = VulkanTexture(Arc::new(TextureInner {
             device: self.device.clone(),
             retire: self.retire_tx.clone(),

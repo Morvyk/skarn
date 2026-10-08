@@ -408,6 +408,17 @@ impl Skarn {
             overlay = planes.overlay.len(),
             "planes available to the compositor"
         );
+        for (kind, list) in [("primary", &planes.primary), ("overlay", &planes.overlay)] {
+            for plane in list {
+                debug!(
+                    output = output_name,
+                    plane = kind,
+                    zpos = ?plane.zpos,
+                    formats = %describe_plane_formats(&plane.formats),
+                    "plane formats (the 10-bit and FP16 ones: format modifiers)"
+                );
+            }
+        }
         let fp16_plane = planes
             .primary
             .iter()
@@ -709,5 +720,62 @@ impl Skarn {
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);
         self.schedule_repaint_all();
+    }
+}
+
+/// The formats of a plane that matter for HDR, as `FOURCC: modifier modifier ...` (modifiers in
+/// decimal, as the other log lines write them), for the log: whether a game's 10-bit buffer has a place on the plane is read from it.
+fn describe_plane_formats(formats: &smithay::backend::allocator::format::FormatSet) -> String {
+    use smithay::backend::allocator::Fourcc;
+    let mut out = Vec::new();
+    for code in [
+        Fourcc::Xbgr2101010,
+        Fourcc::Abgr2101010,
+        Fourcc::Xrgb2101010,
+        Fourcc::Argb2101010,
+        Fourcc::Xbgr16161616f,
+        Fourcc::Abgr16161616f,
+        Fourcc::Xrgb8888,
+        Fourcc::Argb8888,
+    ] {
+        let mut modifiers: Vec<u64> = formats
+            .iter()
+            .filter(|format| format.code == code)
+            .map(|format| u64::from(format.modifier))
+            .collect();
+        if modifiers.is_empty() {
+            continue;
+        }
+        modifiers.sort_unstable();
+        let list: Vec<String> = modifiers.iter().map(u64::to_string).collect();
+        out.push(format!("{code}: {}", list.join(" ")));
+    }
+    if out.is_empty() {
+        "none of them".to_owned()
+    } else {
+        out.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod plane_format_tests {
+    use super::*;
+    use smithay::backend::allocator::{format::FormatSet, Format, Fourcc, Modifier};
+
+    #[test]
+    fn plane_formats_are_listed_for_the_hdr_ones_only() {
+        let formats: FormatSet = [
+            Format { code: Fourcc::Xbgr2101010, modifier: Modifier::Linear },
+            Format { code: Fourcc::Xbgr2101010, modifier: Modifier::from(0x0300_0000_0060_6014) },
+            Format { code: Fourcc::Abgr16161616f, modifier: Modifier::Linear },
+            Format { code: Fourcc::Nv12, modifier: Modifier::Linear },
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            describe_plane_formats(&formats),
+            "XB30: 0 216172782120099860; AB4H: 0"
+        );
+        assert_eq!(describe_plane_formats(&FormatSet::default()), "none of them");
     }
 }

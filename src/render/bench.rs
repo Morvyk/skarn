@@ -5,7 +5,13 @@
 //! skarn --bench-renderer [scenario ...|all] [--frames N] [--warmup N] [--scale S[,S..]]
 //!                        [--format hdr|sdr|both] [--passes] [--cpu-only] [--json out.json]
 //!                        [--check tests/perf/budgets.toml] [--node /dev/dri/renderD128] [--list]
+//! skarn --bench-renderer --hog SECONDS [--node ...]
 //! ```
+//!
+//! `--hog` is the other process of a shared GPU: it keeps the device busy with 4K blur chains for
+//! SECONDS, never waiting for one, as a game does with its frames. Run it beside a benchmark to see
+//! what the compositor's frames cost when the GPU is not theirs (`docs/PERFORMANCE.md`,
+//! "Sharing the GPU with a game").
 //!
 //! Each scenario is a scene of the kind a session draws (a windowed game and the bar, a desktop of
 //! six windows with blur, shadows and rounded corners, a cursor-only frame, ...), built from the
@@ -99,6 +105,10 @@ pub const SCENARIOS: &[(&str, &str)] = &[
         "the Alt+Tab switcher: 20 thumbnails over the dimmed desktop, selection moving",
     ),
     (
+        "k-browser-shm",
+        "a 2400x1522 shm window (a browser that paints in software) changing every frame + the floating bar",
+    ),
+    (
         "j-capture-a",
         "scenario a with a screen capture session copying every composited frame",
     ),
@@ -122,6 +132,8 @@ struct Options {
     json: Option<PathBuf>,
     check: Option<PathBuf>,
     node: Option<String>,
+    /// `--hog`: not a benchmark, a load for one: seconds of GPU work.
+    hog: Option<f64>,
 }
 
 fn parse(args: &[String]) -> Result<Option<Options>, String> {
@@ -136,6 +148,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         json: None,
         check: None,
         node: None,
+        hog: None,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -162,6 +175,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             "--json" => options.json = Some(value("a path")?.into()),
             "--check" => options.check = Some(value("a path")?.into()),
             "--node" => options.node = Some(value("a render node")?),
+            "--hog" => options.hog = Some(value("seconds")?.parse().map_err(|_| "bad --hog")?),
             "--list" => {
                 for (name, what) in SCENARIOS {
                     println!("{name:18} {what}");
@@ -829,6 +843,19 @@ impl Scene {
         Ok(scene)
     }
 
+    /// Scenario k: a browser that paints into a shared-memory pool, a window of 2400x1522 pixels
+    /// that changes completely every frame: its bytes are copied to the GPU each time.
+    fn browser_shm(env: &mut Env) -> Result<Scene, Box<dyn Error>> {
+        let mut scene = Scene::empty(Activity::Game);
+        scene.clear = Color32F::BLACK;
+        scene.layers.push(Scene::bar(env, true)?);
+        let rect = Rectangle::new((env.px(100.0), env.px(60.0)).into(), (2400, 1522).into());
+        scene
+            .layers
+            .push(layer(env, rect, XRGB, true, 1.0, 0.0, false, false)?);
+        Ok(scene)
+    }
+
     /// The desktop of scenario b: the bar, six windows (two translucent kitty with blur), the
     /// wallpaper.
     fn desktop(env: &mut Env, activity: Activity, blur: bool) -> Result<Scene, Box<dyn Error>> {
@@ -1161,6 +1188,7 @@ impl Scene {
 fn build(env: &mut Env, name: &str) -> Result<Scene, Box<dyn Error>> {
     Ok(match name {
         "a-game-windowed" | "j-capture-a" => Scene::game(env)?,
+        "k-browser-shm" => Scene::browser_shm(env)?,
         "b-desktop" => Scene::desktop(env, Activity::Typical, true)?.with_cursor(env)?,
         "b-desktop-full" => Scene::desktop(env, Activity::Redraw, true)?,
         "j-capture-b" => Scene::desktop(env, Activity::Typical, false)?.with_cursor(env)?,
@@ -1370,20 +1398,52 @@ fn violations(results: &[Measured], budgets: &Budgets) -> Vec<String> {
 }
 
 /// `skarn --bench-renderer`.
+/// The load of `--hog`: 4K blur chains (six passes, a 128 px radius) submitted one after the other
+/// for `seconds`, with no wait for any of them but the ring of frame slots filling up. Prints how
+/// many it got through: the share of the GPU the process had.
+fn hog(env: &mut Env, seconds: f64) -> Result<(), Box<dyn Error>> {
+    env.configure(true, 1.5);
+    env.renderer.set_gpu_timing(GpuTiming::Off);
+    let plan = BlurPlan::new(128.0, 6, env.scale);
+    let region = plan.input_region(env.full(), env.full()).ok_or("blur region off the output")?;
+    let mut images = env.renderer.blur_images(region.size, plan.levels)?;
+    env.renderer.set_output_color(blur::working_state(&env.color));
+    {
+        let mut target = env.renderer.bind(images.scene_mut())?;
+        let mut frame = env.renderer.render(&mut target, region.size, Transform::Normal)?;
+        frame.clear(Color32F::new(0.1, 0.1, 0.12, 1.0), &[Rectangle::from_size(region.size)])?;
+        let _ = frame.finish()?;
+    }
+    println!("hog: 4K blur chains of {}x{}, {} levels, for {seconds} s", region.size.w, region.size.h, plan.levels);
+    let start = Instant::now();
+    let mut chains = 0u64;
+    while start.elapsed().as_secs_f64() < seconds {
+        env.renderer.blur_chain(&images, &plan, region.size)?;
+        chains += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("hog: {chains} chains in {elapsed:.1} s = {:.0} per second", chains as f64 / elapsed);
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let Some(options) = parse(args)? else {
         return Ok(());
     };
     let (mut env, path) = Env::open(options.node.as_deref())?;
+    if let Some(seconds) = options.hog {
+        return hog(&mut env, seconds);
+    }
     env.renderer.set_gpu_timing(match (options.cpu_only, options.passes) {
         (true, _) => GpuTiming::Off,
         (false, true) => GpuTiming::Passes,
         (false, false) => GpuTiming::Total,
     });
     println!(
-        "renderer benchmark on {} ({})",
+        "renderer benchmark on {} ({}), queue priority {}",
         env.renderer.device_name(),
-        path.display()
+        path.display(),
+        env.renderer.global_priority()
     );
     println!(
         "{} frames after {} of warm-up, one frame at a time; ms per frame (gpu: everything the compositor submitted; cpu: build + render; lat: build + render + wait)",
@@ -1477,6 +1537,7 @@ mod tests {
             json: None,
             check: None,
             node: None,
+            hog: None,
         }
     }
 

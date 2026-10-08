@@ -48,7 +48,8 @@ use smithay::{
             solid::SolidColorRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
             texture::TextureRenderElement,
-            AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
+            AsRenderElements, Element, Id, Kind, RenderElement, RenderElementPresentationState,
+            RenderElementStates, RenderingReason, UnderlyingStorage,
         },
         utils::{CommitCounter, DamageSet, DamageSnapshot, OpaqueRegions},
         Color32F, ContextId, Frame, Texture,
@@ -696,7 +697,11 @@ pub(crate) fn named_cursor_placement(
 /// What decides whether the topmost client surface of `elements` can be scanned out: how many
 /// elements other than the pointer and padding are in front of it, and whether its pixels are in the
 /// output's encoding, it is rounded or translucent. `None` when the list has no client surface.
-pub fn scanout_check(elements: &[SkarnRenderElement], planes_allowed: bool) -> Option<super::pacing::ScanoutCheck> {
+pub fn scanout_check(
+    elements: &[SkarnRenderElement],
+    planes_allowed: bool,
+    states: &RenderElementStates,
+) -> Option<super::pacing::ScanoutCheck> {
     let mut above = 0;
     for element in elements {
         match element {
@@ -707,11 +712,79 @@ pub fn scanout_check(elements: &[SkarnRenderElement], planes_allowed: bool) -> O
                     passthrough: surface.is_passthrough(),
                     corner: surface.has_corner(),
                     alpha: surface.alpha(),
+                    verdict: plane_verdict(states, element.id()),
                 });
             }
             SkarnRenderElement::Pad(_) => {}
             other if other.kind() == Kind::Cursor => {}
             _ => above += 1,
+        }
+    }
+    None
+}
+
+/// What the DRM compositor said of the element when it was not put on the primary plane.
+fn plane_verdict(states: &RenderElementStates, id: &Id) -> super::pacing::PlaneVerdict {
+    use super::pacing::PlaneVerdict;
+    match states.states.get(id).map(|state| state.presentation_state) {
+        Some(RenderElementPresentationState::Rendering { reason: Some(RenderingReason::FormatUnsupported) }) => {
+            PlaneVerdict::Format
+        }
+        Some(RenderElementPresentationState::Rendering { reason: Some(RenderingReason::ScanoutFailed) }) => {
+            PlaneVerdict::Test
+        }
+        _ => PlaneVerdict::Unknown,
+    }
+}
+
+/// What a fullscreen window's buffer and colour were when it was not scanned out: the facts to
+/// read the refusal with, written to the log when they change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanoutFacts {
+    /// The buffer's fourcc, modifier and size, when it is a dma-buf.
+    pub buffer: Option<(String, u64, i32, i32)>,
+    /// The window's image description, and the output's.
+    pub source: String,
+    pub output: String,
+    /// Whether the window's pixels are in the output's encoding.
+    pub passthrough: bool,
+    /// The presentation state the DRM compositor gave it.
+    pub state: String,
+}
+
+/// The facts of the topmost client surface of `elements` (the one [`scanout_check`] looks at).
+pub fn scanout_facts(
+    elements: &[SkarnRenderElement],
+    renderer: &mut VulkanRenderer,
+    output: &OutputColorState,
+    states: &RenderElementStates,
+) -> Option<ScanoutFacts> {
+    for element in elements {
+        if let SkarnRenderElement::Surface(surface) = element {
+            if surface.kind() == Kind::Cursor {
+                continue;
+            }
+            let buffer = match surface.inner().underlying_storage(renderer) {
+                Some(UnderlyingStorage::Wayland(buffer)) => {
+                    smithay::wayland::dmabuf::get_dmabuf(buffer).ok().map(|dmabuf| {
+                        use smithay::backend::allocator::Buffer as _;
+                        let format = dmabuf.format();
+                        let size = dmabuf.size();
+                        (format!("{:?}", format.code), u64::from(format.modifier), size.w, size.h)
+                    })
+                }
+                _ => None,
+            };
+            return Some(ScanoutFacts {
+                buffer,
+                source: surface.source().to_string(),
+                output: output.description.to_string(),
+                passthrough: surface.is_passthrough(),
+                state: states
+                    .states
+                    .get(element.id())
+                    .map_or_else(|| "unknown".to_owned(), |state| format!("{:?}", state.presentation_state)),
+            });
         }
     }
     None
@@ -1376,6 +1449,34 @@ pub(crate) fn decoration_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_planes_verdict_is_read_from_the_presentation_state() {
+        use super::super::pacing::PlaneVerdict;
+        use smithay::backend::renderer::element::RenderElementState;
+        let id = Id::new();
+        let state = |presentation_state| {
+            let mut states = RenderElementStates { states: HashMap::new() };
+            states.states.insert(id.clone(), RenderElementState { visible_area: 1, presentation_state });
+            states
+        };
+        let rendering = |reason| RenderElementPresentationState::Rendering { reason };
+        assert_eq!(
+            plane_verdict(&state(rendering(Some(RenderingReason::FormatUnsupported))), &id),
+            PlaneVerdict::Format
+        );
+        assert_eq!(
+            plane_verdict(&state(rendering(Some(RenderingReason::ScanoutFailed))), &id),
+            PlaneVerdict::Test
+        );
+        assert_eq!(plane_verdict(&state(rendering(None)), &id), PlaneVerdict::Unknown);
+        assert_eq!(plane_verdict(&state(RenderElementPresentationState::ZeroCopy), &id), PlaneVerdict::Unknown);
+        // An element the frame did not list says nothing.
+        assert_eq!(
+            plane_verdict(&RenderElementStates { states: HashMap::new() }, &id),
+            PlaneVerdict::Unknown
+        );
+    }
 
     /// The built-in 24x24 arrow with its hotspot moved to `hotspot`.
     fn arrow(hotspot: (i32, i32)) -> CursorFrame {

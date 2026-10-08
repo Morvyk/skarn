@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::damage::{Primary, Wake};
+use crate::render::RenderTimes;
 
 /// The latest the render after a flip starts, as a fraction of a frame after the flip: time for
 /// the clients that answer the frame callbacks to commit before the render looks.
@@ -136,8 +137,15 @@ pub enum ScanoutRefusal {
     Colour,
     /// The window is clipped to rounded corners or drawn translucent.
     CornerOrOpacity,
-    /// Nothing above: the buffer, its format or modifier, or the plane was refused (a failed test
-    /// commit), or the frame is not the window alone.
+    /// The DRM compositor found the buffer's format (with its modifier) not among the primary
+    /// plane's: nothing was tested.
+    FormatUnsupported,
+    /// The format is the plane's, and the kernel's test commit with the buffer on the plane failed
+    /// (the driver refuses this combination: the buffer with the swapchain's format on the
+    /// connector, a size, a modifier, a colour setting).
+    TestFailed,
+    /// Nothing above and nothing known of why: the buffer could not be a framebuffer, or the frame
+    /// is not the window alone.
     PlaneRefused,
 }
 
@@ -149,9 +157,23 @@ impl ScanoutRefusal {
             ScanoutRefusal::Covered => "covered",
             ScanoutRefusal::Colour => "colour-conversion",
             ScanoutRefusal::CornerOrOpacity => "corner-or-opacity",
+            ScanoutRefusal::FormatUnsupported => "plane-format-unsupported",
+            ScanoutRefusal::TestFailed => "plane-test-failed",
             ScanoutRefusal::PlaneRefused => "plane-refused",
         }
     }
+}
+
+/// What the DRM compositor said of the topmost surface when it did not take the primary plane
+/// (`RenderingReason` of its presentation state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneVerdict {
+    /// No reason given: it did not get as far as a test.
+    Unknown,
+    /// The format and modifier are not the plane's.
+    Format,
+    /// The test commit failed.
+    Test,
 }
 
 /// What is known of the topmost client surface of a fullscreen output's list.
@@ -166,6 +188,8 @@ pub struct ScanoutCheck {
     /// The surface is clipped to rounded corners.
     pub corner: bool,
     pub alpha: f32,
+    /// What the DRM compositor said of the surface.
+    pub verdict: PlaneVerdict,
 }
 
 /// The first reason found why a fullscreen window is not scanned out, in the order of how often it
@@ -180,7 +204,11 @@ pub fn scanout_refusal(check: &ScanoutCheck) -> ScanoutRefusal {
     } else if check.corner || check.alpha < 1.0 {
         ScanoutRefusal::CornerOrOpacity
     } else {
-        ScanoutRefusal::PlaneRefused
+        match check.verdict {
+            PlaneVerdict::Format => ScanoutRefusal::FormatUnsupported,
+            PlaneVerdict::Test => ScanoutRefusal::TestFailed,
+            PlaneVerdict::Unknown => ScanoutRefusal::PlaneRefused,
+        }
     }
 }
 
@@ -244,6 +272,58 @@ pub struct RenderNote {
     pub scanout: Option<ScanoutRefusal>,
     /// From the render's timer to the committed frame.
     pub cost: Duration,
+    /// Where it went.
+    pub stages: Stages,
+}
+
+/// A render that took longer than this is written to the log with its stages as it happens
+/// (`skarn::frames`), at most [`SLOW_RENDER_EVERY`] apart: the summary averages the stall away.
+pub const SLOW_RENDER: Duration = Duration::from_millis(3);
+pub const SLOW_RENDER_EVERY: Duration = Duration::from_millis(250);
+
+impl Stages {
+    /// The stages as a log line, in ms.
+    pub fn describe(&self) -> String {
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let r = &self.renderer;
+        format!(
+            "before {:.2} elements {:.2} blur {:.2} compose {:.2} (renderer {:.2}: housekeeping {:.2} slot-wait {:.2} \
+             submit {:.2} export {:.2} sync-wait {:.2} import {:.2}) queue {:.2} after {:.2}",
+            ms(self.before),
+            ms(self.elements),
+            ms(self.blur),
+            ms(self.compose),
+            ms(r.frame),
+            ms(r.housekeeping),
+            ms(r.slot_wait),
+            ms(r.submit),
+            ms(r.export),
+            ms(r.sync_wait),
+            ms(r.import),
+            ms(self.queue),
+            ms(self.after),
+        )
+    }
+}
+
+/// The stages of a render, in the order they run, for the summary.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stages {
+    /// From the render's timer to the start of the render: the commit-timing barriers, the
+    /// pointer's image.
+    pub before: Duration,
+    /// The pointer, the element lists and the panel's scene.
+    pub elements: Duration,
+    /// The blur jobs (CPU side, their GPU work is recorded and submitted here too).
+    pub blur: Duration,
+    /// `DrmCompositor::render_frame`: plane assignment with its test commits, and the renderer.
+    pub compose: Duration,
+    /// `DrmCompositor::queue_frame`: the atomic commit.
+    pub queue: Duration,
+    /// Everything after the frame is queued: damage accounting, feedback.
+    pub after: Duration,
+    /// What the renderer's stages inside `compose` (and the blur) took.
+    pub renderer: RenderTimes,
 }
 
 /// The counters of one output's current window of the summary.
@@ -268,7 +348,9 @@ pub struct FrameRates {
     cost_total: Duration,
     cost_max: Duration,
     refusals: [u64; 6],
-    scanout_refusals: [u64; 5],
+    scanout_refusals: [u64; 7],
+    stages: Stages,
+    stages_max: Stages,
     after_flip: u64,
     /// When a repaint was first asked for since the last render started (`None`: none waits).
     requested: Option<Instant>,
@@ -308,6 +390,7 @@ impl FrameRates {
         self.frames += 1;
         self.cost_total += note.cost;
         self.cost_max = self.cost_max.max(note.cost);
+        self.add_stages(&note.stages);
         if note.cursor_plane {
             self.cursor_plane_frames += 1;
             if note.primary != Primary::Painted {
@@ -326,6 +409,69 @@ impl FrameRates {
                 self.refusals[reason as usize] += 1;
             }
         }
+    }
+
+    fn add_stages(&mut self, stages: &Stages) {
+        let (total, max) = (&mut self.stages, &mut self.stages_max);
+        total.before += stages.before;
+        total.elements += stages.elements;
+        total.blur += stages.blur;
+        total.compose += stages.compose;
+        total.queue += stages.queue;
+        total.after += stages.after;
+        total.renderer.add(&stages.renderer);
+        max.before = max.before.max(stages.before);
+        max.elements = max.elements.max(stages.elements);
+        max.blur = max.blur.max(stages.blur);
+        max.compose = max.compose.max(stages.compose);
+        max.queue = max.queue.max(stages.queue);
+        max.after = max.after.max(stages.after);
+        let (m, s) = (&mut max.renderer, &stages.renderer);
+        m.slot_wait = m.slot_wait.max(s.slot_wait);
+        m.submit = m.submit.max(s.submit);
+        m.export = m.export.max(s.export);
+        m.sync_wait = m.sync_wait.max(s.sync_wait);
+        m.import = m.import.max(s.import);
+        m.frame = m.frame.max(s.frame);
+    }
+
+    /// The stages part of the summary: the average of each stage per queued frame, and the
+    /// longest the ones that wait took.
+    fn stages_line(&self) -> String {
+        let frames = self.frames.max(1) as f64;
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let avg = |duration: Duration| ms(duration) / frames;
+        let (s, m) = (&self.stages, &self.stages_max);
+        let r = &s.renderer;
+        let renderer_frames = r.frames.max(1) as f64;
+        format!(
+            "stages avg ms: before {:.2} elements {:.2} blur {:.2} compose {:.2} (renderer {:.2}: housekeeping {:.2} submit {:.2} \
+             export {:.2} slot-wait {:.2} sync-wait {:.2} import {:.2}; {} slot waits on a busy GPU) queue {:.2} after {:.2}; \
+             max ms: before {:.2} elements {:.2} compose {:.2} queue {:.2} submit {:.2} export {:.2} slot-wait {:.2} sync-wait {:.2} import {:.2}",
+            avg(s.before),
+            avg(s.elements),
+            avg(s.blur),
+            avg(s.compose),
+            ms(r.frame) / renderer_frames,
+            ms(r.housekeeping) / renderer_frames,
+            ms(r.submit) / renderer_frames,
+            ms(r.export) / renderer_frames,
+            ms(r.slot_wait) / renderer_frames,
+            ms(r.sync_wait) / renderer_frames,
+            ms(r.import) / renderer_frames,
+            r.blocked,
+            avg(s.queue),
+            avg(s.after),
+            ms(m.before),
+            ms(m.elements),
+            ms(m.compose),
+            ms(m.queue),
+            ms(m.renderer.submit),
+            ms(m.renderer.export),
+            ms(m.renderer.slot_wait),
+            ms(m.renderer.sync_wait),
+            ms(m.renderer.import),
+        )
     }
 
     /// A render found a flip in flight and left the frame to the one after it.
@@ -394,6 +540,8 @@ impl FrameRates {
             ScanoutRefusal::Covered,
             ScanoutRefusal::Colour,
             ScanoutRefusal::CornerOrOpacity,
+            ScanoutRefusal::FormatUnsupported,
+            ScanoutRefusal::TestFailed,
             ScanoutRefusal::PlaneRefused,
         ]
         .into_iter()
@@ -405,7 +553,7 @@ impl FrameRates {
              {:.0} cursor-plane frames/s ({:.0} cursor-plane-only), {:.0} primary frames/s, {} pointer frames, \
              {:.0} motion events/s, flip interval avg {:.2} max {:.2} ms, {} late, {} throttled vblanks, \
              render cost avg {:.2} max {:.2} ms, longest wait for a repaint {:.2} ms, longest flight {:.2} ms, \
-             pointer off the plane: {}, fullscreen window composited: {}",
+             pointer off the plane: {}, fullscreen window composited: {}; {}",
             per_second(self.flips),
             f64::from(refresh_mhz) / 1000.0,
             per_second(self.renders),
@@ -427,6 +575,7 @@ impl FrameRates {
             ms(self.flight_max),
             if reasons.is_empty() { "none".to_owned() } else { reasons.join(" ") },
             if composited.is_empty() { "none".to_owned() } else { composited.join(" ") },
+            self.stages_line(),
         );
         // The next window starts with the next event; the flip that closes this one is the
         // first interval of the next.
@@ -557,8 +706,23 @@ mod tests {
             passthrough: true,
             corner: false,
             alpha: 1.0,
+            verdict: PlaneVerdict::Unknown,
         };
         assert_eq!(scanout_refusal(&check), ScanoutRefusal::PlaneRefused);
+        // What the DRM compositor said tells the two apart: no test was made, or the test failed.
+        assert_eq!(
+            scanout_refusal(&ScanoutCheck { verdict: PlaneVerdict::Format, ..check }),
+            ScanoutRefusal::FormatUnsupported
+        );
+        assert_eq!(
+            scanout_refusal(&ScanoutCheck { verdict: PlaneVerdict::Test, ..check }),
+            ScanoutRefusal::TestFailed
+        );
+        // But not before the reasons Skarn knows: a colour conversion is no plane's fault.
+        assert_eq!(
+            scanout_refusal(&ScanoutCheck { verdict: PlaneVerdict::Test, passthrough: false, ..check }),
+            ScanoutRefusal::Colour
+        );
         assert_eq!(scanout_refusal(&ScanoutCheck { above: 2, ..check }), ScanoutRefusal::Covered);
         assert_eq!(scanout_refusal(&ScanoutCheck { passthrough: false, ..check }), ScanoutRefusal::Colour);
         assert_eq!(scanout_refusal(&ScanoutCheck { corner: true, ..check }), ScanoutRefusal::CornerOrOpacity);
@@ -617,7 +781,42 @@ mod tests {
             refusal: (!cursor_plane).then_some(CursorRefusal::SizeNotExact),
             scanout: None,
             cost: Duration::from_micros(1500),
+            stages: Stages::default(),
         }
+    }
+
+    #[test]
+    fn the_summary_says_where_a_render_spent_its_time() {
+        let start = Instant::now();
+        let mut rates = FrameRates::default();
+        let stages = Stages {
+            before: Duration::from_micros(100),
+            elements: Duration::from_micros(300),
+            compose: Duration::from_micros(7000),
+            queue: Duration::from_micros(2000),
+            renderer: RenderTimes {
+                frames: 1,
+                blocked: 1,
+                submit: Duration::from_micros(40),
+                slot_wait: Duration::from_micros(6000),
+                frame: Duration::from_micros(6500),
+                ..RenderTimes::default()
+            },
+            ..Stages::default()
+        };
+        let note = RenderNote { stages, ..rendered(true, Primary::Untouched) };
+        rates.render(start, &note);
+        rates.render(start + Duration::from_millis(10), &note);
+        let line = rates
+            .take_summary(start + Duration::from_secs(2), "DP-1", 240_016)
+            .expect("a second passed");
+        assert!(
+            line.contains("stages avg ms: before 0.10 elements 0.30 blur 0.00 compose 7.00 (renderer 6.50:"),
+            "{line}"
+        );
+        assert!(line.contains("slot-wait 6.00"), "{line}");
+        assert!(line.contains("2 slot waits on a busy GPU) queue 2.00"), "{line}");
+        assert!(line.contains("max ms: before 0.10 elements 0.30 compose 7.00 queue 2.00 submit 0.04"), "{line}");
     }
 
     #[test]
@@ -642,7 +841,7 @@ mod tests {
         assert!(line.contains("0 late"), "{line}");
         assert!(line.contains("render cost avg 1.50 max 1.50 ms"), "{line}");
         assert!(
-            line.ends_with("pointer off the plane: size-not-exact=1, fullscreen window composited: none"),
+            line.contains("pointer off the plane: size-not-exact=1, fullscreen window composited: none; stages avg ms:"),
             "{line}"
         );
         assert!(line.contains("longest wait for a repaint 0.00 ms, longest flight 0.00 ms"), "{line}");
