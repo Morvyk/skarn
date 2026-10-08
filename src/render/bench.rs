@@ -192,7 +192,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
 
 /// One scenario at one output configuration, after its frames.
 #[derive(Debug, Default)]
-pub struct Result_ {
+pub struct Measured {
     pub scenario: String,
     pub hdr: bool,
     pub scale: f64,
@@ -244,7 +244,7 @@ fn quantiles(values: &[u64]) -> Quantiles {
     }
 }
 
-impl Result_ {
+impl Measured {
     pub fn key(&self) -> String {
         format!(
             "{}/{}/{}",
@@ -296,7 +296,7 @@ fn print_header() {
     );
 }
 
-fn print_row(r: &Result_) {
+fn print_row(r: &Measured) {
     let (gpu, cpu, lat) = (quantiles(&r.gpu_ns), quantiles(&r.cpu_ns()), quantiles(&r.latency_ns));
     println!(
         "{:<17} {:<4} {:>5} | {:>6.3} {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} | {:>6.3} | {:>5.1} {:>6.2} {:>4.1} {:>5}",
@@ -1162,7 +1162,7 @@ fn build(env: &mut Env, name: &str) -> Result<Scene, Box<dyn Error>> {
 // ---- running ------------------------------------------------------------------------------
 
 /// Renders `options.frames` frames of `name` and collects the figures.
-fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_, Box<dyn Error>> {
+fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Measured, Box<dyn Error>> {
     let mut scene = build(env, name)?;
     let format = env.target_format();
     let mut target = env.renderer.create_buffer(format, (env.size.w, env.size.h).into())?;
@@ -1179,11 +1179,11 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
     };
     let mut capture_tracker = OutputDamageTracker::new(env.size, Scale::from(env.scale), Transform::Normal);
     let redraw = scene.activity == Activity::Redraw;
-    let mut result = Result_ {
+    let mut result = Measured {
         scenario: name.to_owned(),
         hdr: env.hdr,
         scale: env.scale,
-        ..Result_::default()
+        ..Measured::default()
     };
     let mut pass_sum = [0u64; 6];
     let mut pass_frames = 0u64;
@@ -1320,7 +1320,7 @@ struct Budget {
 }
 
 /// The lines naming budgets the results break; empty when all hold.
-fn violations(results: &[Result_], budgets: &Budgets) -> Vec<String> {
+fn violations(results: &[Measured], budgets: &Budgets) -> Vec<String> {
     // `SKARN_PERF_SLACK=3` for a GPU or CPU slower than the reference machine's.
     let slack = std::env::var("SKARN_PERF_SLACK")
         .ok()
@@ -1389,7 +1389,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     if let Some(path) = &options.json {
-        let rows: Vec<_> = results.iter().map(Result_::json).collect();
+        let rows: Vec<_> = results.iter().map(Measured::json).collect();
         let doc = serde_json::json!({"device": env.renderer.device_name(), "frames": options.frames, "results": rows});
         std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
     }
@@ -1427,7 +1427,7 @@ mod tests {
         }
     }
 
-    fn measure(name: &str, hdr: bool, frames: usize) -> Result_ {
+    fn measure(name: &str, hdr: bool, frames: usize) -> Measured {
         let (mut env, _) = Env::open(None).expect("a Vulkan device on a render node");
         env.renderer.set_gpu_timing(GpuTiming::Total);
         env.configure(hdr, 1.5);
