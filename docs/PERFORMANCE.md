@@ -193,8 +193,8 @@ DEBUG skarn::frames: HEADLESS-1: 241 flips/s of 240.0 Hz, 240 renders/s (0 empty
   flip interval avg 4.19 max 4.19 ms, 0 late, 0 throttled vblanks, render cost avg 0.06 max 0.55 ms, ...
 ```
 
-That is the whole path (element list with the decorations and the panel off, padding, damage tracking, the renderer,
-the frame callbacks): **0.06 ms of CPU and 0.005 ms of GPU per frame at 240 frames a second**, every flip on time. (The
+That is the whole path (the element list, padding, damage tracking, the renderer, the frame callbacks; this
+session has no panel): **0.06 ms of CPU and 0.005 ms of GPU per frame at 240 frames a second**, every flip on time. (The
 first second of a session shows a render cost max of 134 ms: loading fonts and the first window's textures.) DMG-3b
 (`damage.rs`) does the same for a client patching 16x16 pixels of an 800x600 window at 60 Hz: GPU p50 0.004 ms,
 render cost avg 0.17 ms.

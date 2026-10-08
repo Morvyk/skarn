@@ -1,8 +1,9 @@
 //! GPU time of the compositor's own frames: Vulkan timestamp queries around every frame
 //! ([`GpuTimer`]), the `skarn::gpu` log and the samples the benchmark reads.
 //!
-//! Off by default, and then nothing of it touches Vulkan: no query pool, no extra command, one
-//! `Option` test per frame and per draw. `RUST_LOG=skarn::gpu=debug` (or `SKARN_GPU_TIMING=1`)
+//! Off by default (the default log filter holds `skarn::gpu` at `info`), and then nothing of it
+//! touches Vulkan: no query pool, no extra command, one `Option` test per frame and per draw.
+//! `RUST_LOG=skarn::gpu=debug` (or `skarn=debug`, or `SKARN_GPU_TIMING=1`)
 //! brackets each frame with two timestamps; `RUST_LOG=skarn::gpu=trace` (or
 //! `SKARN_GPU_TIMING=passes`) also writes one whenever the kind of draw changes, which splits
 //! the frame's time per pass (clear, solid, texture, shadow, backdrop) at the price of a pipeline

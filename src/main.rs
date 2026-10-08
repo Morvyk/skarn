@@ -60,8 +60,9 @@ use std::{path::PathBuf, process::ExitCode};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
-/// The log filter used when `RUST_LOG` is unset.
-const DEFAULT_LOG_FILTER: &str = "info,skarn=debug";
+/// The log filter used when `RUST_LOG` is unset. `skarn::gpu` is held back: its debug level turns the
+/// GPU timestamps on (`render/gputime.rs`), which a session does not need unless asked.
+const DEFAULT_LOG_FILTER: &str = "info,skarn=debug,skarn::gpu=info";
 
 /// The filter for `RUST_LOG = rust_log` (`None` when unset or empty): the parsed directives,
 /// or the default plus a warning to log once the subscriber exists when they do not parse.
@@ -398,6 +399,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_filter_leaves_the_gpu_timestamps_off() {
+        assert!(DEFAULT_LOG_FILTER.contains("skarn::gpu=info"));
+    }
 
     #[test]
     fn malformed_rust_log_falls_back_with_a_warning() {
