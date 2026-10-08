@@ -1,4 +1,166 @@
 # Budgets for `skarn --bench-renderer --check tests/perf/budgets.toml` and
-# `cargo test --release -- --ignored perf_` (docs/PERFORMANCE.md).
+# `cargo test --release -- --ignored perf_` (docs/PERFORMANCE.md, "Guards").
+#
+# The 95th percentiles a scenario of the benchmark may not exceed, in ms per frame, on the reference
+# machine (RTX 5090, driver 615, Ryzen 9 9950X3D). Each is a few times the worst 95th percentile of
+# three runs, so a busy machine does not break them and a real regression (an allocation per frame,
+# a pass drawn twice, a blur chain per cursor move) does. `SKARN_PERF_SLACK=3` multiplies them for a
+# slower GPU. The key is scenario/format/scale as `--bench-renderer` prints it.
+
 [budget."a-game-windowed/hdr/1.5"]
-gpu_p95_ms = 0.4
+gpu_p95_ms = 0.20
+cpu_p95_ms = 0.45
+latency_p95_ms = 0.60
+
+[budget."a-game-windowed/sdr/1.5"]
+gpu_p95_ms = 0.13
+cpu_p95_ms = 0.50
+latency_p95_ms = 0.70
+
+[budget."b-desktop/hdr/1.5"]
+gpu_p95_ms = 0.20
+cpu_p95_ms = 1.10
+latency_p95_ms = 0.95
+
+[budget."b-desktop/sdr/1.5"]
+gpu_p95_ms = 0.19
+cpu_p95_ms = 0.85
+latency_p95_ms = 0.95
+
+[budget."b-desktop-full/hdr/1.5"]
+gpu_p95_ms = 0.91
+cpu_p95_ms = 1.25
+latency_p95_ms = 2.05
+
+[budget."b-desktop-full/sdr/1.5"]
+gpu_p95_ms = 0.78
+cpu_p95_ms = 1.60
+latency_p95_ms = 1.95
+
+[budget."c-cursor/hdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.30
+
+[budget."c-cursor/sdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.25
+latency_p95_ms = 0.35
+
+[budget."d-idle/hdr/1.5"]
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.30
+
+[budget."d-idle/sdr/1.5"]
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.30
+
+[budget."e-blur-video/hdr/1.5"]
+gpu_p95_ms = 0.38
+cpu_p95_ms = 0.80
+latency_p95_ms = 1.15
+
+[budget."e-blur-video/sdr/1.5"]
+gpu_p95_ms = 0.28
+cpu_p95_ms = 0.65
+latency_p95_ms = 0.90
+
+[budget."f-hdr-mix/hdr/1.5"]
+gpu_p95_ms = 0.22
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.65
+
+[budget."f-hdr-mix/sdr/1.5"]
+gpu_p95_ms = 0.14
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.50
+
+[budget."g-popup/hdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.30
+
+[budget."g-popup/sdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.20
+latency_p95_ms = 0.30
+
+[budget."h-worst/hdr/1.5"]
+gpu_p95_ms = 0.87
+cpu_p95_ms = 0.25
+latency_p95_ms = 1.80
+
+[budget."h-worst/sdr/1.5"]
+gpu_p95_ms = 0.51
+cpu_p95_ms = 0.35
+latency_p95_ms = 1.25
+
+[budget."i-switcher/hdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.65
+latency_p95_ms = 0.70
+
+[budget."i-switcher/sdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.75
+latency_p95_ms = 0.75
+
+[budget."j-capture-a/hdr/1.5"]
+gpu_p95_ms = 0.20
+cpu_p95_ms = 0.55
+latency_p95_ms = 0.85
+
+[budget."j-capture-a/sdr/1.5"]
+gpu_p95_ms = 0.13
+cpu_p95_ms = 0.50
+latency_p95_ms = 0.70
+
+[budget."j-capture-b/hdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.25
+latency_p95_ms = 0.40
+
+[budget."j-capture-b/sdr/1.5"]
+gpu_p95_ms = 0.05
+cpu_p95_ms = 0.25
+latency_p95_ms = 0.35
+
+[budget."a-game-windowed/hdr/2"]
+gpu_p95_ms = 0.22
+cpu_p95_ms = 0.50
+latency_p95_ms = 0.70
+
+[budget."a-game-windowed/sdr/2"]
+gpu_p95_ms = 0.15
+cpu_p95_ms = 0.25
+latency_p95_ms = 0.50
+
+[budget."b-desktop/hdr/2"]
+gpu_p95_ms = 0.30
+cpu_p95_ms = 0.60
+latency_p95_ms = 0.90
+
+[budget."b-desktop/sdr/2"]
+gpu_p95_ms = 0.28
+cpu_p95_ms = 1.05
+latency_p95_ms = 1.10
+
+[budget."b-desktop-full/hdr/2"]
+gpu_p95_ms = 1.37
+cpu_p95_ms = 1.60
+latency_p95_ms = 2.90
+
+[budget."b-desktop-full/sdr/2"]
+gpu_p95_ms = 1.27
+cpu_p95_ms = 1.35
+latency_p95_ms = 2.70
+
+[budget."h-worst/hdr/2"]
+gpu_p95_ms = 0.77
+cpu_p95_ms = 0.25
+latency_p95_ms = 1.60
+
+[budget."h-worst/sdr/2"]
+gpu_p95_ms = 0.44
+cpu_p95_ms = 0.25
+latency_p95_ms = 1.05

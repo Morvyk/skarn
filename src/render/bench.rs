@@ -67,18 +67,45 @@ const DEFAULT_WARMUP: usize = 60;
 
 /// Every scenario, in the order `all` runs them.
 pub const SCENARIOS: &[(&str, &str)] = &[
-    ("a-game-windowed", "a fullscreen-size opaque dma-buf window changing every frame + the floating bar"),
-    ("b-desktop", "6 overlapping windows (2 blurred kitty, browser with video, dolphin, editor), bar, cursor: typical frame"),
-    ("b-desktop-full", "the same desktop with every pixel redrawn (workspace switch, first frame)"),
+    (
+        "a-game-windowed",
+        "a fullscreen-size opaque dma-buf window changing every frame + the floating bar",
+    ),
+    (
+        "b-desktop",
+        "6 overlapping windows (2 blurred kitty, browser with video, dolphin, editor), bar, cursor: typical frame",
+    ),
+    (
+        "b-desktop-full",
+        "the same desktop with every pixel redrawn (workspace switch, first frame)",
+    ),
     ("c-cursor", "the desktop, only the composited cursor moves"),
     ("d-idle", "the desktop, nothing changes"),
-    ("e-blur-video", "a blurred window and the bar over a fullscreen video: a blur chain every frame"),
-    ("f-hdr-mix", "a PQ client, an scRGB client and SDR clients on one output"),
-    ("g-popup", "the desktop with a panel popup (shadow, rounded) animating over the windows"),
+    (
+        "e-blur-video",
+        "a blurred window and the bar over a fullscreen video: a blur chain every frame",
+    ),
+    (
+        "f-hdr-mix",
+        "a PQ client, an scRGB client and SDR clients on one output",
+    ),
+    (
+        "g-popup",
+        "the desktop with a panel popup (shadow, rounded) animating over the windows",
+    ),
     ("h-worst", "8 overlapping windows, each changing fully every frame"),
-    ("i-switcher", "the Alt+Tab switcher: 20 thumbnails over the dimmed desktop, selection moving"),
-    ("j-capture-a", "scenario a with a screen capture session copying every composited frame"),
-    ("j-capture-b", "scenario b with a screen capture session copying every composited frame"),
+    (
+        "i-switcher",
+        "the Alt+Tab switcher: 20 thumbnails over the dimmed desktop, selection moving",
+    ),
+    (
+        "j-capture-a",
+        "scenario a with a screen capture session copying every composited frame",
+    ),
+    (
+        "j-capture-b",
+        "scenario b with a screen capture session copying every composited frame",
+    ),
 ];
 
 /// What `--bench-renderer` was asked for.
@@ -219,7 +246,12 @@ fn quantiles(values: &[u64]) -> Quantiles {
 
 impl Result_ {
     pub fn key(&self) -> String {
-        format!("{}/{}/{}", self.scenario, if self.hdr { "hdr" } else { "sdr" }, self.scale)
+        format!(
+            "{}/{}/{}",
+            self.scenario,
+            if self.hdr { "hdr" } else { "sdr" },
+            self.scale
+        )
     }
 
     fn cpu_ns(&self) -> Vec<u64> {
@@ -287,7 +319,11 @@ fn print_row(r: &Result_) {
         r.drawn
     );
     if r.first_ns > 500_000 {
-        println!("{:<28}   first frame {:.2} ms (pipelines of the format, first uploads)", "", r.first_ns as f64 / 1e6);
+        println!(
+            "{:<28}   first frame {:.2} ms (pipelines of the format, first uploads)",
+            "",
+            r.first_ns as f64 / 1e6
+        );
     }
     if let Some(p) = r.pass_ns {
         println!(
@@ -302,7 +338,6 @@ fn print_row(r: &Result_) {
         );
     }
 }
-
 
 /// A point of the output.
 fn pt(x: i32, y: i32) -> smithay::utils::Point<i32, Physical> {
@@ -409,11 +444,20 @@ struct Client {
 }
 
 impl Client {
-    fn new(env: &mut Env, size: Size<i32, Physical>, fourcc: Fourcc, shm: bool, alpha: f32) -> Result<Client, Box<dyn Error>> {
+    fn new(
+        env: &mut Env,
+        size: Size<i32, Physical>,
+        fourcc: Fourcc,
+        shm: bool,
+        alpha: f32,
+    ) -> Result<Client, Box<dyn Error>> {
         let size: Size<i32, BufferCoord> = (size.w, size.h).into();
         let (texture, backing) = if shm {
             let bytes = vec![0u8; size.w as usize * size.h as usize * 4];
-            (env.renderer.import_memory(&bytes, fourcc, size, false)?, Backing::Shm(bytes))
+            (
+                env.renderer.import_memory(&bytes, fourcc, size, false)?,
+                Backing::Shm(bytes),
+            )
         } else if let Some(dmabuf) = allocate_dmabuf(env, size, fourcc) {
             (env.renderer.import_dmabuf(&dmabuf, None)?, Backing::Dmabuf(dmabuf))
         } else {
@@ -433,11 +477,19 @@ impl Client {
 
     /// Changes `region` of the content, as the client's next frame; the colour follows `phase`.
     /// Returns the CPU time of the compositor's upload (shm clients).
-    fn paint(&mut self, env: &mut Env, region: Rectangle<i32, BufferCoord>, phase: u32) -> Result<Duration, Box<dyn Error>> {
+    fn paint(
+        &mut self,
+        env: &mut Env,
+        region: Rectangle<i32, BufferCoord>,
+        phase: u32,
+    ) -> Result<Duration, Box<dyn Error>> {
         let shade = |k: u32| 0.15 + 0.7 * (((phase.wrapping_mul(7) + k * 37) % 100) as f32 / 100.0);
         let a = self.alpha;
         let color = Color32F::new(shade(1) * a, shade(2) * a, shade(3) * a, a);
-        let rect = Rectangle::<i32, Physical>::new((region.loc.x, region.loc.y).into(), (region.size.w, region.size.h).into());
+        let rect = Rectangle::<i32, Physical>::new(
+            (region.loc.x, region.loc.y).into(),
+            (region.size.w, region.size.h).into(),
+        );
         let size: Size<i32, Physical> = (self.size.w, self.size.h).into();
         let mut upload = Duration::ZERO;
         match &mut self.backing {
@@ -480,8 +532,14 @@ impl Client {
     }
 
     fn element(&self, env: &Env, rect: Rectangle<i32, Physical>, opaque: bool) -> PhysicalTexture {
-        PhysicalTexture::new(self.id.clone(), env.renderer.context_id(), self.texture.clone(), rect, opaque)
-            .with_damage(self.damage.snapshot())
+        PhysicalTexture::new(
+            self.id.clone(),
+            env.renderer.context_id(),
+            self.texture.clone(),
+            rect,
+            opaque,
+        )
+        .with_damage(self.damage.snapshot())
     }
 }
 
@@ -497,7 +555,9 @@ fn allocate_dmabuf(env: &mut Env, size: Size<i32, BufferCoord>, fourcc: Fourcc) 
         return None;
     }
     let mut allocator = GbmAllocator::new(env.gbm.clone(), GbmBufferFlags::RENDERING);
-    let buffer = allocator.create_buffer(size.w as u32, size.h as u32, fourcc, &modifiers).ok()?;
+    let buffer = allocator
+        .create_buffer(size.w as u32, size.h as u32, fourcc, &modifiers)
+        .ok()?;
     smithay::backend::allocator::dmabuf::AsDmabuf::export(&buffer).ok()
 }
 
@@ -536,7 +596,9 @@ struct BlurJob {
 impl BlurJob {
     fn new(env: &mut Env, shape: Rectangle<i32, Physical>) -> Result<BlurJob, Box<dyn Error>> {
         let plan = BlurPlan::new(12.0, 3, env.scale);
-        let region = plan.input_region(shape, env.full()).ok_or("blur region off the output")?;
+        let region = plan
+            .input_region(shape, env.full())
+            .ok_or("blur region off the output")?;
         let images = env.renderer.blur_images(region.size, plan.levels)?;
         Ok(BlurJob {
             images,
@@ -589,9 +651,15 @@ impl BlurJob {
             let mut frame = env.renderer.render(&mut target, alloc, Transform::Normal)?;
             frame.clear(Color32F::new(0.1, 0.1, 0.12, 1.0), &relative)?;
             for layer in beneath.iter().rev() {
-                let Some(part) = layer.rect.intersection(region) else { continue };
+                let Some(part) = layer.rect.intersection(region) else {
+                    continue;
+                };
                 let src = Rectangle::<f64, BufferCoord>::new(
-                    ((part.loc.x - layer.rect.loc.x) as f64, (part.loc.y - layer.rect.loc.y) as f64).into(),
+                    (
+                        (part.loc.x - layer.rect.loc.x) as f64,
+                        (part.loc.y - layer.rect.loc.y) as f64,
+                    )
+                        .into(),
                     (f64::from(part.size.w), f64::from(part.size.h)).into(),
                 );
                 let dst = Rectangle::new(part.loc - region.loc, part.size);
@@ -620,7 +688,12 @@ impl BlurJob {
         } else {
             let grown: Vec<_> = dirty
                 .iter()
-                .map(|rect| Rectangle::new(rect.loc - pt(reach, reach), (rect.size.w + 2 * reach, rect.size.h + 2 * reach).into()))
+                .map(|rect| {
+                    Rectangle::new(
+                        rect.loc - pt(reach, reach),
+                        (rect.size.w + 2 * reach, rect.size.h + 2 * reach).into(),
+                    )
+                })
                 .filter_map(|rect| rect.intersection(shape))
                 .collect();
             state.add_damage(grown);
@@ -734,7 +807,9 @@ impl Scene {
         scene.clear = Color32F::BLACK;
         scene.layers.push(Scene::bar(env, true)?);
         let rect = env.rect(0.0, 48.0, w, h - 48.0);
-        scene.layers.push(layer(env, rect, XRGB, false, 1.0, 0.0, false, false)?);
+        scene
+            .layers
+            .push(layer(env, rect, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -756,10 +831,14 @@ impl Scene {
         for (x, y, ww, wh, shm, alpha, blurred) in specs {
             let rect = env.rect(x, y, ww.min(w - x), wh.min(h - y));
             let fourcc = if alpha < 1.0 { ARGB } else { XRGB };
-            scene.layers.push(layer(env, rect, fourcc, shm, alpha, 12.0, true, blur && blurred)?);
+            scene
+                .layers
+                .push(layer(env, rect, fourcc, shm, alpha, 12.0, true, blur && blurred)?);
         }
         let wall = env.full();
-        scene.layers.push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
+        scene
+            .layers
+            .push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -771,7 +850,9 @@ impl Scene {
         let rect = env.rect(w / 2.0 - 500.0, h / 2.0 - 350.0, 1000.0, 700.0);
         scene.layers.push(layer(env, rect, ARGB, true, 0.85, 12.0, true, true)?);
         let rect = env.rect(0.0, 48.0, w, h - 48.0);
-        scene.layers.push(layer(env, rect, XRGB, false, 1.0, 0.0, false, false)?);
+        scene
+            .layers
+            .push(layer(env, rect, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -792,7 +873,9 @@ impl Scene {
         let sdr = env.rect(1300.0, 150.0, 800.0, 500.0);
         scene.layers.push(layer(env, sdr, ARGB, true, 0.85, 12.0, true, false)?);
         let wall = env.full();
-        scene.layers.push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
+        scene
+            .layers
+            .push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -801,7 +884,9 @@ impl Scene {
         let (w, _) = env.logical();
         let mut scene = Scene::desktop(env, Activity::Popup, true)?;
         let rect = env.rect(w - 420.0, 52.0, 360.0, 460.0);
-        scene.overlay.push(layer(env, rect, ARGB, true, 0.95, 14.0, true, false)?);
+        scene
+            .overlay
+            .push(layer(env, rect, ARGB, true, 0.95, 14.0, true, false)?);
         scene.with_cursor(env)
     }
 
@@ -825,7 +910,9 @@ impl Scene {
             )?);
         }
         let wall = env.full();
-        scene.layers.push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
+        scene
+            .layers
+            .push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -839,11 +926,25 @@ impl Scene {
         // Thumbnails are the switcher's offscreen textures; the card is under them.
         for i in 0..cols * rows {
             let (c, r) = ((i % cols) as f64, (i / cols) as f64);
-            let rect = env.rect(x0 + c * cell_w + 12.0, y0 + r * cell_h + 12.0, cell_w - 24.0, cell_h - 24.0);
-            scene.overlay.push(layer(env, rect, XRGB, false, 1.0, 8.0, false, false)?);
+            let rect = env.rect(
+                x0 + c * cell_w + 12.0,
+                y0 + r * cell_h + 12.0,
+                cell_w - 24.0,
+                cell_h - 24.0,
+            );
+            scene
+                .overlay
+                .push(layer(env, rect, XRGB, false, 1.0, 8.0, false, false)?);
         }
-        let card = env.rect(x0 - 16.0, y0 - 16.0, cols as f64 * cell_w + 32.0, rows as f64 * cell_h + 32.0);
-        scene.overlay.push(layer(env, card, ARGB, true, 0.9, 20.0, true, false)?);
+        let card = env.rect(
+            x0 - 16.0,
+            y0 - 16.0,
+            cols as f64 * cell_w + 32.0,
+            rows as f64 * cell_h + 32.0,
+        );
+        scene
+            .overlay
+            .push(layer(env, card, ARGB, true, 0.9, 20.0, true, false)?);
         Ok(scene)
     }
 
@@ -853,7 +954,9 @@ impl Scene {
         self.changed.clear();
         let phase = frame as u32 + 1;
         let mut upload = Duration::ZERO;
-        let buffer_rect = |rect: Rectangle<i32, Physical>| Rectangle::<i32, BufferCoord>::from_size((rect.size.w, rect.size.h).into());
+        let buffer_rect = |rect: Rectangle<i32, Physical>| {
+            Rectangle::<i32, BufferCoord>::from_size((rect.size.w, rect.size.h).into())
+        };
         let count = self.layers.len();
         match self.activity {
             Activity::Game | Activity::Video => {
@@ -871,7 +974,10 @@ impl Scene {
                     (env.px(640.0), env.px(360.0)).into(),
                 );
                 upload += browser.client.paint(env, region, phase)?;
-                let rect = Rectangle::new(browser.rect.loc + pt(region.loc.x, region.loc.y), (region.size.w, region.size.h).into());
+                let rect = Rectangle::new(
+                    browser.rect.loc + pt(region.loc.x, region.loc.y),
+                    (region.size.w, region.size.h).into(),
+                );
                 self.changed.push((3, rect));
                 let kitty = &mut self.layers[2];
                 let region = Rectangle::<i32, BufferCoord>::new(
@@ -879,7 +985,10 @@ impl Scene {
                     (env.px(10.0), env.px(20.0)).into(),
                 );
                 upload += kitty.client.paint(env, region, phase)?;
-                let rect = Rectangle::new(kitty.rect.loc + pt(region.loc.x, region.loc.y), (region.size.w, region.size.h).into());
+                let rect = Rectangle::new(
+                    kitty.rect.loc + pt(region.loc.x, region.loc.y),
+                    (region.size.w, region.size.h).into(),
+                );
                 self.changed.push((2, rect));
             }
             Activity::Redraw | Activity::Worst => {
@@ -898,7 +1007,10 @@ impl Scene {
                     (env.px(340.0), env.px(32.0)).into(),
                 );
                 upload += popup.client.paint(env, region, phase)?;
-                let rect = Rectangle::new(popup.rect.loc + pt(region.loc.x, region.loc.y), (region.size.w, region.size.h).into());
+                let rect = Rectangle::new(
+                    popup.rect.loc + pt(region.loc.x, region.loc.y),
+                    (region.size.w, region.size.h).into(),
+                );
                 // Over the windows: nothing beneath a blur changes.
                 let _ = rect;
             }
@@ -909,7 +1021,12 @@ impl Scene {
 
     /// The element list of the frame, front to back, running the blur jobs whose pictures went
     /// stale (display only: a capture session shares the display's).
-    fn elements(&mut self, env: &mut Env, color: &OutputColorState, target: For) -> Result<Vec<SkarnRenderElement>, Box<dyn Error>> {
+    fn elements(
+        &mut self,
+        env: &mut Env,
+        color: &OutputColorState,
+        target: For,
+    ) -> Result<Vec<SkarnRenderElement>, Box<dyn Error>> {
         let mut list: Vec<SkarnRenderElement> = Vec::new();
         if let Some(cursor) = &self.cursor {
             let (x, y) = if self.activity == Activity::Cursor {
@@ -940,7 +1057,13 @@ impl Scene {
         }
         self.overlay = overlay;
         if let Some(dim) = &self.dim {
-            let element = SolidColorRenderElement::new(dim.clone(), env.full(), CommitCounter::default(), Color32F::new(0.0, 0.0, 0.0, 0.5), Kind::Unspecified);
+            let element = SolidColorRenderElement::new(
+                dim.clone(),
+                env.full(),
+                CommitCounter::default(),
+                Color32F::new(0.0, 0.0, 0.0, 0.5),
+                Kind::Unspecified,
+            );
             list.push(ColorManaged::new(element, ImageDescription::SDR_SRGB, color).into());
         }
         let mut layers = std::mem::take(&mut self.layers);
@@ -972,9 +1095,17 @@ impl Scene {
         Ok(())
     }
 
-    fn push_layer(&self, env: &Env, color: &OutputColorState, target: For, item: &Layer, list: &mut Vec<SkarnRenderElement>) {
+    fn push_layer(
+        &self,
+        env: &Env,
+        color: &OutputColorState,
+        target: For,
+        item: &Layer,
+        list: &mut Vec<SkarnRenderElement>,
+    ) {
         let corner = Some(CornerClip::uniform(item.rect, item.radius));
-        let window = ColorManaged::new(item.client.element(env, item.rect, item.opaque), item.desc, color).with_corner(corner);
+        let window =
+            ColorManaged::new(item.client.element(env, item.rect, item.opaque), item.desc, color).with_corner(corner);
         list.push(window.into());
         if target == For::Display {
             if let Some(job) = &item.blur {
@@ -994,7 +1125,10 @@ impl Scene {
             let reach = ShadowParams::reach(sigma);
             let offset = env.px(8.0);
             let shifted = Rectangle::new(item.rect.loc + pt(0, offset), item.rect.size);
-            let geometry = Rectangle::new(shifted.loc - pt(reach, reach), (shifted.size.w + 2 * reach, shifted.size.h + 2 * reach).into());
+            let geometry = Rectangle::new(
+                shifted.loc - pt(reach, reach),
+                (shifted.size.w + 2 * reach, shifted.size.h + 2 * reach).into(),
+            );
             let params = ShadowParams {
                 rect: Rectangle::new((reach, reach).into(), shifted.size),
                 radii: [item.radius; 4],
@@ -1036,7 +1170,10 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
     // The capture session: an 8-bit sRGB buffer of the output and a tracker of its own.
     let capture = name.starts_with("j-");
     let mut capture_target = if capture {
-        Some(env.renderer.create_buffer(Fourcc::Argb8888, (env.size.w, env.size.h).into())?)
+        Some(
+            env.renderer
+                .create_buffer(Fourcc::Argb8888, (env.size.w, env.size.h).into())?,
+        )
     } else {
         None
     };
@@ -1067,7 +1204,13 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
         let element_count = elements.len();
         let drew = {
             let mut framebuffer = env.renderer.bind(&mut target)?;
-            let output = tracker.render_output(&mut env.renderer, &mut framebuffer, if redraw { 0 } else { age }, &elements, scene.clear)?;
+            let output = tracker.render_output(
+                &mut env.renderer,
+                &mut framebuffer,
+                if redraw { 0 } else { age },
+                &elements,
+                scene.clear,
+            )?;
             let drew = output.damage.is_some();
             let rendered = Instant::now();
             output.sync.wait().ok();
@@ -1094,7 +1237,13 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Result_,
             env.renderer.set_output_color(OutputColorState::SDR);
             let list = scene.elements(env, &OutputColorState::SDR, For::Capture)?;
             let mut framebuffer = env.renderer.bind(capture_target)?;
-            let output = capture_tracker.render_output(&mut env.renderer, &mut framebuffer, if frame == 0 { 0 } else { 1 }, &list, scene.clear)?;
+            let output = capture_tracker.render_output(
+                &mut env.renderer,
+                &mut framebuffer,
+                if frame == 0 { 0 } else { 1 },
+                &list,
+                scene.clear,
+            )?;
             output.sync.wait().ok();
             drop(framebuffer);
             drop(list);
@@ -1172,17 +1321,28 @@ struct Budget {
 
 /// The lines naming budgets the results break; empty when all hold.
 fn violations(results: &[Result_], budgets: &Budgets) -> Vec<String> {
+    // `SKARN_PERF_SLACK=3` for a GPU or CPU slower than the reference machine's.
+    let slack = std::env::var("SKARN_PERF_SLACK")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|slack| *slack > 0.0)
+        .unwrap_or(1.0);
     let mut lines = Vec::new();
     for result in results {
-        let Some(budget) = budgets.budget.get(&result.key()) else { continue };
+        let Some(budget) = budgets.budget.get(&result.key()) else {
+            continue;
+        };
         let checks = [
             ("gpu", quantiles(&result.gpu_ns).p95, budget.gpu_p95_ms),
             ("cpu", quantiles(&result.cpu_ns()).p95, budget.cpu_p95_ms),
             ("latency", quantiles(&result.latency_ns).p95, budget.latency_p95_ms),
         ];
         for (what, got, limit) in checks {
-            if let Some(limit) = limit.filter(|limit| got > *limit) {
-                lines.push(format!("{}: {what} p95 {got:.3} ms is over the budget of {limit:.3} ms", result.key()));
+            if let Some(limit) = limit.map(|limit| limit * slack).filter(|limit| got > *limit) {
+                lines.push(format!(
+                    "{}: {what} p95 {got:.3} ms is over the budget of {limit:.3} ms",
+                    result.key()
+                ));
             }
         }
     }
@@ -1200,7 +1360,11 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         (false, true) => GpuTiming::Passes,
         (false, false) => GpuTiming::Total,
     });
-    println!("renderer benchmark on {} ({})", env.renderer.device_name(), path.display());
+    println!(
+        "renderer benchmark on {} ({})",
+        env.renderer.device_name(),
+        path.display()
+    );
     println!(
         "{} frames after {} of warm-up, one frame at a time; ms per frame (gpu: everything the compositor submitted; cpu: build + render; lat: build + render + wait)",
         options.frames, options.warmup
@@ -1286,7 +1450,10 @@ mod tests {
         let result = measure("c-cursor", true, 60);
         assert_eq!(result.drawn, result.frames);
         // One submit per frame: the frame; nothing else (no scene pass, no chain, no upload).
-        assert_eq!(result.submits, result.frames as u64, "more than the frame itself was submitted");
+        assert_eq!(
+            result.submits, result.frames as u64,
+            "more than the frame itself was submitted"
+        );
         assert_eq!(result.chains, 0.0, "a blur chain ran for a cursor");
         // The old and the new place of a 24 px pointer, redrawn through the windows under them:
         // a handful of quads covering a tiny part of the output.
@@ -1328,7 +1495,10 @@ mod tests {
         for key in budgets.budget.keys() {
             let parts: Vec<&str> = key.split('/').collect();
             assert_eq!(parts.len(), 3, "{key}: scenario/format/scale");
-            assert!(SCENARIOS.iter().any(|(name, _)| *name == parts[0]), "{key}: no such scenario");
+            assert!(
+                SCENARIOS.iter().any(|(name, _)| *name == parts[0]),
+                "{key}: no such scenario"
+            );
             assert!(matches!(parts[1], "hdr" | "sdr"), "{key}: format");
             assert!(parts[2].parse::<f64>().is_ok(), "{key}: scale");
         }

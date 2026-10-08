@@ -373,7 +373,8 @@ impl VulkanRenderer {
     /// Turns the GPU timing of frames and blur chains on, off, or into the per-pass mode.
     pub fn set_gpu_timing(&mut self, mode: GpuTiming) {
         self.gpu_timer.set_mode(mode);
-        self.chain_timer.set_enabled(mode != GpuTiming::Off || crate::effects::stats::timing_enabled());
+        self.chain_timer
+            .set_enabled(mode != GpuTiming::Off || crate::effects::stats::timing_enabled());
     }
 
     /// The frames the GPU finished since the last call (never waits), oldest first.
@@ -417,7 +418,11 @@ pub(crate) fn summary_line(samples: &[GpuSample], chains: &[u64]) -> String {
         line.push_str("; ");
         line.push_str(&describe("chains", chains.to_vec()));
     }
-    if samples.iter().any(|s| s.setup_ns > 0 || s.pass_ns.iter().any(|ns| *ns > 0)) && !samples.is_empty() {
+    if samples
+        .iter()
+        .any(|s| s.setup_ns > 0 || s.pass_ns.iter().any(|ns| *ns > 0))
+        && !samples.is_empty()
+    {
         let mean = |f: &dyn Fn(&GpuSample) -> u64| ms(samples.iter().map(f).sum::<u64>() / samples.len() as u64);
         line.push_str(&format!(
             "; mean ms setup {:.3} clear {:.3} solid {:.3} texture {:.3} shadow {:.3} backdrop {:.3}",
@@ -448,7 +453,10 @@ mod tests {
 
     #[test]
     fn the_summary_names_frames_and_chains() {
-        let samples = [GpuSample { total_ns: 150_000, ..GpuSample::default() }; 3];
+        let samples = [GpuSample {
+            total_ns: 150_000,
+            ..GpuSample::default()
+        }; 3];
         let line = summary_line(&samples, &[300_000]);
         assert!(line.starts_with("frames 3 p50 0.150"), "{line}");
         assert!(line.contains("chains 1 p50 0.300"), "{line}");
