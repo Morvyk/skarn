@@ -549,7 +549,10 @@ previews (a bar's window thumbnails) are not.
 composed, "All monitors" in the picker) or, for screenshots, `{"region": Rect}`.
 
 **SessionState:** `locked` (ext-session-lock holds the session), `idle_inhibited` (an idle inhibitor
-on a shown surface of a lit output, or an `inhibit-idle` holder, keeps the session awake) and
+on a shown surface of a lit output, or an `inhibit-idle` holder, keeps the session awake),
+`lock_held_by` (what holds the panel's idle auto-lock, `[idle] lock_after`, off: `"fullscreen"` for a
+fullscreen window covering its output, `"mpris"` for a playing media player; `[]` when nothing does
+or the panel is off; the lock action is never held) and
 `last_activity_ms` (when a person last used a keyboard, pointer or virtual device; `null` before
 the first). There is no `idle` boolean: idleness depends on a timeout the client chooses, so a
 client derives it from `last_activity_ms` or binds ext-idle-notify. The IPC's input actions and the

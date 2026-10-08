@@ -11,6 +11,18 @@
 //! an output lit again without input (an IPC `set-output-power`), or a session unlocked by a
 //! locker without a key, stays so until the next stretch. While nothing is left to do, or idle is
 //! inhibited, the timer comes back after the shorter timeout to look again.
+//!
+//! **What holds the lock off.** Besides the idle inhibitors, which hold both actions, two things
+//! hold only the *lock* off ([`LockHolds`], decided by [`lock_holds`]): a fullscreen window that
+//! covers its output (`[idle] lock_inhibit_fullscreen`; a fullscreen window another window's
+//! focus left behind, or one minimized by `fullscreen_unfocus`, does not count) and an MPRIS
+//! player whose `PlaybackStatus` is `Playing` (`lock_inhibit_mpris`; the panel helper's player
+//! list is the source, so paused and stopped players do not count, and a player that vanishes
+//! from the bus stops counting). The screen-off timer ignores both. When the last hold ends the
+//! lock's count starts again from that moment (`hold_ended`), so the session never locks at the
+//! instant a film or a song ends. The lock action (Super+L, `skarn msg lock`) is not the idle
+//! timer's and is never held. The holds are looked at once per main-loop turn
+//! ([`Skarn::panel_idle_holds_refresh`]) and published as `SessionState.lock_held_by`.
 
 use std::time::Duration;
 
@@ -19,6 +31,8 @@ use smithay::reexports::calloop::{
     RegistrationToken,
 };
 use tracing::{debug, info, warn};
+
+use skarn_panel_proto::panel::Playback;
 
 use super::config::PanelConfigDiff;
 use crate::{
@@ -47,6 +61,10 @@ pub struct IdleFacts {
     pub since: Duration,
     /// Idle is inhibited (a visible inhibitor or an IPC holder; never while locked, S1's rule).
     pub inhibited: bool,
+    /// When the lock's count began: `since`, or later when a [`LockHolds`] ended after it.
+    pub lock_since: Duration,
+    /// A fullscreen window or a playing player holds the lock (not the screen-off) off.
+    pub lock_held: bool,
     /// The session is locked (by anyone).
     pub locked: bool,
     /// Some output is on.
@@ -68,19 +86,25 @@ pub struct IdleStep {
 /// `screen_off_after` passed; each once per stretch. The next look is the earliest deadline still
 /// ahead, else after the shorter timeout (at least [`MIN_POLL`]).
 pub fn idle_step(facts: IdleFacts, lock_after: Option<Duration>, screen_off_after: Option<Duration>) -> IdleStep {
-    let idle = facts.now.saturating_sub(facts.since);
-    let passed = |after: Option<Duration>| after.is_some_and(|after| idle >= after);
-    let lock = passed(lock_after) && !facts.locked && !facts.inhibited && !facts.done.lock;
-    let screen_off = passed(screen_off_after) && facts.any_lit && !facts.inhibited && !facts.done.screen_off;
-    let ahead = |after: Option<Duration>, done: bool| {
+    let passed = |after: Option<Duration>, since: Duration| {
+        after.is_some_and(|after| facts.now.saturating_sub(since) >= after)
+    };
+    let lock = passed(lock_after, facts.lock_since)
+        && !facts.locked
+        && !facts.inhibited
+        && !facts.lock_held
+        && !facts.done.lock;
+    let screen_off =
+        passed(screen_off_after, facts.since) && facts.any_lit && !facts.inhibited && !facts.done.screen_off;
+    let ahead = |after: Option<Duration>, since: Duration, done: bool| {
         after
             .filter(|_| !done)
-            .map(|after| facts.since + after)
+            .map(|after| since + after)
             .filter(|at| *at > facts.now)
     };
     let deadline = [
-        ahead(lock_after, facts.done.lock || lock),
-        ahead(screen_off_after, facts.done.screen_off || screen_off),
+        ahead(lock_after, facts.lock_since, facts.done.lock || lock),
+        ahead(screen_off_after, facts.since, facts.done.screen_off || screen_off),
     ]
     .into_iter()
     .flatten()
@@ -97,6 +121,46 @@ pub fn idle_step(facts: IdleFacts, lock_after: Option<Duration>, screen_off_afte
     }
 }
 
+/// What holds the idle auto-lock off besides the idle inhibitors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockHolds {
+    /// A fullscreen window covers its output.
+    pub fullscreen: bool,
+    /// An MPRIS player is playing.
+    pub mpris: bool,
+}
+
+impl LockHolds {
+    pub fn is_empty(&self) -> bool {
+        !self.fullscreen && !self.mpris
+    }
+
+    /// The names `SessionState.lock_held_by` lists.
+    pub fn names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.fullscreen {
+            names.push("fullscreen".to_owned());
+        }
+        if self.mpris {
+            names.push("mpris".to_owned());
+        }
+        names
+    }
+}
+
+/// What holds the lock off, from what is the case (`fullscreen`: a window covers an output;
+/// `playing`: some player's status is `Playing`) and what `[idle]` asks for. Nothing holds it
+/// when the lock timer is off.
+pub fn lock_holds(idle: &IdleConfig, fullscreen: bool, playing: bool) -> LockHolds {
+    if idle.lock_timeout().is_none() {
+        return LockHolds::default();
+    }
+    LockHolds {
+        fullscreen: idle.lock_inhibit_fullscreen && fullscreen,
+        mpris: idle.lock_inhibit_mpris && playing,
+    }
+}
+
 /// The timer and what it knows (see the module documentation), in [`super::Panel::idle`].
 #[derive(Debug, Default)]
 pub struct PanelIdle {
@@ -107,6 +171,10 @@ pub struct PanelIdle {
     /// The stretch [`PanelIdle::done`] is about.
     stretch: Duration,
     done: IdleDone,
+    /// What held the lock off at the last look.
+    holds: LockHolds,
+    /// When the last hold ended: the lock's count starts again from then.
+    hold_ended: Duration,
 }
 
 impl PanelIdle {
@@ -129,6 +197,7 @@ impl Skarn {
 
     /// Looks at the idle stretch now: acts on what is due and arms the timer for the next look.
     pub(crate) fn panel_idle_check(&mut self) {
+        let holds = self.panel_idle_holds_update();
         let idle: IdleConfig = self.config.idle;
         let (lock_after, screen_off_after) = (idle.lock_timeout(), idle.screen_off_timeout());
         if !self.panel.enabled || (lock_after.is_none() && screen_off_after.is_none()) {
@@ -146,6 +215,8 @@ impl Skarn {
             now,
             since,
             inhibited: self.idle_inhibited(),
+            lock_since: since.max(self.panel.idle.hold_ended),
+            lock_held: !holds.is_empty(),
             locked: self.is_locked(),
             any_lit: self
                 .space
@@ -170,6 +241,47 @@ impl Skarn {
         match step.next {
             Some(at) => self.panel_idle_arm(at, now),
             None => self.panel_idle_disarm(),
+        }
+    }
+
+    /// What holds the idle auto-lock off now (empty without the panel).
+    pub(crate) fn panel_lock_holds(&self) -> LockHolds {
+        if !self.panel.enabled {
+            return LockHolds::default();
+        }
+        let idle: IdleConfig = self.config.idle;
+        lock_holds(
+            &idle,
+            idle.lock_inhibit_fullscreen && self.any_fullscreen_covering(),
+            idle.lock_inhibit_mpris
+                && self
+                    .panel
+                    .core
+                    .model
+                    .players()
+                    .any(|player| player.status == Playback::Playing),
+        )
+    }
+
+    /// Looks at the holds: records them, restarts the lock's count when the last one ended, and
+    /// tells the IPC of a change.
+    fn panel_idle_holds_update(&mut self) -> LockHolds {
+        let holds = self.panel_lock_holds();
+        let before = std::mem::replace(&mut self.panel.idle.holds, holds);
+        if before != holds {
+            if holds.is_empty() {
+                self.panel.idle.hold_ended = self.clock.now().into();
+            }
+            debug!(?holds, "idle: the lock's holds changed");
+            self.ipc_lock_holds_changed();
+        }
+        holds
+    }
+
+    /// Once per main-loop turn: looks at the holds, and at the idle stretch when they changed.
+    pub(crate) fn panel_idle_holds_refresh(&mut self) {
+        if self.panel_lock_holds() != self.panel.idle.holds {
+            self.panel_idle_check();
         }
     }
 
@@ -214,6 +326,8 @@ mod tests {
             now: secs(1000 + idle),
             since: secs(1000),
             inhibited: false,
+            lock_since: secs(1000),
+            lock_held: false,
             locked: false,
             any_lit: true,
             done: IdleDone::default(),
@@ -301,9 +415,83 @@ mod tests {
         // Input in between moves the deadlines: a stretch that began later is short of both.
         let moved = step(IdleFacts {
             since: secs(1250),
+            lock_since: secs(1250),
             ..facts(300)
         });
         assert_eq!((moved.lock, moved.screen_off), (false, false));
         assert_eq!(moved.next, Some(secs(1250 + 300)));
+    }
+
+    /// The lock held by a fullscreen window or a playing player: no lock however long, the
+    /// screen-off unaffected; once the hold has ended the count starts from then.
+    #[test]
+    fn a_hold_stops_the_lock_and_not_the_screen_off() {
+        let (lock, off) = (Some(5 * MIN), Some(10 * MIN));
+        let held = idle_step(
+            IdleFacts {
+                lock_held: true,
+                ..facts(3600)
+            },
+            lock,
+            off,
+        );
+        assert!(!held.lock);
+        assert!(held.screen_off, "a hold is the lock's alone");
+        // Both done or not, the timer comes back to look again, not at a deadline in the past.
+        assert!(held.next.is_some_and(|at| at > secs(4600)));
+
+        // Held for an hour, released at second 4500: 10 s later it has not locked.
+        let released = |idle_after: u64| IdleFacts {
+            lock_since: secs(4500),
+            ..facts(3600 + idle_after)
+        };
+        let soon = idle_step(released(110), lock, off);
+        assert!(!soon.lock, "locked {} s after the hold ended", 10);
+        assert_eq!(soon.next, Some(secs(4500 + 300)));
+        // A full lock_after after the release it locks.
+        let due = idle_step(released(300 + 900), lock, off);
+        assert!(due.lock);
+        // Input after the release wins over it (the later of the two is `lock_since`).
+        let typed = idle_step(
+            IdleFacts {
+                since: secs(4900),
+                lock_since: secs(4900),
+                ..facts(3600 + 400)
+            },
+            lock,
+            off,
+        );
+        assert!(!typed.lock);
+    }
+
+    /// `lock_holds`: what the flags ask for, and nothing when the lock timer is off.
+    #[test]
+    fn lock_holds_follow_the_flags() {
+        let on = IdleConfig::default();
+        assert_eq!(lock_holds(&on, false, false), LockHolds::default());
+        assert_eq!(
+            lock_holds(&on, true, false),
+            LockHolds {
+                fullscreen: true,
+                mpris: false
+            }
+        );
+        assert_eq!(
+            lock_holds(&on, true, true).names(),
+            vec!["fullscreen".to_owned(), "mpris".to_owned()]
+        );
+        let no_fullscreen = IdleConfig {
+            lock_inhibit_fullscreen: false,
+            ..on
+        };
+        assert_eq!(lock_holds(&no_fullscreen, true, true).names(), vec!["mpris".to_owned()]);
+        let neither = IdleConfig {
+            lock_inhibit_fullscreen: false,
+            lock_inhibit_mpris: false,
+            ..on
+        };
+        assert!(lock_holds(&neither, true, true).is_empty());
+        let no_timer = IdleConfig { lock_after: 0, ..on };
+        assert!(lock_holds(&no_timer, true, true).is_empty());
     }
 }

@@ -664,6 +664,26 @@ min = 0
 max = 86400
 
 [[field]]
+path = ["idle", "lock_inhibit_fullscreen"]
+kind = "bool"
+page = "Idle & lock"
+label = "No auto-lock while fullscreen"
+help = "Do not lock the session on lock_after while a window is fullscreen and covers its output (a film, a game). The lock action (Super+L, skarn msg lock) still locks at once, and screen_off_after is not held off by this. When the fullscreen window goes, the lock_after count starts again from then."
+sample = "true"
+source = "src/power.rs"
+default = "true"
+
+[[field]]
+path = ["idle", "lock_inhibit_mpris"]
+kind = "bool"
+page = "Idle & lock"
+label = "No auto-lock while media plays"
+help = "Do not lock the session on lock_after while a media player on the session bus (MPRIS) is playing. A paused or stopped player does not hold it off. The lock action still locks at once, and screen_off_after is not held off by this. When playback ends or pauses, the lock_after count starts again from then. Needs [general] panel = true."
+sample = "true"
+source = "src/power.rs"
+default = "true"
+
+[[field]]
 path = ["idle", "wake_on_key"]
 kind = "bool"
 page = "Idle & lock"

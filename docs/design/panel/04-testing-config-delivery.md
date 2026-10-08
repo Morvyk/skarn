@@ -358,7 +358,7 @@ and reported in the log and in the affected component ("<folder> does not exist"
   panel.tray: enable=true
   panel.system_monitor: gpu=auto
   panel helpers: skarn-panel-helper=/usr/lib/skarn/skarn-panel-helper skarn-auth=/usr/lib/skarn/skarn-auth
-  idle: wake_on_key=true wake_on_pointer=true lock_after=300 screen_off_after=600
+  idle: wake_on_key=true wake_on_pointer=true lock_after=300 screen_off_after=600 lock_inhibit_fullscreen=true lock_inhibit_mpris=true
   lock: color=#000000 recovery=unset pam_service=skarn-lock (/etc/pam.d/skarn-lock) pam_config_dir=unset lock_on_sleep=true lock_on_logind_request=true
   decorations colours: active_background=#272c31 inactive_background=#202428 … accent=#3daee9 … desktop_background=#1b1e20
   note: …

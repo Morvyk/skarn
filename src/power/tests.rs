@@ -134,6 +134,8 @@ fn wake_rules_follow_the_idle_table() {
             wake_on_pointer: true,
             lock_after: 300,
             screen_off_after: 600,
+            lock_inhibit_fullscreen: true,
+            lock_inhibit_mpris: true,
         }
     );
     // A key going down on an idle keyboard wakes; a release (the key is down until it) or a
@@ -178,7 +180,7 @@ fn the_idle_table_parses_with_positions() {
     );
     assert_eq!(
         config.idle.describe(),
-        "wake_on_key=true wake_on_pointer=false lock_after=300 screen_off_after=600"
+        "wake_on_key=true wake_on_pointer=false lock_after=300 screen_off_after=600 lock_inhibit_fullscreen=true lock_inhibit_mpris=true"
     );
     assert_eq!(crate::config::Config::default().idle, IdleConfig::default());
     let err = toml::from_str::<crate::config::Config>("[idle]\nwake_on_mouse = true\n").unwrap_err();
