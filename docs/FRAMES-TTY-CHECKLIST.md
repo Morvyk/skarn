@@ -11,7 +11,7 @@ presentation feedback".
 Run Skarn from a TTY with the log on:
 
 ```sh
-RUST_LOG=skarn=info,skarn::frames=debug skarn 2> /tmp/skarn-frames.log
+RUST_LOG=skarn=info,skarn::frames=debug,skarn::gpu=debug skarn 2> /tmp/skarn-frames.log
 ```
 
 (`skarn::damage=debug` as well if you want the per-frame lines of the damage log.) Then, in a terminal inside
@@ -30,5 +30,8 @@ output draws**; none while the screen is idle.
 | F6 | Cursor refused | `pointer off the plane:` is not `none` | the word says why (ARCHITECTURE.md lists them); `plane-refused` with `failed to test cursor plane` in the log at `info` is the driver |
 | F7 | Click, no motion | in a browser and in Steam, click buttons, open menus, switch tabs, without moving the pointer afterwards | the screen follows the click at once every time (before the fix a client that waits for presentation feedback could stop after an empty frame) |
 | F8 | VRR | `vrr = "on"` (or fullscreen with `auto`) and move the pointer | the same rate; no `display running faster than expected` warning |
+| F9 | GPU time of the compositor | with a game windowed (not fullscreen) on the 4K HDR output, `grep skarn::gpu /tmp/skarn-frames.log` | `frames N p50 ... ms` once a second: p50 and p95 below 0.15 ms (a 4K FP16 composite is about 0.06 ms on an RTX 5090; [PERFORMANCE.md](PERFORMANCE.md)). `chains` (blur) only while something behind a blurred surface changes |
+| F10 | Fullscreen game, scanout | the same game fullscreen, HDR output on, then off | no `skarn::gpu` lines at all while it is on a plane (the compositor draws nothing); `fullscreen window composited: none` in the `skarn::frames` lines. If it is composited, the word after it says why: `colour-conversion` (an SDR game on an HDR output, scRGB), `covered` (something in front: a panel surface, an overlay), `corner-or-opacity`, `planes-off` (`SKARN_DISABLE_DIRECT_SCANOUT`, or the display brightness is not 1.0), `plane-refused` (the buffer's format or modifier, or the plane: look for the DRM compositor's lines at `info`) |
 
-Send the `skarn::frames` lines of F1 and F3 (a few seconds of each) and, for F7, the app and what you clicked.
+Send the `skarn::frames` lines of F1 and F3 (a few seconds of each), the `skarn::gpu` lines of F9 and the
+`skarn::frames` lines of F10 (HDR on and off), and, for F7, the app and what you clicked.

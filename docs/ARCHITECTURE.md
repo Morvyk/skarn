@@ -161,7 +161,9 @@ src/
     frame.rs         VulkanFrame: command recording, dynamic rendering, draw calls
     pipeline.rs      Pipelines (texture, solid), pipeline layout, descriptor pool
     sync.rs          VulkanFence (Smithay `Fence` impl), sync_fd export/import
-    upload.rs        Staging buffers for shm uploads (ImportMem)
+    upload.rs        Staging chunks for shm uploads (ImportMem)
+    gputime.rs       GPU timestamps around the frames: the `skarn::gpu` log
+    bench.rs         `--bench-renderer`: 4K scenes through the real renderer, percentiles, budgets
     offscreen.rs     Offscreen textures (capture staging images, mirrors, thumbnails)
     blur/            The blur: plan, look and CPU reference, the FP16 images, the chain's passes
     export.rs        Readback (ExportMem), synchronous and asynchronous
@@ -344,6 +346,29 @@ copies only the region (stride = full row of `data`, so use `buffer_row_length`)
 a texture for this renderer's `ContextId` is cached on the surface's `data_map`
 (a `RefCell<HashMap<ContextId<VulkanTexture>, VulkanTexture>>`, the same trick the
 GL renderer uses), updates only the damage rects.
+
+The staging bytes of a batch come from persistently mapped chunks (8 MiB of host-visible memory each, up to
+eight, `StagingChunk`): an upload takes the next bytes of the chunk its batch is writing to, and a chunk goes back
+to use once the timeline has passed the submit that read it. An upload bigger than a chunk (a 4K wallpaper) still
+gets a buffer of its own, retired after its submit. The upload command buffers are recorded again once the
+GPU is done with them. A steady stream of small shm commits therefore creates no Vulkan object and calls no
+`vkAllocateMemory` (`PERFORMANCE.md`: 52 to 2 microseconds per commit of a terminal's cursor blink).
+
+### Pipeline cache
+
+The pipelines are created with a `VkPipelineCache` that is read from and written to
+`$XDG_CACHE_HOME/skarn/pipelines-<vendor>-<device>-<driver>-<uuid>.bin` (`SKARN_PIPELINE_CACHE=off` turns it off,
+`SKARN_PIPELINE_CACHE_DIR` moves it), written again whenever a format's pipelines or the blur's were created. With
+the driver's own shader cache cold the first FP16 frame took 84 ms, with the saved cache 0.6 ms.
+
+### GPU timing (gputime.rs)
+
+`RUST_LOG=skarn::gpu=debug` (or `SKARN_GPU_TIMING=1`) brackets every frame with two timestamp queries (a pool
+of 48 per frame slot, read once the timeline passed the frame's submit, never waited for) and writes a
+once-a-second summary, `frames N p50 .. p95 .. p99 .. max .. ms`, with the blur chains next to it;
+`skarn::gpu=trace` (or `SKARN_GPU_TIMING=passes`) adds a timestamp at every change of the kind of draw for a
+split per pass. Off, nothing of it touches Vulkan. `skarn --bench-renderer` is the benchmark built on it
+(`PERFORMANCE.md`).
 
 ### Readback (ExportMem)
 
