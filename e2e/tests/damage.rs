@@ -778,7 +778,7 @@ scenario! {
         }
         std::thread::sleep(Duration::from_millis(300));
         let lines = s.logs_contain("skarn::gpu");
-        for line in &lines {
+        for line in lines.iter().chain(&s.logs_contain("skarn::frames")) {
             eprintln!("{line}");
         }
         assert!(!lines.is_empty(), "no skarn::gpu line in {} s of frames", 2.5);
