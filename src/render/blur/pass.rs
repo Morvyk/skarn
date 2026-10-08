@@ -158,6 +158,10 @@ impl ChainTimer {
         }
     }
 
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
     /// Makes the pool the first time it is needed; `false` when the device cannot time chains.
     fn ready(&mut self, device: &Device) -> bool {
         if self.pool != vk::QueryPool::null() {
@@ -167,18 +171,11 @@ impl ChainTimer {
             return false;
         }
         // SAFETY: the instance and the physical device are alive as long as `device` is.
-        let bits = unsafe {
-            device
-                .instance
-                .get_physical_device_queue_family_properties(device.physical)
-                .get(device.queue_family as usize)
-                .map_or(0, |family| family.timestamp_valid_bits)
-        };
-        if bits == 0 || device.limits.timestamp_period <= 0.0 || device.limits.timestamp_compute_and_graphics == 0 {
+        let Some((period, mask)) = crate::render::gputime::timestamp_support(device) else {
             tracing::warn!(target: "skarn::effects", "SKARN_EFFECTS_TIMING=1, but this queue cannot write timestamps");
             self.unsupported = true;
             return false;
-        }
+        };
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(2 * TIMING_RING as u32);
@@ -187,8 +184,8 @@ impl ChainTimer {
             Ok(pool) => {
                 self.pool = pool;
                 self.created += 1;
-                self.period = device.limits.timestamp_period;
-                self.mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                self.period = period;
+                self.mask = mask;
                 true
             }
             Err(err) => {
@@ -369,6 +366,9 @@ impl VulkanRenderer {
                 let span = ticks[1].wrapping_sub(ticks[0]) & self.chain_timer.mask;
                 times.push((span as f64 * f64::from(self.chain_timer.period)) as u64);
             }
+        }
+        if self.gpu_timer.mode() != crate::render::GpuTiming::Off {
+            self.gpu_timer.note_chains(&times);
         }
         times
     }

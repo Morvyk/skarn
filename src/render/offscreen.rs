@@ -53,6 +53,7 @@ pub fn create_offscreen_image(
     // SAFETY: valid create info; every object is destroyed on the error paths.
     unsafe {
         let image = dev.create_image(&info, None)?;
+        device.note_created();
         let reqs = dev.get_image_memory_requirements(image);
         let Some(memory_type) = device
             .find_memory_type(reqs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)

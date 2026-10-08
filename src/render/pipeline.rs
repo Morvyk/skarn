@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use ash::vk;
 use smithay::backend::renderer::TextureFilter;
 
-use super::VulkanError;
+use super::{Device, VulkanError};
 use crate::color::math::Conversion;
 
 const QUAD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
@@ -133,6 +134,35 @@ impl Default for PushConstants {
 mod tests {
     use super::*;
     use crate::color::math::{Rolloff, TfId};
+
+    #[test]
+    fn the_cache_file_is_named_after_the_device_and_the_driver() {
+        let mut properties = vk::PhysicalDeviceProperties {
+            vendor_id: 0x10de,
+            device_id: 0x2b85,
+            driver_version: 0x0099_8000,
+            ..Default::default()
+        };
+        properties.pipeline_cache_uuid[0] = 0xab;
+        properties.pipeline_cache_uuid[15] = 0x01;
+        assert_eq!(
+            cache_file_name(&properties),
+            "pipelines-10de-2b85-00998000-ab000000000000000000000000000001.bin"
+        );
+    }
+
+    #[test]
+    fn a_saved_cache_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("skarn-pipeline-cache-test-{}", std::process::id()));
+        let path = dir.join("nested").join("cache.bin");
+        write_atomically(&path, b"first").unwrap();
+        write_atomically(&path, b"second, longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second, longer");
+        // No temporary file is left behind.
+        let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(leftovers, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn push_constants_are_240_bytes_of_f32() {
@@ -296,6 +326,54 @@ pub struct PipelineCache {
     pipelines: HashMap<vk::Format, Pipelines>,
     /// Created on the first blur: no other pipeline renders into FP16 without blending.
     blur: Option<BlurPipelines>,
+    /// The driver's cache of compiled pipelines, kept on disk between runs ([`DiskCache`]).
+    cache: Option<DiskCache>,
+}
+
+/// A `VkPipelineCache` and the file it is kept in. A pipeline creation that finds its shaders in
+/// the cache skips the compile, which is most of the hitch the first frame of a format has (the
+/// pipelines of an FP16 target, the blur's pair); the file is written again whenever pipelines
+/// were created, so the next start finds them.
+struct DiskCache {
+    cache: vk::PipelineCache,
+    path: PathBuf,
+    /// The size of the data last written, to write only when the cache grew.
+    written: usize,
+}
+
+/// The file name of the cache of a device: the driver validates the data it is handed (its own
+/// header carries the same ids), the name keeps different GPUs and drivers apart.
+fn cache_file_name(properties: &vk::PhysicalDeviceProperties) -> String {
+    let uuid: String = properties.pipeline_cache_uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "pipelines-{:04x}-{:04x}-{:08x}-{uuid}.bin",
+        properties.vendor_id, properties.device_id, properties.driver_version
+    )
+}
+
+/// The directory the pipeline cache lives in: `$SKARN_PIPELINE_CACHE_DIR`, else `skarn` in the
+/// user's cache directory (`$XDG_CACHE_HOME`, `~/.cache`). `None` when `SKARN_PIPELINE_CACHE=off`
+/// or there is no such directory.
+fn cache_dir() -> Option<PathBuf> {
+    if std::env::var("SKARN_PIPELINE_CACHE").is_ok_and(|value| matches!(value.as_str(), "off" | "0" | "false")) {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("SKARN_PIPELINE_CACHE_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    dirs::cache_dir().map(|dir| dir.join("skarn"))
+}
+
+/// Writes `data` to `path` through a temporary file, so a reader never sees half of it.
+fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&temporary, data)?;
+    std::fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 fn shader_module(device: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule, VulkanError> {
@@ -374,7 +452,70 @@ impl PipelineCache {
             backdrop_frag: modules[6],
             pipelines: HashMap::new(),
             blur: None,
+            cache: None,
         })
+    }
+
+    /// Opens the pipeline cache, with what an earlier run saved: in `$XDG_CACHE_HOME/skarn` unless
+    /// `SKARN_PIPELINE_CACHE=off`. Pipelines are created without a cache if that fails.
+    pub fn open_cache(&mut self, device: &Device) {
+        if let Some(dir) = cache_dir() {
+            self.open_cache_in(device, &dir);
+        }
+    }
+
+    /// [`Self::open_cache`] in `dir`.
+    pub fn open_cache_in(&mut self, device: &Device, dir: &Path) {
+        // SAFETY: the physical device belongs to the live instance.
+        let properties = unsafe { device.instance.get_physical_device_properties(device.physical) };
+        let path = dir.join(cache_file_name(&properties));
+        let initial = std::fs::read(&path).unwrap_or_default();
+        let create = |data: &[u8]| {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
+            // SAFETY: valid create info; the driver checks the header of what it is given.
+            unsafe { device.device.create_pipeline_cache(&info, None) }
+        };
+        let cache = match create(&initial) {
+            Ok(cache) => cache,
+            Err(err) => {
+                tracing::debug!(?err, "pipeline cache data refused, starting empty");
+                match create(&[]) {
+                    Ok(cache) => cache,
+                    Err(err) => {
+                        tracing::warn!(?err, "cannot create a pipeline cache");
+                        return;
+                    }
+                }
+            }
+        };
+        tracing::debug!(path = %path.display(), bytes = initial.len(), "pipeline cache opened");
+        self.cache = Some(DiskCache {
+            cache,
+            path,
+            written: initial.len(),
+        });
+    }
+
+    /// The cache pipelines are created with.
+    fn vk_cache(&self) -> vk::PipelineCache {
+        self.cache.as_ref().map_or(vk::PipelineCache::null(), |disk| disk.cache)
+    }
+
+    /// Writes the cache to its file if pipelines were created since it was last written.
+    fn save_cache(&mut self, device: &ash::Device) {
+        let Some(disk) = self.cache.as_mut() else { return };
+        // SAFETY: valid cache.
+        let Ok(data) = (unsafe { device.get_pipeline_cache_data(disk.cache) }) else { return };
+        if data.len() == disk.written {
+            return;
+        }
+        match write_atomically(&disk.path, &data) {
+            Ok(()) => {
+                tracing::debug!(path = %disk.path.display(), bytes = data.len(), "pipeline cache saved");
+                disk.written = data.len();
+            }
+            Err(err) => tracing::debug!(?err, path = %disk.path.display(), "cannot save the pipeline cache"),
+        }
     }
 
     /// Returns (creating on first use) the pipelines for a colour attachment format.
@@ -384,6 +525,7 @@ impl PipelineCache {
         }
         let created = self.create_all(device, format)?;
         self.pipelines.insert(format, created);
+        self.save_cache(device);
         Ok(created)
     }
 
@@ -403,6 +545,7 @@ impl PipelineCache {
         };
         let blur = BlurPipelines { down, up };
         self.blur = Some(blur);
+        self.save_cache(device);
         Ok(blur)
     }
 
@@ -498,7 +641,7 @@ impl PipelineCache {
             .layout(self.layout)
             .push_next(&mut rendering);
         // SAFETY: every referenced struct outlives the call.
-        match unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) } {
+        match unsafe { device.create_graphics_pipelines(self.vk_cache(), &[info], None) } {
             Ok(pipelines) => Ok(pipelines[0]),
             Err((pipelines, err)) => {
                 // SAFETY: partially created pipelines are unused.
@@ -528,6 +671,9 @@ impl PipelineCache {
         if let Some(blur) = self.blur.take() {
             device.destroy_pipeline(blur.down, None);
             device.destroy_pipeline(blur.up, None);
+        }
+        if let Some(disk) = self.cache.take() {
+            device.destroy_pipeline_cache(disk.cache, None);
         }
         device.destroy_shader_module(self.vert, None);
         device.destroy_shader_module(self.texture_frag, None);
@@ -613,6 +759,8 @@ const SETS_PER_POOL: u32 = 256;
 pub struct DescriptorArena {
     pools: Vec<vk::DescriptorPool>,
     current: usize,
+    /// Pools made so far (a frame that needs more sets than ever before makes one).
+    created: u64,
 }
 
 impl DescriptorArena {
@@ -621,6 +769,7 @@ impl DescriptorArena {
         DescriptorArena {
             pools: Vec::new(),
             current: 0,
+            created: 0,
         }
     }
 
@@ -636,6 +785,11 @@ impl DescriptorArena {
         Ok(unsafe { device.create_descriptor_pool(&info, None) }?)
     }
 
+    /// How many pools were made.
+    pub fn pools_created(&self) -> u64 {
+        self.created
+    }
+
     /// Allocates a descriptor set bound to `view`/`sampler` in `layout`.
     pub fn alloc(
         &mut self,
@@ -647,6 +801,7 @@ impl DescriptorArena {
     ) -> Result<vk::DescriptorSet, VulkanError> {
         if self.pools.is_empty() {
             self.pools.push(Self::create_pool(device)?);
+            self.created += 1;
             self.current = 0;
         }
         let set = loop {
@@ -663,6 +818,7 @@ impl DescriptorArena {
                         self.current += 1;
                     } else {
                         self.pools.push(Self::create_pool(device)?);
+                        self.created += 1;
                         self.current = self.pools.len() - 1;
                     }
                 }

@@ -398,6 +398,7 @@ impl SurfaceData {
                 cursor_plane: outcome.cursor_plane,
                 pointer: outcome.pointer,
                 refusal: outcome.refusal,
+                scanout: outcome.scanout,
                 cost,
             },
         );
@@ -673,6 +674,8 @@ struct RenderOutcome {
     pointer: bool,
     /// Why the pointer was drawn into the primary plane, when it was.
     refusal: Option<CursorRefusal>,
+    /// Why a fullscreen window was composited, when it was.
+    scanout: Option<pacing::ScanoutRefusal>,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -955,6 +958,16 @@ fn render_frame(
         }
         _ => None,
     };
+    // A fullscreen window the frame composited instead of scanning out (KMS only), and why.
+    let scanout = (rendered && fullscreen && surface.sink.drm().is_some() && planes.primary != Primary::Scanout)
+        .then(|| {
+            crate::backend::render_elements::scanout_check(
+                &elements,
+                !flags.is_empty() && surface.color.brightness == 1.0,
+            )
+        })
+        .flatten()
+        .map(|check| pacing::scanout_refusal(&check));
     surface.damage.render(&FrameNote {
         output: &output.name(),
         output_px,
@@ -1026,6 +1039,7 @@ fn render_frame(
         primary: planes.primary,
         pointer: pointer_shown,
         refusal,
+        scanout,
     })
 }
 

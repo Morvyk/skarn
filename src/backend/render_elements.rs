@@ -146,6 +146,11 @@ impl<E: Element> ColorManaged<E> {
         self.passthrough
     }
 
+    /// Whether the element is clipped to rounded corners.
+    pub fn has_corner(&self) -> bool {
+        self.corner.is_some()
+    }
+
     /// The wrapped element.
     pub fn inner(&self) -> &E {
         &self.inner
@@ -688,6 +693,30 @@ pub(crate) fn named_cursor_placement(
 /// compositor cannot copy it to the cursor plane (its copy needs the element and the buffer the same
 /// size), so the pointer is composited into the primary plane. Themes have 24, 32, 48 px images:
 /// all fine at 1.5; 40 or 64 px are not.
+/// What decides whether the topmost client surface of `elements` can be scanned out: how many
+/// elements other than the pointer and padding are in front of it, and whether its pixels are in the
+/// output's encoding, it is rounded or translucent. `None` when the list has no client surface.
+pub fn scanout_check(elements: &[SkarnRenderElement], planes_allowed: bool) -> Option<super::pacing::ScanoutCheck> {
+    let mut above = 0;
+    for element in elements {
+        match element {
+            SkarnRenderElement::Surface(surface) if surface.kind() != Kind::Cursor => {
+                return Some(super::pacing::ScanoutCheck {
+                    planes_allowed,
+                    above,
+                    passthrough: surface.is_passthrough(),
+                    corner: surface.has_corner(),
+                    alpha: surface.alpha(),
+                });
+            }
+            SkarnRenderElement::Pad(_) => {}
+            other if other.kind() == Kind::Cursor => {}
+            _ => above += 1,
+        }
+    }
+    None
+}
+
 pub fn fits_cursor_plane(pixels: u32, scale: f64) -> bool {
     let logical = (f64::from(pixels) / scale).round().max(1.0);
     (logical * scale).round() as u32 == pixels

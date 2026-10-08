@@ -1,0 +1,346 @@
+renderer self test on /dev/dri/renderD128
+[2m2026-10-08T15:47:47.197461Z[0m [33m WARN[0m [2msmithay::backend::drm::device::fd[0m[2m:[0m Unable to become drm master, assuming unprivileged mode
+gbm backend: nvidia
+device: NVIDIA GeForce RTX 5090 (render node Some(DrmNode { dev: 57984, ty: Render }))
+dmabuf (texture) formats: DrmFourcc(AR24) x7, DrmFourcc(XR24) x7, DrmFourcc(AB24) x7, DrmFourcc(XB24) x7, DrmFourcc(AR30) x7, DrmFourcc(XR30) x7, DrmFourcc(AB30) x7, DrmFourcc(XB30) x7, DrmFourcc(AB4H) x7, DrmFourcc(XB4H) x7
+render formats: DrmFourcc(AR24) x7, DrmFourcc(XR24) x7, DrmFourcc(AB24) x7, DrmFourcc(XB24) x7, DrmFourcc(AR30) x7, DrmFourcc(XR30) x7, DrmFourcc(AB30) x7, DrmFourcc(XB30) x7, DrmFourcc(AB4H) x7, DrmFourcc(XB4H) x7
+mem formats: [DrmFourcc(AR24), DrmFourcc(XR24), DrmFourcc(AB24), DrmFourcc(XB24), DrmFourcc(AR30), DrmFourcc(XR30), DrmFourcc(AB30), DrmFourcc(XB30), DrmFourcc(AB4H), DrmFourcc(XB4H)]
+offscreen formats: [DrmFourcc(AR24), DrmFourcc(AB24), DrmFourcc(AR30), DrmFourcc(AB30), DrmFourcc(AB4H)]
+scanout buffer modifiers offered to GBM: [Unrecognized(216172782120099861), Unrecognized(216172782120099860), Unrecognized(216172782120099859), Unrecognized(216172782120099858), Unrecognized(216172782120099857), Unrecognized(216172782120099856), Linear]
+scanout buffer: 256x128 DrmFourcc(AR24) modifier Unrecognized(216172782120099860) (0x0300000000606014) planes 1 strides [1024]
+PASS  frame 1 sync point is exportable: SyncPoint { fence: Some(VulkanFence { fd: OwnedFd { fd: 42 } }) }
+PASS  frame 1 sync point exports a sync_file: Some(OwnedFd { fd: 40 })
+PASS  frame 1 sync point wait: Ok(())
+PASS  frame 1 sync point signalled after wait: 
+PASS  frame 1 clear colour at (0,0): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 1 clear colour at (255,127): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 1 solid red at (15,15): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 1 solid red edge at (29,29): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 1 outside solid at (30,30): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 1 checker texel (0,0) red at (41,41): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 1 checker texel (1,0) green at (49,41): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 1 checker texel (0,1) green at (41,49): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 1 checker texel (3,3) red at (71,71): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 1 outside checker at (72,72): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 1 premultiplied blend (white, alpha 0.5) at (105,15): got [165, 153, 140, 255], expected [166, 153, 140, 255] (tolerance 2)
+linear buffer: modifier Linear strides [1024]
+PASS  frame 2 sync point wait: 
+PASS  zero-copy: CPU-mapped linear bo pixel (5,5) is green: got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 3 sync point wait: 
+PASS  frame 3 (Flipped180) red at (15,112): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 3 (Flipped180) clear colour at (0,127): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 3 (Flipped180) checker red at (41,86): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 3 (Flipped180) checker green at (49,86): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 3 (Flipped180) green (frame 2) not at (15,15): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 4 sync point wait: 
+PASS  frame 4 untouched texel (0,0) red at (41,41): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 4 untouched texel (1,0) green at (49,41): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 4 updated texel (2,2) blue at (57,57): got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  frame 4 updated texel (3,3) blue at (71,71): got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  frame 4 untouched texel (3,1) red at (71,49): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 4 untouched texel (2,1) green at (57,49): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 5 sync point wait: 
+PASS  frame 5 new white rect at (205,105): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  frame 5 preserved clear colour at (0,0): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 5 preserved red at (15,15): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 5 preserved blue texel at (71,71): got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  frame 5 preserved blend at (105,15): got [165, 153, 140, 255], expected [166, 153, 140, 255] (tolerance 2)
+PASS  frame 6 sync point wait: 
+PASS  frame 7 sync point wait: 
+PASS  frame 8 sync point wait: 
+PASS  frame 6 tinted white at (15,15): got [204, 255, 204, 255], expected [204, 255, 204, 255] (tolerance 2)
+PASS  frame 7 flipped import: green on top at (45,15): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  frame 7 flipped import: red below at (45,25): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  frame 8 (_90) white rect at (251,5) per transform_rect_in Rectangle<smithay::utils::geometry::Physical> { x: 246, y: 0, width: 10, height: 10 }: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  frame 8 (_90) untouched pixel at (5,5): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  frame 8 (_90) untouched pixel at (5,120): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  rounded frame sync point wait: 
+PASS  rounded solid: cut corner at (11,11): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  rounded solid: cut corner at (48,48): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  rounded solid: centre at (30,30): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  rounded solid: mid-edge kept at (30,11): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  rounded solid: inside the arc at (16,16): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  rounded solid: the corner arc is antialiased: partially covered pixel: Some(141)
+PASS  zero radii: corner untouched at (61,11): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  clip is per draw: corner at (111,11): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  rounded texture: square top-left at (11,61): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  rounded texture: cut bottom-left at (11,90): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  rounded texture: cut bottom-right at (40,90): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  rounded texture: centre at (26,76): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  shadow frame sync point wait: 
+PASS  shadow: the Gaussian's centre is the colour: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  shadow: the model's centre: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 2)
+PASS  shadow: half covered on the left edge: got [171, 159, 147, 255], expected [171, 159, 147, 255] (tolerance 2)
+PASS  shadow: half covered on the top edge: got [171, 160, 148, 255], expected [172, 160, 148, 255] (tolerance 2)
+PASS  shadow: the tail 1σ out: got [101, 79, 57, 255], expected [101, 79, 57, 255] (tolerance 2)
+PASS  shadow: the corner: got [141, 125, 109, 255], expected [141, 125, 109, 255] (tolerance 2)
+PASS  shadow: the far tail 3σ out: got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 1)
+PASS  shadow: nothing past its reach: got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  shadow: the row and the column through the centre follow the model: worst (difference, x, y, got, model): Some((1, 128, 101, [76, 51, 25, 255], [77, 51, 26, 255]))
+PASS  shm formats include Argb8888 and Xrgb8888: [Argb8888, Xrgb8888, Abgr8888, Xbgr8888]
+PASS  copy_texture texel (0,0) red (RGBA): got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  copy_texture texel (3,3) blue (RGBA): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  10-bit DrmFourcc(AR30) channel order sync point wait: 
+PASS  10-bit DrmFourcc(AR30) channel order, pixel 0: got [255, 32, 8, 255], expected [255, 32, 8, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(AR30) channel order, pixel 1: got [2, 255, 64, 255], expected [2, 255, 64, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(AR30) channel order, pixel 2: got [8, 1, 255, 255], expected [8, 1, 255, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XR30) channel order sync point wait: 
+PASS  10-bit DrmFourcc(XR30) channel order, pixel 0: got [255, 32, 8, 255], expected [255, 32, 8, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XR30) channel order, pixel 1: got [2, 255, 64, 255], expected [2, 255, 64, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XR30) channel order, pixel 2: got [8, 1, 255, 255], expected [8, 1, 255, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(AB30) channel order sync point wait: 
+PASS  10-bit DrmFourcc(AB30) channel order, pixel 0: got [255, 32, 8, 255], expected [255, 32, 8, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(AB30) channel order, pixel 1: got [2, 255, 64, 255], expected [2, 255, 64, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(AB30) channel order, pixel 2: got [8, 1, 255, 255], expected [8, 1, 255, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XB30) channel order sync point wait: 
+PASS  10-bit DrmFourcc(XB30) channel order, pixel 0: got [255, 32, 8, 255], expected [255, 32, 8, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XB30) channel order, pixel 1: got [2, 255, 64, 255], expected [2, 255, 64, 255] (tolerance 1)
+PASS  10-bit DrmFourcc(XB30) channel order, pixel 2: got [8, 1, 255, 255], expected [8, 1, 255, 255] (tolerance 1)
+PASS  render formats include Abgr16161616f: 7 modifier(s)
+PASS  render formats include Xbgr16161616f: 
+PASS  mem formats include Abgr16161616f: 
+HDR buffer: 256x128 DrmFourcc(AB4H) modifier Unrecognized(216172782120099860) (0x0300000000606014) strides [2048]
+PASS  sRGB -> PQ/BT.2020 conversion is not a passthrough: src Gamma22 dst Pq
+PASS  renderer reports the HDR output colour state: Pq/BT.2020 (min 0.005 max 10000 ref 203 cd/m²)
+PASS  HDR frame A sync point wait: 
+PASS  HDR clear colour at (0,0) matches the CPU reference: got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.003)
+PASS  HDR clear colour at (255,127): got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.003)
+PASS  HDR solid red at (15,15): got [0.5322, 0.3269, 0.2200, 1.0000], expected [0.5325, 0.3270, 0.2201, 1.0000] (tolerance 0.003)
+PASS  HDR outside solid at (30,30): got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.003)
+PASS  HDR checker texel (0,0) red at (41,41): got [0.5322, 0.3269, 0.2200, 1.0000], expected [0.5325, 0.3270, 0.2201, 1.0000] (tolerance 0.003)
+PASS  HDR checker texel (1,0) green at (49,41): got [0.4680, 0.5718, 0.3472, 1.0000], expected [0.4682, 0.5719, 0.3473, 1.0000] (tolerance 0.003)
+PASS  HDR checker texel (3,3) blue at (71,71): got [0.2896, 0.1968, 0.5688, 1.0000], expected [0.2896, 0.1968, 0.5692, 1.0000] (tolerance 0.003)
+PASS  HDR outside checker at (72,72): got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.003)
+PASS  HDR sRGB white at (105,15) is PQ(203 cd/m²): got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.002)
+PASS  HDR premultiplied blend (white, alpha 0.5) at (125,15): got [0.4006, 0.4185, 0.4519, 1.0000], expected [0.4007, 0.4187, 0.4520, 1.0000] (tolerance 0.003)
+PASS  HDR translucent solid at (145,15): got [0.3247, 0.3425, 0.3760, 1.0000], expected [0.3247, 0.3427, 0.3759, 1.0000] (tolerance 0.003)
+PASS  convert_argb8888 of opaque white matches the rendered PQ white: cursor [148, 148, 148, 255], rendered 148
+PASS  source description applies to one draw and resets to sRGB SDR: before Pq/BT.2020 (min 0.005 max 10000 ref 203 cd/m²), after Srgb/sRGB (min 0.2 max 80 ref 80 cd/m²)
+PASS  HDR frame B sync point wait: 
+PASS  HDR PQ source passthrough is bit-exact (opaque pipeline, 16 texels): all f16 bits equal
+PASS  HDR PQ source passthrough is bit-exact (blending pipeline, 16 texels): all f16 bits equal
+PASS  HDR untagged draw after a tagged one is converted again at (205,105): got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.002)
+PASS  HDR frame A content preserved across frames at (15,15): got [0.5322, 0.3269, 0.2200, 1.0000], expected [0.5325, 0.3270, 0.2201, 1.0000] (tolerance 0.003)
+PASS  untagged SDR clamps, extended sRGB does not (conversion flags): sdr Conversion { src_tf: Gamma22, src_power: 1.0, src_clamp: true, src_scale: 203.0, matrix: [0.62740403, 0.32928306, 0.043313086, 0.06909734, 0.9195404, 0.011362311, 0.016391449, 0.08801328, 0.8955953], dst_tf: Pq, dst_scale: 0.0001, identity: false, tone: None }, ext Conversion { src_tf: Srgb, src_power: 1.0, src_clamp: false, src_scale: 203.0, matrix: [0.62740403, 0.32928306, 0.043313086, 0.06909734, 0.9195404, 0.011362311, 0.016391449, 0.08801328, 0.8955953], dst_tf: Pq, dst_scale: 0.0001, identity: false, tone: None }
+PASS  HLG 4000 cd/m² conversion carries the BT.2100 system gamma: src_power 1.4528652, src_scale 4000
+PASS  HDR frame C sync point wait: 
+PASS  untagged FP16 1.5 on the HDR target is clamped to PQ(203 cd/m²): got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.002)
+PASS  untagged FP16 -0.5 on the HDR target is black: got [0.0000, 0.0000, 0.0000, 1.0000], expected [0.0000, 0.0000, 0.0000, 1.0000] (tolerance 0.001)
+PASS  untagged (clamped gamma 2.2) texel 0 (1.5) matches the CPU reference: got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.003)
+PASS  untagged (clamped gamma 2.2) texel 1 (-0.5) matches the CPU reference: got [0.0000, 0.0000, 0.0000, 1.0000], expected [0.0000, 0.0000, 0.0000, 1.0000] (tolerance 0.003)
+PASS  untagged (clamped gamma 2.2) texel 2 (0.1) matches the CPU reference: got [0.1628, 0.1628, 0.1628, 1.0000], expected [0.1629, 0.1629, 0.1629, 1.0000] (tolerance 0.003)
+PASS  untagged (clamped gamma 2.2) texel 3 (2) matches the CPU reference: got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.003)
+PASS  extended sRGB texel 0 (1.5) matches the CPU reference: got [0.6797, 0.6797, 0.6797, 1.0000], expected [0.6798, 0.6798, 0.6798, 1.0000] (tolerance 0.003)
+PASS  extended sRGB texel 1 (-0.5) matches the CPU reference: got [0.0000, 0.0000, 0.0000, 1.0000], expected [0.0000, 0.0000, 0.0000, 1.0000] (tolerance 0.003)
+PASS  extended sRGB texel 2 (0.1) matches the CPU reference: got [0.1891, 0.1891, 0.1891, 1.0000], expected [0.1892, 0.1892, 0.1892, 1.0000] (tolerance 0.003)
+PASS  extended sRGB texel 3 (2) matches the CPU reference: got [0.7520, 0.7520, 0.7520, 1.0000], expected [0.7524, 0.7524, 0.7524, 1.0000] (tolerance 0.003)
+PASS  gamma 2.2 max 400 / ref 80 texel 0 (1.5) matches the CPU reference: got [0.7534, 0.7534, 0.7534, 1.0000], expected [0.7535, 0.7535, 0.7535, 1.0000] (tolerance 0.003)
+PASS  gamma 2.2 max 400 / ref 80 texel 1 (-0.5) matches the CPU reference: got [0.0000, 0.0000, 0.0000, 1.0000], expected [0.0000, 0.0000, 0.0000, 1.0000] (tolerance 0.003)
+PASS  gamma 2.2 max 400 / ref 80 texel 2 (0.1) matches the CPU reference: got [0.2656, 0.2656, 0.2656, 1.0000], expected [0.2657, 0.2657, 0.2657, 1.0000] (tolerance 0.003)
+PASS  gamma 2.2 max 400 / ref 80 texel 3 (2) matches the CPU reference: got [0.7534, 0.7534, 0.7534, 1.0000], expected [0.7535, 0.7535, 0.7535, 1.0000] (tolerance 0.003)
+PASS  extended sRGB 2.0 renders brighter than white, 1.5 tagged bright gamma 2.2 too: ext [0.7519531, 0.7519531, 0.7519531, 1.0], bright [0.75341797, 0.75341797, 0.75341797, 1.0], white 0.5806903
+PASS  HLG 4000 cd/m² texel 0 ([0.75, 0.75, 0.75]) matches the CPU reference: got [0.6924, 0.6924, 0.6924, 1.0000], expected [0.6928, 0.6928, 0.6928, 1.0000] (tolerance 0.003)
+PASS  HLG 4000 cd/m² texel 1 ([0.5, 0.5, 0.5]) matches the CPU reference: got [0.5156, 0.5156, 0.5156, 1.0000], expected [0.5160, 0.5160, 0.5160, 1.0000] (tolerance 0.003)
+PASS  HLG 4000 cd/m² texel 2 ([0.75, 0.5, 0.25]) matches the CPU reference: got [0.6567, 0.5352, 0.4009, 1.0000], expected [0.6570, 0.5355, 0.4009, 1.0000] (tolerance 0.003)
+PASS  HLG 4000 cd/m² texel 3 ([1.0, 1.0, 1.0]) matches the CPU reference: got [0.9023, 0.9023, 0.9023, 1.0000], expected [0.9026, 0.9026, 0.9026, 1.0000] (tolerance 0.003)
+PASS  HLG 75% at 4000 cd/m² is brighter than at 1000 cd/m² and not 4x in PQ: 4000: [0.6923828, 0.6923828, 0.6923828, 1.0], 1000: [0.5807673, 0.5807673, 0.5807673, 1.0]
+PASS  SDR frame E sync point wait: 
+PASS  PQ 203 cd/m² on the SDR target is white at (154,64): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  PQ 10000 cd/m² on the SDR target clips to white at (162,64): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  PQ mid grey on the SDR target is 50% at (154,72): got [127, 127, 127, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  PQ BT.2020 red on the SDR target clips to sRGB red at (162,72): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 2)
+PASS  SDR target content preserved next to the PQ draw at (0,0): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  scRGB on the HDR target is extended linear at 80 cd/m² per unit, unclamped: Conversion { src_tf: Linear, src_power: 1.0, src_clamp: false, src_scale: 80.0, matrix: [0.62740403, 0.32928306, 0.043313086, 0.06909734, 0.9195404, 0.011362311, 0.016391449, 0.08801328, 0.8955953], dst_tf: Pq, dst_scale: 0.0001, identity: false, tone: None }
+PASS  HDR frame F sync point wait: 
+PASS  scRGB white on the PQ target matches the CPU reference: got [0.4858, 0.4858, 0.4858, 1.0000], expected [0.4859, 0.4859, 0.4859, 1.0000] (tolerance 0.003)
+PASS  scRGB red on the PQ target matches the CPU reference: got [0.4404, 0.2549, 0.1642, 1.0000], expected [0.4406, 0.2550, 0.1642, 1.0000] (tolerance 0.003)
+PASS  scRGB out-of-gamut on the PQ target matches the CPU reference: got [0.3376, 0.4758, 0.0000, 1.0000], expected [0.3378, 0.4760, 0.0000, 1.0000] (tolerance 0.003)
+PASS  scRGB 125.0 on the PQ target matches the CPU reference: got [1.0000, 1.0000, 1.0000, 1.0000], expected [1.0000, 1.0000, 1.0000, 1.0000] (tolerance 0.003)
+PASS  scRGB half alpha on the PQ target matches the CPU reference: got [0.3533, 0.3711, 0.4045, 1.0000], expected [0.3533, 0.3713, 0.4046, 1.0000] (tolerance 0.003)
+PASS  scRGB 2.5375 on the PQ target matches the CPU reference: got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5807, 0.5807, 0.5807, 1.0000] (tolerance 0.003)
+PASS  scRGB blue-ish on the PQ target matches the CPU reference: got [0.3955, 0.4180, 0.5186, 1.0000], expected [0.3956, 0.4182, 0.5189, 1.0000] (tolerance 0.003)
+PASS  scRGB black on the PQ target matches the CPU reference: got [0.0000, 0.0000, 0.0000, 1.0000], expected [0.0000, 0.0000, 0.0000, 1.0000] (tolerance 0.003)
+PASS  scRGB 1.0 is 80 cd/m², 2.5375 is 203 cd/m², 125.0 is 10 000 cd/m² on the PQ target: 80.0 / 202.8 / 10000.0
+PASS  scRGB negative components reach the primaries matrix unclamped: shown 72.25, exact 72.37, clamped first 73.56 cd/m²
+PASS  SDR frame G sync point wait: 
+PASS  scRGB white on the SDR target matches the CPU reference: got [167, 167, 167, 255], expected [167, 167, 167, 255] (tolerance 1)
+PASS  scRGB red on the SDR target matches the CPU reference: got [0, 0, 167, 255], expected [0, 0, 167, 255] (tolerance 1)
+PASS  scRGB out-of-gamut on the SDR target matches the CPU reference: got [0, 167, 0, 255], expected [0, 167, 0, 255] (tolerance 1)
+PASS  scRGB 125.0 on the SDR target matches the CPU reference: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  scRGB 2.5375 on the SDR target matches the CPU reference: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  scRGB blue-ish on the SDR target matches the CPU reference: got [201, 122, 89, 255], expected [201, 122, 89, 255] (tolerance 1)
+PASS  scRGB black on the SDR target matches the CPU reference: got [0, 0, 0, 255], expected [0, 0, 0, 255] (tolerance 1)
+PASS  scRGB 2.5375 is white on the SDR target: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  scRGB 125.0 is white on the SDR target: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  offscreen formats include Argb8888 and Abgr8888, all with alpha: [DrmFourcc(AR24), DrmFourcc(AB24), DrmFourcc(AR30), DrmFourcc(AB30), DrmFourcc(AB4H)]
+PASS  offscreen texture without alpha (Xrgb8888) is refused: Err(UnsupportedFormat(DrmFourcc(XR24)))
+PASS  offscreen texture of size 0 or beyond the device limit is refused: Err(Other("invalid offscreen texture size Size<smithay::utils::geometry::Buffer> { w: 0, h: 16 } (device limit 32768x32768)")); Err(Other("invalid offscreen texture size Size<smithay::utils::geometry::Buffer> { w: 2147483647, h: 16 } (device limit 32768x32768)"))
+PASS  an uploaded texture cannot be bound as a render target: Err(Other("only offscreen textures can be rendered into, not Uploaded ones"))
+PASS  an offscreen texture nothing rendered into cannot be read back (texture or target): Err(Other("texture has no content yet")); Err(Other("texture has no content yet"))
+PASS  an offscreen target has no dma-buf: VulkanTarget { texture: VulkanTexture(TextureInner { image: 0xa700000000a7, format: DrmFourcc(AR24), size: Size<smithay::utils::geometry::Buffer> { w: 64, h: 48 }, kind: Offscreen, y_inverted: false }) }
+PASS  offscreen sampling frame sync point wait: 
+PASS  offscreen frame 1 sync point wait: 
+PASS  offscreen -> dma-buf: clear colour at texture (1,1): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  offscreen -> dma-buf: red square at texture (8,6): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  offscreen -> dma-buf: upright, clear colour at texture (8,41): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  offscreen -> dma-buf: checker texel (0,0) red at texture (25,9): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  offscreen -> dma-buf: checker texel (1,0) green at texture (29,9): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  offscreen -> dma-buf: checker texel (0,1) green at texture (25,13): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  offscreen -> dma-buf: checker texel (3,3) blue at texture (37,21): got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  offscreen -> dma-buf: blend inside the texture at (48,34): got [102, 90, 77, 255], expected [102, 89, 77, 255] (tolerance 2)
+PASS  offscreen -> dma-buf: last texel (63,47): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  offscreen -> dma-buf: backdrop before the texture: got [25, 51, 76, 255], expected [26, 51, 77, 255] (tolerance 2)
+PASS  offscreen -> dma-buf: backdrop after the texture: got [25, 51, 76, 255], expected [26, 51, 77, 255] (tolerance 2)
+PASS  an offscreen texture nothing rendered into draws nothing at (15,15): got [25, 51, 76, 255], expected [26, 51, 77, 255] (tolerance 2)
+PASS  offscreen resampling frame sync point wait: 
+PASS  offscreen frame 2 (partial redraw) sync point wait: 
+PASS  partial redraw: new white square at texture (6,32): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  partial redraw: clear colour kept next to it at (13,34): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  partial redraw: red square kept at (8,6): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  partial redraw: checker texel kept at (29,9): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  partial redraw: blend kept at (48,34): got [102, 90, 77, 255], expected [102, 89, 77, 255] (tolerance 2)
+PASS  partial redraw: clear colour kept at (63,47): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  a frame refuses to sample the texture it renders into: Err(Other("cannot sample the texture the frame renders into"))
+PASS  copy_framebuffer of a texture target: red at the region's origin (4,4): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  copy_framebuffer of a texture target: clear colour at the region's top right (51,4): got [76, 51, 25, 255], expected [77, 51, 26, 255] (tolerance 2)
+PASS  copy_framebuffer of a texture target: checker green at (29,9): got [0, 255, 0, 255], expected [0, 255, 0, 255] (tolerance 0)
+PASS  copy_framebuffer of a texture target: redrawn white at (6,32): got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 0)
+PASS  copy_framebuffer of a texture target: blend at (48,34): got [102, 90, 77, 255], expected [102, 89, 77, 255] (tolerance 2)
+PASS  Abgr8888 offscreen frame sync point wait: 
+PASS  Abgr8888 offscreen texture reads back as R, G, B, A: got [255, 51, 0, 255], expected [255, 51, 0, 255] (tolerance 1)
+PASS  roll-off: a PQ source with max_cll 1000 gets the curve on an SDR target, not with the clip: Some(Rolloff { lref: 203.0, knee: 0.9, s_peak: 40.261074 })
+PASS  roll-off ramp frame sync point wait: 
+PASS  clip ramp frame sync point wait: 
+PASS  roll-off: 1024-step PQ ramp into 8-bit sRGB matches convert_pixel within 1 LSB: worst 1 LSB at texel 3: got [0, 0, 0, 255], expected [1, 1, 1, 255]
+PASS  roll-off: 64 saturated PQ colours into 8-bit sRGB matches convert_pixel within 1 LSB: worst 1 LSB at texel 1047: got [0, 76, 223, 255], expected [0, 76, 224, 255]
+PASS  clip: 1024-step PQ ramp into 8-bit sRGB matches convert_pixel within 1 LSB: worst 1 LSB at texel 3: got [0, 0, 0, 255], expected [1, 1, 1, 255]
+PASS  clip: 64 saturated PQ colours into 8-bit sRGB matches convert_pixel within 1 LSB: worst 1 LSB at texel 1047: got [0, 76, 223, 255], expected [0, 76, 224, 255]
+PASS  roll-off: texels below the knee equal the clip's exactly: 606 texels below the knee, differing: []
+PASS  roll-off: HDR paper white is 249 of 255 on the CPU reference: [249, 249, 249, 255]
+PASS  roll-off solid frame sync point wait: 
+PASS  clip solid frame sync point wait: 
+PASS  roll-off: PQ solid 0 through solid.frag matches convert_pixel: got [185, 185, 185, 255], expected [185, 185, 185, 255] (tolerance 1)
+PASS  roll-off: PQ solid 1 through solid.frag matches convert_pixel: got [249, 249, 249, 255], expected [249, 249, 249, 255] (tolerance 1)
+PASS  roll-off: PQ solid 2 through solid.frag matches convert_pixel: got [254, 254, 254, 255], expected [254, 254, 254, 255] (tolerance 1)
+PASS  roll-off: PQ solid 3 through solid.frag matches convert_pixel: got [255, 255, 255, 255], expected [255, 255, 255, 255] (tolerance 1)
+PASS  roll-off: PQ solid 4 through solid.frag matches convert_pixel: got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 1)
+PASS  roll-off: PQ solid 5 through solid.frag matches convert_pixel: got [127, 116, 0, 255], expected [128, 116, 0, 255] (tolerance 1)
+PASS  roll-off: an sRGB solid is untouched (the passthrough, as with the clip): roll-off [204, 102, 51, 255], clip [204, 102, 51, 255]
+PASS  roll-off: PQ paper white as a solid is 249, 255 with the clip: roll-off [249, 249, 249, 255], clip [255, 255, 255, 255]
+PASS  async readback behind a slow frame hands back a sync_file that is not readable yet: fence Some(OwnedFd { fd: 45 }), readable Ok(false)
+PASS  async readback: the sync_file becomes readable: Ok(true) after 36.37ms (1063 layers in front of the copy)
+PASS  async readback: the timeline has passed the copy once its sync_file is readable (map_texture does not wait): timeline at 72, copy at 72; mapped in 5.21µs
+PASS  async readback: the mapping has the region's size and the requested fourcc: VulkanTextureMapping { size: Size<smithay::utils::geometry::Buffer> { w: 48, h: 48 }, format: DrmFourcc(AR24), value: 72 }
+PASS  async readback: slow frame sync point wait: 
+PASS  async readback: grey layers at the region's origin (8,8): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  async readback: grey layers at (15,15): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  async readback: red square at (16,16): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  async readback: red square at (47,47): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  async readback: grey layers at (48,48): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  async readback: grey layers at the region's top right (55,8): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  async readback: grey layers at the region's last texel (55,55): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  Argb8888 async readback of an Argb8888 texture completes, in Argb8888: readable Ok(true), format Some(DrmFourcc(AR24))
+PASS  Argb8888 async readback of an Argb8888 texture is B, G, R, A: got [51, 102, 153, 204], expected [51, 102, 153, 204] (tolerance 1)
+PASS  Xrgb8888 async readback of an Argb8888 texture completes, in Xrgb8888: readable Ok(true), format Some(DrmFourcc(XR24))
+PASS  Xrgb8888 async readback of an Argb8888 texture is B, G, R, X (the texture's alpha): got [51, 102, 153, 204], expected [51, 102, 153, 204] (tolerance 1)
+PASS  async readback of an Argb8888 texture in the other byte order is refused: [Err(UnsupportedFormat(DrmFourcc(AB24))), Err(UnsupportedFormat(DrmFourcc(XB24)))]
+PASS  Argb8888 staging frame sync point wait: 
+PASS  Abgr8888 async readback of an Abgr8888 texture completes, in Abgr8888: readable Ok(true), format Some(DrmFourcc(AB24))
+PASS  Abgr8888 async readback of an Abgr8888 texture is R, G, B, A: got [153, 102, 51, 204], expected [153, 102, 51, 204] (tolerance 1)
+PASS  Xbgr8888 async readback of an Abgr8888 texture completes, in Xbgr8888: readable Ok(true), format Some(DrmFourcc(XB24))
+PASS  Xbgr8888 async readback of an Abgr8888 texture is R, G, B, X (the texture's alpha): got [153, 102, 51, 204], expected [153, 102, 51, 204] (tolerance 1)
+PASS  async readback of an Abgr8888 texture in the other byte order is refused: [Err(UnsupportedFormat(DrmFourcc(AR24))), Err(UnsupportedFormat(DrmFourcc(XR24)))]
+PASS  Abgr8888 staging frame sync point wait: 
+PASS  async readback of a region outside the texture, or of a texture without content, is refused: Err(Other("readback region Rectangle<smithay::utils::geometry::Buffer> { x: 4088, y: 0, width: 16, height: 16 } outside of image Size<smithay::utils::geometry::Buffer> { w: 4096, h: 4096 }")); Err(Other("texture has no content yet"))
+PASS  timed readback: frame sync point wait: 
+timing  3840x2160 readback (33 MB), median of 5: copy + sync_file 4.14ms, map_texture 12.56µs, read 843.55µs (reads: [2.111572ms, 959.899µs, 843.548µs, 819.633µs, 788.735µs])
+PASS  timed readback: the first texel: got [51, 102, 153, 204], expected [51, 102, 153, 204] (tolerance 1)
+PASS  timed readback: the middle texel: got [51, 102, 153, 204], expected [51, 102, 153, 204] (tolerance 1)
+PASS  timed readback: the last texel: got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+PASS  readbacks go to memory the CPU caches when the device has any: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (the device has cached host-visible memory: true)
+PASS  a readback mapped with an invalidation completes and has the region's size: readable Ok(true), 1600 bytes
+PASS  invalidated readback: beige outside the blue corner: got [51, 102, 153, 204], expected [51, 102, 153, 204] (tolerance 1)
+PASS  invalidated readback: the blue corner: got [255, 0, 0, 255], expected [255, 0, 0, 255] (tolerance 0)
+slow frame: 997 layers of 4096x4096 (64 layers took 2.57ms)
+PASS  slot ring: frames behind a slow one grow the ring instead of waiting: 3 -> 16 slots, after each frame [3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]; 32 frames recorded in 38.71ms
+PASS  slot ring: the ring stops growing at its maximum: 16 slots, at most 16
+PASS  slot ring: every frame's sync point wait: 32 of 32
+PASS  slot ring: slow frame's grey layers at (4,4): got [128, 128, 128, 255], expected [128, 128, 128, 255] (tolerance 2)
+PASS  slot ring: slow frame's red square at (20,20): got [0, 0, 255, 255], expected [0, 0, 255, 255] (tolerance 0)
+PASS  slot ring: every frame behind the slow one has its colour, texture and square: 31 of 31 frames
+PASS  slot ring: an idle GPU reuses the ring instead of growing it: 16 slots after 17 more frames
+PASS  SDR: a frame with one pixel of damage covers one pixel per layer: RenderStats { frames: 1, clear: PassStats { draws: 1, area: 1 }, solid: PassStats { draws: 1, area: 1 }, texture: PassStats { draws: 1, area: 1 }, shadow: PassStats { draws: 0, area: 0 }, backdrop: PassStats { draws: 0, area: 0 }, blur: PassStats { draws: 0, area: 0 } }
+PASS  SDR: two damage rectangles cover exactly their area: RenderStats { frames: 1, clear: PassStats { draws: 0, area: 0 }, solid: PassStats { draws: 2, area: 1264 }, texture: PassStats { draws: 0, area: 0 }, shadow: PassStats { draws: 0, area: 0 }, backdrop: PassStats { draws: 0, area: 0 }, blur: PassStats { draws: 0, area: 0 } }
+PASS  HDR: a frame with one pixel of damage covers one pixel per layer: RenderStats { frames: 1, clear: PassStats { draws: 1, area: 1 }, solid: PassStats { draws: 1, area: 1 }, texture: PassStats { draws: 1, area: 1 }, shadow: PassStats { draws: 0, area: 0 }, backdrop: PassStats { draws: 0, area: 0 }, blur: PassStats { draws: 0, area: 0 } }
+PASS  HDR: two damage rectangles cover exactly their area: RenderStats { frames: 1, clear: PassStats { draws: 0, area: 0 }, solid: PassStats { draws: 2, area: 1264 }, texture: PassStats { draws: 0, area: 0 }, shadow: PassStats { draws: 0, area: 0 }, backdrop: PassStats { draws: 0, area: 0 }, blur: PassStats { draws: 0, area: 0 } }
+PASS  the device can run the blur (FP16 offscreen targets): 
+blur: this device stores a float into an FP16 target toward zero
+PASS  GPU blur equals the reference: impulse 64x64, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 1.74e-3 at P2 o1.93 at (14,20).0: 0.0010309219 vs 0.0010327204
+PASS  GPU blur equals the reference: split 64x64, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 3.36e-3 at P5 o1 at (31,0).0: 2.171875 vs 2.1791918
+PASS  GPU blur equals the reference: gradient 64x64, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 3.88e-3 at P5 o1.93 at (31,30).2: 0.5214844 vs 0.5235143
+PASS  GPU blur equals the reference: noise 64x64, 30 plans: worst error 1.22e-3 against the reference with this device's FP16 stores (tolerance 3e-3) at P1 o0.5 at (2,31).2: 0.4008789 vs 0.40039063; against the FP32 reference 5.11e-3 at P5 o1 at (0,1).1: 0.50683594 vs 0.5094397
+PASS  GPU blur equals the reference: hdr 64x64, 30 plans: worst error 1.61e-3 against the reference with this device's FP16 stores (tolerance 3e-3) at P1 o0.5 at (29,20).1: 1.2177734 vs 1.2158203; against the FP32 reference 4.87e-3 at P5 o1 at (0,22).2: 4.5039063 vs 4.5259347
+PASS  GPU blur equals the reference: constant 64x64, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 0.00e0 at 
+PASS  GPU blur equals the reference: impulse 61x45, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 1.74e-3 at P2 o1.93 at (20,8).0: 0.0010309219 vs 0.0010327206
+PASS  GPU blur equals the reference: split 61x45, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 3.08e-3 at P5 o3 at (3,0).0: 1.6396484 vs 1.6447207
+PASS  GPU blur equals the reference: gradient 61x45, 30 plans: worst error 1.68e-3 against the reference with this device's FP16 stores (tolerance 3e-3) at P4 o0.5 at (0,6).1: 0.29101563 vs 0.29052734; against the FP32 reference 4.36e-3 at P5 o3 at (0,1).1: 0.5317383 vs 0.53406817
+PASS  GPU blur equals the reference: noise 61x45, 30 plans: worst error 1.40e-3 against the reference with this device's FP16 stores (tolerance 3e-3) at P1 o0.5 at (21,21).1: 0.17468262 vs 0.17443848; against the FP32 reference 5.04e-3 at P5 o0.5 at (20,3).2: 0.5048828 vs 0.5074399
+PASS  GPU blur equals the reference: hdr 61x45, 30 plans: worst error 1.64e-3 against the reference with this device's FP16 stores (tolerance 3e-3) at P1 o0.5 at (19,4).1: 4.7851563 vs 4.7773438; against the FP32 reference 4.93e-3 at P5 o1 at (30,0).1: 4.2695313 vs 4.290674
+PASS  GPU blur equals the reference: constant 61x45, 30 plans: worst error 0.00e0 against the reference with this device's FP16 stores (tolerance 3e-3) at ; against the FP32 reference 0.00e0 at 
+PASS  a chain over a scene nobody drew is refused: Err(Other("the scene of a blur has not been drawn yet"))
+PASS  a plan deeper than the images, or a region larger or empty, is refused: Err(Other("a plan of 3 levels does not fit images of 2")); Err(Other("the valid region Size<smithay::utils::geometry::Physical> { w: 65, h: 64 } is empty or larger than the images (Size<smithay::utils::geometry::Physical> { w: 64, h: 64 })")); Err(Other("the valid region Size<smithay::utils::geometry::Physical> { w: 0, h: 64 } is empty or larger than the images (Size<smithay::utils::geometry::Physical> { w: 64, h: 64 })"))
+PASS  images of no size or seven levels are refused: 
+PASS  images of 100x37 at three levels are rounded up and counted: 
+PASS  backdrop composite into the working state equals look_reference: neutral look: worst error 1.68e-3 at (3, 6) (tolerance 3e-3)
+PASS  backdrop composite leaves what it does not cover alone: neutral look: got [0.0063, 0.0290, 0.0707, 1.0000], expected [0.0063, 0.0290, 0.0707, 1.0000] (tolerance 0.002)
+PASS  backdrop composite into the working state equals look_reference: the default look with grain: worst error 2.48e-3 at (56, 46) (tolerance 3e-3)
+PASS  backdrop composite leaves what it does not cover alone: the default look with grain: got [0.0063, 0.0290, 0.0707, 1.0000], expected [0.0063, 0.0290, 0.0707, 1.0000] (tolerance 0.002)
+PASS  backdrop composite on SDR gamma 2.2 equals the CPU model (look, then the output's encoding): worst error 2.70e-3 at (48, 63) (tolerance 9.80e-3)
+PASS  backdrop composite on SDR sRGB equals the CPU model (look, then the output's encoding): worst error 2.69e-3 at (46, 46) (tolerance 9.80e-3)
+PASS  backdrop composite on HDR PQ equals the CPU model (look, then the output's encoding): worst error 6.54e-4 at (56, 3) (tolerance 2.00e-3)
+PASS  backdrop draws are scissored to the damage rectangles: PassStats { draws: 2, area: 1280 }
+PASS  a half-transparent backdrop blends over what is there (inside the damage): got [0.3552, 0.3123, 0.4021, 1.0000], expected [0.3553, 0.3125, 0.4022, 1.0000] (tolerance 0.004)
+PASS  nothing is drawn outside the damage: got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.002)
+PASS  the rounded clip cuts the backdrop's corner: got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.002)
+PASS  the second damage rectangle is drawn (and the first one's neighbour is not): got [0.3860, 0.3789, 0.4111, 1.0000], expected [0.3860, 0.3790, 0.4113, 1.0000] (tolerance 0.004)
+PASS  ...between the two damage rectangles: got [0.2207, 0.2566, 0.3232, 1.0000], expected [0.2208, 0.2567, 0.3233, 1.0000] (tolerance 0.002)
+PASS  the scene enters the working state on the GPU as to_working says (sRGB, gamma 2.2, PQ, HLG; SDR, PQ): worst relative error 9.67e-4 (FP16 storage, tolerance 1.5e-3)
+PASS  ...and leaves it as the direct conversion does (8-bit within 1.5/255, FP16 PQ within 1e-3): worst absolute error 2.06e-3 on 8-bit SDR targets, 4.50e-4 on FP16 PQ ones
+PASS  eight blur chains behind a slow frame record without a CPU wait: 0 waits, slow frame still running: true, ring 3 -> 9 slots (the slow frame and eight chains are nine in flight), recorded in 1.22ms
+PASS  ...and every one of the eight is right: worst error 1.00e-3
+PASS  a turn of six jobs (scene into S, then the chain) and the display frame records without a CPU wait: 0 waits, slots 9 -> 14, recorded in 2.05ms
+PASS  ...and the frame shows the blur of the scene the job drew (HDR PQ, FP16): worst absolute error 5.08e-4 at six pixels
+PASS  timing: a full-screen backdrop composite (3840x2160, default look): 0.171 ms per frame, wall clock over 100 frames
+PASS  timing: the blur chain over 3840x2160 (levels 1 to 6): 0.136 / 0.210 / 0.250 / 0.266 / 0.325 / 0.372 ms per chain, wall clock over 100 back-to-back chains
+PASS  brightness 1 Srgb at 0,0: got [0.3999, 0.5996, 0.7998, 1.0000], expected [0.3999, 0.5996, 0.7998, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Srgb at 50,40: got [0.5996, 0.3999, 0.5996, 1.0000], expected [0.5996, 0.3999, 0.5996, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Srgb at 26,26: got [1.0000, 1.0000, 1.0000, 1.0000], expected [1.0000, 1.0000, 1.0000, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 0,0: got [0.2917, 0.4375, 0.5835, 1.0000], expected [0.2918, 0.4376, 0.5836, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 50,40: got [0.4375, 0.2917, 0.4375, 1.0000], expected [0.4376, 0.2918, 0.4376, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 26,26: got [0.7295, 0.7295, 0.7295, 1.0000], expected [0.7297, 0.7297, 0.7297, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 0,0: got [0.1024, 0.1536, 0.2048, 1.0000], expected [0.1025, 0.1536, 0.2049, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 50,40: got [0.1536, 0.1024, 0.1536, 1.0000], expected [0.1536, 0.1025, 0.1536, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 26,26: got [0.2561, 0.2561, 0.2561, 1.0000], expected [0.2562, 0.2562, 0.2562, 1.0000] (tolerance 0.002)
+PASS  display brightness leaves the capture scene untouched: same undimmed FP16 bytes
+PASS  brightness 1 Srgb at 0,0: got [0.3999, 0.5996, 0.7998, 1.0000], expected [0.3999, 0.5996, 0.7998, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Srgb at 50,40: got [0.5996, 0.3999, 0.5996, 1.0000], expected [0.5996, 0.3999, 0.5996, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Srgb at 26,26: got [1.0000, 1.0000, 1.0000, 1.0000], expected [1.0000, 1.0000, 1.0000, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 0,0: got [0.2856, 0.4353, 0.5850, 1.0000], expected [0.2858, 0.4354, 0.5854, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 50,40: got [0.4353, 0.2856, 0.4353, 1.0000], expected [0.4354, 0.2858, 0.4354, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Srgb at 26,26: got [0.7354, 0.7354, 0.7354, 1.0000], expected [0.7354, 0.7354, 0.7354, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 0,0: got [0.0756, 0.1328, 0.1903, 1.0000], expected [0.0756, 0.1329, 0.1903, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 50,40: got [0.1328, 0.0756, 0.1328, 1.0000], expected [0.1329, 0.0756, 0.1329, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Srgb at 26,26: got [0.2477, 0.2477, 0.2477, 1.0000], expected [0.2478, 0.2478, 0.2478, 1.0000] (tolerance 0.002)
+PASS  display brightness leaves the capture scene untouched: same undimmed FP16 bytes
+PASS  brightness 1 Pq at 0,0: got [0.4282, 0.4639, 0.5239, 1.0000], expected [0.4282, 0.4639, 0.5239, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Pq at 50,40: got [0.4575, 0.3962, 0.4531, 1.0000], expected [0.4575, 0.3962, 0.4531, 1.0000] (tolerance 0.002)
+PASS  brightness 1 Pq at 26,26: got [0.5806, 0.5806, 0.5806, 1.0000], expected [0.5806, 0.5806, 0.5806, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Pq at 0,0: got [0.3652, 0.3984, 0.4551, 1.0000], expected [0.3653, 0.3986, 0.4553, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Pq at 50,40: got [0.3926, 0.3354, 0.3884, 1.0000], expected [0.3927, 0.3357, 0.3885, 1.0000] (tolerance 0.002)
+PASS  brightness 0.5 Pq at 26,26: got [0.5093, 0.5093, 0.5093, 1.0000], expected [0.5095, 0.5095, 0.5095, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Pq at 0,0: got [0.1938, 0.2174, 0.2590, 1.0000], expected [0.1939, 0.2174, 0.2591, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Pq at 50,40: got [0.2131, 0.1736, 0.2102, 1.0000], expected [0.2132, 0.1737, 0.2102, 1.0000] (tolerance 0.002)
+PASS  brightness 0.05 Pq at 26,26: got [0.3008, 0.3008, 0.3008, 1.0000], expected [0.3008, 0.3008, 0.3008, 1.0000] (tolerance 0.002)
+PASS  display brightness leaves the capture scene untouched: same undimmed FP16 bytes
+329 checks passed, 0 failed
+renderer self test: PASS

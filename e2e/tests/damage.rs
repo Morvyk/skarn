@@ -763,6 +763,40 @@ scenario! {
 }
 
 scenario! {
+    /// DMG-3b: the GPU time of the frames is in the log (`skarn::gpu`, which the harness's
+    /// `skarn=debug` turns on): after a couple of seconds of a client changing a patch of its window
+    /// there are summary lines, each with the frames it counts and their percentiles, and a 16x16
+    /// patch costs the GPU a small fraction of a millisecond.
+    fn dmg3b_the_gpu_time_of_frames_is_logged() -> Result<(), Skip> {
+        gate()?;
+        let s = session(false, 1.5, false)?;
+        s.park_pointer();
+        let (mut client, _window) = open(&s, "dmg-gpu", &["--size", "800x600"]);
+        for n in 0..110u32 {
+            client.send_line(&format!("patch {} {} 16x16 {:02x}{:02x}00", 20 + n * 3, 20 + n * 2, n, 255 - n));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let lines = s.logs_contain("skarn::gpu");
+        for line in lines.iter().chain(&s.logs_contain("skarn::frames")) {
+            eprintln!("{line}");
+        }
+        assert!(!lines.is_empty(), "no skarn::gpu line in {} s of frames", 2.5);
+        let number_after = |line: &str, word: &str| -> Option<f64> {
+            let rest = line.split(word).nth(1)?;
+            rest.split_whitespace().next()?.parse().ok()
+        };
+        let counted: f64 = lines.iter().filter_map(|line| number_after(line, "frames ")).sum();
+        assert!(counted >= 20.0, "the summaries count {counted} frames: {lines:?}");
+        for line in &lines {
+            let p50 = number_after(line, "p50 ").expect("a median");
+            assert!(p50 > 0.0 && p50 < 1.0, "a median of {p50} ms for a 16x16 patch: {line}");
+        }
+        Ok(())
+    }
+}
+
+scenario! {
     /// DMG-4: moving a window paints its old and its new outline: at most the two frames' areas,
     /// and the scissors follow the damage.
     fn dmg4_a_window_drag_paints_the_old_and_new_place() -> Result<(), Skip> {

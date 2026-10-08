@@ -151,7 +151,7 @@ pub struct BackdropElement {
 impl BackdropElement {
     /// The element of `request` with its stable `id`, sharing `state` with the context; `plan` is
     /// the blur plan for the list's scale and `working` the description of the picture.
-    pub(super) fn new(
+    pub(crate) fn new(
         id: Id,
         request: BackdropRequest,
         plan: BlurPlan,

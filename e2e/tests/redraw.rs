@@ -226,6 +226,10 @@ scenario! {
         let after = s.ctl().frame_counters(OUT);
         let rate = (after.presented - before.presented) as f64 / seconds;
         eprintln!("presented {:.0} frames a second for {step} moves", rate);
+        // The compositor's own figures for it: the GPU time of the frames and the render's CPU time.
+        for line in s.logs_contain("skarn::gpu").iter().chain(&s.logs_contain("skarn::frames")) {
+            eprintln!("{line}");
+        }
         assert!(rate > 200.0, "a 240 Hz output showed {rate:.0} frames a second under a moving pointer");
         Ok(())
     }

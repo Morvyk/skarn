@@ -115,6 +115,7 @@ pub fn import_dmabuf(
         let image = dev.create_image(&image_info, None).map_err(|err| {
             VulkanError::DmabufImport(format!("vkCreateImage failed for {:?}: {err:?}", dmabuf.format()))
         })?;
+        device.note_created();
 
         let result = (|| -> Result<(vk::DeviceMemory, vk::ImageView), VulkanError> {
             let fd0 = dmabuf

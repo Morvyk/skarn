@@ -52,6 +52,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the design.
 
+pub mod bench;
 pub mod selftest;
 
 pub mod blur;
@@ -60,6 +61,7 @@ mod dmabuf;
 mod export;
 mod format;
 mod frame;
+mod gputime;
 mod math;
 mod offscreen;
 mod pipeline;
@@ -101,6 +103,7 @@ use upload::UploadBatch;
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
 pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
+pub use gputime::GpuTiming;
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 
@@ -226,6 +229,10 @@ pub struct VulkanRenderer {
     /// Binary semaphores (imported sync fds) the next submit must wait on.
     pending_waits: Vec<vk::Semaphore>,
     upload: Option<UploadBatch>,
+    /// Persistently mapped memory the uploads are staged in.
+    staging: Vec<upload::StagingChunk>,
+    /// Upload command buffers (with the timeline value of their last submit) to record again.
+    upload_cbs: Vec<(vk::CommandBuffer, u64)>,
     dmabuf_textures: HashMap<WeakDmabuf, VulkanTexture>,
     targets: HashMap<WeakDmabuf, Arc<TargetImage>>,
     retire_tx: Sender<Retire>,
@@ -245,6 +252,8 @@ pub struct VulkanRenderer {
     blocked_waits: u64,
     /// GPU timestamps around the blur chains (`SKARN_EFFECTS_TIMING=1`; inert otherwise).
     chain_timer: blur::pass::ChainTimer,
+    /// Timestamps around the frames (`skarn::gpu`); off unless asked for.
+    gpu_timer: gputime::GpuTimer,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -304,7 +313,8 @@ impl VulkanRenderer {
         }
 
         let dev = &device.device;
-        let pipelines = PipelineCache::new(dev)?;
+        let mut pipelines = PipelineCache::new(dev)?;
+        pipelines.open_cache(&device);
         let samplers = match Samplers::new(dev) {
             Ok(s) => s,
             Err(err) => {
@@ -315,6 +325,7 @@ impl VulkanRenderer {
             }
         };
 
+        let gpu_timing = GpuTiming::from_environment();
         let (retire_tx, retire_rx) = std::sync::mpsc::channel();
         let mut renderer = VulkanRenderer {
             device: device.clone(),
@@ -332,6 +343,8 @@ impl VulkanRenderer {
             samplers,
             pending_waits: Vec::new(),
             upload: None,
+            staging: Vec::new(),
+            upload_cbs: Vec::new(),
             dmabuf_textures: HashMap::new(),
             targets: HashMap::new(),
             retire_tx,
@@ -343,7 +356,10 @@ impl VulkanRenderer {
             conversion_cache: None,
             stats: RenderStats::default(),
             blocked_waits: 0,
-            chain_timer: blur::pass::ChainTimer::new(crate::effects::stats::timing_enabled()),
+            chain_timer: blur::pass::ChainTimer::new(
+                crate::effects::stats::timing_enabled() || gpu_timing != GpuTiming::Off,
+            ),
+            gpu_timer: gputime::GpuTimer::new(gpu_timing),
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -408,6 +424,7 @@ impl VulkanRenderer {
             fence_info = fence_info.push_next(&mut export_info);
         }
         // SAFETY: valid create info.
+        self.device.note_created();
         Ok(unsafe { self.device.device.create_fence(&fence_info, None) }?)
     }
 
@@ -542,6 +559,7 @@ impl VulkanRenderer {
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: valid pool.
+        self.device.note_created();
         let cbs = unsafe { self.device.device.allocate_command_buffers(&info) }?;
         Ok(cbs[0])
     }
@@ -654,6 +672,7 @@ impl VulkanRenderer {
     pub(crate) fn housekeeping(&mut self) -> Result<(), VulkanError> {
         self.prune_caches();
         self.drain_garbage();
+        self.poll_gpu_timing();
         self.collect_garbage()
     }
 
@@ -713,6 +732,12 @@ impl VulkanRenderer {
             tracing::debug!(slots = self.slots.len(), "every frame slot is in flight, waiting for the oldest");
         }
         Ok(oldest_slot(self.slots.iter().map(|slot| slot.value)))
+    }
+
+    /// Vulkan objects (images, buffers, fences, semaphores, command buffers, descriptor pools)
+    /// created since the renderer was: a frame in steady state creates none.
+    pub fn objects_created(&self) -> u64 {
+        self.device.created() + self.slots.iter().map(|slot| slot.descriptors.pools_created()).sum::<u64>()
     }
 
     /// The number of slots in the frame ring (the self test checks that it grows).
@@ -778,6 +803,7 @@ impl VulkanRenderer {
     fn import_sync_fd(&self, fd: OwnedFd) -> Result<vk::Semaphore, VulkanError> {
         let dev = &self.device.device;
         // SAFETY: valid create info; the semaphore is destroyed if the import fails.
+        self.device.note_created();
         let semaphore = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
         let raw = fd.into_raw_fd();
         let info = vk::ImportSemaphoreFdInfoKHR::default()
@@ -835,6 +861,12 @@ impl Drop for VulkanRenderer {
             for semaphore in self.pending_waits.drain(..) {
                 dev.destroy_semaphore(semaphore, None);
             }
+            for chunk in self.staging.drain(..) {
+                chunk.destroy(&dev);
+            }
+            for (cb, _) in self.upload_cbs.drain(..) {
+                dev.free_command_buffers(pool, &[cb]);
+            }
             // Dropping the caches routes their objects through the channel.
             self.dmabuf_textures.clear();
             self.targets.clear();
@@ -851,6 +883,7 @@ impl Drop for VulkanRenderer {
                 dev.free_command_buffers(pool, &[slot.cb_acquire, slot.cb_render]);
             }
             self.chain_timer.destroy(&dev);
+            self.gpu_timer.destroy(&dev);
             self.pipelines.destroy(&dev);
             self.samplers.destroy(&dev);
             if self.timeline != vk::Semaphore::null() {

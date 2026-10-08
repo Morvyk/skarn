@@ -3,6 +3,7 @@
 //! Usage:
 //!   skarn                         run the compositor (from a TTY)
 //!   skarn --test-renderer [N]     render + read back a test frame on render node N (no KMS needed)
+//!   skarn --bench-renderer [...]  time the renderer on 4K scenes, offscreen (docs/PERFORMANCE.md)
 //!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
@@ -59,8 +60,9 @@ use std::{path::PathBuf, process::ExitCode};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
-/// The log filter used when `RUST_LOG` is unset.
-const DEFAULT_LOG_FILTER: &str = "info,skarn=debug";
+/// The log filter used when `RUST_LOG` is unset. `skarn::gpu` is held back: its debug level turns the
+/// GPU timestamps on (`render/gputime.rs`), which a session does not need unless asked.
+const DEFAULT_LOG_FILTER: &str = "info,skarn=debug,skarn::gpu=info";
 
 /// The filter for `RUST_LOG = rust_log` (`None` when unset or empty): the parsed directives,
 /// or the default plus a warning to log once the subscriber exists when they do not parse.
@@ -312,6 +314,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--bench-renderer") => match render::bench::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("renderer benchmark: FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("--ui-preview") => match preview_args(&args[1..]).and_then(|dir| ui::preview::run(dir.as_deref())) {
             Ok(dir) => {
                 eprintln!("ui preview: PASS (PNGs in {})", dir.display());
@@ -350,7 +359,7 @@ fn main() -> ExitCode {
         }
         Some("--help") | Some("-h") => {
             eprintln!(
-                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--bench-renderer [scenario|all] [--frames N] [--json out]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
             );
             eprintln!("       {}", backend::headless::USAGE);
             eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");
@@ -390,6 +399,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_filter_leaves_the_gpu_timestamps_off() {
+        assert!(DEFAULT_LOG_FILTER.contains("skarn::gpu=info"));
+    }
 
     #[test]
     fn malformed_rust_log_falls_back_with_a_warning() {
