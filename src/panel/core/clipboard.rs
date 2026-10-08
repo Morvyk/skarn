@@ -44,9 +44,11 @@ use super::{
     images::{Copied, CopyError},
     NotConnected, ProtocolError, ReplyTarget,
 };
+use skarn_ipc::{ErrorBody, ErrorCode};
 use crate::{
     client::{client_role, ClientRole},
     hooks::ClipboardOwner,
+    ipc::JobId,
     panel::config::ClipboardConfig,
     selection::{OwnedSelection, MAX_OWNED_BYTES},
     state::{KeyboardFocusTarget, Skarn},
@@ -289,18 +291,22 @@ impl Skarn {
     }
 
     /// The helper answered a restore with `entries` (each form's mime types) and one memfd per
-    /// entry: they are copied, then offered, unless something newer came meanwhile.
-    pub(super) fn panel_clipboard_content(&mut self, entries: Vec<Vec<String>>, fds: Vec<OwnedFd>) {
+    /// entry: they are copied, then offered, unless something newer came meanwhile. `job`: the IPC
+    /// request that asked for it, answered once the clipboard has it (or why not).
+    pub(crate) fn panel_clipboard_content(&mut self, entries: Vec<Vec<String>>, fds: Vec<OwnedFd>, job: Option<JobId>) {
         let feed = &mut self.panel.core.clipboard;
         feed.restores += 1;
         let (restore, serial) = (feed.restores, feed.serial);
         let link = self.panel.core.link_serial();
         self.panel_copy_memfds(fds, MAX_OWNED_BYTES as u64, move |state: &mut Skarn, copied: Copied| {
-            state.panel_clipboard_copied(entries, copied, restore, serial, link);
+            let result = state.panel_clipboard_copied(entries, copied, restore, serial, link);
+            if let Some(job) = job {
+                state.ipc_clipboard_copied(job, result);
+            }
         });
     }
 
-    /// A restore's memfds were copied (or not).
+    /// A restore's memfds were copied (or not): whether the entry is on the clipboard now.
     fn panel_clipboard_copied(
         &mut self,
         entries: Vec<Vec<String>>,
@@ -308,7 +314,8 @@ impl Skarn {
         restore: u64,
         serial: u64,
         link: Option<u64>,
-    ) {
+    ) -> Result<(), ErrorBody> {
+        let io = |message: String| ErrorBody::new(ErrorCode::IoError, message);
         let bytes = match copied {
             Ok(bytes) => bytes,
             // Mapping it could fault when the helper shrinks it (01 §4.5).
@@ -316,24 +323,30 @@ impl Skarn {
                 if let Some(link) = link.filter(|link| self.panel.core.link_serial() == Some(*link)) {
                     self.panel_protocol_error(link, ProtocolError::Clipboard(err));
                 }
-                return;
+                return Err(io(format!("cannot put the entry back: {err}")));
             }
             Err(err) => {
                 warn!("cannot put a clipboard history entry back: {err}");
-                return;
+                return Err(io(format!("cannot put the entry back: {err}")));
             }
         };
         let feed = &self.panel.core.clipboard;
         if !self.panel.enabled || restore != feed.restores || serial != feed.serial {
             debug!("a clipboard history entry overtaken by a newer one or a new selection; not put back");
-            return;
+            return Err(ErrorBody::new(
+                ErrorCode::Cancelled,
+                "something else was copied meanwhile; the entry was not put back",
+            ));
         }
         let selection = OwnedSelection {
             id: 0,
             entries: entries.into_iter().zip(bytes).collect(),
         };
         // A refused one is logged by the selection.
-        self.restore_owned_selection(selection);
+        match self.restore_owned_selection(selection) {
+            0 => Err(ErrorBody::new(ErrorCode::TooLarge, "the clipboard refused the entry")),
+            _ => Ok(()),
+        }
     }
 }
 

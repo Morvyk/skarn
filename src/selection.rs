@@ -419,6 +419,19 @@ impl SelectionWriters {
     /// Returns whether the write was started: with [`MAX_WRITERS`] running, or an fd the loop
     /// cannot poll, `fd` is closed at once and the reader sees EOF.
     pub fn spawn<D: 'static>(&self, handle: &LoopHandle<'static, D>, fd: OwnedFd, bytes: Arc<[u8]>) -> bool {
+        self.spawn_then(handle, fd, bytes, None)
+    }
+
+    /// [`SelectionWriters::spawn`], calling `done` once the write is over: with whether all of
+    /// `bytes` was written (not when the reader went away or it took too long). Not called when
+    /// the write did not start.
+    pub fn spawn_then<D: 'static>(
+        &self,
+        handle: &LoopHandle<'static, D>,
+        fd: OwnedFd,
+        bytes: Arc<[u8]>,
+        done: Option<WriteDone<D>>,
+    ) -> bool {
         if self.live.get() >= MAX_WRITERS {
             warn!("too many selection reads at once; one gets nothing");
             return false;
@@ -431,21 +444,27 @@ impl SelectionWriters {
         let guard = LiveWriter::new(&self.live);
         let mut writer = Writer { bytes, written: 0 };
         let timer: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let done: Rc<Cell<Option<WriteDone<D>>>> = Rc::new(Cell::new(done));
         let source = Generic::new(fd, Interest::WRITE, Mode::Level);
         let inserted = handle.insert_source(source, {
             let handle = handle.clone();
             let timer = timer.clone();
-            move |_, fd, _| {
+            let done = done.clone();
+            move |_, fd, state| {
                 // Dropped with the source, which counts the writer out.
                 let _live = &guard;
                 match writer.write_some(fd.as_fd()) {
                     Ok(false) => Ok(PostAction::Continue),
                     result => {
+                        let complete = matches!(result, Ok(true));
                         if let Err(err) = result {
                             debug!(written = writer.written, "a selection read ended early: {err}");
                         }
                         if let Some(timer) = timer.take() {
                             handle.remove(timer);
+                        }
+                        if let Some(done) = done.take() {
+                            done(state, complete);
                         }
                         Ok(PostAction::Remove)
                     }
@@ -462,9 +481,12 @@ impl SelectionWriters {
         };
         let expiry = handle.insert_source(Timer::from_duration(self.timeout), {
             let handle = handle.clone();
-            move |_, _, _| {
+            move |_, _, state| {
                 debug!("a selection read took too long and was dropped");
                 handle.remove(source);
+                if let Some(done) = done.take() {
+                    done(state, false);
+                }
                 TimeoutAction::Drop
             }
         });
@@ -479,6 +501,9 @@ impl SelectionWriters {
         true
     }
 }
+
+/// What [`SelectionWriters::spawn_then`] calls when the write is over.
+pub type WriteDone<D> = Box<dyn FnOnce(&mut D, bool)>;
 
 /// Counts one writer as live for as long as it is held.
 #[derive(Debug)]

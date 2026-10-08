@@ -859,7 +859,13 @@ fn batchable(action: &Action) -> bool {
 /// The in-flight limit of a method the dispatcher answers, if it may answer later.
 fn request_async_limit(request: &Request) -> Option<usize> {
     match request {
-        Request::Screenshot(_) | Request::PickColor(_) | Request::PickWindow(_) => Some(MAX_ASYNC),
+        Request::Screenshot(_)
+        | Request::PickColor(_)
+        | Request::PickWindow(_)
+        | Request::ClipboardEntry(_)
+        | Request::ClipboardCopy(_)
+        | Request::ClipboardDelete(_)
+        | Request::ClipboardClear(_) => Some(MAX_ASYNC),
         Request::WindowIcon(_) => Some(MAX_ASYNC_ICONS),
         _ => None,
     }
@@ -994,6 +1000,7 @@ fn handle_request<D: Dispatcher>(d: &mut D, id: ConnId, message: ClientMessage, 
 /// The request's params ask for the descriptor sent with its line.
 fn wants_fd(request: &Request) -> bool {
     matches!(request, Request::Screenshot(params) if params.fd)
+        || matches!(request, Request::ClipboardEntry(params) if params.fd)
 }
 
 fn busy() -> ErrorBody {
