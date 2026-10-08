@@ -741,10 +741,10 @@ path = ["ipc", "allow"]
 kind = "list"
 page = "IPC & security"
 label = "Allow"
-help = "What programs of your user may do through it. Classes:   read     windows, workspaces, outputs, layers, keyboard, binds, config, events   cursor   the pointer position and what is under it   window   focus, move, resize, close windows; switch workspaces and layouts   output   turn outputs off and on, change modes and scales at runtime   input    move and click the pointer, press keys, type text   capture  screenshots and the colour picker (also subject to [capture] clients)   binds    key bindings a program registers for itself   exec     start programs, reload this file   session  exit Skarn, switch virtual terminals A program running as your user can edit this file and start programs anyway; a stricter set limits what a misbehaving script can do by accident:"
-sample = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+help = "What programs of your user may do through it. Classes:   read     windows, workspaces, outputs, layers, keyboard, binds, config, events   cursor   the pointer position and what is under it   window   focus, move, resize, close windows; switch workspaces and layouts   output   turn outputs off and on, change modes and scales at runtime   input    move and click the pointer, press keys, type text   capture  screenshots and the colour picker (also subject to [capture] clients)   binds    key bindings a program registers for itself   exec     start programs, reload this file   session  exit Skarn, switch virtual terminals   clipboard  the clipboard history: read, copy back, delete (never for sandboxed programs) A program running as your user can edit this file and start programs anyway; a stricter set limits what a misbehaving script can do by accident:"
+sample = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\", \"clipboard\"]"
 source = "src/ipc/config.rs"
-default = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\"]"
+default = "[\"read\", \"cursor\", \"window\", \"output\", \"input\", \"capture\", \"binds\", \"exec\", \"session\", \"clipboard\"]"
 
 [[field]]
 path = ["ipc", "audit"]

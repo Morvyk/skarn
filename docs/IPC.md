@@ -321,61 +321,7 @@ any output; a key segment may itself contain dots (an output name). An unknown k
 All three answer later: when the image is delivered, or when the user has picked. See
 [Screenshots and pickers](#screenshots-and-pickers).
 
-### Clipboard history
-
-Skarn's native panel keeps a history of what is copied ([`docs/PANEL.md`](PANEL.md), "Clipboard
-manager"): text, pictures, files, links and colours, in the panel helper's store. The `clipboard`
-class gives scripts and shells the same view and the same actions, without the popup. With
-`[general] panel = false` (or `[panel.clipboard] enable = false`) there is no history: its methods
-answer `unsupported` with `data.feature = "clipboard-history"` and `data.reason`, and the feature
-is not in `version.features`. `clipboard-set` needs no history.
-
-**`clipboard-history`** answers a page of [ClipboardEntry](#clipboardentry) objects, newest first,
-and `total`, the number that matched. `kind` keeps one kind (`text`, `image`, `files`, `link`,
-`colour`), and `text` the entries whose text, file names and paths or application contain it,
-without regard to case; both apply before the page. `limit` is 1 ... 500 and `text` at most 256
-bytes (`invalid-params`). A listing never carries a picture's pixels, only its size.
-
-**`clipboard-entry`** fetches the content of entry `id`. An entry has one or two forms, and `mime`
-(one of the reply's `mimes`) picks one: text has `text/plain;charset=utf-8` and the other text
-names, a picture `image/png`, a file list `text/uri-list` (`file://` lines) and
-`text/plain;charset=utf-8` (the paths, one per line). Text comes in the reply as `text` (up to
-1 MiB; more is `too-large`). Anything else, and text with `fd: true`, is written to the file
-descriptor sent with the request line, as a screenshot is ([file descriptors](#file-descriptors)):
-a picture without `fd` is `invalid-params` (`data.field = "params.fd"`). The reply comes once
-everything is written, `text` is then `null`, and `bytes` says how much. Reading changes nothing:
-the entry stays where it is, under its id.
-
-**`clipboard-copy`** puts entry `id` back on the clipboard, served by Skarn like a screenshot, and
-moves it to the top of the history under a new id (its old id then answers `no-such-clipboard-entry`;
-`clipboard-history` shows the new one). It answers when the clipboard has it, or `cancelled` when
-something else was copied meanwhile. **`clipboard-delete`** forgets one entry and
-**`clipboard-clear`** all of them, and the files they are kept in. **`clipboard-set`** makes Skarn
-the owner of the clipboard with `text`, as a calculator's result is (until another application
-copies), and the history records it like any copy.
-
-**The `clipboard` topic** is opt-in (the default subscription does not include it) and needs the
-`clipboard` class. Its snapshot and its events carry **metadata only**: id, kind, mime, size,
-application and time, never a preview or a path, so a status bar can show a count or follow the
-history without being told what was copied; it asks `clipboard-history` for more. Entries never
-change under their id, so there is `added`, `removed` and `cleared`: copying an entry again is a
-`removed` of its old id and an `added` of the new one, and wiping the history is one `removed` per
-entry followed by one `cleared`. A reader that falls behind is served as for the other topics
-([falling behind](#a-reader-that-falls-behind)).
-
-```sh
-skarn msg clipboard-history --limit 5                    # 412  text (1.2 KiB)  firefox  …
-skarn msg -j clipboard-history --kind image | jq '.entries[0].id'
-skarn msg clipboard-entry 412                            # the text
-skarn msg clipboard-entry 409 -o - > picture.png         # a picture
-skarn msg clipboard-copy 409                             # back on the clipboard
-echo "from a script" | skarn msg clipboard-set -
-skarn msg event-stream clipboard                         # entries as they are copied
-```
-
----
-
-## Runtime binds
+### Runtime binds
 
 | Method | Params | Reply | Class |
 |--------|--------|-------|-------|
@@ -1367,6 +1313,60 @@ answers `{window: null}`, as does a window that closed after it was clicked. Its
 Both pickers: one per connection at a time (`busy`), a connection that closes takes its picker
 away, a locked session answers `locked`, and a picker that cannot be shown (no output) answers
 `outputs-changed`.
+
+---
+
+## Clipboard history
+
+Skarn's native panel keeps a history of what is copied ([`docs/PANEL.md`](PANEL.md), "Clipboard
+manager"): text, pictures, files, links and colours, in the panel helper's store. The `clipboard`
+class gives scripts and shells the same view and the same actions, without the popup. With
+`[general] panel = false` (or `[panel.clipboard] enable = false`) there is no history: its methods
+answer `unsupported` with `data.feature = "clipboard-history"` and `data.reason`, and the feature
+is not in `version.features`. `clipboard-set` needs no history.
+
+**`clipboard-history`** answers a page of [ClipboardEntry](#clipboardentry) objects, newest first,
+and `total`, the number that matched. `kind` keeps one kind (`text`, `image`, `files`, `link`,
+`colour`), and `text` the entries whose text, file names and paths or application contain it,
+without regard to case; both apply before the page. `limit` is 1 ... 500 and `text` at most 256
+bytes (`invalid-params`). A listing never carries a picture's pixels, only its size.
+
+**`clipboard-entry`** fetches the content of entry `id`. An entry has one or two forms, and `mime`
+(one of the reply's `mimes`) picks one: text has `text/plain;charset=utf-8` and the other text
+names, a picture `image/png`, a file list `text/uri-list` (`file://` lines) and
+`text/plain;charset=utf-8` (the paths, one per line). Text comes in the reply as `text` (up to
+1 MiB; more is `too-large`). Anything else, and text with `fd: true`, is written to the file
+descriptor sent with the request line, as a screenshot is ([file descriptors](#file-descriptors)):
+a picture without `fd` is `invalid-params` (`data.field = "params.fd"`). The reply comes once
+everything is written, `text` is then `null`, and `bytes` says how much. Reading changes nothing:
+the entry stays where it is, under its id.
+
+**`clipboard-copy`** puts entry `id` back on the clipboard, served by Skarn like a screenshot, and
+moves it to the top of the history under a new id (its old id then answers `no-such-clipboard-entry`;
+`clipboard-history` shows the new one). It answers when the clipboard has it, or `cancelled` when
+something else was copied meanwhile. **`clipboard-delete`** forgets one entry and
+**`clipboard-clear`** all of them, and the files they are kept in. **`clipboard-set`** makes Skarn
+the owner of the clipboard with `text`, as a calculator's result is (until another application
+copies), and the history records it like any copy.
+
+**The `clipboard` topic** is opt-in (the default subscription does not include it) and needs the
+`clipboard` class. Its snapshot and its events carry **metadata only**: id, kind, mime, size,
+application and time, never a preview or a path, so a status bar can show a count or follow the
+history without being told what was copied; it asks `clipboard-history` for more. Entries never
+change under their id, so there is `added`, `removed` and `cleared`: copying an entry again is a
+`removed` of its old id and an `added` of the new one, and wiping the history is one `removed` per
+entry followed by one `cleared`. A reader that falls behind is served as for the other topics
+([falling behind](#a-reader-that-falls-behind)).
+
+```sh
+skarn msg clipboard-history --limit 5                    # 412  text (1.2 KiB)  firefox  …
+skarn msg -j clipboard-history --kind image | jq '.entries[0].id'
+skarn msg clipboard-entry 412                            # the text
+skarn msg clipboard-entry 409 -o - > picture.png         # a picture
+skarn msg clipboard-copy 409                             # back on the clipboard
+echo "from a script" | skarn msg clipboard-set -
+skarn msg event-stream clipboard                         # entries as they are copied
+```
 
 ---
 

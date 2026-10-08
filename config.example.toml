@@ -644,11 +644,12 @@ enable = true
 #   binds    key bindings a program registers for itself
 #   exec     start programs, reload this file
 #   session  exit Skarn, switch virtual terminals
+#   clipboard  the clipboard history: read, copy back, delete (never for sandboxed programs)
 # A program running as your user can edit this file and start programs anyway;
 # a stricter set limits what a misbehaving script can do by accident:
 #   allow = ["read", "window", "cursor"]
 # A change applies to the next request of every connection.
-allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session"]
+allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session", "clipboard"]
 
 # Flatpak and Snap applications are refused (never grant them xdg-run/skarn).
 # Application ids listed here may use the read class only.
