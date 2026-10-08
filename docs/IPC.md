@@ -233,6 +233,7 @@ from the version. Skarn reports, in this order:
 | `software-brightness` | final linear-light display dimming through `[outputs] brightness` and `configure-output brightness`; captures remain undimmed |
 | `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
 | `configure-output` | the backend applies `configure-output`, including headless connectors |
+| `clipboard-history` | the panel is on and `[panel.clipboard] enable` is true: the [clipboard history](#clipboard-history) exists (`clipboard-set` works without it) |
 
 A reload that turns `[input] virtual_devices` off or on changes the answer of the next `version`.
 Whether a connection may use a feature is a separate question, which its [classes](#classes)
@@ -320,7 +321,61 @@ any output; a key segment may itself contain dots (an output name). An unknown k
 All three answer later: when the image is delivered, or when the user has picked. See
 [Screenshots and pickers](#screenshots-and-pickers).
 
-### Runtime binds
+### Clipboard history
+
+Skarn's native panel keeps a history of what is copied ([`docs/PANEL.md`](PANEL.md), "Clipboard
+manager"): text, pictures, files, links and colours, in the panel helper's store. The `clipboard`
+class gives scripts and shells the same view and the same actions, without the popup. With
+`[general] panel = false` (or `[panel.clipboard] enable = false`) there is no history: its methods
+answer `unsupported` with `data.feature = "clipboard-history"` and `data.reason`, and the feature
+is not in `version.features`. `clipboard-set` needs no history.
+
+**`clipboard-history`** answers a page of [ClipboardEntry](#clipboardentry) objects, newest first,
+and `total`, the number that matched. `kind` keeps one kind (`text`, `image`, `files`, `link`,
+`colour`), and `text` the entries whose text, file names and paths or application contain it,
+without regard to case; both apply before the page. `limit` is 1 ... 500 and `text` at most 256
+bytes (`invalid-params`). A listing never carries a picture's pixels, only its size.
+
+**`clipboard-entry`** fetches the content of entry `id`. An entry has one or two forms, and `mime`
+(one of the reply's `mimes`) picks one: text has `text/plain;charset=utf-8` and the other text
+names, a picture `image/png`, a file list `text/uri-list` (`file://` lines) and
+`text/plain;charset=utf-8` (the paths, one per line). Text comes in the reply as `text` (up to
+1 MiB; more is `too-large`). Anything else, and text with `fd: true`, is written to the file
+descriptor sent with the request line, as a screenshot is ([file descriptors](#file-descriptors)):
+a picture without `fd` is `invalid-params` (`data.field = "params.fd"`). The reply comes once
+everything is written, `text` is then `null`, and `bytes` says how much. Reading changes nothing:
+the entry stays where it is, under its id.
+
+**`clipboard-copy`** puts entry `id` back on the clipboard, served by Skarn like a screenshot, and
+moves it to the top of the history under a new id (its old id then answers `no-such-clipboard-entry`;
+`clipboard-history` shows the new one). It answers when the clipboard has it, or `cancelled` when
+something else was copied meanwhile. **`clipboard-delete`** forgets one entry and
+**`clipboard-clear`** all of them, and the files they are kept in. **`clipboard-set`** makes Skarn
+the owner of the clipboard with `text`, as a calculator's result is (until another application
+copies), and the history records it like any copy.
+
+**The `clipboard` topic** is opt-in (the default subscription does not include it) and needs the
+`clipboard` class. Its snapshot and its events carry **metadata only**: id, kind, mime, size,
+application and time, never a preview or a path, so a status bar can show a count or follow the
+history without being told what was copied; it asks `clipboard-history` for more. Entries never
+change under their id, so there is `added`, `removed` and `cleared`: copying an entry again is a
+`removed` of its old id and an `added` of the new one, and wiping the history is one `removed` per
+entry followed by one `cleared`. A reader that falls behind is served as for the other topics
+([falling behind](#a-reader-that-falls-behind)).
+
+```sh
+skarn msg clipboard-history --limit 5                    # 412  text (1.2 KiB)  firefox  …
+skarn msg -j clipboard-history --kind image | jq '.entries[0].id'
+skarn msg clipboard-entry 412                            # the text
+skarn msg clipboard-entry 409 -o - > picture.png         # a picture
+skarn msg clipboard-copy 409                             # back on the clipboard
+echo "from a script" | skarn msg clipboard-set -
+skarn msg event-stream clipboard                         # entries as they are copied
+```
+
+---
+
+## Runtime binds
 
 | Method | Params | Reply | Class |
 |--------|--------|-------|-------|
@@ -328,6 +383,19 @@ All three answer later: when the image is delivered, or when the user has picked
 | `unregister-bind` | `id` | `{}` | binds |
 
 See [Runtime binds](#runtime-binds).
+
+### Clipboard
+
+| Method | Params | Reply | Class |
+|--------|--------|-------|-------|
+| `clipboard-history` | *`limit`* = 50 (1 ... 500), *`offset`* = 0, *`kind`*, *`text`* | `{entries: [ClipboardEntry], total, offset}`, newest first | **clipboard** |
+| `clipboard-entry` | `id`, *`mime`*, *`fd`* = false | `{entry, mime, mimes, bytes, text}` (answers later) | **clipboard** |
+| `clipboard-copy` | `id` | `{}`, once the entry is on the clipboard (answers later) | **clipboard** |
+| `clipboard-delete` | `id` | `{}` (answers later) | **clipboard** |
+| `clipboard-clear` | – | `{}`, the whole history forgotten (answers later) | **clipboard** |
+| `clipboard-set` | `text` (at most 1 MiB) | `{}` | **clipboard** |
+
+See [Clipboard history](#clipboard-history).
 
 ---
 
@@ -546,6 +614,23 @@ second.
 `"keyboard"`, `"pointer"`, `"touch"`, `"tablet"`, `"tablet-pad"`, `"gesture"`, `"switch"`). Only
 libinput devices are listed, never virtual ones.
 
+### ClipboardEntry
+
+An entry of the [clipboard history](#clipboard-history); it never carries pixels.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `id` | integer | increasing: the newest entry has the largest. Copying an entry again, or putting it back, gives it a new id |
+| `kind` | `"text"` \| `"image"` \| `"files"` \| `"link"` \| `"colour"` | what it holds: text that is a single web address is a `link`, text that is exactly a colour (`#rrggbb[aa]`, `rgb()`, `rgba()`) a `colour` |
+| `mime` | string | its main form: `text/plain;charset=utf-8`, `image/png` (pictures are stored as PNG), `text/uri-list` |
+| `bytes` | integer | the size of the content (text and pictures; 0 for files) |
+| `width`, `height` | integer \| null | pictures, in pixels |
+| `count` | integer \| null | files: how many files and folders |
+| `app_id` | string \| null | the application that copied it, when known |
+| `copied_unix_ms` | integer | when, in milliseconds of the Unix epoch. Wall-clock time, unlike the monotonic `*_ms` of the other objects |
+| `preview` | string \| null | text, links and colours: at most 256 characters, newlines kept. `null` for the others and in events |
+| `files` | [string] | files: the paths of the first files (at most five; `count` says how many there are). Empty in events |
+
 ### Version and permissions
 
 **Version:** `compositor` (Skarn's version), `commit` (the git commit, when Skarn was built with
@@ -553,7 +638,7 @@ libinput devices are listed, never virtual ones.
 
 **Permissions:** `peer` (Peer), `sandboxed` (admitted through `[ipc] sandboxed_read`) and `allowed`
 (the classes this connection may use now, in the order `read`, `cursor`, `window`, `output`,
-`input`, `capture`, `binds`, `exec`, `session`).
+`input`, `capture`, `binds`, `exec`, `session`, `clipboard`).
 
 The screenshot objects (`ScreenshotInfo`, the colour) are in
 [Screenshots and pickers](#screenshots-and-pickers); `WindowIcon` is in
@@ -831,6 +916,7 @@ applies the deltas; one that reconnects is in sync again after the next snapshot
 | `input` | `input-devices-changed {devices}` | `input-devices-changed {devices}` | read | yes |
 | `cursor` | `cursor-changed {cursor}` | `cursor-changed {cursor}`, at most one per 16 ms | **cursor** | no |
 | `custom` | – | `custom {name, data, from}` | read | no |
+| `clipboard` | `clipboard-snapshot {entries}` | `clipboard-changed {change, id, entry}` | **clipboard** | no |
 
 Every subscribed connection also gets `done`, `events-lost`, `unsubscribed` and `shutdown`,
 whatever its topics. The owner of a runtime bind gets `bind-triggered` and `bind-revoked` for its
@@ -873,6 +959,8 @@ own binds, subscribed or not.
 | `session-changed` | `session` | the snapshot of `session`, and any change |
 | `input-devices-changed` | `devices` | the snapshot of `input`, and a device plugged or unplugged |
 | `custom` | `name`, `data`, `from` | a notification from `emit-event` |
+| `clipboard-snapshot` | `entries` | the snapshot of `clipboard`: the history, newest first, as [ClipboardEntry](#clipboardentry) without `preview` and `files` |
+| `clipboard-changed` | `change`: `"added"` \| `"removed"` \| `"cleared"`, `id`, `entry` | an entry came (`added`, with `entry`), went (`removed`, `entry` is `null`), or the whole history went (`cleared`, after the removals; `id` is 0). Metadata only: no preview and no path |
 | `done` | `seq`, `snapshot`, `time_ms` | ends a snapshot (`snapshot: true`) or a batch of deltas |
 | `events-lost` | `count` | notifications were dropped for this connection ([falling behind](#a-reader-that-falls-behind)) |
 | `unsubscribed` | `topics`, `reason`: `"permission"` | a reload's `[ipc] allow` took away the class of these topics |
@@ -906,10 +994,11 @@ Within a batch, events are written in this order, so that at `done` every refere
 1. `output-added`, `output-changed`
 2. `workspace-created`, `workspace-changed`
 3. `window-opened`, `window-changed`, `window-icon-changed`
-4. `layer-added`, `layer-changed`, `bind-added`
+4. `layer-added`, `layer-changed`, `bind-added`, `clipboard-changed` (`added`)
 5. `focus-changed`, `keyboard-changed`, `cursor-changed`, `config-changed`, `capture-changed`,
    `session-changed`, `input-devices-changed`
-6. `window-closed`, `layer-removed`, `bind-removed`, `workspace-removed`, `output-removed`
+6. `window-closed`, `layer-removed`, `bind-removed`, `workspace-removed`, `output-removed`,
+   `clipboard-changed` (`removed`)
 7. notifications (`bind-triggered`, `screenshot-taken`, `custom`), in the order they happened
 8. `done {seq, snapshot: false, time_ms}`
 
@@ -993,6 +1082,7 @@ A client treats a code it does not know as a generic failure.
 | `outputs-changed` | the outputs changed under a screenshot, or a picker could not be shown (no output) |
 | `render-failed`, `encode-failed` | the screenshot could not be rendered or encoded |
 | `write-failed`, `file-exists`, `fd-write-failed` | the screenshot could not be written: a file (its directory, say), a file that exists without `overwrite`, the fd |
+| `no-such-clipboard-entry` | the clipboard history has no entry with that id (`data.id`), or the helper lost it meanwhile |
 | `ocr-unavailable`, `ocr-failed` | OCR (the editor's Ctrl+T) has no `tesseract`, or it failed |
 
 ---
@@ -1033,7 +1123,8 @@ connected (a property of Unix sockets).
 ### Classes
 
 Every method and every action needs one class (`permission-denied` with `data.class` otherwise);
-`subscribe` needs `read`, plus `cursor` for the `cursor` topic. Bindings run with every class
+`subscribe` needs `read`, plus `cursor` for the `cursor` topic and `clipboard` for the `clipboard`
+topic. Bindings run with every class
 (they are the user's own config), except a binding fired by an IPC `key` with `binds: true`, which
 runs with that connection's classes.
 
@@ -1048,13 +1139,24 @@ runs with that connection's classes.
 | `binds` | `register-bind`, `unregister-bind` | observing chords |
 | `exec` | `spawn`, `reload-config` | running programs |
 | `session` | `exit`, `vt` | ending or leaving the session |
+| `clipboard` | `clipboard-history`, `clipboard-entry`, `clipboard-copy`, `clipboard-delete`, `clipboard-clear`, `clipboard-set`, `subscribe` to the `clipboard` topic | everything the user ever copied: passwords that were not marked secret, tokens, private text and pictures. Never given to a sandboxed peer, whatever `[ipc] allow` or `sandboxed_read` say; a topic of its own that no default subscription includes |
 
 `hello`, `permissions`, `sync` and `unsubscribe` need no class. A reload that changes `allow`
 applies to the next request of every connection, and a subscriber loses the topics it may no longer
 read (`unsubscribed {reason: "permission"}`).
 
 A stricter set limits what a misbehaving script can do by accident, for example
-`allow = ["read", "window", "cursor"]`.
+`allow = ["read", "window", "cursor"]`. An `allow` that lists the classes written out (as the
+sample under [`[ipc]`](#ipc) does) has the `clipboard` class only if it names it: a list from before
+the class existed leaves the history closed to scripts.
+
+The clipboard history is the one thing in the IPC that is not the compositor's own state: it is
+what the user typed, copied from a password field or a page, and kept. Reading it is reading
+everything they copied since the history was last wiped, so the class is separate from `read`
+(which a bar or a shell needs for windows and workspaces and a Flatpak may be given), sandboxed
+peers cannot have it, and `skarn --check-config` lists it among the classes of `[ipc] allow`.
+Offers a password manager marks secret and the applications of `[panel.clipboard] ignore_apps` are
+never recorded, so they are not in it. The events carry no contents at all.
 
 ### Captures
 
@@ -1348,6 +1450,10 @@ Options come before the command.
 | `click [BUTTON]`, `move X Y`, `move-by DX DY`, `scroll DY [DX]` | `pointer-button`, `pointer-move`, `pointer-move-relative`, `pointer-scroll` |
 | `screenshot [TARGET] [options]` | the `screenshot` method ([below](#screenshot)) |
 | `pick-color`, `pick-window` | the methods |
+| `clipboard-history` (`clips`) `[--limit N] [--offset N] [--kind KIND] [TEXT…]` | `clipboard-history`; one line per entry: id, kind and size, application, preview |
+| `clipboard-entry ID [--mime TYPE] [-o -]` | `clipboard-entry`; prints a text; with `-o -` the content (any kind) goes to stdout |
+| `clipboard-copy ID`, `clipboard-delete ID`, `clipboard-clear` | the methods of the same name |
+| `clipboard-set TEXT` | `clipboard-set`; `-` reads the text from stdin |
 | `bind CHORD [--release \| --both]` | `register-bind`, then one line per trigger until interrupted |
 | `event-stream [TOPIC…] [--no-snapshot]` | `subscribe` (default topics without any), then every event |
 | `watch QUERY [ARGS]` | `subscribe` and a replica: prints the query's answer at once and again after every batch that changed it (not when it did not: a title change does not reprint `workspaces`). Queries: `windows`, `window [ID]`, `workspaces [--output NAME]`, `workspace [ID]`, `outputs`, `output [NAME]`, `focus`, `keyboard`, `layers [--output NAME]`, `binds`, `session`, `cursor` |
@@ -1542,7 +1648,7 @@ version.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `enable` | `true` | serve the socket; `false` closes it (on reload too) |
-| `allow` | all nine classes | the classes unsandboxed programs of the user may use |
+| `allow` | all ten classes | the classes unsandboxed programs of the user may use |
 | `sandboxed_read` | `[]` | Flatpak and Snap application ids that may use the `read` class (if `allow` has it); every other sandboxed peer is refused |
 | `audit` | `true` | audit lines at info level; `false`: debug |
 
@@ -1552,7 +1658,7 @@ effect for the next request of every connection, `audit` for the next line.
 ```toml
 [ipc]
 enable = true
-allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session"]
+allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session", "clipboard"]
 sandboxed_read = []
 audit = true
 ```
