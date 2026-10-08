@@ -22,19 +22,15 @@ use serde_json::{json, Value};
 use skarn_ipc::{
     model::{ClipboardEntry, ClipboardKind},
     request::{
-        ClipboardEntryParams, ClipboardEntryReply, ClipboardHistoryParams, ClipboardHistoryReply, ClipboardSetParams,
-        EmptyReply,
+        ClipboardEntryParams, ClipboardEntryReply, ClipboardHistoryParams, ClipboardHistoryReply,
+        ClipboardSetParams, EmptyReply,
     },
     ErrorBody, ErrorCode,
 };
 use skarn_panel_proto::panel::{Answer, ClipEntry, ClipId, ClipKind, Failure, Req};
 use smithay::wayland::selection::SelectionTarget;
 
-use super::{
-    actions::IpcError,
-    server::Handled,
-    ConnId, JobId,
-};
+use super::{actions::IpcError, server::Handled, ConnId, JobId};
 use crate::{
     panel::core::{
         images::{Copied, CopyError},
@@ -79,7 +75,9 @@ fn main_mime(kind: &ClipKind) -> &'static str {
     match kind {
         ClipKind::Image { .. } => "image/png",
         ClipKind::Files { .. } => "text/uri-list",
-        ClipKind::Text { .. } | ClipKind::Color { .. } | ClipKind::Link { .. } => "text/plain;charset=utf-8",
+        ClipKind::Text { .. } | ClipKind::Color { .. } | ClipKind::Link { .. } => {
+            "text/plain;charset=utf-8"
+        }
     }
 }
 
@@ -95,13 +93,19 @@ pub fn entry_info(entry: &ClipEntry, full: bool) -> ClipboardEntry {
     };
     let preview = |text: &str| text.chars().take(PREVIEW_CHARS).collect::<String>();
     match &entry.kind {
-        ClipKind::Text { preview: text, bytes } => {
+        ClipKind::Text {
+            preview: text,
+            bytes,
+        } => {
             info.kind = ClipboardKind::Text;
             info.bytes = *bytes;
             info.preview = full.then(|| preview(text));
         }
         ClipKind::Image {
-            width, height, bytes, ..
+            width,
+            height,
+            bytes,
+            ..
         } => {
             info.kind = ClipboardKind::Image;
             info.bytes = *bytes;
@@ -110,7 +114,11 @@ pub fn entry_info(entry: &ClipEntry, full: bool) -> ClipboardEntry {
         }
         ClipKind::Files { items, more } => {
             info.kind = ClipboardKind::Files;
-            info.count = Some(u32::try_from(items.len()).unwrap_or(u32::MAX).saturating_add(*more));
+            info.count = Some(
+                u32::try_from(items.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(*more),
+            );
             if full {
                 info.files = items.iter().map(|item| item.path.clone()).collect();
             }
@@ -131,11 +139,16 @@ pub fn entry_info(entry: &ClipEntry, full: bool) -> ClipboardEntry {
 
 /// Whether `entry` matches `kind` and the lower-case `needle` (its text, file names, paths and
 /// application).
-fn matches(entry: &ClipEntry, info: &ClipboardEntry, kind: Option<ClipboardKind>, needle: Option<&str>) -> bool {
+fn matches(
+    entry: &ClipEntry,
+    info: &ClipboardEntry,
+    kind: Option<ClipboardKind>,
+    needle: Option<&str>,
+) -> bool {
     if kind.is_some_and(|kind| kind != info.kind) {
         return false;
     }
-    needle.is_none_or(|needle| {
+    needle.map_or(true, |needle| {
         entry.search_text.contains(needle)
             || entry
                 .source_app
@@ -158,7 +171,11 @@ fn unavailable(reason: &str) -> IpcError {
 }
 
 fn no_such_entry(id: u64) -> IpcError {
-    ErrorBody::new(ErrorCode::NoSuchClipboardEntry, format!("no clipboard entry {id}")).with_data(json!({ "id": id }))
+    ErrorBody::new(
+        ErrorCode::NoSuchClipboardEntry,
+        format!("no clipboard entry {id}"),
+    )
+    .with_data(json!({ "id": id }))
 }
 
 fn invalid(message: impl Into<String>, field: &str) -> IpcError {
@@ -166,20 +183,30 @@ fn invalid(message: impl Into<String>, field: &str) -> IpcError {
 }
 
 fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, IpcError> {
-    serde_json::to_value(value)
-        .map_err(|err| ErrorBody::new(ErrorCode::InternalError, format!("cannot serialise the reply: {err}")))
+    serde_json::to_value(value).map_err(|err| {
+        ErrorBody::new(
+            ErrorCode::InternalError,
+            format!("cannot serialise the reply: {err}"),
+        )
+    })
 }
 
 /// What a helper's failure is to an IPC client.
 fn failure(entry: Option<u64>, failure: &Failure) -> IpcError {
     match failure {
         Failure::Gone => no_such_entry(entry.unwrap_or(0)),
-        Failure::Timeout => ErrorBody::new(ErrorCode::Timeout, "the panel helper did not answer in time"),
-        Failure::HelperGone | Failure::Unavailable(_) => unavailable("the panel helper is not running"),
-        Failure::Busy => ErrorBody::new(ErrorCode::Busy, "the panel helper is busy"),
-        Failure::Denied | Failure::Invalid(_) | Failure::Failed(_) => {
-            ErrorBody::new(ErrorCode::IoError, format!("the panel helper failed: {failure:?}"))
+        Failure::Timeout => ErrorBody::new(
+            ErrorCode::Timeout,
+            "the panel helper did not answer in time",
+        ),
+        Failure::HelperGone | Failure::Unavailable(_) => {
+            unavailable("the panel helper is not running")
         }
+        Failure::Busy => ErrorBody::new(ErrorCode::Busy, "the panel helper is busy"),
+        Failure::Denied | Failure::Invalid(_) | Failure::Failed(_) => ErrorBody::new(
+            ErrorCode::IoError,
+            format!("the panel helper failed: {failure:?}"),
+        ),
     }
 }
 
@@ -193,7 +220,9 @@ impl Skarn {
     /// `connected`, the helper is running.
     fn ipc_clipboard_ready(&self, connected: bool) -> Result<(), IpcError> {
         if !self.panel.enabled {
-            return Err(unavailable("[general] panel is false, and the history lives in the panel helper"));
+            return Err(unavailable(
+                "[general] panel is false, and the history lives in the panel helper",
+            ));
         }
         if !self.panel.config.clipboard.enable {
             return Err(unavailable("[panel.clipboard] enable is false"));
@@ -211,11 +240,17 @@ impl Skarn {
         }
         let mut entries: Vec<&ClipEntry> = self.panel.core.model.clip_entries().collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.id));
-        entries.into_iter().map(|entry| entry_info(entry, false)).collect()
+        entries
+            .into_iter()
+            .map(|entry| entry_info(entry, false))
+            .collect()
     }
 
     /// `clipboard-history`.
-    pub(crate) fn ipc_clipboard_history(&self, params: &ClipboardHistoryParams) -> Result<Value, IpcError> {
+    pub(crate) fn ipc_clipboard_history(
+        &self,
+        params: &ClipboardHistoryParams,
+    ) -> Result<Value, IpcError> {
         params.validate()?;
         self.ipc_clipboard_ready(false)?;
         let needle = params.text.as_ref().map(|text| text.to_lowercase());
@@ -277,7 +312,7 @@ impl Skarn {
         };
         // A picture is not text: caught before the helper is asked.
         let image = info.kind == ClipboardKind::Image;
-        if !params.fd && image && params.mime.as_deref().is_none_or(|mime| !is_text(mime)) {
+        if !params.fd && image && params.mime.as_deref().map_or(true, |mime| !is_text(mime)) {
             return Handled::Done(Err(invalid(
                 "this entry is a picture: ask with `fd: true` and a file descriptor to write it to",
                 "params.fd",
@@ -289,7 +324,13 @@ impl Skarn {
             mime: params.mime.clone(),
             fd,
         };
-        self.ipc_clipboard_ask(job, Req::ClipboardRead { entry: ClipId(params.id) }, wait);
+        self.ipc_clipboard_ask(
+            job,
+            Req::ClipboardRead {
+                entry: ClipId(params.id),
+            },
+            wait,
+        );
         Handled::Pending(job)
     }
 
@@ -299,7 +340,11 @@ impl Skarn {
             return Handled::Done(Err(error));
         }
         let job = self.ipc.new_job(conn);
-        self.ipc_clipboard_ask(job, Req::ClipboardRestore { entry: ClipId(id) }, ClipJob::Copy { id });
+        self.ipc_clipboard_ask(
+            job,
+            Req::ClipboardRestore { entry: ClipId(id) },
+            ClipJob::Copy { id },
+        );
         Handled::Pending(job)
     }
 
@@ -309,7 +354,11 @@ impl Skarn {
             return Handled::Done(Err(error));
         }
         let job = self.ipc.new_job(conn);
-        self.ipc_clipboard_ask(job, Req::ClipboardDelete { entry: ClipId(id) }, ClipJob::Forget { id: Some(id) });
+        self.ipc_clipboard_ask(
+            job,
+            Req::ClipboardDelete { entry: ClipId(id) },
+            ClipJob::Forget { id: Some(id) },
+        );
         Handled::Pending(job)
     }
 
@@ -325,24 +374,46 @@ impl Skarn {
 
     /// `clipboard-set`: Skarn owns the clipboard with `text`, until another application copies.
     /// The history records it like any copy.
-    pub(crate) fn ipc_clipboard_set(&mut self, params: &ClipboardSetParams) -> Result<Value, IpcError> {
+    pub(crate) fn ipc_clipboard_set(
+        &mut self,
+        params: &ClipboardSetParams,
+    ) -> Result<Value, IpcError> {
         if params.text.len() > ClipboardSetParams::MAX_BYTES {
-            return Err(ErrorBody::new(ErrorCode::TooLarge, "the text is over 48 KiB").with_data(json!({ "limit": ClipboardSetParams::MAX_BYTES })));
+            return Err(
+                ErrorBody::new(ErrorCode::TooLarge, "the text is over 48 KiB")
+                    .with_data(json!({ "limit": ClipboardSetParams::MAX_BYTES })),
+            );
         }
-        if self.set_owned_selection(SelectionTarget::Clipboard, OwnedSelection::text(&params.text)) == 0 {
-            return Err(ErrorBody::new(ErrorCode::TooLarge, "the clipboard refused the text"));
+        if self.set_owned_selection(
+            SelectionTarget::Clipboard,
+            OwnedSelection::text(&params.text),
+        ) == 0
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::TooLarge,
+                "the clipboard refused the text",
+            ));
         }
         to_value(&EmptyReply {})
     }
 
     /// The helper's content for the job `job` (a read or a copy) arrived: the forms it has, one
     /// sealed memfd each.
-    pub(crate) fn ipc_clipboard_content(&mut self, job: JobId, entries: Vec<Vec<String>>, fds: Vec<OwnedFd>) {
+    pub(crate) fn ipc_clipboard_content(
+        &mut self,
+        job: JobId,
+        entries: Vec<Vec<String>>,
+        fds: Vec<OwnedFd>,
+    ) {
         match self.ipc.clipboard.jobs.remove(&job) {
             Some(ClipJob::Read { info, mime, fd }) => {
-                self.panel_copy_memfds(fds, MAX_OWNED_BYTES as u64, move |state: &mut Skarn, copied| {
-                    state.ipc_clipboard_read_copied(job, info, mime, fd, entries, copied);
-                });
+                self.panel_copy_memfds(
+                    fds,
+                    MAX_OWNED_BYTES as u64,
+                    move |state: &mut Skarn, copied| {
+                        state.ipc_clipboard_read_copied(job, info, mime, fd, entries, copied);
+                    },
+                );
             }
             Some(ClipJob::Copy { .. }) => self.panel_clipboard_content(entries, fds, Some(job)),
             Some(ClipJob::Forget { .. }) | None => {}
@@ -362,12 +433,14 @@ impl Skarn {
         let bytes = match copied {
             Ok(bytes) => bytes,
             Err(CopyError::TooLarge(limit)) => {
-                let error = ErrorBody::new(ErrorCode::TooLarge, "the entry is too large to hand over")
-                    .with_data(json!({ "limit": limit }));
+                let error =
+                    ErrorBody::new(ErrorCode::TooLarge, "the entry is too large to hand over")
+                        .with_data(json!({ "limit": limit }));
                 return self.ipc.complete::<EmptyReply>(job, Err(error));
             }
             Err(err) => {
-                let error = ErrorBody::new(ErrorCode::IoError, format!("cannot read the entry: {err}"));
+                let error =
+                    ErrorBody::new(ErrorCode::IoError, format!("cannot read the entry: {err}"));
                 return self.ipc.complete::<EmptyReply>(job, Err(error));
             }
         };
@@ -381,7 +454,10 @@ impl Skarn {
             .map(|(_, content)| (wanted.to_owned(), content))
         else {
             let error = invalid(
-                format!("the entry has no form `{wanted}` (it has: {})", mimes.join(", ")),
+                format!(
+                    "the entry has no form `{wanted}` (it has: {})",
+                    mimes.join(", ")
+                ),
                 "params.mime",
             );
             return self.ipc.complete::<EmptyReply>(job, Err(error));
@@ -400,8 +476,13 @@ impl Skarn {
                 self.ipc.complete::<EmptyReply>(job, Err(error));
             }
             None if content.len() > ClipboardEntryParams::INLINE_MAX => {
-                let error = ErrorBody::new(ErrorCode::TooLarge, "the text is over 1 MiB: ask with `fd: true`")
-                    .with_data(json!({ "limit": ClipboardEntryParams::INLINE_MAX, "field": "params.fd" }));
+                let error = ErrorBody::new(
+                    ErrorCode::TooLarge,
+                    "the text is over 1 MiB: ask with `fd: true`",
+                )
+                .with_data(
+                    json!({ "limit": ClipboardEntryParams::INLINE_MAX, "field": "params.fd" }),
+                );
                 self.ipc.complete::<EmptyReply>(job, Err(error));
             }
             None => {
@@ -413,12 +494,21 @@ impl Skarn {
 
     /// Writes `content` to `fd` from the event loop; the job completes with `reply` when it is
     /// all written, and with an error when the reader went away or took too long.
-    fn ipc_clipboard_write(&mut self, job: JobId, fd: OwnedFd, content: Arc<[u8]>, reply: ClipboardEntryReply) {
+    fn ipc_clipboard_write(
+        &mut self,
+        job: JobId,
+        fd: OwnedFd,
+        content: Arc<[u8]>,
+        reply: ClipboardEntryReply,
+    ) {
         let done: crate::selection::WriteDone<Skarn> = Box::new(move |state, written| {
             if written {
                 state.ipc.complete(job, Ok(reply));
             } else {
-                let error = ErrorBody::new(ErrorCode::FdWriteFailed, "the file descriptor closed or stalled");
+                let error = ErrorBody::new(
+                    ErrorCode::FdWriteFailed,
+                    "the file descriptor closed or stalled",
+                );
                 state.ipc.complete::<EmptyReply>(job, Err(error));
             }
         });
@@ -427,7 +517,10 @@ impl Skarn {
             .writers()
             .spawn_then(&self.handle, fd, content, Some(done));
         if !started {
-            let error = ErrorBody::new(ErrorCode::FdWriteFailed, "cannot write to the file descriptor");
+            let error = ErrorBody::new(
+                ErrorCode::FdWriteFailed,
+                "cannot write to the file descriptor",
+            );
             self.ipc.complete::<EmptyReply>(job, Err(error));
         }
     }
@@ -474,10 +567,15 @@ impl Skarn {
             match result {
                 Ok(Answer::Ok) => self.ipc.complete(job, Ok(EmptyReply {})),
                 Ok(_) => {
-                    let error = ErrorBody::new(ErrorCode::InternalError, "the panel helper answered something else");
+                    let error = ErrorBody::new(
+                        ErrorCode::InternalError,
+                        "the panel helper answered something else",
+                    );
                     self.ipc.complete::<EmptyReply>(job, Err(error));
                 }
-                Err(fail) => self.ipc.complete::<EmptyReply>(job, Err(failure(entry, &fail))),
+                Err(fail) => self
+                    .ipc
+                    .complete::<EmptyReply>(job, Err(failure(entry, &fail))),
             }
         }
     }

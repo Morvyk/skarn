@@ -312,6 +312,9 @@ struct TestState {
     seat: Seat<TestState>,
 }
 
+/// One entry of what Skarn took over: its mime types and bytes.
+type TakenEntry = (Vec<String>, Vec<u8>);
+
 /// The compositor side of the persistence ([`persist::PersistHost`]) in the tests.
 #[derive(Default)]
 struct Keep {
@@ -325,7 +328,7 @@ struct Keep {
     /// What the X owner would answer, by mime type.
     x11: HashMap<String, Vec<u8>>,
     /// What Skarn took over, by target: the mime types and the bytes of each.
-    taken: Vec<(SelectionTarget, Vec<(Vec<String>, Vec<u8>)>)>,
+    taken: Vec<(SelectionTarget, Vec<TakenEntry>)>,
     /// The targets cleared because the owner went and nothing was kept.
     lost: Vec<SelectionTarget>,
 }

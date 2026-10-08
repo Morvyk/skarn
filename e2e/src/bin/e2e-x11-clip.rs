@@ -14,18 +14,21 @@
 //! are not UTF-8), writing the bytes to `--out` when given; it fails when nobody owns it or the
 //! owner refuses.
 
-use std::{process::ExitCode, time::{Duration, Instant}};
+use std::{
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
 use skarn_e2e::wl::{arg_value, emit};
 use x11rb::{
     connection::Connection,
     protocol::{
-        xproto::{
-            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, PropMode,
-            SelectionNotifyEvent, Window, WindowClass, SELECTION_NOTIFY_EVENT,
-        },
         Event,
+        xproto::{
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask,
+            PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, Window, WindowClass,
+        },
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -66,13 +69,19 @@ impl X {
     }
 
     fn name(&self, atom: Atom) -> Result<String, String> {
-        let reply = self.conn.get_atom_name(atom).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        let reply = self
+            .conn
+            .get_atom_name(atom)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&reply.name).into_owned())
     }
 }
 
 fn connect() -> Result<X, String> {
-    let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("cannot connect to X: {e}"))?;
+    let (conn, screen_num) =
+        x11rb::connect(None).map_err(|e| format!("cannot connect to X: {e}"))?;
     let screen = &conn.setup().roots[screen_num];
     let window = conn.generate_id().map_err(|e| e.to_string())?;
     conn.create_window(
@@ -114,7 +123,9 @@ fn offers(args: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 let (kind, value) = (args.get(at + 2), args.get(at + 3));
                 let bytes = match (kind.map(String::as_str), value) {
                     (Some("--data"), Some(text)) => text.as_bytes().to_vec(),
-                    (Some("--file"), Some(path)) => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+                    (Some("--file"), Some(path)) => {
+                        std::fs::read(path).map_err(|e| format!("{path}: {e}"))?
+                    }
                     _ => return Err("--mime TARGET needs --data TEXT or --file PATH".into()),
                 };
                 offers.push((mime, bytes));
@@ -150,7 +161,12 @@ fn set(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
         .set_selection_owner(x.window, selection, x11rb::CURRENT_TIME)
         .map_err(|e| e.to_string())?;
     x.conn.flush().map_err(|e| e.to_string())?;
-    let owner = x.conn.get_selection_owner(selection).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+    let owner = x
+        .conn
+        .get_selection_owner(selection)
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?;
     if owner.owner != x.window {
         return Err("another client owns the selection".into());
     }
@@ -161,21 +177,34 @@ fn set(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
         match event {
             Event::SelectionClear(_) => return Ok(()),
             Event::SelectionRequest(request) => {
-                let property = if request.property == x11rb::NONE { request.target } else { request.property };
+                let property = if request.property == x11rb::NONE {
+                    request.target
+                } else {
+                    request.property
+                };
                 let mut answered = x11rb::NONE;
                 if request.target == targets {
                     let mut atoms = vec![targets];
                     atoms.extend(served.iter().map(|(atom, _)| *atom));
                     x.conn
-                        .change_property32(PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &atoms)
+                        .change_property32(
+                            PropMode::REPLACE,
+                            request.requestor,
+                            property,
+                            AtomEnum::ATOM,
+                            &atoms,
+                        )
                         .map_err(|e| e.to_string())?;
                     answered = property;
-                } else if let Some((atom, bytes)) = served.iter().find(|(atom, _)| *atom == request.target) {
+                } else if let Some((atom, bytes)) =
+                    served.iter().find(|(atom, _)| *atom == request.target)
+                {
                     if bytes.len() > INCR_THRESHOLD {
                         x.conn
                             .change_window_attributes(
                                 request.requestor,
-                                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
                             )
                             .map_err(|e| e.to_string())?;
                         x.conn
@@ -197,7 +226,13 @@ fn set(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
                         });
                     } else {
                         x.conn
-                            .change_property8(PropMode::REPLACE, request.requestor, property, request.target, bytes)
+                            .change_property8(
+                                PropMode::REPLACE,
+                                request.requestor,
+                                property,
+                                request.target,
+                                bytes,
+                            )
                             .map_err(|e| e.to_string())?;
                     }
                     answered = property;
@@ -211,10 +246,14 @@ fn set(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
                     target: request.target,
                     property: answered,
                 };
-                x.conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify).map_err(|e| e.to_string())?;
+                x.conn
+                    .send_event(false, request.requestor, EventMask::NO_EVENT, notify)
+                    .map_err(|e| e.to_string())?;
                 x.conn.flush().map_err(|e| e.to_string())?;
             }
-            Event::PropertyNotify(change) if change.state == x11rb::protocol::xproto::Property::DELETE => {
+            Event::PropertyNotify(change)
+                if change.state == x11rb::protocol::xproto::Property::DELETE =>
+            {
                 if let Some(at) = transfers
                     .iter()
                     .position(|t| t.requestor == change.window && t.property == change.atom)
@@ -223,7 +262,13 @@ fn set(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
                     let end = (transfer.sent + CHUNK).min(transfer.data.len());
                     let piece = transfer.data[transfer.sent..end].to_vec();
                     x.conn
-                        .change_property8(PropMode::REPLACE, transfer.requestor, transfer.property, transfer.target, &piece)
+                        .change_property8(
+                            PropMode::REPLACE,
+                            transfer.requestor,
+                            transfer.property,
+                            transfer.target,
+                            &piece,
+                        )
                         .map_err(|e| e.to_string())?;
                     x.conn.flush().map_err(|e| e.to_string())?;
                     transfer.sent = end;
@@ -314,6 +359,8 @@ fn get(x: &X, selection: Atom, args: &[String]) -> Result<(), String> {
     if let Some(out) = arg_value(args, "--out") {
         std::fs::write(out, &data).map_err(|e| format!("cannot write {out}: {e}"))?;
     }
-    emit(json!({ "bytes": data.len(), "incr": incr, "text": std::str::from_utf8(&data).ok().filter(|_| data.len() <= 64 << 10) }));
+    emit(
+        json!({ "bytes": data.len(), "incr": incr, "text": std::str::from_utf8(&data).ok().filter(|_| data.len() <= 64 << 10) }),
+    );
     Ok(())
 }

@@ -4,25 +4,45 @@
 
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use skarn_e2e::*;
 
 const OUTPUT: &str = "HEADLESS-1";
 const UTF8: &str = "text/plain;charset=utf-8";
 
 fn builder() -> SessionBuilder {
-    SessionBuilder::new().no_outputs().output(OUTPUT, 1280, 720, 60).panel().xwayland()
+    SessionBuilder::new()
+        .no_outputs()
+        .output(OUTPUT, 1280, 720, 60)
+        .panel()
+        .xwayland()
 }
 
 fn wait_service(s: &Session, service: &str, state: &str) {
-    wait_until(&format!("the panel helper's {service} to be {state}"), PATIENCE, || {
-        (s.panel_stats().helpers.panel.services.get(service).map(String::as_str) == Some(state)).then_some(())
-    });
+    wait_until(
+        &format!("the panel helper's {service} to be {state}"),
+        PATIENCE,
+        || {
+            (s.panel_stats()
+                .helpers
+                .panel
+                .services
+                .get(service)
+                .map(String::as_str)
+                == Some(state))
+            .then_some(())
+        },
+    );
 }
 
 /// The number of entries the helper holds.
 fn entries(s: &Session) -> u64 {
-    s.panel_stats().helpers.panel.domains.get("clipboard").map_or(0, |domain| domain.objects)
+    s.panel_stats()
+        .helpers
+        .panel
+        .domains
+        .get("clipboard")
+        .map_or(0, |domain| domain.objects)
 }
 
 /// A Wayland client that owns the selection, made of `types` (`--mime M --data TEXT | --file PATH`).
@@ -40,7 +60,9 @@ fn wayland_get(s: &Session, mime: Option<&str>) -> Value {
     if let Some(mime) = mime {
         args.extend(["--mime", mime]);
     }
-    probes::run(s, &args, PATIENCE).pop().expect("clip-get printed nothing")
+    probes::run(s, &args, PATIENCE)
+        .pop()
+        .expect("clip-get printed nothing")
 }
 
 fn wait_text(s: &Session, text: &str) -> Value {
@@ -70,7 +92,9 @@ fn x11_get(s: &Session, args: &[&str]) -> Value {
     let client = s.spawn(&argv);
     wait_until("e2e-x11-clip get to answer", PATIENCE, || {
         client.json_lines().into_iter().find(|line| {
-            line.get("bytes").is_some() || line.get("targets").is_some() || line.get("error").is_some()
+            line.get("bytes").is_some()
+                || line.get("targets").is_some()
+                || line.get("error").is_some()
         })
     })
 }

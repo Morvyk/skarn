@@ -68,7 +68,14 @@ const READ_CHUNK: usize = 64 << 10;
 pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 
 /// X targets that name no data: asking for them gets nothing worth keeping.
-const NON_DATA_TYPES: [&str; 6] = ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "DELETE", "INSERT_SELECTION"];
+const NON_DATA_TYPES: [&str; 6] = [
+    "TARGETS",
+    "TIMESTAMP",
+    "MULTIPLE",
+    "SAVE_TARGETS",
+    "DELETE",
+    "INSERT_SELECTION",
+];
 
 /// What Skarn keeps of a selection: `max_bytes` for all its types together (and so for each), and
 /// `timeout` to read them in.
@@ -115,11 +122,22 @@ pub trait PersistHost: Sized + 'static {
     fn persist_limits(&self, target: SelectionTarget) -> Option<Limits>;
 
     /// Whether the selection of `owner` offering `mime_types` may be kept (a secret may not).
-    fn persist_wanted(&self, target: SelectionTarget, owner: &PersistOwner, mime_types: &[String]) -> bool;
+    fn persist_wanted(
+        &self,
+        target: SelectionTarget,
+        owner: &PersistOwner,
+        mime_types: &[String],
+    ) -> bool;
 
     /// Asks `owner` for `mime_type` of the selection `target` now has, to be written to `fd`
     /// (which is consumed). Whether it was asked.
-    fn persist_request(&mut self, target: SelectionTarget, owner: &PersistOwner, mime_type: &str, fd: OwnedFd) -> bool;
+    fn persist_request(
+        &mut self,
+        target: SelectionTarget,
+        owner: &PersistOwner,
+        mime_type: &str,
+        fd: OwnedFd,
+    ) -> bool;
 
     /// Makes Skarn the owner of `target` with the selection kept; the owner has gone.
     fn persist_take(&mut self, target: SelectionTarget, selection: OwnedSelection);
@@ -183,7 +201,11 @@ impl Collect {
     /// (its bytes freed), or was not being read.
     pub fn feed(&mut self, index: usize, chunk: &[u8]) -> bool {
         let used = self.used;
-        let Some(part) = self.parts.get_mut(index).filter(|part| part.state == PartState::Reading) else {
+        let Some(part) = self
+            .parts
+            .get_mut(index)
+            .filter(|part| part.state == PartState::Reading)
+        else {
             return false;
         };
         if used + chunk.len() > self.max {
@@ -199,14 +221,22 @@ impl Collect {
 
     /// Type `index` was read to its end.
     pub fn end(&mut self, index: usize) {
-        if let Some(part) = self.parts.get_mut(index).filter(|part| part.state == PartState::Reading) {
+        if let Some(part) = self
+            .parts
+            .get_mut(index)
+            .filter(|part| part.state == PartState::Reading)
+        {
             part.state = PartState::Done;
         }
     }
 
     /// Type `index` failed: its bytes are dropped.
     pub fn fail(&mut self, index: usize) {
-        if let Some(part) = self.parts.get_mut(index).filter(|part| part.state == PartState::Reading) {
+        if let Some(part) = self
+            .parts
+            .get_mut(index)
+            .filter(|part| part.state == PartState::Reading)
+        {
             self.used -= part.bytes.len();
             part.bytes = Vec::new();
             part.state = PartState::Dropped;
@@ -215,7 +245,10 @@ impl Collect {
 
     /// How many types are still being read.
     pub fn pending(&self) -> usize {
-        self.parts.iter().filter(|part| part.state == PartState::Reading).count()
+        self.parts
+            .iter()
+            .filter(|part| part.state == PartState::Reading)
+            .count()
     }
 
     /// The bytes held.
@@ -232,7 +265,10 @@ impl Collect {
             if part.state != PartState::Done || part.bytes.is_empty() {
                 continue;
             }
-            match entries.iter_mut().find(|(_, bytes)| bytes[..] == part.bytes[..]) {
+            match entries
+                .iter_mut()
+                .find(|(_, bytes)| bytes[..] == part.bytes[..])
+            {
                 Some((mime_types, _)) => mime_types.push(part.mime_type),
                 None => entries.push((vec![part.mime_type], Arc::from(part.bytes))),
             }
@@ -245,7 +281,10 @@ impl Collect {
 /// [`PASSWORD_HINT`]), no X target that names no data, each once, at most [`MAX_TYPES`], the
 /// text and images first (the types a paste asks for).
 pub fn choose_types(mime_types: Vec<String>) -> Vec<String> {
-    if mime_types.iter().any(|mime| mime.eq_ignore_ascii_case(PASSWORD_HINT)) {
+    if mime_types
+        .iter()
+        .any(|mime| mime.eq_ignore_ascii_case(PASSWORD_HINT))
+    {
         return Vec::new();
     }
     let mut chosen: Vec<String> = Vec::new();
@@ -255,7 +294,9 @@ pub fn choose_types(mime_types: Vec<String>) -> Vec<String> {
         }
         chosen.push(mime);
     }
-    let first = |mime: &String| mime.starts_with("text/") || mime.starts_with("image/") || mime == "UTF8_STRING";
+    let first = |mime: &String| {
+        mime.starts_with("text/") || mime.starts_with("image/") || mime == "UTF8_STRING"
+    };
     let (mut first_types, rest): (Vec<String>, Vec<String>) = chosen.into_iter().partition(first);
     first_types.extend(rest);
     first_types.truncate(MAX_TYPES);
@@ -265,10 +306,17 @@ pub fn choose_types(mime_types: Vec<String>) -> Vec<String> {
 /// Whether the offer `mime_types` of the app `app_id` may be kept: the app is not one of
 /// `ignore_apps` (compared without regard to ASCII case) and the offer is not a secret.
 pub fn persistable(mime_types: &[String], app_id: Option<&str>, ignore_apps: &[String]) -> bool {
-    if mime_types.iter().any(|mime| mime.eq_ignore_ascii_case(PASSWORD_HINT)) {
+    if mime_types
+        .iter()
+        .any(|mime| mime.eq_ignore_ascii_case(PASSWORD_HINT))
+    {
         return false;
     }
-    !app_id.is_some_and(|app_id| ignore_apps.iter().any(|ignored| ignored.eq_ignore_ascii_case(app_id)))
+    !app_id.is_some_and(|app_id| {
+        ignore_apps
+            .iter()
+            .any(|ignored| ignored.eq_ignore_ascii_case(app_id))
+    })
 }
 
 /*
@@ -371,10 +419,18 @@ pub fn forget<D: PersistHost>(state: &mut D, target: SelectionTarget) {
 /// when a source is set and `target` is kept, the new one is tracked. Called from the selection
 /// handler's `new_selection`, in the middle of the request, before the seat has the selection:
 /// [`SelectionHooks`] starts the reads once the request is done.
-pub fn selection_changed<D: PersistHost>(state: &mut D, target: SelectionTarget, source: Option<SelectionSource>) {
+pub fn selection_changed<D: PersistHost>(
+    state: &mut D,
+    target: SelectionTarget,
+    source: Option<SelectionSource>,
+) {
     let handle = state.persist_handle();
     let limits = state.persist_limits(target);
-    let client = state.persist().setter.clone().or_else(|| state.persist_client());
+    let client = state
+        .persist()
+        .setter
+        .clone()
+        .or_else(|| state.persist_client());
     let persist = state.persist();
     let id = persist
         .pending
@@ -391,7 +447,11 @@ pub fn selection_changed<D: PersistHost>(state: &mut D, target: SelectionTarget,
 }
 
 /// An X client took `target`'s selection offering `mime_types`; called once the seat has it.
-pub fn x11_selection_changed<D: PersistHost>(state: &mut D, target: SelectionTarget, mime_types: Vec<String>) {
+pub fn x11_selection_changed<D: PersistHost>(
+    state: &mut D,
+    target: SelectionTarget,
+    mime_types: Vec<String>,
+) {
     let handle = state.persist_handle();
     let limits = state.persist_limits(target);
     let slot = state.persist().slot(target);
@@ -417,7 +477,10 @@ pub fn x11_cleared<D: PersistHost>(state: &mut D, target: SelectionTarget) -> bo
 /// XWayland exited: the X owners of both selections went with it.
 pub fn xwayland_gone<D: PersistHost>(state: &mut D) {
     for target in [SelectionTarget::Clipboard, SelectionTarget::Primary] {
-        if matches!(state.persist().slot(target).owner, Some(PersistOwner::X11 { .. })) && !take_over(state, target)
+        if matches!(
+            state.persist().slot(target).owner,
+            Some(PersistOwner::X11 { .. })
+        ) && !take_over(state, target)
         {
             state.persist_lost(target);
         }
@@ -435,7 +498,9 @@ pub fn source_destroyed<D: PersistHost>(state: &mut D, id: ObjectId) {
         }
         slot.gone = true;
         let generation = slot.generation;
-        state.persist_handle().insert_idle(move |state: &mut D| owner_gone(state, target, generation));
+        state
+            .persist_handle()
+            .insert_idle(move |state: &mut D| owner_gone(state, target, generation));
     }
 }
 
@@ -466,7 +531,11 @@ fn take_over<D: PersistHost>(state: &mut D, target: SelectionTarget) -> bool {
     };
     match selection {
         Some(selection) => {
-            debug!(?target, bytes = selection.len(), "the owner of a selection went away; Skarn keeps it");
+            debug!(
+                ?target,
+                bytes = selection.len(),
+                "the owner of a selection went away; Skarn keeps it"
+            );
             state.persist_take(target, selection);
             true
         }
@@ -527,7 +596,14 @@ fn begin<D: PersistHost>(state: &mut D, target: SelectionTarget) {
         let mut chunk = vec![0; READ_CHUNK];
         let source = Generic::new(read, Interest::READ, Mode::Level);
         let inserted = handle.insert_source(source, move |_, fd, state: &mut D| {
-            Ok(drain(state, target, generation, index, fd.as_fd(), &mut chunk))
+            Ok(drain(
+                state,
+                target,
+                generation,
+                index,
+                fd.as_fd(),
+                &mut chunk,
+            ))
         });
         match inserted {
             Ok(token) => readers.push((index, token)),
@@ -537,10 +613,13 @@ fn begin<D: PersistHost>(state: &mut D, target: SelectionTarget) {
             }
         }
     }
-    let timer = handle.insert_source(Timer::from_duration(limits.timeout), move |_, _, state: &mut D| {
-        timed_out(state, target, generation);
-        TimeoutAction::Drop
-    });
+    let timer = handle.insert_source(
+        Timer::from_duration(limits.timeout),
+        move |_, _, state: &mut D| {
+            timed_out(state, target, generation);
+            TimeoutAction::Drop
+        },
+    );
     let slot = state.persist().slot(target);
     slot.readers = readers;
     slot.timer = timer.ok();
@@ -612,7 +691,10 @@ fn timed_out<D: PersistHost>(state: &mut D, target: SelectionTarget, generation:
     if slot.generation != generation {
         return;
     }
-    debug!(?target, "the owner of a selection took too long to give it up");
+    debug!(
+        ?target,
+        "the owner of a selection took too long to give it up"
+    );
     if let Held::Reading(collect) = &mut slot.held {
         for (index, token) in slot.readers.drain(..) {
             collect.fail(index);
