@@ -18,8 +18,8 @@ use crate::class::{Class, ClassSet};
 use crate::error::{ErrorBody, ErrorCode};
 use crate::event::Topic;
 use crate::model::{
-    Bind, BindOn, BindSource, CaptureSession, Color, ConfigInfo, Cursor, CursorTarget, Focus, IconSourceKind,
-    InputDevice, Keyboard, Layer, Output, Permissions, ScreenshotInfo, SessionState, Version, Window, Workspace,
+    Bind, BindOn, BindSource, CaptureSession, ClipboardEntry, ClipboardKind, Color, ConfigInfo, Cursor, CursorTarget,
+    Focus, IconSourceKind, InputDevice, Keyboard, Layer, Output, Permissions, ScreenshotInfo, SessionState, Version, Window, Workspace,
 };
 use crate::{BindId, OutputName, WindowId, WorkspaceId};
 
@@ -44,6 +44,8 @@ macro_rules! no_params {
 }
 
 no_params! {
+    /// `clipboard-clear`: forget the whole history.
+    ClipboardClearParams,
     /// `version`.
     VersionParams,
     /// `permissions`.
@@ -322,6 +324,101 @@ pub struct UnregisterBindParams {
     pub id: BindId,
 }
 
+/// `clipboard-history`: the entries newest first, a page of those that match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardHistoryParams {
+    /// 1 ... 500.
+    #[serde(default = "history_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+    /// Only entries of this kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ClipboardKind>,
+    /// Only entries whose text, file names and paths or application contain this (without regard
+    /// to case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl ClipboardHistoryParams {
+    /// The most entries a page holds.
+    pub const MAX_LIMIT: u32 = 500;
+    /// The longest `text` filter, in bytes.
+    pub const MAX_TEXT: usize = 256;
+
+    /// The rules the params' types cannot express, each an `invalid-params`.
+    pub fn validate(&self) -> Result<(), ErrorBody> {
+        let invalid = |message: &str, field: &str| {
+            ErrorBody::new(ErrorCode::InvalidParams, message).with_data(json!({ "field": field }))
+        };
+        if self.limit == 0 || self.limit > Self::MAX_LIMIT {
+            return Err(invalid("`limit` must be 1 ... 500", "params.limit"));
+        }
+        if self.text.as_ref().is_some_and(|text| text.len() > Self::MAX_TEXT) {
+            return Err(invalid("`text` is at most 256 bytes", "params.text"));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ClipboardHistoryParams {
+    fn default() -> ClipboardHistoryParams {
+        ClipboardHistoryParams {
+            limit: history_limit(),
+            offset: 0,
+            kind: None,
+            text: None,
+        }
+    }
+}
+
+/// `clipboard-entry`: the content of one entry. Text comes in the reply; anything else (and text
+/// too, with `fd`) is written to the file descriptor sent with the request line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardEntryParams {
+    pub id: u64,
+    /// The form to fetch, one of the reply's `mimes`; default: the entry's own `mime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Write the content to the file descriptor sent with this request line.
+    #[serde(default)]
+    pub fd: bool,
+}
+
+impl ClipboardEntryParams {
+    /// The most text a reply carries inline, in bytes: more needs `fd`.
+    pub const INLINE_MAX: usize = 1 << 20;
+}
+
+/// `clipboard-copy`: put an entry back on the clipboard (it moves to the top of the history).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardCopyParams {
+    pub id: u64,
+}
+
+/// `clipboard-delete`: remove one entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardDeleteParams {
+    pub id: u64,
+}
+
+/// `clipboard-set`: put text on the clipboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardSetParams {
+    pub text: String,
+}
+
+impl ClipboardSetParams {
+    /// The most text `clipboard-set` takes, in bytes.
+    pub const MAX_BYTES: usize = 1 << 20;
+}
+
 /// Where the `screenshot` method saves: `"none"`, `"config"` (the `[screenshot] path` template)
 /// or `{"file": "/abs/path.png", "overwrite": false}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,6 +565,10 @@ impl ScreenshotParams {
 
 fn yes() -> bool {
     true
+}
+
+fn history_limit() -> u32 {
+    50
 }
 
 fn icon_size() -> u32 {
@@ -707,6 +808,27 @@ pub struct PickColorReply {
     pub y: Option<f64>,
 }
 
+/// `clipboard-history`: a page of entries, newest first, and how many entries match in all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardHistoryReply {
+    pub entries: Vec<ClipboardEntry>,
+    pub total: u32,
+    pub offset: u32,
+}
+
+/// `clipboard-entry`: the entry, the form fetched and the forms it has. `text` is the content of
+/// a text form (not with `fd`); `bytes` is the size of the form.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardEntryReply {
+    pub entry: ClipboardEntry,
+    pub mime: String,
+    pub mimes: Vec<String>,
+    pub bytes: u64,
+    pub text: Option<String>,
+}
+
 /// `register-bind`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -815,6 +937,12 @@ requests! {
     PickWindow(PickWindowParams) => "pick-window", MaybeWindowReply;
     RegisterBind(RegisterBindParams) => "register-bind", BindReply;
     UnregisterBind(UnregisterBindParams) => "unregister-bind", EmptyReply;
+    ClipboardHistory(ClipboardHistoryParams) => "clipboard-history", ClipboardHistoryReply;
+    ClipboardEntry(ClipboardEntryParams) => "clipboard-entry", ClipboardEntryReply;
+    ClipboardCopy(ClipboardCopyParams) => "clipboard-copy", EmptyReply;
+    ClipboardDelete(ClipboardDeleteParams) => "clipboard-delete", EmptyReply;
+    ClipboardClear(ClipboardClearParams) => "clipboard-clear", EmptyReply;
+    ClipboardSet(ClipboardSetParams) => "clipboard-set", EmptyReply;
 }
 
 impl Request {
@@ -854,6 +982,12 @@ impl Request {
             Request::Cursor(_) => Some(Class::Cursor),
             Request::Screenshot(_) | Request::PickColor(_) => Some(Class::Capture),
             Request::CaptureChord(_) | Request::RegisterBind(_) | Request::UnregisterBind(_) => Some(Class::Binds),
+            Request::ClipboardHistory(_)
+            | Request::ClipboardEntry(_)
+            | Request::ClipboardCopy(_)
+            | Request::ClipboardDelete(_)
+            | Request::ClipboardClear(_)
+            | Request::ClipboardSet(_) => Some(Class::Clipboard),
             Request::IdentifyOutputs(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
             | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => Some(Class::Output),
         }

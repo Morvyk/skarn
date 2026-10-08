@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::event::{Event, Topic, TopicSet};
+use crate::event::{ClipboardChange, Event, Topic, TopicSet};
 use crate::model::{
-    Bind, CaptureSession, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, SessionState, Window,
+    Bind, CaptureSession, ClipboardEntry, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, SessionState, Window,
     Workspace,
 };
 use crate::{BindId, LayerId, OutputName, WindowId, WorkspaceId};
@@ -26,6 +26,8 @@ pub struct Replica {
     pub capture: Vec<CaptureSession>,
     pub session: Option<SessionState>,
     pub input_devices: Vec<InputDevice>,
+    /// The clipboard history's entries (metadata), by id.
+    pub clipboard: BTreeMap<u64, ClipboardEntry>,
     /// True once the snapshot's `done` arrived.
     pub synced: bool,
     /// The `seq` of the last `done`.
@@ -112,6 +114,22 @@ impl Replica {
                 self.input_devices = devices.clone();
                 changed
             }
+            Event::ClipboardSnapshot { entries } => {
+                self.clipboard = entries.iter().map(|entry| (entry.id, entry.clone())).collect();
+                true
+            }
+            Event::ClipboardChanged { change, id, entry } => match (change, entry) {
+                (ClipboardChange::Added, Some(entry)) => {
+                    self.clipboard.insert(*id, entry.clone()).as_ref() != Some(entry)
+                }
+                (ClipboardChange::Removed, _) => self.clipboard.remove(id).is_some(),
+                (ClipboardChange::Cleared, _) => {
+                    let had = !self.clipboard.is_empty();
+                    self.clipboard.clear();
+                    had
+                }
+                _ => false,
+            },
             Event::Done { seq, snapshot, .. } => {
                 self.last_seq = *seq;
                 if *snapshot {
@@ -163,6 +181,7 @@ impl Replica {
             Topic::Capture => !std::mem::take(&mut self.capture).is_empty(),
             Topic::Input => !std::mem::take(&mut self.input_devices).is_empty(),
             Topic::Custom => false,
+            Topic::Clipboard => clear(&mut self.clipboard),
         }
     }
 }

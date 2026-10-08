@@ -118,6 +118,8 @@ pub enum ErrorCode {
     FdWriteFailed,
     OcrUnavailable,
     OcrFailed,
+    /// A clipboard history entry that does not exist (any more).
+    NoSuchClipboardEntry,
     /// A code this version of the crate does not know.
     #[serde(other)]
     Unknown,
@@ -179,6 +181,7 @@ impl ErrorCode {
         ErrorCode::FdWriteFailed,
         ErrorCode::OcrUnavailable,
         ErrorCode::OcrFailed,
+        ErrorCode::NoSuchClipboardEntry,
     ];
 
     /// The wire name (`"no-such-window"`, …).
@@ -237,6 +240,7 @@ impl ErrorCode {
             ErrorCode::FdWriteFailed => "fd-write-failed",
             ErrorCode::OcrUnavailable => "ocr-unavailable",
             ErrorCode::OcrFailed => "ocr-failed",
+            ErrorCode::NoSuchClipboardEntry => "no-such-clipboard-entry",
             ErrorCode::Unknown => "unknown",
         }
     }

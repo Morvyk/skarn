@@ -1018,6 +1018,16 @@ ignore_apps = ["org.keepassxc.KeePassXC"]
 # Record what sandboxed (Flatpak) applications copy.
 record_sandboxed = true
 
+# What Skarn keeps of the clipboard so that it outlives the application that copied
+# it: all the types of one copy, up to this many MiB (0 ... 256). Skarn then owns
+# the clipboard until another application copies. 0 keeps nothing. Copies a
+# password manager marks as secret and apps of ignore_apps are never kept.
+persist_max_mib = 32
+
+# Keep the selected text (the middle-click paste) after its application closes, as
+# the clipboard is. Off by default: it changes with every selection.
+persist_primary = false
+
 
 # ---------------------------------------------------------------------------
 # [panel.wallpaper]: the wallpaper, which Skarn draws below every layer-shell

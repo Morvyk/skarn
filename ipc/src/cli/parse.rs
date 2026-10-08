@@ -5,7 +5,7 @@
 //! `ACTION [ARG] [field=value …]` is turned into the bind syntax's JSON, so the CLI cannot drift
 //! from the server or from `[binds]`.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,9 +13,10 @@ use serde_json::{Map, Value};
 
 use crate::action::{Action, Button, ButtonState, KeyState, ScrollSource, ShotTarget};
 use crate::event::{Topic, TopicSet};
-use crate::model::{BindOn, Rect};
+use crate::model::{BindOn, ClipboardKind, Rect};
 use crate::request::{
-    BatchParams, BindsParams, CaptureSessionsParams, ConfigGetParams, ConfigParams, CursorParams, FocusParams,
+    BatchParams, BindsParams, CaptureSessionsParams, ClipboardClearParams, ClipboardCopyParams, ClipboardDeleteParams,
+    ClipboardEntryParams, ClipboardHistoryParams, ClipboardSetParams, ConfigGetParams, ConfigParams, CursorParams, FocusParams,
     FocusedOutputParams, FocusedWindowParams, FocusedWorkspaceParams, InputDevicesParams, KeyboardParams, LayersParams,
     OutputParams, OutputsParams, PermissionsParams, PickColorParams, PickWindowParams, RegisterBindParams, Request,
     SaveTo, ScreenshotParams, SessionParams, SyncParams, VersionParams, WindowAtParams, WindowIconParams, WindowParams,
@@ -130,6 +131,7 @@ pub fn command(args: &[String], stdin: &mut dyn BufRead) -> Result<Command, Stri
         return Err("no command given (see skarn msg --help)".into());
     };
     let call = |request: Request| Ok(Command::Call { request, fd: false });
+    let call_fd = |request: Request, fd: bool| Ok(Command::Call { request, fd });
     match name.as_str() {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "version" => none(name, rest).and_then(|()| call(Request::Version(VersionParams {}))),
@@ -232,6 +234,76 @@ pub fn command(args: &[String], stdin: &mut dyn BufRead) -> Result<Command, Stri
             }))
         }
         "screenshot" => screenshot(rest),
+        "clipboard-history" | "clips" => {
+            let mut flags = Flags::new(name, rest);
+            let limit = flags.value("--limit")?;
+            let offset = flags.value("--offset")?;
+            let kind = flags.value("--kind")?;
+            let words = flags.finish()?;
+            let mut params = ClipboardHistoryParams::default();
+            if let Some(limit) = limit {
+                params.limit = limit.parse().map_err(|_| format!("--limit takes a number, not `{limit}`"))?;
+            }
+            if let Some(offset) = offset {
+                params.offset = offset.parse().map_err(|_| format!("--offset takes a number, not `{offset}`"))?;
+            }
+            if let Some(kind) = kind {
+                params.kind = Some(match kind.as_str() {
+                    "text" => ClipboardKind::Text,
+                    "image" => ClipboardKind::Image,
+                    "files" => ClipboardKind::Files,
+                    "link" => ClipboardKind::Link,
+                    "colour" | "color" => ClipboardKind::Colour,
+                    other => return Err(format!("unknown kind `{other}` (text, image, files, link, colour)")),
+                });
+            }
+            if !words.is_empty() {
+                params.text = Some(words.join(" "));
+            }
+            params.validate().map_err(|err| err.message)?;
+            call(Request::ClipboardHistory(params))
+        }
+        "clipboard-entry" => {
+            let mut flags = Flags::new(name, rest);
+            let mime = flags.value("--mime")?;
+            let out = flags.value_of(&["-o", "--output-file"])?;
+            let [id] = exactly(name, &flags.finish()?, "ID")?;
+            let fd = match out.as_deref() {
+                Some("-") => true,
+                Some(file) => {
+                    return Err(format!("-o {file}: only -o - (stdout) is supported; redirect it: -o - > {file}"));
+                }
+                None => false,
+            };
+            call_fd(Request::ClipboardEntry(ClipboardEntryParams {
+                id: clipboard_id(&id)?,
+                mime,
+                fd,
+            }), fd)
+        }
+        "clipboard-copy" => {
+            let [id] = exactly(name, rest, "ID")?;
+            call(Request::ClipboardCopy(ClipboardCopyParams { id: clipboard_id(&id)? }))
+        }
+        "clipboard-delete" => {
+            let [id] = exactly(name, rest, "ID")?;
+            call(Request::ClipboardDelete(ClipboardDeleteParams { id: clipboard_id(&id)? }))
+        }
+        "clipboard-clear" => none(name, rest).and_then(|()| call(Request::ClipboardClear(ClipboardClearParams {}))),
+        "clipboard-set" => {
+            let [text] = exactly(name, rest, "TEXT or -")?;
+            let text = if text == "-" {
+                let mut text = String::new();
+                stdin
+                    .take(ClipboardSetParams::MAX_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|err| format!("cannot read the text from stdin: {err}"))?;
+                text
+            } else {
+                text
+            };
+            call(Request::ClipboardSet(ClipboardSetParams { text }))
+        }
         "type" => {
             let [text] = exactly(name, rest, "TEXT")?;
             call(Request::Action(Action::Type {
@@ -340,6 +412,11 @@ pub fn command(args: &[String], stdin: &mut dyn BufRead) -> Result<Command, Stri
         _ if is_action_name(name) => call(Request::Action(action(args)?)),
         _ => Err(format!("unknown command `{name}` (see skarn msg --help)")),
     }
+}
+
+/// A clipboard history entry's id.
+fn clipboard_id(text: &str) -> Result<u64, String> {
+    text.parse().map_err(|_| format!("`{text}` is not a clipboard entry id (a number)"))
 }
 
 /// An action name or alias.

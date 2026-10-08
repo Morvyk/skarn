@@ -6,13 +6,14 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::action::{Action, ActionReply};
-use crate::event::Event;
+use crate::event::{ClipboardChange, Event};
 use crate::model::{
-    Bind, CaptureSession, CaptureTarget, ConfigInfo, Cursor, Effects, Focus, InputDevice, Keyboard, Layer, Output,
+    Bind, CaptureSession, CaptureTarget, ClipboardEntry, ClipboardKind, ConfigInfo, Cursor, Effects, Focus, InputDevice, Keyboard, Layer, Output,
     Peer, Permissions, ScreenshotInfo, SessionState, Version, Window, Workspace,
 };
 use crate::request::{
-    BatchReply, BatchResult, BindReply, BindsReply, CaptureSessionsReply, ConfigGetReply, ConfigReply, CursorReply,
+    BatchReply, BatchResult, BindReply, BindsReply, CaptureSessionsReply, ClipboardEntryReply, ClipboardHistoryReply,
+    ConfigGetReply, ConfigReply, CursorReply,
     FocusReply, InputDevicesReply, KeyboardReply, LayersReply, MaybeOutputReply, MaybeWindowReply, MaybeWorkspaceReply,
     OutputReply, OutputsReply, PickColorReply, Request, ScreenshotReply, SessionReply, SyncReply, WindowAtReply,
     WindowIconReply, WindowReply, WindowsReply, WorkspaceReply, WorkspacesReply,
@@ -175,6 +176,31 @@ pub fn reply(request: &Request, ok: Value) -> Result<String, String> {
             }
         }
         Request::RegisterBind(_) => bind(&parse::<BindReply>(ok)?.bind),
+        Request::ClipboardHistory(_) => {
+            let ClipboardHistoryReply { entries, total, offset } = parse(ok)?;
+            if entries.is_empty() {
+                "No clipboard entries".into()
+            } else {
+                let mut lines: Vec<String> = entries.iter().map(clipboard_entry).collect();
+                let shown = entries.len() as u32;
+                if offset + shown < total {
+                    lines.push(format!("({} of {total}; --offset {} for more)", offset + shown, offset + shown));
+                }
+                lines.join("\n")
+            }
+        }
+        Request::ClipboardEntry(params) => {
+            let reply: ClipboardEntryReply = parse(ok)?;
+            // With `-o -` the content went to stdout; nothing else may.
+            if params.fd {
+                String::new()
+            } else {
+                reply.text.unwrap_or_default()
+            }
+        }
+        Request::ClipboardCopy(_) | Request::ClipboardDelete(_) | Request::ClipboardClear(_) | Request::ClipboardSet(_) => {
+            String::new()
+        }
         Request::IdentifyOutputs(_) | Request::OutputSettings(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
         | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) | Request::CaptureChord(_) => serde_json::to_string_pretty(&ok).map_err(|e| e.to_string())?,
     })
@@ -190,6 +216,42 @@ fn word<T: serde::Serialize>(value: &T) -> String {
         Ok(Value::String(word)) => word,
         Ok(other) => other.to_string(),
         Err(_) => "?".into(),
+    }
+}
+
+/// One line of the history: `ID  kind  size  app  time  preview`.
+fn clipboard_entry(entry: &ClipboardEntry) -> String {
+    let what = match entry.kind {
+        ClipboardKind::Image => format!(
+            "image {}x{} ({})",
+            entry.width.unwrap_or(0),
+            entry.height.unwrap_or(0),
+            byte_size(entry.bytes)
+        ),
+        ClipboardKind::Files => format!("files ({})", entry.count.unwrap_or(0)),
+        kind => format!("{} ({})", kind.as_str(), byte_size(entry.bytes)),
+    };
+    let mut line = format!("{}  {what}", entry.id);
+    if let Some(app) = &entry.app_id {
+        write!(line, "  {app}").unwrap();
+    }
+    let shown = match (&entry.preview, entry.files.first()) {
+        (Some(preview), _) => preview.replace('\n', " ⏎ "),
+        (None, Some(path)) => path.clone(),
+        (None, None) => String::new(),
+    };
+    if !shown.is_empty() {
+        let clipped: String = shown.chars().take(80).collect();
+        write!(line, "  {clipped}{}", if shown.chars().count() > 80 { "…" } else { "" }).unwrap();
+    }
+    line
+}
+
+fn byte_size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
     }
 }
 
@@ -664,6 +726,12 @@ pub fn event_line(event: &Event) -> Option<String> {
             yes_no(session.idle_inhibited)
         ),
         Event::InputDevicesChanged { devices } => format!("Input devices: {}", devices.len()),
+        Event::ClipboardSnapshot { entries } => format!("Clipboard entries: {}", entries.len()),
+        Event::ClipboardChanged { change, id, entry } => match (change, entry) {
+            (ClipboardChange::Added, Some(entry)) => format!("Clipboard entry added: {}", clipboard_entry(entry)),
+            (ClipboardChange::Cleared, _) => "Clipboard history cleared".into(),
+            (_, _) => format!("Clipboard entry {}: {id}", word(change)),
+        },
         Event::Custom { name, data, .. } => format!("Custom event {name}: {data}"),
         Event::Done { .. } => return None,
         Event::EventsLost { count } => format!("Events lost: {count}"),

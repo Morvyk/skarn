@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::KeyState;
 use crate::class::Class;
 use crate::model::{
-    Bind, CaptureSession, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, Peer, ScreenshotInfo,
+    Bind, CaptureSession, ClipboardEntry, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, Peer, ScreenshotInfo,
     SessionState, Window, WindowIcon, Workspace,
 };
 use crate::{BindId, LayerId, OutputName, WindowId, WorkspaceId};
@@ -38,11 +38,13 @@ pub enum Topic {
     Cursor,
     /// Opt-in: `emit-event` notifications.
     Custom,
+    /// Opt-in: the clipboard history's entries (metadata only); needs the `clipboard` class.
+    Clipboard,
 }
 
 impl Topic {
     /// Every topic, in wire order.
-    pub const ALL: [Topic; 13] = [
+    pub const ALL: [Topic; 14] = [
         Topic::Windows,
         Topic::Workspaces,
         Topic::Outputs,
@@ -56,6 +58,7 @@ impl Topic {
         Topic::Input,
         Topic::Cursor,
         Topic::Custom,
+        Topic::Clipboard,
     ];
 
     /// The wire name.
@@ -74,6 +77,7 @@ impl Topic {
             Topic::Input => "input",
             Topic::Cursor => "cursor",
             Topic::Custom => "custom",
+            Topic::Clipboard => "clipboard",
         }
     }
 
@@ -81,6 +85,7 @@ impl Topic {
     pub fn class(self) -> Class {
         match self {
             Topic::Cursor => Class::Cursor,
+            Topic::Clipboard => Class::Clipboard,
             _ => Class::Read,
         }
     }
@@ -103,8 +108,11 @@ pub struct TopicSet(u16);
 impl TopicSet {
     pub const NONE: TopicSet = TopicSet(0);
     pub const ALL: TopicSet = TopicSet((1 << Topic::ALL.len()) - 1);
-    /// What `subscribe` without `topics` subscribes to: every topic but `cursor` and `custom`.
-    pub const DEFAULT: TopicSet = TopicSet(Self::ALL.0 & !(1 << Topic::Cursor as u16) & !(1 << Topic::Custom as u16));
+    /// What `subscribe` without `topics` subscribes to: every topic but `cursor`, `custom` and
+    /// `clipboard`.
+    pub const DEFAULT: TopicSet = TopicSet(
+        Self::ALL.0 & !(1 << Topic::Cursor as u16) & !(1 << Topic::Custom as u16) & !(1 << Topic::Clipboard as u16),
+    );
 
     pub fn contains(self, topic: Topic) -> bool {
         self.0 & topic.bit() != 0
@@ -184,6 +192,18 @@ impl<'de> Deserialize<'de> for TopicSet {
         }
         deserializer.deserialize_seq(SetVisitor)
     }
+}
+
+/// What happened to the clipboard history in a `clipboard-changed` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardChange {
+    Added,
+    Removed,
+    Cleared,
+    /// A change added later.
+    #[serde(other)]
+    Unknown,
 }
 
 /// An event line: `{"event":"window-changed","window":{…},"changed":["title"]}`.
@@ -300,6 +320,19 @@ pub enum Event {
     InputDevicesChanged {
         devices: Vec<InputDevice>,
     },
+    /// The clipboard history, without contents: what the `clipboard` topic's subscribers start
+    /// from.
+    ClipboardSnapshot {
+        entries: Vec<ClipboardEntry>,
+    },
+    /// An entry came (`added`, with the entry), went (`removed`, with its `id`) or every entry
+    /// went (`cleared`, after the removals). Metadata only: no preview and no paths.
+    ClipboardChanged {
+        change: ClipboardChange,
+        id: u64,
+        #[serde(default)]
+        entry: Option<ClipboardEntry>,
+    },
     /// A notification from `emit-event`.
     Custom {
         name: String,
@@ -367,6 +400,8 @@ impl Event {
         "screenshot-taken",
         "session-changed",
         "input-devices-changed",
+        "clipboard-snapshot",
+        "clipboard-changed",
         "custom",
         "done",
         "events-lost",
@@ -409,6 +444,8 @@ impl Event {
             Event::ScreenshotTaken { .. } => "screenshot-taken",
             Event::SessionChanged { .. } => "session-changed",
             Event::InputDevicesChanged { .. } => "input-devices-changed",
+            Event::ClipboardSnapshot { .. } => "clipboard-snapshot",
+            Event::ClipboardChanged { .. } => "clipboard-changed",
             Event::Custom { .. } => "custom",
             Event::Done { .. } => "done",
             Event::EventsLost { .. } => "events-lost",
@@ -453,6 +490,7 @@ impl Event {
             Event::SessionChanged { .. } => Topic::Session,
             Event::InputDevicesChanged { .. } => Topic::Input,
             Event::Custom { .. } => Topic::Custom,
+            Event::ClipboardSnapshot { .. } | Event::ClipboardChanged { .. } => Topic::Clipboard,
             Event::Done { .. }
             | Event::EventsLost { .. }
             | Event::Unsubscribed { .. }
@@ -478,7 +516,9 @@ mod tests {
     #[test]
     fn topic_sets() {
         assert!(!TopicSet::DEFAULT.contains(Topic::Cursor) && !TopicSet::DEFAULT.contains(Topic::Custom));
+        assert!(!TopicSet::DEFAULT.contains(Topic::Clipboard), "the history is opt-in");
         assert_eq!(TopicSet::DEFAULT.iter().count(), 11);
+        assert_eq!(Topic::Clipboard.class(), Class::Clipboard);
         assert_eq!(TopicSet::ALL.iter().count(), Topic::ALL.len());
         let set: TopicSet = serde_json::from_str(r#"["focus","windows"]"#).unwrap();
         assert_eq!(serde_json::to_string(&set).unwrap(), r#"["windows","focus"]"#);

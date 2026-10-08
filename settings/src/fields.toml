@@ -1268,6 +1268,28 @@ source = "src/panel/config.rs"
 default = "true"
 
 [[field]]
+path = ["panel", "clipboard", "persist_max_mib"]
+kind = "integer"
+page = "Panel"
+label = "Keep copies after the app closes (MiB)"
+help = "What Skarn keeps of the clipboard so that it outlives the application that copied it: all the types of one copy, up to this many MiB (0 ... 256). Skarn then owns the clipboard until another application copies. 0 keeps nothing. Copies a password manager marks as secret and apps of ignore_apps are never kept."
+sample = "32"
+source = "src/panel/config.rs"
+default = "32"
+min = 0
+max = 256
+
+[[field]]
+path = ["panel", "clipboard", "persist_primary"]
+kind = "bool"
+page = "Panel"
+label = "Keep the primary selection too"
+help = "Keep the selected text (the middle-click paste) after its application closes, as the clipboard is. Off by default: it changes with every selection."
+sample = "false"
+source = "src/panel/config.rs"
+default = "false"
+
+[[field]]
 path = ["panel", "clipboard", "record_sandboxed"]
 kind = "bool"
 page = "Panel"

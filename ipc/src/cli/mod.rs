@@ -73,6 +73,11 @@ actions:
   type TEXT, key CHORD [--press|--release] [--binds], click [BUTTON], move X Y,
   move-by DX DY, scroll DY [DX]
 
+clipboard (the `clipboard` class; the history needs the panel):
+  clipboard-history (clips) [--limit N] [--offset N] [--kind KIND] [TEXT…]
+  clipboard-entry ID [--mime TYPE] [-o -]   the content: text, or any form to stdout with -o -
+  clipboard-copy ID, clipboard-delete ID, clipboard-clear, clipboard-set TEXT|-
+
 capture:
   screenshot [TARGET] [--edit] [--cursor] [-o FILE|-] [--save] [--clipboard] [--notify]
              [--decorations] [--hide-caller]
@@ -149,7 +154,7 @@ pub fn run(args: &[String], ctx: &mut Context<'_>) -> u8 {
             if fd && ctx.stdout_is_terminal {
                 return usage_error(
                     ctx,
-                    "screenshot -o - writes a PNG to stdout, which is a terminal; redirect it or give -o FILE",
+                    "-o - writes the content to stdout, which is a terminal; redirect it (or, for a screenshot, give -o FILE)",
                 );
             }
             let mut client = match connect(ctx, &options, timeout) {
