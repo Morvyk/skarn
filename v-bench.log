@@ -1,0 +1,143 @@
+[2m2026-10-08T15:48:50.160865Z[0m [33m WARN[0m [2msmithay::backend::drm::device::fd[0m[2m:[0m Unable to become drm master, assuming unprivileged mode
+renderer benchmark on NVIDIA GeForce RTX 5090 (/dev/dri/renderD128)
+40 frames after 10 of warm-up, one frame at a time; ms per frame (gpu: everything the compositor submitted; cpu: build + render; lat: build + render + wait)
+scenario          fmt  scale |  gpu50  gpu95  gpu99  gpuMx |  cpu50  cpu95  cpuMx |  lat50  lat95 |  upl50 | draws    Mpx  chn drawn
+a-game-windowed   hdr      1 |  0.065  0.066  0.068  0.068 |  0.245  0.264  0.348 |  0.299  0.345 |  0.000 |  14.0   8.57  1.0    40
+                               first frame 1.15 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.005 clear 0.004 solid 0.000 texture 0.043 shadow 0.002 backdrop 0.000
+b-desktop         hdr      1 |  0.048  0.049  0.051  0.051 |  0.972  0.980  1.581 |  0.986  0.998 |  0.026 |  24.0   1.21  2.0    40
+                               first frame 2.08 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.008 clear 0.004 solid 0.000 texture 0.006 shadow 0.000 backdrop 0.000
+b-desktop-full    hdr      1 |  0.189  0.193  0.194  0.194 |  1.465  1.483  3.336 |  1.536  1.553 |  0.415 | 192.0  24.29  3.0    40
+                               first frame 1.54 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.013 clear 0.022 solid 0.000 texture 0.096 shadow 0.009 backdrop 0.008
+c-cursor          hdr      1 |  0.005  0.005  0.005  0.005 |  0.094  0.098  0.101 |  0.102  0.110 |  0.000 |   8.0   0.00  0.0    40
+                               first frame 1.58 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.001 shadow 0.000 backdrop 0.002
+d-idle            hdr      1 |  0.000  0.000  0.000  0.000 |  0.009  0.009  0.009 |  0.009  0.009 |  0.000 |   0.0   0.00  0.0     0
+                               first frame 1.55 ms (pipelines of the format, first uploads)
+e-blur-video      hdr      1 |  0.100  0.100  0.108  0.108 |  0.689  0.739  1.061 |  0.748  0.795 |  0.000 |  36.0  11.34  2.0    40
+                               first frame 0.83 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.007 clear 0.009 solid 0.000 texture 0.048 shadow 0.004 backdrop 0.005
+f-hdr-mix         hdr      1 |  0.061  0.062  0.065  0.065 |  0.220  0.237  0.404 |  0.284  0.299 |  0.120 |  57.0   9.71  0.0    40
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.048 shadow 0.010 backdrop 0.000
+g-popup           hdr      1 |  0.006  0.006  0.006  0.006 |  0.165  0.226  1.955 |  0.165  0.251 |  0.029 |   6.1   0.04  0.0    40
+                               first frame 1.71 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.003 shadow 0.000 backdrop 0.000
+h-worst           hdr      1 |  0.324  0.324  0.325  0.325 |  0.377  0.405  0.417 |  0.694  0.719 |  0.000 | 123.0  46.42  0.0    40
+                               first frame 0.73 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.143 shadow 0.177 backdrop 0.000
+i-switcher        hdr      1 |  0.007  0.008  0.008  0.008 |  0.288  0.319  0.326 |  0.288  0.319 |  0.000 |  38.0   0.19  0.0    40
+                               first frame 2.84 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.001 texture 0.003 shadow 0.000 backdrop 0.000
+j-capture-a       hdr      1 |  0.066  0.066  0.066  0.066 |  0.291  0.348  0.443 |  0.326  0.392 |  0.000 |  14.0   8.57  1.0    40
+                               passes mean ms: setup 0.005 clear 0.004 solid 0.000 texture 0.043 shadow 0.002 backdrop 0.000
+                               capture pass added: p50 0.022 p95 0.022 p99 0.023 max 0.023 ms
+j-capture-b       hdr      1 |  0.008  0.008  0.008  0.008 |  0.155  0.201  0.253 |  0.162  0.211 |  0.025 |   9.0   0.34  0.0    40
+                               first frame 0.59 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.004 shadow 0.001 backdrop 0.000
+                               capture pass added: p50 0.006 p95 0.006 p99 0.006 max 0.006 ms
+a-game-windowed   sdr      1 |  0.039  0.040  0.040  0.040 |  0.269  0.273  0.277 |  0.290  0.297 |  0.000 |  14.0   8.57  1.0    40
+                               passes mean ms: setup 0.005 clear 0.003 solid 0.000 texture 0.020 shadow 0.000 backdrop 0.000
+b-desktop         sdr      1 |  0.047  0.047  0.048  0.048 |  1.033  1.043  1.056 |  1.034  1.045 |  0.027 |  24.0   1.21  2.0    40
+                               first frame 1.70 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.008 clear 0.004 solid 0.000 texture 0.005 shadow 0.000 backdrop 0.000
+b-desktop-full    sdr      1 |  0.156  0.160  0.163  0.163 |  1.697  1.742  1.804 |  1.730  1.774 |  0.418 | 192.0  24.29  3.0    40
+                               first frame 1.54 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.013 clear 0.021 solid 0.000 texture 0.071 shadow 0.003 backdrop 0.008
+c-cursor          sdr      1 |  0.004  0.005  0.005  0.005 |  0.126  0.136  0.170 |  0.126  0.138 |  0.000 |   8.0   0.00  0.0    40
+                               first frame 1.80 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.001 shadow 0.000 backdrop 0.002
+d-idle            sdr      1 |  0.000  0.000  0.000  0.000 |  0.009  0.009  0.009 |  0.009  0.009 |  0.000 |   0.0   0.00  0.0     0
+                               first frame 1.79 ms (pipelines of the format, first uploads)
+e-blur-video      sdr      1 |  0.072  0.075  0.079  0.079 |  0.862  0.909  0.916 |  0.897  0.946 |  0.000 |  36.0  11.34  2.0    40
+                               first frame 0.99 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.007 clear 0.009 solid 0.000 texture 0.024 shadow 0.001 backdrop 0.004
+f-hdr-mix         sdr      1 |  0.034  0.035  0.037  0.037 |  0.234  0.238  0.239 |  0.279  0.283 |  0.120 |  57.0   9.71  0.0    40
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.027 shadow 0.003 backdrop 0.000
+g-popup           sdr      1 |  0.005  0.006  0.006  0.006 |  0.194  0.200  0.236 |  0.195  0.236 |  0.031 |   6.1   0.04  0.0    40
+                               first frame 1.80 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.002 shadow 0.000 backdrop 0.001
+h-worst           sdr      1 |  0.186  0.187  0.187  0.187 |  0.382  0.386  0.386 |  0.577  0.583 |  0.000 | 123.0  46.42  0.0    40
+                               first frame 0.61 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.085 shadow 0.098 backdrop 0.000
+i-switcher        sdr      1 |  0.006  0.008  0.008  0.008 |  0.305  0.341  0.360 |  0.306  0.344 |  0.000 |  38.0   0.19  0.0    40
+                               first frame 2.78 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.001 texture 0.002 shadow 0.000 backdrop 0.000
+j-capture-a       sdr      1 |  0.039  0.039  0.040  0.040 |  0.309  0.383  2.082 |  0.328  0.388 |  0.000 |  14.0   8.57  1.0    40
+                               first frame 0.60 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.005 clear 0.003 solid 0.000 texture 0.020 shadow 0.000 backdrop 0.000
+                               capture pass added: p50 0.023 p95 0.023 p99 0.023 max 0.023 ms
+j-capture-b       sdr      1 |  0.006  0.006  0.006  0.006 |  0.152  0.172  0.201 |  0.154  0.174 |  0.025 |   9.0   0.34  0.0    40
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.003 shadow 0.000 backdrop 0.000
+                               capture pass added: p50 0.006 p95 0.006 p99 0.006 max 0.006 ms
+a-game-windowed   hdr      2 |  0.074  0.074  0.074  0.074 |  0.287  0.297  0.302 |  0.330  0.342 |  0.000 |  16.0   8.89  1.0    40
+                               passes mean ms: setup 0.005 clear 0.004 solid 0.000 texture 0.042 shadow 0.004 backdrop 0.000
+b-desktop         hdr      2 |  0.096  0.097  0.097  0.097 |  1.619  1.686  1.736 |  1.622  1.686 |  0.036 |  28.0   5.25  2.0    40
+                               first frame 2.36 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.008 clear 0.004 solid 0.000 texture 0.011 shadow 0.001 backdrop 0.001
+b-desktop-full    hdr      2 |  0.443  0.445  0.448  0.448 |  2.401  2.915  3.478 |  2.482  2.998 |  6.501 | 151.0  69.78  3.0    40
+                               first frame 2.55 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.013 clear 0.069 solid 0.000 texture 0.219 shadow 0.018 backdrop 0.031
+c-cursor          hdr      2 |  0.005  0.006  0.006  0.006 |  0.227  0.300  0.358 |  0.228  0.320 |  0.000 |  16.2   0.01  0.0    40
+                               first frame 2.93 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.001 shadow 0.000 backdrop 0.002
+d-idle            hdr      2 |  0.000  0.000  0.000  0.000 |  0.008  0.008  0.008 |  0.008  0.008 |  0.000 |   0.0   0.00  0.0     0
+                               first frame 3.01 ms (pipelines of the format, first uploads)
+e-blur-video      hdr      2 |  0.173  0.174  0.179  0.179 |  1.576  1.890  1.924 |  1.646  1.959 |  0.000 |  40.0  20.22  2.0    40
+                               first frame 1.47 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.008 clear 0.020 solid 0.000 texture 0.057 shadow 0.011 backdrop 0.020
+f-hdr-mix         hdr      2 |  0.080  0.090  0.091  0.091 |  0.340  0.417  0.424 |  0.395  0.475 |  0.365 |  51.0  11.79  0.0    40
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.054 shadow 0.023 backdrop 0.000
+g-popup           hdr      2 |  0.006  0.007  0.007  0.007 |  0.262  0.292  0.342 |  0.264  0.305 |  0.065 |   6.4   0.15  0.0    40
+                               first frame 3.34 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.002 clear 0.000 solid 0.000 texture 0.003 shadow 0.000 backdrop 0.000
+h-worst           hdr      2 |  0.275  0.276  0.276  0.276 |  0.470  0.479  0.480 |  0.744  0.756 |  0.000 | 123.0  36.37  0.0    40
+                               first frame 0.79 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.132 shadow 0.138 backdrop 0.000
+i-switcher        hdr      2 |  0.011  0.011  0.011  0.011 |  0.405  0.553  0.569 |  0.415  0.554 |  0.000 |  40.8   0.75  0.0    40
+                               first frame 6.66 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.002 texture 0.005 shadow 0.000 backdrop 0.001
+j-capture-a       hdr      2 |  0.075  0.075  0.077  0.077 |  0.543  0.631  2.278 |  0.593  0.679 |  0.000 |  16.0   8.89  1.0    40
+                               first frame 0.79 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.005 clear 0.004 solid 0.000 texture 0.043 shadow 0.004 backdrop 0.000
+                               capture pass added: p50 0.023 p95 0.023 p99 0.034 max 0.034 ms
+j-capture-b       hdr      2 |  0.014  0.014  0.014  0.014 |  0.239  0.276  0.278 |  0.243  0.278 |  0.058 |   9.0   1.38  0.0    40
+                               first frame 0.53 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.009 shadow 0.002 backdrop 0.000
+                               capture pass added: p50 0.008 p95 0.009 p99 0.009 max 0.009 ms
+a-game-windowed   sdr      2 |  0.048  0.048  0.048  0.048 |  0.541  0.607  0.676 |  0.564  0.629 |  0.000 |  16.0   8.89  1.0    40
+                               first frame 0.59 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.005 clear 0.004 solid 0.000 texture 0.019 shadow 0.001 backdrop 0.001
+b-desktop         sdr      2 |  0.092  0.093  0.095  0.095 |  2.147  2.238  2.458 |  2.150  2.246 |  0.061 |  28.0   5.25  2.0    40
+                               first frame 2.62 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.008 clear 0.004 solid 0.000 texture 0.008 shadow 0.000 backdrop 0.001
+b-desktop-full    sdr      2 |  0.426  0.435  0.436  0.436 |  2.912  3.211  3.400 |  2.979  3.258 |  5.966 | 151.0  69.78  3.0    40
+                               first frame 2.57 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.014 clear 0.071 solid 0.000 texture 0.210 shadow 0.006 backdrop 0.028
+c-cursor          sdr      2 |  0.005  0.007  0.007  0.007 |  0.193  0.270  0.278 |  0.194  0.271 |  0.000 |  16.2   0.01  0.0    40
+                               first frame 2.92 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.001 shadow 0.000 backdrop 0.002
+d-idle            sdr      2 |  0.000  0.000  0.000  0.000 |  0.008  0.008  0.008 |  0.008  0.008 |  0.000 |   0.0   0.00  0.0     0
+                               first frame 2.82 ms (pipelines of the format, first uploads)
+e-blur-video      sdr      2 |  0.142  0.144  0.156  0.156 |  1.560  1.736  1.841 |  1.609  1.772 |  0.000 |  40.0  20.22  2.0    40
+                               first frame 1.75 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.009 clear 0.019 solid 0.000 texture 0.036 shadow 0.004 backdrop 0.019
+f-hdr-mix         sdr      2 |  0.060  0.061  0.079  0.079 |  0.342  0.420  0.430 |  0.389  0.454 |  0.413 |  51.0  11.79  0.0    40
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.000 texture 0.048 shadow 0.009 backdrop 0.000
+g-popup           sdr      2 |  0.006  0.007  0.007  0.007 |  0.262  0.289  0.296 |  0.263  0.290 |  0.076 |   6.4   0.15  0.0    40
+                               first frame 2.92 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.002 shadow 0.000 backdrop 0.001
+h-worst           sdr      2 |  0.179  0.181  0.181  0.181 |  0.466  0.474  0.475 |  0.646  0.652 |  0.000 | 123.0  36.37  0.0    40
+                               first frame 0.66 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.005 clear 0.000 solid 0.000 texture 0.100 shadow 0.074 backdrop 0.000
+i-switcher        sdr      2 |  0.009  0.009  0.017  0.017 |  0.362  0.436  2.072 |  0.363  0.437 |  0.000 |  40.8   0.75  0.0    40
+                               first frame 6.15 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.004 clear 0.000 solid 0.001 texture 0.002 shadow 0.000 backdrop 0.001
+j-capture-a       sdr      2 |  0.049  0.049  0.049  0.049 |  0.528  0.594  0.622 |  0.550  0.612 |  0.000 |  16.0   8.89  1.0    40
+                               first frame 0.68 ms (pipelines of the format, first uploads)
+                               passes mean ms: setup 0.006 clear 0.004 solid 0.000 texture 0.019 shadow 0.001 backdrop 0.001
+                               capture pass added: p50 0.023 p95 0.024 p99 0.024 max 0.024 ms
+j-capture-b       sdr      2 |  0.009  0.010  0.010  0.010 |  0.255  0.278  0.286 |  0.259  0.283 |  0.068 |   9.0   1.38  0.0    40
+                               passes mean ms: setup 0.003 clear 0.000 solid 0.000 texture 0.005 shadow 0.001 backdrop 0.000
+                               capture pass added: p50 0.009 p95 0.009 p99 0.009 max 0.009 ms

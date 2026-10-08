@@ -179,6 +179,26 @@ sRGB-to-PQ arithmetic costs the rest, which is within the noise: **the conversio
 bandwidth**. Content already in the output's encoding takes the identity path (no arithmetic at all, bit-exact:
 the renderer's self test checks it).
 
+### The whole compositor, headless
+
+The benchmark drives the renderer; the same GPU timing is in the real frame loop. `e2e/tests/redraw.rs` RD-5 runs
+the shipped `skarn --headless` with a 3840x2160 @ 240 Hz HDR output at scale 1.5 and sweeps the (composited, the
+headless output has no planes) pointer for two seconds, and prints the compositor's own lines
+(`cargo test -p skarn-e2e --test redraw rd5_ -- --nocapture`):
+
+```text
+presented 239 frames a second for 1848 moves
+DEBUG skarn::gpu: frames 240 p50 0.005 p95 0.005 p99 0.006 max 0.048 ms
+DEBUG skarn::frames: HEADLESS-1: 241 flips/s of 240.0 Hz, 240 renders/s (0 empty, 240 after-flip, 0 deferred), ...
+  flip interval avg 4.19 max 4.19 ms, 0 late, 0 throttled vblanks, render cost avg 0.06 max 0.55 ms, ...
+```
+
+That is the whole path (element list with the decorations and the panel off, padding, damage tracking, the renderer,
+the frame callbacks): **0.06 ms of CPU and 0.005 ms of GPU per frame at 240 frames a second**, every flip on time. (The
+first second of a session shows a render cost max of 134 ms: loading fonts and the first window's textures.) DMG-3b
+(`damage.rs`) does the same for a client patching 16x16 pixels of an 800x600 window at 60 Hz: GPU p50 0.004 ms,
+render cost avg 0.17 ms.
+
 ## What was changed
 
 Each change is kept because the numbers say so, and passes the renderer self test (329 checks) and the previews
