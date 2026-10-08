@@ -103,7 +103,7 @@ impl Dispatcher for Host {
         self.requests.push((request.method().to_owned(), fd.is_some()));
         match request {
             Request::Windows(_) => Handled::Done(Ok(json!({ "padding": "x".repeat(self.windows_bytes) }))),
-            Request::Screenshot(_) => Handled::Done(Ok(json!({ "fd": fd.is_some() }))),
+            Request::Screenshot(_) | Request::ClipboardEntry(_) => Handled::Done(Ok(json!({ "fd": fd.is_some() }))),
             request => server::unsupported(request.method()),
         }
     }
@@ -734,7 +734,7 @@ fn sandboxed_peers_are_refused_unless_listed_for_reading() {
     let mut client = harness.connect();
     let permissions = harness.call(&mut client, json!({"id": 1, "method": "permissions"}));
     assert_eq!(permissions["ok"]["sandboxed"], false);
-    assert_eq!(permissions["ok"]["allowed"].as_array().unwrap().len(), 9);
+    assert_eq!(permissions["ok"]["allowed"].as_array().unwrap().len(), Class::ALL.len());
 }
 
 #[test]
@@ -990,6 +990,113 @@ fn a_subscriber_behind_gets_its_sync_after_what_it_missed_and_a_stalled_one_is_c
     server::check_deadlines(&mut harness.host, Instant::now() + STALL_TIMEOUT);
     assert_eq!(harness.host.closed, [conn]);
     assert!(harness.host.ipc.publisher.idle(), "its subscription went with it");
+}
+
+#[test]
+fn the_clipboard_class_guards_the_history_and_its_topic() {
+    // The default is every class for the user's own programs, the history included.
+    let mut harness = Harness::new("clipboard-default");
+    let mut client = harness.connect();
+    let permissions = harness.call(&mut client, json!({"id": 1, "method": "permissions"}));
+    assert!(permissions["ok"]["allowed"].as_array().unwrap().contains(&json!("clipboard")));
+
+    // Without the class: every clipboard method and the topic are refused, the rest is not.
+    let allow: ClassSet = Class::ALL.into_iter().filter(|class| *class != Class::Clipboard).collect();
+    let config = IpcConfig {
+        allow,
+        ..IpcConfig::default()
+    };
+    let mut harness = Harness::with_config("clipboard-denied", config, |_| {});
+    let mut client = harness.connect();
+    for (id, request) in [
+        json!({"method": "clipboard-history"}),
+        json!({"method": "clipboard-entry", "params": {"id": 1}}),
+        json!({"method": "clipboard-copy", "params": {"id": 1}}),
+        json!({"method": "clipboard-delete", "params": {"id": 1}}),
+        json!({"method": "clipboard-clear"}),
+        json!({"method": "clipboard-set", "params": {"text": "x"}}),
+        json!({"method": "subscribe", "params": {"topics": ["clipboard"]}}),
+        json!({"method": "subscribe", "params": {"topics": ["windows", "clipboard"]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = request;
+        request["id"] = json!(id);
+        let reply = harness.call(&mut client, request.clone());
+        assert_eq!(code(&reply), "permission-denied", "{request}");
+        assert_eq!(reply["error"]["data"], json!({"class": "clipboard"}), "{request}");
+    }
+    assert!(harness.host.requests.is_empty(), "none reached the compositor");
+    // Subscribing to what the default means leaves the history out.
+    let reply = harness.call(&mut client, json!({"id": 20, "method": "subscribe", "params": {"snapshot": false}}));
+    assert!(!reply["ok"]["topics"].as_array().unwrap().contains(&json!("clipboard")), "{reply}");
+
+    // Allowed, the topic is opt-in: the default subscription does not include it either.
+    let mut harness = Harness::new("clipboard-topic");
+    let mut client = harness.connect();
+    let reply = harness.call(&mut client, json!({"id": 1, "method": "subscribe", "params": {"snapshot": false}}));
+    assert!(!reply["ok"]["topics"].as_array().unwrap().contains(&json!("clipboard")), "{reply}");
+    let reply = harness.call(
+        &mut client,
+        json!({"id": 2, "method": "subscribe", "params": {"topics": ["clipboard"], "snapshot": false}}),
+    );
+    assert!(reply["ok"]["topics"].as_array().unwrap().contains(&json!("clipboard")), "{reply}");
+
+    // A reload that takes the class away ends the subscription.
+    harness.host.ipc.config.allow = Class::ALL.into_iter().filter(|class| *class != Class::Clipboard).collect();
+    server::revoke_topics(&mut harness.host, Instant::now());
+    let lines = harness.read(&mut client, 1);
+    assert_eq!(
+        lines[0],
+        json!({"event": "unsubscribed", "topics": ["clipboard"], "reason": "permission"})
+    );
+}
+
+#[test]
+fn a_sandboxed_peer_never_gets_the_clipboard_class() {
+    let fake = FakeProc::new("sandbox-clipboard");
+    fake.flatpak("org.example.Shell");
+    // Even an `allow` that has the class, and a listed application.
+    let config = IpcConfig {
+        sandboxed_read: vec!["org.example.Shell".into()],
+        allow: ClassSet::ALL,
+        ..IpcConfig::default()
+    };
+    let mut harness = sandbox_harness("sandbox-clipboard", &fake, config);
+    let mut client = harness.connect();
+    let permissions = harness.call(&mut client, json!({"id": 1, "method": "permissions"}));
+    assert_eq!(permissions["ok"]["allowed"], json!(["read"]));
+    let reply = harness.call(&mut client, json!({"id": 2, "method": "clipboard-history"}));
+    assert_eq!(code(&reply), "permission-denied");
+    assert_eq!(reply["error"]["data"], json!({"class": "clipboard"}));
+    let reply = harness.call(
+        &mut client,
+        json!({"id": 3, "method": "subscribe", "params": {"topics": ["clipboard"]}}),
+    );
+    assert_eq!(reply["error"]["data"], json!({"class": "clipboard"}));
+}
+
+#[test]
+fn a_clipboard_entry_takes_the_fd_it_asks_for() {
+    let mut harness = Harness::new("clipboard-fd");
+    let mut client = harness.connect();
+    let request = br#"{"id":1,"method":"clipboard-entry","params":{"id":3,"fd":true}}
+"#;
+    let (sent, _keep) = UnixStream::pair().unwrap();
+    send_with_fd(&client.stream, request, &sent);
+    let reply = harness.read(&mut client, 1).remove(0);
+    assert_eq!(reply["ok"], json!({"fd": true}));
+    assert_eq!(harness.host.requests, [("clipboard-entry".to_owned(), true)]);
+
+    let reply = harness.call(
+        &mut client,
+        json!({"id": 2, "method": "clipboard-entry", "params": {"id": 3, "fd": true}}),
+    );
+    assert_eq!(code(&reply), "invalid-params");
+    assert_eq!(reply["error"]["data"], json!({"field": "params.fd"}));
+    let reply = harness.call(&mut client, json!({"id": 3, "method": "clipboard-entry", "params": {"id": 3}}));
+    assert_eq!(reply["ok"], json!({"fd": false}));
 }
 
 #[test]
