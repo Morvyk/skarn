@@ -63,6 +63,11 @@ impl Eased {
         self.to
     }
 
+    /// Whether it has been sent anywhere (it is not at rest where it started).
+    pub fn travelled(&self) -> bool {
+        self.from != self.to
+    }
+
     /// When it arrives.
     pub fn end(&self) -> Duration {
         self.start.saturating_add(self.duration)
@@ -257,10 +262,11 @@ impl BarReact {
         out
     }
 
-    /// Whether the bar takes part in the scene and in input: shown or on its way out/in. A bar
-    /// whose shown value has reached 0 is not drawn and takes no input.
+    /// Whether the bar is in the scene: shown, or on its way out until the instant it arrives
+    /// (the frame after it is the first without the bar, and it is asked for: the animation
+    /// wishes a frame for as long as it runs). A hidden bar is not drawn at all.
     pub fn visible(&self, now: Duration) -> bool {
-        self.shown.target() > 0.5 || !self.shown.done(now) && self.shown.value(now) > 0.0
+        self.shown.target() > 0.5 || (self.shown.travelled() && now <= self.shown.end())
     }
 
     /// Whether the bar takes the pointer: it is shown, not going away.
@@ -480,7 +486,7 @@ mod tests {
         assert!(stepped.shown);
         assert!(!bar.takes_input());
         assert!(bar.visible(MS(450)), "still sliding out");
-        assert!(!bar.visible(MS(400) + MS(180)), "gone");
+        assert!(!bar.visible(MS(400) + MS(181)), "gone");
         assert!(!bar.animating(MS(1000)));
 
         // The pointer touching the edge shows it at once.

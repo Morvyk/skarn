@@ -344,6 +344,7 @@ pub(crate) fn run(
             );
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_bar(renderer, decorations, &output, dir, report)?;
+            preview_bar_reactive(renderer, decorations, &output, dir, report)?;
             preview_notifications(renderer, decorations, &output, dir, report)?;
             preview_tray_menu(renderer, decorations, &output, dir, report)?;
             preview_clock(renderer, decorations, &output, dir, report)?;
@@ -378,6 +379,113 @@ pub(crate) fn preview_bar(
 ) -> Result<(), Box<dyn Error>> {
     bar_scenes(renderer, decorations, output, dir, report, true)?;
     bar_scenes(renderer, decorations, output, dir, report, false)
+}
+
+/// The reactive bar's states (`[panel] reactive_maximized`, `visibility`; docs/PANEL.md): the
+/// flush and square bar is `panel-bar-docked` and the floating one `panel-bar`; between them
+/// `panel-bar-flattening` is the bar half way through the 180 ms it takes to go flush under a
+/// maximized window (margin 4, radius half), and `panel-bar-hidden` an autohiding bar away:
+/// nothing but the desktop, no bar element at all.
+pub(crate) fn preview_bar_reactive(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::react::{Facts, Settings};
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    let behind = backdrop(host_size);
+    let no_pictures = Pictures::none();
+    renderer.set_output_color(output.color);
+
+    // Half way through going flush.
+    let name = output.name("panel-bar-flattening");
+    let mut scene = BarScene::new(decorations, output);
+    scene.settle(&mut deco);
+    let began = scene.now;
+    scene.host.react_force_flat(fixtures::OUTPUT, began);
+    scene.step(&mut deco, Duration::from_millis(90));
+    let shape = scene.host.bar_shape_at(fixtures::OUTPUT, &scene.theme, scene.now);
+    report.check(
+        &format!("{name}: the margin and radius are part of the way"),
+        shape.floating && shape.margin > 0 && shape.margin < 8 && shape.radius > 0 && shape.radius < scene.theme.bar_radius,
+        format!("{shape:?}"),
+    );
+    let bar = Rectangle::new(scene.origin(), scene.frame().size);
+    report.check(
+        &format!("{name}: the card keeps to the strip of its shape"),
+        bar.loc.y + bar.size.h == host_size.h - shape.margin && bar.loc.x == shape.margin,
+        format!("{bar:?} for {shape:?}"),
+    );
+    let mut painter = Painter::new();
+    let mut backdrop_painter = Painter::new();
+    let mut elements = painter.elements(
+        scene.frame(),
+        scene.origin(),
+        scale,
+        renderer,
+        &mut deco,
+        &no_pictures,
+        &output.color,
+    );
+    elements.extend(backdrop_painter.elements(&behind, (0, 0).into(), scale, renderer, &mut deco, &no_pictures, &output.color));
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (scene.frame(), scene.origin())],
+        &no_pictures,
+        report,
+    );
+
+    // Flush at the end: the docked strip, as `panel-bar-docked`.
+    scene.step(&mut deco, Duration::from_millis(200));
+    let end = scene.host.bar_shape_at(fixtures::OUTPUT, &scene.theme, scene.now);
+    report.check(
+        &format!("{name}: it arrives flush, square and docked"),
+        (end.margin, end.radius, end.floating, end.reserved()) == (0, 0, false, 46),
+        format!("{end:?}"),
+    );
+
+    // An autohiding bar away: not in the scene.
+    let name = output.name("panel-bar-hidden");
+    let mut scene = BarScene::new(decorations, output);
+    scene.settle(&mut deco);
+    let settings = Settings {
+        visibility: super::config::PanelVisibility::Autohide,
+        delay: Duration::ZERO,
+        ..Settings::default()
+    };
+    scene.host.set_react_settings(settings);
+    scene.host.react_step(fixtures::OUTPUT, &Facts::default(), scene.now);
+    scene.now += Duration::from_millis(400);
+    report.check(
+        &format!("{name}: the bar is not drawn and takes no input"),
+        !scene.host.bar_drawn(fixtures::OUTPUT, scene.now) && !scene.host.bar_takes_input(fixtures::OUTPUT),
+        format!("{:?}", scene.host.react(fixtures::OUTPUT)),
+    );
+    let mut elements = backdrop_painter.elements(&behind, (0, 0).into(), scale, renderer, &mut deco, &no_pictures, &output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    elements.clear();
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(&name, output, &pixels, &[(&behind, (0, 0).into())], &no_pictures, report);
+    Ok(())
 }
 
 fn bar_scenes(
