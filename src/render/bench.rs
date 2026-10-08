@@ -222,6 +222,9 @@ pub struct Measured {
     pub created: u64,
     /// The longest element list.
     pub elements_max: usize,
+    /// Heap allocations of the damage tracker and the renderer for the measured frames (counted in
+    /// the tests, which have a counting allocator; 0 in the program).
+    pub allocations: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -283,6 +286,7 @@ impl Measured {
             "submits": self.submits,
             "objects_created": self.created,
             "elements_max": self.elements_max,
+            "allocations": self.allocations,
             "pass_ms": self.pass_ns.map(|p| p.map(|ns| ns as f64 / 1e6)),
         })
     }
@@ -336,6 +340,18 @@ fn print_row(r: &Measured) {
             p[4] as f64 / 1e6,
             p[5] as f64 / 1e6
         );
+    }
+}
+
+/// The heap allocations the calling thread has made (counted by the tests' allocator only).
+fn allocations() -> u64 {
+    #[cfg(test)]
+    {
+        tests::allocations_made()
+    }
+    #[cfg(not(test))]
+    {
+        0
     }
 }
 
@@ -1202,6 +1218,8 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Measured
         let elements = scene.elements(env, &env.color.clone(), For::Display)?;
         let built = Instant::now();
         let element_count = elements.len();
+        let allocations_before = allocations();
+        let allocated;
         let drew = {
             let mut framebuffer = env.renderer.bind(&mut target)?;
             let output = tracker.render_output(
@@ -1213,6 +1231,7 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Measured
             )?;
             let drew = output.damage.is_some();
             let rendered = Instant::now();
+            allocated = allocations() - allocations_before;
             output.sync.wait().ok();
             (drew, rendered, Instant::now())
         };
@@ -1267,6 +1286,7 @@ fn run_scenario(env: &mut Env, name: &str, options: &Options) -> Result<Measured
             result.submits += submits;
             result.created += created;
             result.elements_max = result.elements_max.max(element_count);
+            result.allocations += allocated;
             result.drawn += usize::from(drew);
             result.gpu_ns.push(gpu);
             result.build_ns.push((built - started).as_nanos() as u64);
@@ -1410,6 +1430,39 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The system allocator, counting the allocations of each thread: what a frame costs the heap.
+    struct Counting;
+
+    // SAFETY: every call is the system allocator's; the counter is a plain thread-local cell.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    pub(super) fn allocations_made() -> u64 {
+        ALLOCATIONS.with(Cell::get)
+    }
 
     /// Options for a short run of the tests: no output.
     fn quick(frames: usize) -> Options {
@@ -1478,6 +1531,17 @@ mod tests {
         assert!(result.elements_max <= 40, "{} elements", result.elements_max);
         let result = measure("i-switcher", false, 30);
         assert!(result.elements_max <= 80, "{} elements", result.elements_max);
+    }
+
+    #[test]
+    fn a_frame_allocates_on_the_heap_a_bounded_number_of_times() {
+        // The damage tracker and the renderer, per frame (the scene's own element list is not counted).
+        for (name, bound) in [("d-idle", 20.0), ("c-cursor", 40.0), ("b-desktop", 80.0)] {
+            let result = measure(name, true, 40);
+            let per_frame = result.allocations as f64 / result.frames as f64;
+            eprintln!("{name}: {per_frame:.1} heap allocations a frame");
+            assert!(per_frame <= bound, "{name}: {per_frame} allocations a frame");
+        }
     }
 
     #[test]

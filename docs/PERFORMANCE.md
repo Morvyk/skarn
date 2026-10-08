@@ -306,7 +306,9 @@ and so on (one count per word per second; `none` while it is on the plane).
 * **Structural, always on** (`cargo test`; they need the GPU like the capture tests do): `render::bench::tests`.
   An idle frame draws nothing and submits nothing; a cursor-only frame is one submit, at most 24 quads, under
   0.02 Mpx and no blur chain; the steady-state frames of a desktop, a game and a popup create no Vulkan object
-  (`VulkanRenderer::objects_created`); the element lists stay under 40 (desktop) and 80 (switcher) elements; a
+  (`VulkanRenderer::objects_created`); the damage tracker and the renderer make 9 heap allocations for an idle
+  frame, 17 for a cursor frame and 28 for a desktop frame (a counting allocator in the tests; bounded at 20, 40 and 80);
+  the element lists stay under 40 (desktop) and 80 (switcher) elements; a
   blurred desktop frame runs at most two chains; the budgets file names scenarios that exist.
 * **Budgets, on demand**: `cargo test --release -- --ignored perf_` or
   `skarn --bench-renderer all --scale 1.5,2 --check tests/perf/budgets.toml`. The 95th percentiles of the GPU time,
