@@ -1441,7 +1441,8 @@ pub struct PanelConfigDiff {
     /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
     /// filters offers before the helper sees them, A21), `persist_max_mib` and `persist_primary`.
     pub components: bool,
-    /// `[idle] lock_after` and `screen_off_after`: re-armed, counting from now (L5).
+    /// `[idle] lock_after`, `screen_off_after` and the `lock_inhibit_*` flags: re-armed, counting
+    /// from now (L5).
     pub idle: bool,
     /// skarn-panel-helper's config, when any key it is built from changed
     /// ([`PanelConfig::helper_config`]): sent as `ToHelper::Config`. `sandbox` applies at the
@@ -1467,7 +1468,17 @@ impl PanelConfigDiff {
             effects: old.panel.effects != new.panel.effects,
             launcher: launcher_keys(&old.panel) != launcher_keys(&new.panel),
             components: component_keys(&old.panel) != component_keys(&new.panel),
-            idle: (old.idle.lock_after, old.idle.screen_off_after) != (new.idle.lock_after, new.idle.screen_off_after),
+            idle: (
+                old.idle.lock_after,
+                old.idle.screen_off_after,
+                old.idle.lock_inhibit_fullscreen,
+                old.idle.lock_inhibit_mpris,
+            ) != (
+                new.idle.lock_after,
+                new.idle.screen_off_after,
+                new.idle.lock_inhibit_fullscreen,
+                new.idle.lock_inhibit_mpris,
+            ),
             helper: (helper(old) != new_helper).then_some(new_helper),
             auth: (auth(old) != new_auth).then_some(new_auth),
         }
@@ -2665,6 +2676,8 @@ gpu = "nvidia"
             ("general", "panel"),
             ("idle", "lock_after"),
             ("idle", "screen_off_after"),
+            ("idle", "lock_inhibit_fullscreen"),
+            ("idle", "lock_inhibit_mpris"),
             ("lock", "pam_service"),
             ("lock", "pam_config_dir"),
             ("lock", "lock_on_sleep"),

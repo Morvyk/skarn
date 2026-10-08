@@ -811,6 +811,16 @@ wake_on_pointer = true
 lock_after = 300
 screen_off_after = 600
 
+# lock_after does not lock while a window is fullscreen and covers its output
+# (a film, a game), nor while a media player on the session bus (MPRIS) is
+# playing; a paused or stopped player does not hold it off. When that ends the
+# lock_after count starts again from then, so it never locks at once. The lock
+# action (Super+L, skarn msg lock) always locks immediately. These two hold
+# only the lock off; screen_off_after is held off by idle inhibitors alone.
+# skarn msg session lists what is holding the lock off (lock_held_by).
+lock_inhibit_fullscreen = true
+lock_inhibit_mpris = true
+
 
 # ---------------------------------------------------------------------------
 # [lock]: the session lock (ext-session-lock: Quickshell's WlSessionLock,

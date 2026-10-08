@@ -756,6 +756,11 @@ impl Skarn {
         self.ipc.touch_windows();
     }
 
+    /// What holds the idle auto-lock off changed (`SessionState.lock_held_by`).
+    pub(crate) fn ipc_lock_holds_changed(&mut self) {
+        self.ipc.touch(Topic::Session);
+    }
+
     /// `on_modal_changed`: a dialog holds the keyboard and is under the pointer.
     pub(crate) fn ipc_modal_changed(&mut self) {
         self.ipc.touch(Topic::Focus);

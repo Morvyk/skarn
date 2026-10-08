@@ -138,6 +138,12 @@ pub struct IdleConfig {
     /// panel on, like `lock_after`.
     #[serde(deserialize_with = "idle_seconds::screen_off_after")]
     pub screen_off_after: u32,
+    /// Hold `lock_after` off while a window is fullscreen and covers its output (the explicit
+    /// lock action still locks at once). Does not hold `screen_off_after` off.
+    pub lock_inhibit_fullscreen: bool,
+    /// Hold `lock_after` off while an MPRIS player on the session bus is playing (paused or
+    /// stopped ones do not). Does not hold `screen_off_after` off.
+    pub lock_inhibit_mpris: bool,
 }
 
 impl Default for IdleConfig {
@@ -147,6 +153,8 @@ impl Default for IdleConfig {
             wake_on_pointer: true,
             lock_after: 300,
             screen_off_after: 600,
+            lock_inhibit_fullscreen: true,
+            lock_inhibit_mpris: true,
         }
     }
 }
@@ -158,8 +166,13 @@ impl IdleConfig {
     /// For `--check-config`.
     pub fn describe(&self) -> String {
         format!(
-            "wake_on_key={} wake_on_pointer={} lock_after={} screen_off_after={}",
-            self.wake_on_key, self.wake_on_pointer, self.lock_after, self.screen_off_after
+            "wake_on_key={} wake_on_pointer={} lock_after={} screen_off_after={} lock_inhibit_fullscreen={} lock_inhibit_mpris={}",
+            self.wake_on_key,
+            self.wake_on_pointer,
+            self.lock_after,
+            self.screen_off_after,
+            self.lock_inhibit_fullscreen,
+            self.lock_inhibit_mpris
         )
     }
 

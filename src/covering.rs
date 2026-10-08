@@ -197,6 +197,15 @@ impl Skarn {
             .is_some_and(|ws| ws.fullscreen.as_ref() == Some(window))
     }
 
+    /// Whether some output shows a fullscreen window that covers it now (the fullscreen cache,
+    /// [`crate::shell::fullscreen_window`]); one that was left behind by another window's focus
+    /// does not count.
+    pub(crate) fn any_fullscreen_covering(&self) -> bool {
+        self.space
+            .outputs()
+            .any(|output| crate::shell::fullscreen_window(output).is_some())
+    }
+
     /// Whether `window` is fullscreen but does not cover its output now: a pointer constraint
     /// of it stays inactive then.
     pub(crate) fn is_uncovered_fullscreen(&self, window: &Window) -> bool {

@@ -651,6 +651,11 @@ pub struct SessionState {
     pub locked: bool,
     /// Idle is inhibited: a visible idle inhibitor or an `inhibit-idle` holder.
     pub idle_inhibited: bool,
+    /// What holds the idle auto-lock (`[idle] lock_after`) off now, besides `idle_inhibited`:
+    /// `"fullscreen"` (a window covers its output) and `"mpris"` (a media player is playing).
+    /// Empty when nothing does, and without the panel, whose lock it is. The lock action is
+    /// never held.
+    pub lock_held_by: Vec<String>,
     /// The time (on the `time_ms` clock) of the last physical or virtual-device input, `None`
     /// before the first (contract A20, A36). IPC input and the typist never move it. A change of
     /// this field alone is published at most once a second. There is no boolean `idle`: idleness

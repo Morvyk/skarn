@@ -372,6 +372,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After everything that changes windows, focus, the lock and idle this turn: the helper's
         // completed batches are applied, the panel's UI is told once, what it queued goes out.
         state.panel_refresh();
+        // After the helper's batches (a player started or paused) and the covering windows: what
+        // holds the idle auto-lock off.
+        state.panel_idle_holds_refresh();
         // After everything that changes state this turn: `sync` replies, deadlines, and
         // connections with requests left over.
         state.ipc_refresh();

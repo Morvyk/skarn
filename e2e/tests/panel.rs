@@ -2350,6 +2350,7 @@ mod test8 {
     use serde_json::json;
     use skarn_e2e::dirs::PANEL_PASSWORD;
     use skarn_e2e::*;
+    use skarn_testkit::mpris::{FakeMpris, MprisOptions};
     use skarn_testkit::{HelperVerdict, Identity, Outcome};
 
     /// A password no product ever accepts, typed to see it is not kept anywhere (PN-25, PN-32).
@@ -2544,6 +2545,141 @@ mod test8 {
             wait_locked(&s, &out);
             let after = released.elapsed();
             assert!(after < Duration::from_secs(6), "locked {after:?} after the release");
+            Ok(())
+        }
+    }
+
+    /// `SessionState.lock_held_by` from the IPC.
+    fn lock_held_by(s: &Session) -> Vec<String> {
+        let reply = s.ipc().request("session", json!({})).expect("the session query failed");
+        reply["session"]["lock_held_by"]
+            .as_array()
+            .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    }
+
+    /// A fake player named `name` on the session's private bus.
+    fn player(s: &Session, name: &str, playing: bool) -> FakeMpris {
+        FakeMpris::start(
+            s.bus_address(),
+            MprisOptions {
+                name: name.into(),
+                playing,
+                ..MprisOptions::default()
+            },
+        )
+    }
+
+    scenario! {
+        /// LOCKINH-1: with `lock_after = 2` a playing MPRIS player (a fake on the private bus) holds
+        /// the lock off, and `lock_held_by` says why; once the player is paused the count starts
+        /// again from then (no lock in the first 1.5 s), and the session locks within a few
+        /// seconds. A second, paused player holds nothing.
+        fn lockinh_a_playing_player_holds_the_lock_off() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new()
+                .config("[idle]\nlock_after = 2\nscreen_off_after = 0\n")
+                .panel()
+                .start()?;
+            let out = output(&s);
+            let film = player(&s, "film", true);
+            let _paused = player(&s, "idle", false);
+            s.park_pointer();
+            wait_until("the player to hold the lock", PATIENCE, || {
+                (lock_held_by(&s) == ["mpris"]).then_some(())
+            });
+            let held_since = Instant::now();
+            while held_since.elapsed() < Duration::from_secs(4) {
+                assert_eq!(phase(&s, &out), "unlocked", "locked while a player plays");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            film.set_playing(false);
+            let paused_at = Instant::now();
+            wait_locked(&s, &out);
+            let after = paused_at.elapsed();
+            assert!(
+                after >= Duration::from_millis(1500),
+                "locked {after:?} after the pause: the count did not restart"
+            );
+            assert!(after < Duration::from_secs(6), "locked {after:?} after the pause");
+            assert!(lock_held_by(&s).is_empty());
+            Ok(())
+        }
+    }
+
+    scenario! {
+        /// LOCKINH-2: a player that quits (its name leaves the bus) stops holding the lock off, and
+        /// with `lock_inhibit_mpris = false` a playing one does not count.
+        fn lockinh_a_vanished_player_and_the_flag() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new()
+                .config("[idle]\nlock_after = 3600\nscreen_off_after = 0\n")
+                .panel()
+                .start()?;
+            let film = player(&s, "film", true);
+            wait_until("the hold", PATIENCE, || (lock_held_by(&s) == ["mpris"]).then_some(()));
+            drop(film);
+            wait_until("the hold to go with the player", PATIENCE, || {
+                lock_held_by(&s).is_empty().then_some(())
+            });
+            let _again = player(&s, "film2", true);
+            wait_until("the hold again", PATIENCE, || (lock_held_by(&s) == ["mpris"]).then_some(()));
+            let path = s.config_path();
+            let text = std::fs::read_to_string(path).expect("the session's config");
+            let edited = text.replace("screen_off_after = 0\n", "screen_off_after = 0\nlock_inhibit_mpris = false\n");
+            assert_ne!(text, edited, "the config has no [idle] to edit: {text}");
+            std::fs::write(path, edited).expect("cannot write the config");
+            wait_until("the flag to release the hold", PATIENCE, || lock_held_by(&s).is_empty().then_some(()));
+            Ok(())
+        }
+    }
+
+    scenario! {
+        /// LOCKINH-3: a fullscreen window holds the lock off (and says so); with the window gone
+        /// the count starts again and the session locks on the timer.
+        fn lockinh_a_fullscreen_window_holds_the_lock_off() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new()
+                .config("[idle]\nlock_after = 2\nscreen_off_after = 0\n")
+                .panel()
+                .start()?;
+            let out = output(&s);
+            let full = s.solid_window_with("full", [0, 160, 80], &["--fullscreen"]);
+            s.wait_window(|w| w.app_id == "full" && w.fullscreen && w.visible);
+            s.park_pointer();
+            wait_until("the window to hold the lock", PATIENCE, || {
+                (lock_held_by(&s) == ["fullscreen"]).then_some(())
+            });
+            let held_since = Instant::now();
+            while held_since.elapsed() < Duration::from_secs(4) {
+                assert_eq!(phase(&s, &out), "unlocked", "locked under a fullscreen window");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            drop(full);
+            let closed_at = Instant::now();
+            wait_locked(&s, &out);
+            let after = closed_at.elapsed();
+            assert!(
+                after >= Duration::from_millis(1500),
+                "locked {after:?} after the window went: the count did not restart"
+            );
+            Ok(())
+        }
+    }
+
+    scenario! {
+        /// LOCKINH-4: the lock action is never held: it locks at once under a playing player.
+        fn lockinh_the_lock_action_is_not_held() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new()
+                .config("[idle]\nlock_after = 3600\n")
+                .panel()
+                .start()?;
+            let out = output(&s);
+            let _film = player(&s, "film", true);
+            wait_until("the hold", PATIENCE, || (lock_held_by(&s) == ["mpris"]).then_some(()));
+            s.ipc().action(json!({ "lock": {} })).expect("the lock action failed");
+            wait_locked(&s, &out);
             Ok(())
         }
     }

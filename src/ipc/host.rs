@@ -946,6 +946,7 @@ impl Skarn {
         SessionState {
             locked: self.is_locked(),
             idle_inhibited: self.idle_inhibited(),
+            lock_held_by: self.panel_lock_holds().names(),
             last_activity_ms: self.last_activity_ms(),
         }
     }

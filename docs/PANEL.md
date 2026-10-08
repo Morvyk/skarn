@@ -435,7 +435,10 @@ password" and clears the field; nothing locks you out. `Esc` clears the field.
   `when-locked` (the volume and media keys) keep working.
 * **Idle.** With the panel on, `[idle] lock_after` seconds without a key or the pointer lock the
   session, and `screen_off_after` turn the outputs off (a key turns them on, still locked); both are
-  held off by idle inhibitors (a playing video). With the panel off, they do nothing.
+  held off by idle inhibitors (a playing video). With the panel off, they do nothing. The lock alone
+  is also held off while a window is fullscreen and covers its output and while a media player
+  (MPRIS) is playing, see `[idle]` below; the lock action (`Super+L`, `skarn msg lock`) is never
+  held.
 * **Sleep.** Before the machine suspends, the lock is drawn first (Skarn holds logind's delay
   inhibitor for at most four seconds) and it wakes to the lock screen, with the current time.
 * **Fails closed.** A lock that is held stays held whatever happens to skarn-auth: while it restarts
@@ -637,6 +640,19 @@ The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act onl
 |-----|---------|---------|
 | `lock_after` | `300` | seconds of inactivity before the panel locks the session; 0 to 86400, 0 = never |
 | `screen_off_after` | `600` | seconds before every output is turned off; 0 = never |
+| `lock_inhibit_fullscreen` | `true` | `lock_after` does not lock while a window is fullscreen and covers its output |
+| `lock_inhibit_mpris` | `true` | `lock_after` does not lock while a media player on the session bus has `PlaybackStatus` `Playing` |
+
+The two `lock_inhibit_*` keys hold only the automatic lock off; `screen_off_after` is held off by idle
+inhibitors alone, so a film without an inhibitor still lets the screen go dark. Paused and stopped
+players do not hold anything, and a player that quits stops holding at once. A fullscreen window
+counts only while it covers its output: one that another window's focus left behind, or that
+`[general] fullscreen_unfocus = "minimize"` hid, does not. When the last hold ends (the film is left,
+the song pauses) the `lock_after` count starts again from that moment, so the session never locks the
+instant playback stops; input restarts it as usual. Changing these keys, like the timeouts, restarts
+the count. `skarn msg session` lists the holds as `lock_held_by` (`fullscreen`, `mpris`). The
+players come from the panel helper's MPRIS service, which follows `NameOwnerChanged` and each player's
+`PropertiesChanged`, so nothing in the compositor waits on D-Bus.
 
 ### `[lock]`
 
