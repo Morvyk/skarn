@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! skarn --bench-renderer [scenario ...|all] [--frames N] [--warmup N] [--scale S[,S..]]
-//!                        [--format hdr|sdr|both] [--passes] [--json out.json]
+//!                        [--format hdr|sdr|both] [--passes] [--cpu-only] [--json out.json]
 //!                        [--check tests/perf/budgets.toml] [--node /dev/dri/renderD128] [--list]
 //! ```
 //!
@@ -90,6 +90,8 @@ struct Options {
     scales: Vec<f64>,
     formats: Vec<bool>,
     passes: bool,
+    /// No timestamps: the CPU figures without their cost.
+    cpu_only: bool,
     json: Option<PathBuf>,
     check: Option<PathBuf>,
     node: Option<String>,
@@ -103,6 +105,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         scales: vec![1.5],
         formats: vec![true, false],
         passes: false,
+        cpu_only: false,
         json: None,
         check: None,
         node: None,
@@ -128,6 +131,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
                 }
             }
             "--passes" => options.passes = true,
+            "--cpu-only" => options.cpu_only = true,
             "--json" => options.json = Some(value("a path")?.into()),
             "--check" => options.check = Some(value("a path")?.into()),
             "--node" => options.node = Some(value("a render node")?),
@@ -241,16 +245,16 @@ impl Result_ {
 
 fn print_header() {
     println!(
-        "{:<17} {:<4} {:>5} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>5} {:>6} {:>4} {:>5}",
+        "{:<17} {:<4} {:>5} | {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>6} | {:>5} {:>6} {:>4} {:>5}",
         "scenario", "fmt", "scale", "gpu50", "gpu95", "gpu99", "gpuMx", "cpu50", "cpu95", "cpuMx", "lat50", "lat95",
-        "draws", "Mpx", "chn", "drawn"
+        "upl50", "draws", "Mpx", "chn", "drawn"
     );
 }
 
 fn print_row(r: &Result_) {
     let (gpu, cpu, lat) = (quantiles(&r.gpu_ns), quantiles(&r.cpu_ns()), quantiles(&r.latency_ns));
     println!(
-        "{:<17} {:<4} {:>5} | {:>6.3} {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} | {:>5.1} {:>6.2} {:>4.1} {:>5}",
+        "{:<17} {:<4} {:>5} | {:>6.3} {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} {:>6.3} | {:>6.3} {:>6.3} | {:>6.3} | {:>5.1} {:>6.2} {:>4.1} {:>5}",
         r.scenario,
         if r.hdr { "hdr" } else { "sdr" },
         r.scale,
@@ -263,6 +267,7 @@ fn print_row(r: &Result_) {
         cpu.max,
         lat.p50,
         lat.p95,
+        quantiles(&r.upload_ns).p50,
         r.draws,
         r.megapixels,
         r.chains,
@@ -371,7 +376,7 @@ impl Client {
         let size: Size<i32, BufferCoord> = (size.w, size.h).into();
         let (texture, backing) = if shm {
             let bytes = vec![0u8; size.w as usize * size.h as usize * 4];
-            (env.renderer.import_memory(&bytes, fourcc, size, false)?, Backing::Shm(Vec::new()))
+            (env.renderer.import_memory(&bytes, fourcc, size, false)?, Backing::Shm(bytes))
         } else if let Some(dmabuf) = allocate_dmabuf(env, size, fourcc) {
             (env.renderer.import_dmabuf(&dmabuf, None)?, Backing::Dmabuf(dmabuf))
         } else {
@@ -399,16 +404,19 @@ impl Client {
         let size: Size<i32, Physical> = (self.size.w, self.size.h).into();
         let mut upload = Duration::ZERO;
         match &mut self.backing {
-            Backing::Shm(scratch) => {
-                let n = region.size.w as usize * region.size.h as usize * 4;
-                scratch.resize(n, 0);
+            Backing::Shm(pool) => {
+                // The pool is the client's whole buffer; the damage is written into it.
+                let stride = self.size.w as usize * 4;
                 let b = |c: f32| (c * 255.0) as u8;
                 let px = [b(color.b()), b(color.g()), b(color.r()), b(color.a())];
-                for chunk in scratch.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&px);
+                for y in region.loc.y..region.loc.y + region.size.h {
+                    let row = y as usize * stride + region.loc.x as usize * 4;
+                    for chunk in pool[row..row + region.size.w as usize * 4].chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
                 }
                 let started = Instant::now();
-                env.renderer.update_memory(&self.texture, scratch, region)?;
+                env.renderer.update_memory(&self.texture, pool, region)?;
                 upload = started.elapsed();
             }
             backing => {
@@ -1137,7 +1145,11 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
     let gbm = GbmDevice::new(drm_fd)?;
     let mut renderer = create_renderer(&path)?;
-    renderer.set_gpu_timing(if options.passes { GpuTiming::Passes } else { GpuTiming::Total });
+    renderer.set_gpu_timing(match (options.cpu_only, options.passes) {
+        (true, _) => GpuTiming::Off,
+        (false, true) => GpuTiming::Passes,
+        (false, false) => GpuTiming::Total,
+    });
     println!("renderer benchmark on {} ({})", renderer.device_name(), path.display());
     println!(
         "{} frames after {} of warm-up, one frame at a time; ms per frame (gpu: everything the compositor submitted; cpu: build + render; lat: build + render + wait)",
