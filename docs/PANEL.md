@@ -407,7 +407,8 @@ X11 applications share both selections with Wayland ones through XWayland: a cop
 pasteable in the other and recorded in the history, and choosing an entry in the manager is pasteable
 in X11 applications. Text crosses as `text/plain;charset=utf-8` and `text/plain` (`UTF8_STRING`
 and `TEXT`), other types by their mime names (`image/png`, `text/uri-list`,
-`x-special/gnome-copied-files`); transfers over 64 KiB use INCR in both directions. Not bridged: the
+`x-special/gnome-copied-files`); big transfers use INCR in both directions (Skarn works around two
+flaws of Smithay's XWM there by reading each transfer whole before passing it on). Not bridged: the
 Latin-1 `STRING` target (an X client offering only that is not seen by Wayland clients, and Wayland text
 is not offered as `STRING`). An X owner that exits is persisted like a Wayland one; the XWM cannot tell
 an X client that cleared the selection from one that exited, so it is treated as exited.

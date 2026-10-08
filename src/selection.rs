@@ -390,6 +390,11 @@ pub fn serve_owned<D: 'static>(
     }
 }
 
+/// Writes `bytes` to `fd` from the event loop (a read of a selection Skarn has the bytes of).
+fn serve_owned_bytes<D: 'static>(writers: &SelectionWriters, handle: &LoopHandle<'static, D>, bytes: Arc<[u8]>, fd: OwnedFd) {
+    writers.spawn(handle, fd, bytes);
+}
+
 /*
  * Writers
  */
@@ -546,6 +551,24 @@ impl Writer {
     }
 }
 
+/// `bytes` read from an X selection without the size of an INCR announcement Smithay's XWM leaves at
+/// the head of a transfer that used INCR: four bytes (the owner's size, in the host's byte order)
+/// that equal the number of bytes after them, in a transfer too large to have gone in one piece.
+/// Anything else is returned as it is.
+pub fn strip_incr_header(mut bytes: Vec<u8>) -> Vec<u8> {
+    let Some(head) = bytes.first_chunk::<4>() else {
+        return bytes;
+    };
+    let announced = u32::from_ne_bytes(*head) as usize;
+    if bytes.len() - 4 > INCR_MIN && announced == bytes.len() - 4 {
+        bytes.drain(..4);
+    }
+    bytes
+}
+
+/// The smallest transfer from an X client that is taken to have used INCR.
+const INCR_MIN: usize = 64 << 10;
+
 /// The text of `bytes` read from a selection: UTF-8, with a sequence the read cut off at the
 /// limit dropped and anything else invalid replaced.
 fn paste_text(mut bytes: Vec<u8>) -> String {
@@ -636,6 +659,76 @@ impl Skarn {
     /// Serves a read of Skarn's own `selection` without blocking the loop.
     pub fn write_owned_selection(&mut self, selection: &OwnedSelection, mime_type: &str, fd: OwnedFd) {
         serve_owned(&self.selection.writers, &self.handle, selection, mime_type, fd);
+    }
+
+    /// Reads an X selection from `read` (the XWM writes the other end) in the event loop, up to
+    /// [`MAX_OWNED_BYTES`] and [`WRITE_TIMEOUT`], then writes it to `dest` as a selection of Skarn's
+    /// own is written, without the INCR size ([`strip_incr_header`]). A transfer that fails or goes
+    /// over a limit ends `dest`, which its reader sees as the end of the data.
+    pub fn relay_read(&mut self, read: OwnedFd, dest: OwnedFd, from_x11: bool) {
+        if let Err(err) = set_nonblocking(read.as_fd()) {
+            debug!("cannot relay an X selection: {err}");
+            return;
+        }
+        let timer: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut chunk = vec![0; WRITE_CHUNK];
+        let mut dest = Some(dest);
+        let source = Generic::new(read, Interest::READ, Mode::Level);
+        let inserted = self.handle.insert_source(source, {
+            let timer = timer.clone();
+            move |_, fd, state: &mut Skarn| {
+                loop {
+                    match rustix::io::read(fd.as_fd(), &mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            bytes.extend_from_slice(&chunk[..read]);
+                            if bytes.len() > MAX_OWNED_BYTES {
+                                warn!("an X selection too large to relay was dropped");
+                                bytes.clear();
+                                dest = None;
+                                break;
+                            }
+                        }
+                        Err(rustix::io::Errno::AGAIN) => return Ok(PostAction::Continue),
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(err) => {
+                            debug!("an X selection read ended early: {err}");
+                            dest = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(timer) = timer.take() {
+                    state.handle.remove(timer);
+                }
+                if let Some(dest) = dest.take() {
+                    let bytes = std::mem::take(&mut bytes);
+                    let data: Arc<[u8]> = Arc::from(if from_x11 { strip_incr_header(bytes) } else { bytes });
+                    serve_owned_bytes(&state.selection.writers, &state.handle, data, dest);
+                }
+                Ok(PostAction::Remove)
+            }
+        });
+        let source = match inserted {
+            Ok(token) => token,
+            Err(err) => {
+                debug!("cannot relay an X selection: {}", err.error);
+                return;
+            }
+        };
+        let expiry = self.handle.insert_source(Timer::from_duration(WRITE_TIMEOUT), move |_, _, state: &mut Skarn| {
+            debug!("an X selection took too long to relay");
+            state.handle.remove(source);
+            TimeoutAction::Drop
+        });
+        match expiry {
+            Ok(token) => timer.set(Some(token)),
+            Err(err) => {
+                debug!("cannot time an X selection relay: {}", err.error);
+                self.handle.remove(source);
+            }
+        }
     }
 
     /// Reads the clipboard's text for the panel's surface `then` (a paste, 02 §12.10) without

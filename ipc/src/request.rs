@@ -415,8 +415,8 @@ pub struct ClipboardSetParams {
 }
 
 impl ClipboardSetParams {
-    /// The most text `clipboard-set` takes, in bytes.
-    pub const MAX_BYTES: usize = 1 << 20;
+    /// The most text `clipboard-set` takes, in bytes (a request line may be 64 KiB).
+    pub const MAX_BYTES: usize = 48 << 10;
 }
 
 /// Where the `screenshot` method saves: `"none"`, `"config"` (the `[screenshot] path` template)

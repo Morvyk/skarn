@@ -1968,3 +1968,22 @@ fn types_still_read_and_empty_ones_are_left_out() {
     empty.end(0);
     assert!(empty.selection().is_none());
 }
+
+#[test]
+fn the_size_of_an_incr_announcement_is_taken_off_a_big_x_transfer() {
+    let big = vec![b'x'; 100 << 10];
+    let mut with_header = (big.len() as u32).to_ne_bytes().to_vec();
+    with_header.extend_from_slice(&big);
+    assert!(strip_incr_header(with_header) == big);
+    // Without the header, or with a number that is not the length, nothing is cut.
+    assert!(strip_incr_header(big.clone()) == big);
+    let mut other = 7u32.to_ne_bytes().to_vec();
+    other.extend_from_slice(&big);
+    assert!(strip_incr_header(other.clone()) == other);
+    // A small transfer never had one.
+    let mut small = 10u32.to_ne_bytes().to_vec();
+    small.extend_from_slice(b"0123456789");
+    assert_eq!(strip_incr_header(small.clone()), small);
+    assert_eq!(strip_incr_header(vec![1, 2]), [1, 2]);
+    assert!(strip_incr_header(Vec::new()).is_empty());
+}

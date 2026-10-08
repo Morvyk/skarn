@@ -393,7 +393,7 @@ See [Runtime binds](#runtime-binds).
 | `clipboard-copy` | `id` | `{}`, once the entry is on the clipboard (answers later) | **clipboard** |
 | `clipboard-delete` | `id` | `{}` (answers later) | **clipboard** |
 | `clipboard-clear` | – | `{}`, the whole history forgotten (answers later) | **clipboard** |
-| `clipboard-set` | `text` (at most 1 MiB) | `{}` | **clipboard** |
+| `clipboard-set` | `text` (at most 48 KiB) | `{}` | **clipboard** |
 
 See [Clipboard history](#clipboard-history).
 

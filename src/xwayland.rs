@@ -689,16 +689,26 @@ impl XwmHandler for Skarn {
             self.write_owned_selection(&owned, &mime_type, fd);
             return;
         }
-        let requested = match selection {
-            SelectionTarget::Clipboard => {
-                request_data_device_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
-            }
-            SelectionTarget::Primary => {
-                request_primary_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
+        // The client writes into a pipe of Skarn's, which is read whole and written to the XWM as it
+        // drains it: Smithay's XWM ends an INCR transfer early when its source is slow to write.
+        let (read, write) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+            Ok(pipe) => pipe,
+            Err(err) => {
+                debug!("cannot make a pipe for the X client: {err}");
+                return;
             }
         };
-        if let Err(err) = requested {
-            debug!(?selection, "cannot hand the selection to the X client: {err}");
+        let requested = match selection {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type, write).map_err(|err| err.to_string())
+            }
+            SelectionTarget::Primary => {
+                request_primary_client_selection(&self.seat, mime_type, write).map_err(|err| err.to_string())
+            }
+        };
+        match requested {
+            Ok(()) => self.relay_read(read, fd, false),
+            Err(err) => debug!(?selection, "cannot hand the selection to the X client: {err}"),
         }
     }
 
@@ -817,7 +827,9 @@ pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, mime_ty
     }
 }
 
-/// Hands a selection owned by an X client to a Wayland client.
+/// Hands a selection owned by an X client to a Wayland client. The XWM writes into a pipe of
+/// Skarn's, which [`Skarn::relay_read`] reads whole and passes on: Smithay's XWM leaves the
+/// 4-byte size of an INCR announcement at the head of what it hands over.
 pub fn wayland_selection_requested(
     state: &mut Skarn,
     ty: SelectionTarget,
@@ -826,11 +838,22 @@ pub fn wayland_selection_requested(
     _seat: Seat<Skarn>,
 ) {
     let handle = state.handle.clone();
+    if state.xwayland.as_ref().and_then(|x| x.wm.as_ref()).is_none() {
+        return;
+    }
+    let (read, write) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+        Ok(pipe) => pipe,
+        Err(err) => {
+            debug!("cannot make a pipe to read the X selection: {err}");
+            return;
+        }
+    };
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
         return;
     };
-    if let Err(err) = wm.send_selection(ty, mime_type, fd, handle) {
-        debug!(?ty, "cannot read the X selection: {err}");
+    match wm.send_selection(ty, mime_type, write, handle) {
+        Ok(()) => state.relay_read(read, fd, true),
+        Err(err) => debug!(?ty, "cannot read the X selection: {err}"),
     }
 }
 

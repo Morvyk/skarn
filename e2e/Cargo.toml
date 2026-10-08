@@ -59,6 +59,10 @@ name = "e2e-x11-window"
 path = "src/bin/e2e-x11-window.rs"
 
 [[bin]]
+name = "e2e-x11-clip"
+path = "src/bin/e2e-x11-clip.rs"
+
+[[bin]]
 name = "e2e-pq-window"
 path = "src/bin/e2e-pq-window.rs"
 

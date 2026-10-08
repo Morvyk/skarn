@@ -327,7 +327,7 @@ impl Skarn {
     /// The history records it like any copy.
     pub(crate) fn ipc_clipboard_set(&mut self, params: &ClipboardSetParams) -> Result<Value, IpcError> {
         if params.text.len() > ClipboardSetParams::MAX_BYTES {
-            return Err(ErrorBody::new(ErrorCode::TooLarge, "the text is over 1 MiB").with_data(json!({ "limit": ClipboardSetParams::MAX_BYTES })));
+            return Err(ErrorBody::new(ErrorCode::TooLarge, "the text is over 48 KiB").with_data(json!({ "limit": ClipboardSetParams::MAX_BYTES })));
         }
         if self.set_owned_selection(SelectionTarget::Clipboard, OwnedSelection::text(&params.text)) == 0 {
             return Err(ErrorBody::new(ErrorCode::TooLarge, "the clipboard refused the text"));

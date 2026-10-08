@@ -182,7 +182,7 @@ pub const PANEL_PASSWORD: &str = skarn_testkit::TEST_PASSWORD;
 
 /// The test programs a panel session finds in `PATH` (fixture desktop entries and activation
 /// files run them by name).
-const PANEL_PROGRAMS: &[&str] = &["e2e-solid-window", "e2e-probe", "e2e-x11-window", "e2e-pq-window"];
+const PANEL_PROGRAMS: &[&str] = &["e2e-solid-window", "e2e-probe", "e2e-x11-window", "e2e-x11-clip", "e2e-pq-window"];
 
 /// What `SKARN_PANEL_GPU_STATS` runs: the GPU 42 % busy, 1024 of 32768 MiB used (the port's
 /// fixed line, `quickshell::GPU_LINE`).
