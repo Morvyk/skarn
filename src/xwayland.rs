@@ -57,7 +57,7 @@ use tracing::{debug, error, info, warn};
 use crate::{
     config::cursor_env,
     hooks::{ClipboardOwner, WindowChange},
-    selection::SkarnSelection,
+    selection::{persist, SkarnSelection},
     state::Skarn,
     window,
     x11_helper::X11HelperLink,
@@ -709,13 +709,22 @@ impl XwmHandler for Skarn {
         match selection {
             SelectionTarget::Clipboard => {
                 set_data_device_selection(dh, seat, mime_types.clone(), SkarnSelection::X11);
-                self.on_clipboard_changed(&ClipboardOwner::X11 { mime_types });
+                self.on_clipboard_changed(&ClipboardOwner::X11 {
+                    mime_types: mime_types.clone(),
+                });
             }
-            SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types, SkarnSelection::X11),
+            SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types.clone(), SkarnSelection::X11),
         }
+        // The seat has it now: what Skarn keeps of it is read.
+        persist::x11_selection_changed(self, selection, mime_types);
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        // An owner that went away leaves the selection to Skarn, with the copy of it (the XWM does
+        // not say whether it went away or cleared the selection).
+        if persist::x11_cleared(self, selection) {
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 clear_data_device_selection(&self.display_handle, &self.seat);
@@ -729,6 +738,8 @@ impl XwmHandler for Skarn {
     /// X client disconnects, not only on a crash.
     fn disconnected(&mut self, _xwm: XwmId) {
         info!("xwayland exited; its windows are gone");
+        // Its selections went too; Skarn keeps the copies it has.
+        persist::xwayland_gone(self);
         let windows: Vec<Window> = self
             .managed_windows()
             .filter(|window| window.x11_surface().is_some())

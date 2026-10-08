@@ -22,7 +22,7 @@
 //! Every new owner of the clipboard, whoever it is, is reported to
 //! [`Skarn::on_clipboard_changed`] (the panel's clipboard history). Smithay does not say which
 //! client set a selection: `wl_data_device` requires the keyboard focus, so it is the focused
-//! client, and the two data-control devices are dispatched through `DataControlSetter`, which
+//! client, and the two data-control devices are dispatched through [`persist::SelectionHooks`], which
 //! notes the client whose request is being handled.
 //!
 //! The panel's text fields paste from the clipboard without waiting for its owner either
@@ -42,7 +42,6 @@ use std::{
 
 use rustix::pipe::{pipe_with, PipeFlags};
 use smithay::{
-    delegate_primary_selection,
     input::{Seat, SeatHandler},
     reexports::{
         calloop::{
@@ -52,39 +51,48 @@ use smithay::{
         },
         wayland_protocols::{
             ext::data_control::v1::server::{
-                ext_data_control_device_v1::ExtDataControlDeviceV1,
+                ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
                 ext_data_control_manager_v1::ExtDataControlManagerV1,
                 ext_data_control_source_v1::ExtDataControlSourceV1,
             },
-            wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+            wp::primary_selection::zv1::server::{
+                zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+                zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+                zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+            },
         },
         wayland_protocols_wlr::data_control::v1::server::{
-            zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+            zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
             zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
             zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
         },
         wayland_server::{
-            backend::ClientId, delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle,
-            GlobalDispatch, Resource,
+            protocol::{
+                wl_data_device::{self, WlDataDevice},
+                wl_data_source::WlDataSource,
+            },
+            Client, DisplayHandle, GlobalDispatch, Resource,
         },
     },
     wayland::selection::{
         data_device::{
             clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
-            set_data_device_focus, set_data_device_selection, DataDeviceHandler, SelectionRequestError,
+            set_data_device_focus, set_data_device_selection, DataDeviceHandler, DataDeviceState, DataDeviceUserData,
+            DataSourceUserData, SelectionRequestError,
         },
         ext_data_control::{
             DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
-            ExtDataControlDeviceUserData, ExtDataControlManagerGlobalData, ExtDataControlManagerUserData,
+            ExtDataControlDeviceUserData, ExtDataControlManagerGlobalData,
             ExtDataControlSourceUserData,
         },
         primary_selection::{
-            clear_primary_selection, current_primary_selection_userdata, set_primary_focus, set_primary_selection,
-            PrimaryDeviceManagerGlobalData, PrimarySelectionHandler, PrimarySelectionState,
+            clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection,
+            set_primary_focus, set_primary_selection, PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData,
+            PrimarySelectionHandler, PrimarySelectionState, PrimarySourceUserData,
         },
         wlr_data_control::{
             DataControlDeviceUserData, DataControlHandler as WlrDataControlHandler, DataControlManagerGlobalData,
-            DataControlManagerUserData, DataControlSourceUserData, DataControlState as WlrDataControlState,
+            DataControlSourceUserData, DataControlState as WlrDataControlState,
         },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
@@ -101,6 +109,7 @@ use crate::{
     state::Skarn,
 };
 
+pub mod persist;
 #[cfg(test)]
 mod tests;
 
@@ -213,8 +222,8 @@ pub struct SelectionState {
     wlr_control: WlrDataControlState,
     writers: SelectionWriters,
     next_owned: u64,
-    /// The client whose data-control request is being handled (`DataControlSetter`).
-    setter: Option<Client>,
+    /// The selections kept when their owners go away ([`persist`]).
+    persist: persist::Persist,
     /// The panel's pastes being read, and those read.
     pastes: Pastes,
 }
@@ -260,7 +269,7 @@ impl SelectionState {
             wlr_control,
             writers: SelectionWriters::new(WRITE_TIMEOUT),
             next_owned: 1,
-            setter: None,
+            persist: persist::Persist::default(),
             pastes: Pastes::default(),
         }
     }
@@ -570,6 +579,8 @@ impl Skarn {
             return 0;
         };
         let (id, mime_types) = (selection.id, selection.mime_types());
+        // Whoever owned the target has been replaced.
+        persist::forget(self, target);
         offer_owned(&self.display_handle, &self.seat, target, selection.clone());
         // Smithay only tells the handler about client selections, so the X clients are told here.
         crate::xwayland::wayland_selection_changed(self, target, Some(mime_types));
@@ -587,6 +598,7 @@ impl Skarn {
     #[allow(dead_code)] // No caller yet: a screenshot stays on the clipboard until replaced.
     pub fn clear_owned_selection(&mut self, target: SelectionTarget, id: u64) {
         if clear_owned(&self.display_handle, &self.seat, target, id) {
+            persist::forget(self, target);
             crate::xwayland::wayland_selection_changed(self, target, None);
             if target == SelectionTarget::Clipboard {
                 self.on_clipboard_changed(&ClipboardOwner::None);
@@ -777,6 +789,7 @@ impl SelectionHandler for Skarn {
     /// A Wayland client took a selection: offer it to the X clients too. Smithay calls this for
     /// `wl_data_device` and both data-control devices, before the seat has the new selection.
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        persist::selection_changed(self, ty, source.clone());
         crate::xwayland::wayland_selection_changed(self, ty, source.as_ref().map(|source| source.mime_types()));
         if ty != SelectionTarget::Clipboard {
             return;
@@ -785,7 +798,7 @@ impl SelectionHandler for Skarn {
             Some(source) => {
                 // A data-control client noted by its dispatch, else `wl_data_device`'s, which
                 // Smithay lets set the selection only while it has the keyboard focus.
-                let client = self.selection.setter.clone().or_else(|| {
+                let client = self.selection.persist.setter().or_else(|| {
                     self.keyboard_focus()
                         .and_then(|focus| focus.surface())
                         .and_then(|surface| surface.client())
@@ -818,7 +831,6 @@ impl PrimarySelectionHandler for Skarn {
         self.selection.primary()
     }
 }
-delegate_primary_selection!(Skarn);
 
 impl ExtDataControlHandler for Skarn {
     fn data_control_state(&self) -> &ExtDataControlState {
@@ -832,52 +844,153 @@ impl WlrDataControlHandler for Skarn {
     }
 }
 
-// Smithay's `delegate_ext_data_control!` and `delegate_data_control!`, except for the devices,
-// which go through `DataControlSetter`.
-delegate_global_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerGlobalData] => ExtDataControlState);
-delegate_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerUserData] => ExtDataControlState);
-delegate_dispatch!(Skarn: [ExtDataControlDeviceV1: ExtDataControlDeviceUserData] => DataControlSetter);
-delegate_dispatch!(Skarn: [ExtDataControlSourceV1: ExtDataControlSourceUserData] => ExtDataControlState);
-delegate_global_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerGlobalData] => WlrDataControlState);
-delegate_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerUserData] => WlrDataControlState);
-delegate_dispatch!(Skarn: [ZwlrDataControlDeviceV1: DataControlDeviceUserData] => DataControlSetter);
-delegate_dispatch!(Skarn: [ZwlrDataControlSourceV1: DataControlSourceUserData] => WlrDataControlState);
-
-/// Dispatches the data-control devices as Smithay does, noting the client whose request is being
-/// handled: a `set_selection` reaches [`SelectionHandler::new_selection`] from inside it, which
-/// does not say who asked, and a clipboard manager setting the clipboard need not have the
-/// keyboard focus.
-pub struct DataControlSetter;
-
-/// `DataControlSetter`'s `Dispatch` of the device `$device` (user data `$data`), which Smithay's
-/// `$state` handles.
-macro_rules! data_control_setter {
-    ($device:ty, $data:ty, $state:ty) => {
-        impl Dispatch<$device, $data, Skarn> for DataControlSetter {
-            fn request(
-                state: &mut Skarn,
-                client: &Client,
-                resource: &$device,
-                request: <$device as Resource>::Request,
-                data: &$data,
-                dh: &DisplayHandle,
-                init: &mut DataInit<'_, Skarn>,
-            ) {
-                let outer = state.selection.setter.replace(client.clone());
-                <$state as Dispatch<$device, $data, Skarn>>::request(state, client, resource, request, data, dh, init);
-                state.selection.setter = outer;
-            }
-
-            fn destroyed(state: &mut Skarn, client: ClientId, resource: &$device, data: &$data) {
-                <$state as Dispatch<$device, $data, Skarn>>::destroyed(state, client, resource, data);
-            }
-        }
+/// Smithay's `delegate_data_device!`, `delegate_primary_selection!`, `delegate_ext_data_control!`
+/// and `delegate_data_control!` for `$state`, except for the devices and the sources, which go
+/// through [`SelectionHooks`] (the source a selection is, and its destruction: [`persist`]).
+macro_rules! delegate_selections {
+    ($state:ty) => {
+        const _: () = {
+        use $crate::selection::persist::SelectionHooks;
+        use ::smithay::reexports::{wayland_protocols as wp, wayland_protocols_wlr as wlr, wayland_server as ws};
+        use ::smithay::wayland::selection as sel;
+        ws::delegate_global_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_device::WlDataDevice: sel::data_device::DataDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [ws::protocol::wl_data_source::WlDataSource: sel::data_device::DataSourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: sel::primary_selection::PrimaryDeviceManagerGlobalData] => sel::primary_selection::PrimarySelectionState);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: ()] => sel::primary_selection::PrimarySelectionState);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1: sel::primary_selection::PrimaryDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1: sel::primary_selection::PrimarySourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerGlobalData] => sel::ext_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerUserData] => sel::ext_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1: sel::ext_data_control::ExtDataControlDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1: sel::ext_data_control::ExtDataControlSourceUserData] => SelectionHooks);
+        ws::delegate_global_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerGlobalData] => sel::wlr_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerUserData] => sel::wlr_data_control::DataControlState);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1: sel::wlr_data_control::DataControlDeviceUserData] => SelectionHooks);
+        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1: sel::wlr_data_control::DataControlSourceUserData] => SelectionHooks);
+        };
     };
 }
+#[cfg(test)]
+pub(crate) use delegate_selections;
 
-data_control_setter!(
+delegate_selections!(Skarn);
+
+persist::device_hooks!(WlDataDevice, DataDeviceUserData, DataDeviceState, |request| match request {
+    wl_data_device::Request::SetSelection { source, .. } => {
+        Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+    }
+    _ => None,
+});
+persist::device_hooks!(
+    ZwpPrimarySelectionDeviceV1,
+    PrimaryDeviceUserData,
+    PrimarySelectionState,
+    |request| match request {
+        zwp_primary_selection_device_v1::Request::SetSelection { source, .. } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
+);
+persist::device_hooks!(
     ExtDataControlDeviceV1,
     ExtDataControlDeviceUserData,
-    ExtDataControlState
+    ExtDataControlState,
+    |request| match request {
+        ext_data_control_device_v1::Request::SetSelection { source } => {
+            Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+        }
+        ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
 );
-data_control_setter!(ZwlrDataControlDeviceV1, DataControlDeviceUserData, WlrDataControlState);
+persist::device_hooks!(
+    ZwlrDataControlDeviceV1,
+    DataControlDeviceUserData,
+    WlrDataControlState,
+    |request| match request {
+        zwlr_data_control_device_v1::Request::SetSelection { source } => {
+            Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
+        }
+        zwlr_data_control_device_v1::Request::SetPrimarySelection { source } => {
+            Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
+        }
+        _ => None,
+    }
+);
+persist::source_hooks!(WlDataSource, DataSourceUserData, DataDeviceState);
+persist::source_hooks!(ZwpPrimarySelectionSourceV1, PrimarySourceUserData, PrimarySelectionState);
+persist::source_hooks!(ExtDataControlSourceV1, ExtDataControlSourceUserData, ExtDataControlState);
+persist::source_hooks!(ZwlrDataControlSourceV1, DataControlSourceUserData, WlrDataControlState);
+
+impl persist::PersistHost for Skarn {
+    fn persist(&mut self) -> &mut persist::Persist {
+        &mut self.selection.persist
+    }
+
+    fn persist_handle(&self) -> LoopHandle<'static, Skarn> {
+        self.handle.clone()
+    }
+
+    fn persist_limits(&self, target: SelectionTarget) -> Option<persist::Limits> {
+        let config = &self.panel.config.clipboard;
+        let kept = config.persist_max_mib > 0 && (target == SelectionTarget::Clipboard || config.persist_primary);
+        kept.then(|| persist::Limits {
+            max_bytes: (config.persist_max_mib as usize) << 20,
+        })
+    }
+
+    fn persist_wanted(&self, _target: SelectionTarget, owner: &persist::PersistOwner, mime_types: &[String]) -> bool {
+        let app_id = match owner {
+            persist::PersistOwner::Client { client, .. } => self.clip_source(client.as_ref()).app_id,
+            persist::PersistOwner::X11 { .. } => self.focused_x11_app_id(),
+        };
+        persist::persistable(mime_types, app_id.as_deref(), &self.panel.config.clipboard.ignore_apps)
+    }
+
+    fn persist_request(
+        &mut self,
+        target: SelectionTarget,
+        owner: &persist::PersistOwner,
+        mime_type: &str,
+        fd: OwnedFd,
+    ) -> bool {
+        match owner {
+            persist::PersistOwner::Client { .. } => {
+                let requested = match target {
+                    SelectionTarget::Clipboard => {
+                        request_data_device_client_selection(&self.seat, mime_type.to_owned(), fd).map_err(|_| ())
+                    }
+                    SelectionTarget::Primary => {
+                        request_primary_client_selection(&self.seat, mime_type.to_owned(), fd).map_err(|_| ())
+                    }
+                };
+                requested.is_ok()
+            }
+            persist::PersistOwner::X11 { .. } => {
+                let seat = self.seat.clone();
+                crate::xwayland::wayland_selection_requested(self, target, mime_type.to_owned(), fd, seat);
+                true
+            }
+        }
+    }
+
+    fn persist_take(&mut self, target: SelectionTarget, selection: OwnedSelection) {
+        self.take_selection(target, selection, true);
+    }
+
+    fn persist_lost(&mut self, target: SelectionTarget) {
+        match target {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
+        }
+        crate::xwayland::wayland_selection_changed(self, target, None);
+        if target == SelectionTarget::Clipboard {
+            self.on_clipboard_changed(&ClipboardOwner::None);
+        }
+    }
+}

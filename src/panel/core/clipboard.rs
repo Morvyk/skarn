@@ -198,7 +198,7 @@ impl Skarn {
     }
 
     /// Who `client` is, for an offer.
-    fn clip_source(&self, client: Option<&Client>) -> ClipSource {
+    pub(crate) fn clip_source(&self, client: Option<&Client>) -> ClipSource {
         let Some(client) = client else {
             return ClipSource::default();
         };
@@ -226,7 +226,7 @@ impl Skarn {
     }
 
     /// The app id of the X11 window with the keyboard focus, if one has it.
-    fn focused_x11_app_id(&self) -> Option<String> {
+    pub(crate) fn focused_x11_app_id(&self) -> Option<String> {
         match self.keyboard_focus()? {
             KeyboardFocusTarget::Window(window) if window.x11_surface().is_some() => {
                 Some(crate::window::app_id(&window))

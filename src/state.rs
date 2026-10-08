@@ -34,7 +34,7 @@ use smithay::{
             ImportDma,
         },
     },
-    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fifo, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
     delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
     delegate_viewporter,
@@ -1554,7 +1554,6 @@ impl ClientDndGrabHandler for Skarn {
 
 impl ServerDndGrabHandler for Skarn {}
 
-delegate_data_device!(Skarn);
 delegate_relative_pointer!(Skarn);
 // `wp_cursor_shape_v1` also serves tablet tools; Skarn has no tablet support, so the
 // tablet side of the handler is the default (ignored).
