@@ -1742,10 +1742,9 @@ path = ["panel", "radius"]
 kind = "integer"
 page = "Panel"
 label = "Floating radius"
-help = "The floating bar's corner radius in logical pixels, 0 ... 64 (at most half the bar's height). Its blur follows it. Only with floating = true."
+help = "The floating bar's corner radius in logical pixels, 0 ... 64 (at most half the bar's height). Unset, it follows the windows' corner radius ([decorations] corner_radius). Its blur follows it. Only with floating = true."
 sample = "14"
 source = "src/panel/config.rs"
-default = "14"
 min = 0
 max = 64
 

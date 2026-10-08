@@ -49,7 +49,14 @@ macro_rules! bounded {
 
 bounded!(height, u32, "height", 32, 96);
 bounded!(margin, u32, "margin", 0, 64);
-bounded!(radius, u32, "radius", 0, 64);
+bounded!(bounded_radius, u32, "radius", 0, 64);
+
+/// `[panel] radius`: unset follows `[decorations] corner_radius`.
+fn radius<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    Option::<u32>::deserialize(deserializer)?
+        .map(|value| bounded_radius(serde::de::value::U32Deserializer::new(value)))
+        .transpose()
+}
 bounded!(font_size, f32, "font_size", 8.0, 32.0);
 bounded!(refresh_minutes, u32, "refresh_minutes", 5, 180);
 bounded!(notification_history_size, u32, "history_size", 0, 1000);
@@ -101,9 +108,9 @@ pub struct PanelConfig {
     #[serde(deserialize_with = "margin")]
     pub margin: u32,
     /// The corner radius of a floating bar in logical pixels, 0 ..= 64 (cut to half the height
-    /// when drawn). Ignored while docked.
+    /// when drawn). Unset: `[decorations] corner_radius`. Ignored while docked.
     #[serde(deserialize_with = "radius")]
-    pub radius: u32,
+    pub radius: Option<u32>,
     /// The font family of the panel's text and Nerd Font glyphs (`""`: fontconfig's monospace).
     /// A family that is not installed is not an error: the panel falls back and logs once.
     pub font: String,
@@ -160,7 +167,7 @@ impl Default for PanelConfig {
             height: 46,
             floating: true,
             margin: 8,
-            radius: 14,
+            radius: None,
             font: "JetBrainsMono Nerd Font".into(),
             font_size: 13.0,
             outputs: PanelOutputs::All,
@@ -219,7 +226,7 @@ impl PanelConfig {
                 self.height,
                 self.floating,
                 self.margin,
-                self.radius,
+                self.radius.map_or_else(|| "decorations".to_owned(), |radius| radius.to_string()),
                 self.font,
                 self.font_size,
                 self.outputs,
@@ -1663,7 +1670,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
             json!({
-                "position": "bottom", "height": 46, "floating": true, "margin": 8, "radius": 14, "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
+                "position": "bottom", "height": 46, "floating": true, "margin": 8, "radius": null, "font": "JetBrainsMono Nerd Font", "font_size": 13.0,
                 "outputs": "all", "workspace_pills": true, "clock_format": "%H:%M",
                 "clock_tooltip_format": "%H:%M:%S", "date_format": "%d/%m/%Y", "first_weekday": "monday",
                 "polkit_agent": true, "sandbox": true,
@@ -2153,7 +2160,7 @@ gpu = "nvidia"
             }
         }
         assert!(
-            lines[0].starts_with("panel: position=bottom height=40 floating=true margin=8 radius=14 font=\"Inter\""),
+            lines[0].starts_with("panel: position=bottom height=40 floating=true margin=8 radius=decorations font=\"Inter\""),
             "{}",
             lines[0]
         );

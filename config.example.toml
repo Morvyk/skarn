@@ -873,11 +873,11 @@ height = 46
 # the output's sides and bottom edge, the desktop showing around it and clicks in the
 # gap reaching what is below. Maximized windows fit above the bar and its gap
 # (height + margin). `radius` is the card's corner radius in logical pixels (0 ... 64,
-# at most half the height). false is the docked strip along the whole edge: margin and
-# radius then do nothing.
+# at most half the height); unset, it follows [decorations] corner_radius. false is the
+# docked strip along the whole edge: margin and radius then do nothing.
 floating = true
 margin = 8
-radius = 14
+# radius = 14
 
 # The panel's font: a family name as fc-list shows it ("" = fontconfig's monospace
 # font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are

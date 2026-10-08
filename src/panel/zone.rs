@@ -287,7 +287,7 @@ mod tests {
         apply(&mut harness, &on, &wider);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 654)));
         let mut round = wider.clone();
-        round.panel.radius = 4;
+        round.panel.radius = Some(4);
         apply(&mut harness, &wider, &round);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 654)));
         let mut taller = round.clone();

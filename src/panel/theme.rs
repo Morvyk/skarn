@@ -92,7 +92,7 @@ pub struct PanelTheme {
     pub bar_floating: bool,
     /// `[panel] margin`, logical pixels; 0 while the bar is docked.
     pub bar_margin: i32,
-    /// `[panel] radius`, logical pixels; 0 while the bar is docked.
+    /// `[panel] radius` (else `[decorations] corner_radius`), logical pixels; 0 while the bar is docked.
     pub bar_radius: i32,
     /// Bumped by whoever rebuilds the theme when anything in it changed; the kit's caches and
     /// the host's layouts key on it.
@@ -150,7 +150,11 @@ impl PanelTheme {
             bar_height: panel.height.clamp(32, 96) as i32,
             bar_floating: panel.floating,
             bar_margin: if panel.floating { panel.margin.min(64) as i32 } else { 0 },
-            bar_radius: if panel.floating { panel.radius.min(64) as i32 } else { 0 },
+            bar_radius: if panel.floating {
+                panel.radius.unwrap_or(decorations.corner_radius.max(0) as u32).min(64) as i32
+            } else {
+                0
+            },
             generation,
         }
     }
