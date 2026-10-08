@@ -89,6 +89,10 @@ pub struct Options {
     pub primary_scanout_any: bool,
     /// `SKARN_DISABLE_HDR`: report every output as HDR-incapable and stay in SDR.
     pub disable_hdr: bool,
+    /// `SKARN_HDR_10BIT`: the HDR swapchain is 10-bit PQ (`AB30`) instead of FP16, which is the
+    /// format a game's PQ buffers have: an experiment for a primary plane that refuses them
+    /// while it shows FP16 (the log says `plane-test-failed`).
+    pub hdr_10bit: bool,
 }
 
 impl Options {
@@ -101,6 +105,7 @@ impl Options {
             disable_10bit: env_flag("SKARN_DISABLE_10BIT"),
             primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
             disable_hdr: env_flag("SKARN_DISABLE_HDR"),
+            hdr_10bit: env_flag("SKARN_HDR_10BIT"),
         }
     }
 }

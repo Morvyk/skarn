@@ -789,6 +789,8 @@ what only a real session on the real machine can check.
 | `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes (anvil and cosmic-comp do this on NVIDIA by default; Skarn keeps them on) |
 | `SKARN_PRIMARY_SCANOUT_ANY=1` | Allow primary-plane scanout of client buffers whose format differs from the swapchain format |
 | `SKARN_DISABLE_10BIT=1` | Do not try 10-bit swapchain formats |
+| `SKARN_HDR_10BIT=1` | The HDR swapchain is 10-bit PQ (`AB30`, the format of a game's PQ buffers) instead of FP16: an experiment for a fullscreen HDR game the primary plane refuses (`plane-test-failed` in the `skarn::frames` line; docs/PERFORMANCE.md) |
+| `SKARN_GPU_PRIORITY=high` | The renderer's global Vulkan queue priority: `default`, `low`, `medium`, `high` (the default; the driver may need `CAP_SYS_NICE` and is asked for the default when it refuses) or `realtime` |
 | `SKARN_DISABLE_HDR=1` | Report every output as HDR-incapable and stay in SDR regardless of the config |
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |
 | `SKARN_XWAYLAND_DPI=N` | Tell X clients this DPI (24–768) instead of 96 × the first output's scale, for an application that places its click targets as if at 96 dpi |

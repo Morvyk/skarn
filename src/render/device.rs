@@ -66,6 +66,9 @@ pub struct Device {
     pub fence_export_supported: bool,
     /// Whether `SYNC_FD` handles can be imported into binary semaphores.
     pub semaphore_import_supported: bool,
+    /// The global queue priority the queue was created with (`None`: the driver's default, because
+    /// the extension is missing, the device refused it or `SKARN_GPU_PRIORITY=default`).
+    pub global_priority: Option<vk::QueueGlobalPriorityKHR>,
     /// Vulkan objects (images, buffers, memory, semaphores, fences, command buffers) created since
     /// the device was: a frame in steady state creates none (`VulkanRenderer::objects_created`).
     created: std::sync::atomic::AtomicU64,
@@ -92,6 +95,75 @@ struct Candidate {
     missing_extensions: Vec<&'static CStr>,
     features_ok: bool,
     queue_family: Option<u32>,
+    /// `VK_KHR_global_priority` or else `VK_EXT_global_priority`, whichever the device has.
+    global_priority_ext: Option<&'static CStr>,
+    /// The global priorities the queue family accepts, when the device can say
+    /// (`VK_KHR_global_priority`'s query, core in Vulkan 1.4).
+    global_priorities: Vec<vk::QueueGlobalPriorityKHR>,
+}
+
+/// The global queue priority policy: how the compositor's queue ranks against the other
+/// processes' (a game) when the GPU is shared. A frame of the compositor is a fraction of a
+/// millisecond of work that must not wait behind a game's frame to be on time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorityPolicy {
+    /// No request: the driver's default (medium).
+    Default,
+    /// `VK_QUEUE_GLOBAL_PRIORITY_LOW`.
+    Low,
+    /// `VK_QUEUE_GLOBAL_PRIORITY_MEDIUM`.
+    Medium,
+    /// HIGH, and the default when the device offers it without privileges.
+    High,
+    /// REALTIME: needs `CAP_SYS_NICE` on most drivers, so only on request.
+    Realtime,
+}
+
+impl PriorityPolicy {
+    /// Reads `SKARN_GPU_PRIORITY` (`default`, `low`, `medium`, `high`, `realtime`); `high` when it
+    /// is not set or not understood.
+    pub fn from_env() -> PriorityPolicy {
+        Self::parse(std::env::var("SKARN_GPU_PRIORITY").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> PriorityPolicy {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("default" | "off" | "none") => PriorityPolicy::Default,
+            Some("low") => PriorityPolicy::Low,
+            Some("medium") => PriorityPolicy::Medium,
+            Some("realtime") => PriorityPolicy::Realtime,
+            _ => PriorityPolicy::High,
+        }
+    }
+
+    /// The priorities to try creating the device with, first choice first; `None` is the driver's
+    /// default and always ends the list, so a refusal never costs the device. What the queue
+    /// family reports as allowed is not consulted: a driver may list only what an unprivileged
+    /// process gets and still honour more (it is logged, to see which).
+    fn attempts(self) -> Vec<Option<vk::QueueGlobalPriorityKHR>> {
+        let wanted = match self {
+            PriorityPolicy::Default => return vec![None],
+            PriorityPolicy::Low => vec![vk::QueueGlobalPriorityKHR::LOW],
+            PriorityPolicy::Medium => vec![vk::QueueGlobalPriorityKHR::MEDIUM],
+            PriorityPolicy::High => vec![vk::QueueGlobalPriorityKHR::HIGH],
+            PriorityPolicy::Realtime => vec![vk::QueueGlobalPriorityKHR::REALTIME, vk::QueueGlobalPriorityKHR::HIGH],
+        };
+        let mut attempts: Vec<Option<vk::QueueGlobalPriorityKHR>> = wanted.into_iter().map(Some).collect();
+        attempts.push(None);
+        attempts
+    }
+}
+
+/// The name of a global priority, for the log.
+pub fn priority_name(priority: Option<vk::QueueGlobalPriorityKHR>) -> &'static str {
+    match priority {
+        None => "default",
+        Some(vk::QueueGlobalPriorityKHR::LOW) => "low",
+        Some(vk::QueueGlobalPriorityKHR::MEDIUM) => "medium",
+        Some(vk::QueueGlobalPriorityKHR::HIGH) => "high",
+        Some(vk::QueueGlobalPriorityKHR::REALTIME) => "realtime",
+        Some(_) => "unknown",
+    }
 }
 
 impl Candidate {
@@ -317,11 +389,6 @@ impl Device {
         let queue_family = chosen.queue_family.expect("checked above");
 
         let priorities = [1.0f32];
-        let queue_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities)];
-        let extension_ptrs: Vec<*const std::ffi::c_char> =
-            REQUIRED_DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
@@ -329,12 +396,51 @@ impl Device {
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features12)
             .push_next(&mut features13);
-        let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&extension_ptrs)
-            .push_next(&mut features2);
-        // SAFETY: valid physical device and create info.
-        let device = unsafe { instance.create_device(chosen.phd, &device_info, None) }?;
+        // The global priority: asked for first, then whatever the device accepts. A device that
+        // refuses (no privilege, no extension) is created again without it.
+        let policy = PriorityPolicy::from_env();
+        let attempts = if chosen.global_priority_ext.is_some() {
+            policy.attempts()
+        } else {
+            vec![None]
+        };
+        let mut created = None;
+        for attempt in attempts {
+            let mut extension_ptrs: Vec<*const std::ffi::c_char> =
+                REQUIRED_DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
+            if let (Some(name), Some(_)) = (chosen.global_priority_ext, attempt) {
+                extension_ptrs.push(name.as_ptr());
+            }
+            let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                .global_priority(attempt.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
+            let mut queue_info = vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue_family)
+                .queue_priorities(&priorities);
+            if attempt.is_some() {
+                queue_info = queue_info.push_next(&mut global);
+            }
+            let queue_infos = [queue_info];
+            let device_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_infos)
+                .enabled_extension_names(&extension_ptrs)
+                .push_next(&mut features2);
+            // SAFETY: valid physical device and create info.
+            match unsafe { instance.create_device(chosen.phd, &device_info, None) } {
+                Ok(device) => {
+                    created = Some((device, attempt));
+                    break;
+                }
+                Err(err) if attempt.is_some() => {
+                    tracing::debug!(
+                        priority = priority_name(attempt),
+                        ?err,
+                        "the device refused the global queue priority"
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let (device, global_priority) = created.expect("the last attempt has no priority and returns its error");
         // SAFETY: the queue family/index were requested above.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         // SAFETY: valid physical device.
@@ -381,6 +487,9 @@ impl Device {
             queue_family,
             fence_export_supported,
             semaphore_import_supported,
+            global_priority = priority_name(global_priority),
+            policy = ?policy,
+            supported_priorities = ?chosen.global_priorities.iter().map(|p| priority_name(Some(*p))).collect::<Vec<_>>(),
             "created Vulkan device"
         );
 
@@ -403,6 +512,7 @@ impl Device {
             name: chosen.name.clone(),
             fence_export_supported,
             semaphore_import_supported,
+            global_priority,
             created: std::sync::atomic::AtomicU64::new(0),
             debug,
         }))
@@ -450,6 +560,26 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
                 .map(|i| i as u32);
+            let global_priority_ext = [vk::KHR_GLOBAL_PRIORITY_NAME, vk::EXT_GLOBAL_PRIORITY_NAME]
+                .into_iter()
+                .find(|name| has_ext(name));
+            // What the family accepts: the query is part of the KHR extension (and core 1.4).
+            let mut global_priorities = Vec::new();
+            if let (Some(family), Some(name)) = (queue_family, global_priority_ext) {
+                if name == vk::KHR_GLOBAL_PRIORITY_NAME {
+                    let count = instance.get_physical_device_queue_family_properties2_len(phd);
+                    let mut priority_props = vec![vk::QueueFamilyGlobalPriorityPropertiesKHR::default(); count];
+                    let mut families: Vec<vk::QueueFamilyProperties2> = priority_props
+                        .iter_mut()
+                        .map(|p| vk::QueueFamilyProperties2::default().push_next(p))
+                        .collect();
+                    instance.get_physical_device_queue_family_properties2(phd, &mut families);
+                    drop(families);
+                    if let Some(p) = priority_props.get(family as usize) {
+                        global_priorities = p.priorities[..(p.priority_count as usize).min(p.priorities.len())].to_vec();
+                    }
+                }
+            }
 
             let drm = has_drm.then(|| {
                 vk::PhysicalDeviceDrmPropertiesEXT::default()
@@ -470,6 +600,8 @@ impl Device {
                 missing_extensions,
                 features_ok,
                 queue_family,
+                global_priority_ext,
+                global_priorities,
             }
         }
     }
@@ -606,5 +738,33 @@ impl Drop for Device {
             }
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_priority_policy_reads_its_spelling_and_defaults_to_high() {
+        assert_eq!(PriorityPolicy::parse(None), PriorityPolicy::High);
+        assert_eq!(PriorityPolicy::parse(Some("garbage")), PriorityPolicy::High);
+        assert_eq!(PriorityPolicy::parse(Some(" Default ")), PriorityPolicy::Default);
+        assert_eq!(PriorityPolicy::parse(Some("off")), PriorityPolicy::Default);
+        assert_eq!(PriorityPolicy::parse(Some("LOW")), PriorityPolicy::Low);
+        assert_eq!(PriorityPolicy::parse(Some("medium")), PriorityPolicy::Medium);
+        assert_eq!(PriorityPolicy::parse(Some("realtime")), PriorityPolicy::Realtime);
+    }
+
+    #[test]
+    fn a_refused_priority_always_ends_in_the_drivers_default() {
+        let high = vk::QueueGlobalPriorityKHR::HIGH;
+        let realtime = vk::QueueGlobalPriorityKHR::REALTIME;
+        assert_eq!(PriorityPolicy::High.attempts(), vec![Some(high), None]);
+        assert_eq!(PriorityPolicy::Medium.attempts(), vec![Some(vk::QueueGlobalPriorityKHR::MEDIUM), None]);
+        // Realtime falls back to high before the default.
+        assert_eq!(PriorityPolicy::Realtime.attempts(), vec![Some(realtime), Some(high), None]);
+        // "default" asks for nothing.
+        assert_eq!(PriorityPolicy::Default.attempts(), vec![None]);
     }
 }

@@ -316,6 +316,11 @@ pub struct SurfaceData {
     followup: bool,
     consecutive_errors: u32,
     last_scanout_stats: Option<ScanoutStats>,
+    /// When a slow render was last written to the log.
+    last_slow_render: Option<std::time::Instant>,
+    /// Why a fullscreen window was last composited and what its buffer and colour were: the
+    /// `skarn::frames` line that says so is written when this changes.
+    last_scanout_refusal: Option<(pacing::ScanoutRefusal, crate::backend::render_elements::ScanoutFacts)>,
     /// Variable refresh rate mode and state.
     pub vrr: crate::backend::vrr::VrrState,
     /// Whether the output is lit (DPMS, [`crate::power`]).
@@ -376,6 +381,8 @@ impl SurfaceData {
             followup: false,
             consecutive_errors: 0,
             last_scanout_stats: None,
+            last_slow_render: None,
+            last_scanout_refusal: None,
             power: PowerState::default(),
             lock_queued: None,
             lock_presented: (0, false),
@@ -388,6 +395,21 @@ impl SurfaceData {
         let cost = now.saturating_duration_since(entered);
         if outcome.rendered {
             self.cost.record(cost);
+            if cost >= pacing::SLOW_RENDER
+                && self
+                    .last_slow_render
+                    .map_or(true, |last| now.saturating_duration_since(last) >= pacing::SLOW_RENDER_EVERY)
+                && tracing::enabled!(target: "skarn::frames", tracing::Level::DEBUG)
+            {
+                self.last_slow_render = Some(now);
+                tracing::debug!(
+                    target: "skarn::frames",
+                    "{}: a slow render, {:.2} ms: {}",
+                    self.output.name(),
+                    cost.as_secs_f64() * 1000.0,
+                    outcome.stages.describe()
+                );
+            }
         }
         self.rates.render(
             now,
@@ -400,6 +422,7 @@ impl SurfaceData {
                 refusal: outcome.refusal,
                 scanout: outcome.scanout,
                 cost,
+                stages: outcome.stages,
             },
         );
         self.log_frames(now);
@@ -676,6 +699,8 @@ struct RenderOutcome {
     refusal: Option<CursorRefusal>,
     /// Why a fullscreen window was composited, when it was.
     scanout: Option<pacing::ScanoutRefusal>,
+    /// Where the render's time went.
+    stages: pacing::Stages,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -739,6 +764,9 @@ fn render_frame(
     context: RenderContext<'_>,
     wake: Wake,
 ) -> Result<RenderOutcome, RenderFailure> {
+    let started = std::time::Instant::now();
+    let _ = renderer.take_times();
+    let mut stages = pacing::Stages::default();
     let output = surface.output.clone();
     let Some(output_geometry) = context.space.output_geometry(&output) else {
         return Err(RenderFailure::Other("output is not mapped".into()));
@@ -899,6 +927,8 @@ fn render_frame(
     }
 
     let flags = frame_flags(surface.disable_direct_scanout || surface.color.brightness != 1.0, surface.extra_frame_flags, color_state.is_hdr());
+    stages.elements = started.elapsed();
+    let blur_started = std::time::Instant::now();
 
     // The blur's two phases (contract §5.2): what changed behind each backdrop, on the CPU, before
     // anything looks at the list's damage; then the GPU work, before the frame that samples it.
@@ -919,6 +949,7 @@ fn render_frame(
         blur_deferred = executed.deferred > 0;
         chains = renderer.take_stats();
     }
+    stages.blur = blur_started.elapsed();
 
     let changed = if tracing::enabled!(target: "skarn::damage", tracing::Level::TRACE) {
         surface.watch.changed(&elements, scale)
@@ -927,6 +958,7 @@ fn render_frame(
     };
     // Only this render's draws are counted: whatever the renderer did before was not this frame's.
     let _ = renderer.take_stats();
+    let compose_started = std::time::Instant::now();
     let SinkFrame {
         rendered,
         states,
@@ -943,6 +975,7 @@ fn render_frame(
         frame.states = states;
         frame
     };
+    stages.compose = compose_started.elapsed();
     let scissored = Scissored::from_render(&renderer.take_stats()).with_chains(&chains);
     let output_px = output
         .current_mode()
@@ -964,10 +997,42 @@ fn render_frame(
             crate::backend::render_elements::scanout_check(
                 &elements,
                 !flags.is_empty() && surface.color.brightness == 1.0,
+                &states,
             )
         })
         .flatten()
         .map(|check| pacing::scanout_refusal(&check));
+    // The facts to read the refusal with, once per change: it is the log that says which of the
+    // conditions failed (the buffer's format and modifier against the output's encoding, the
+    // plane's verdict) when the summary only counts them.
+    if rendered && fullscreen && surface.sink.drm().is_some() && tracing::enabled!(target: "skarn::frames", tracing::Level::DEBUG) {
+        match scanout {
+            Some(refusal) => {
+                if let Some(facts) = crate::backend::render_elements::scanout_facts(&elements, renderer, &color_state, &states) {
+                    if surface.last_scanout_refusal.as_ref() != Some(&(refusal, facts.clone())) {
+                        debug!(
+                            target: "skarn::frames",
+                            output = output.name(),
+                            reason = refusal.name(),
+                            buffer = ?facts.buffer,
+                            window = facts.source,
+                            display = facts.output,
+                            in_output_encoding = facts.passthrough,
+                            plane_state = facts.state,
+                            swapchain = ?surface.sink.drm().map(|drm| drm.with_compositor(|compositor| compositor.format())),
+                            "a fullscreen window is composited instead of scanned out"
+                        );
+                        surface.last_scanout_refusal = Some((refusal, facts));
+                    }
+                }
+            }
+            None => {
+                if surface.last_scanout_refusal.take().is_some() {
+                    debug!(target: "skarn::frames", output = output.name(), "the fullscreen window is scanned out");
+                }
+            }
+        }
+    }
     surface.damage.render(&FrameNote {
         output: &output.name(),
         output_px,
@@ -1011,10 +1076,12 @@ fn render_frame(
     if rendered {
         let presentation_feedback =
             take_presentation_feedback(context.space, &output, context.cursor_status, &states);
+        let queue_started = std::time::Instant::now();
         surface.sink.queue_frame(FrameUserData {
             presentation_feedback: Some(presentation_feedback),
             elements,
         })?;
+        stages.queue = queue_started.elapsed();
         surface.pending_frame = true;
         surface.rates.queued(std::time::Instant::now());
         surface.damage.submitted();
@@ -1029,7 +1096,12 @@ fn render_frame(
         take_presentation_feedback(context.space, &output, context.cursor_status, &states).discarded();
     }
 
+    stages.renderer = renderer.take_times();
+    stages.after = started
+        .elapsed()
+        .saturating_sub(stages.elements + stages.blur + stages.compose + stages.queue);
     Ok(RenderOutcome {
+        stages,
         rendered,
         states,
         content,
@@ -1304,7 +1376,8 @@ impl Skarn {
         let frame_duration = frame_duration(&output);
 
         match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                outcome.stages.before = started.saturating_duration_since(entered);
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 surface.consecutive_errors = 0;
                 surface.cost_of_render(entered, &outcome, wake);

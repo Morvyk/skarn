@@ -13,6 +13,7 @@
 //! a submit on the same queue, so these barriers alone order the render before it.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture, TextureFilter};
@@ -101,6 +102,46 @@ impl RenderStats {
             Pass::Backdrop => &mut self.backdrop,
             Pass::Blur => &mut self.blur,
         }
+    }
+}
+
+/// Where the CPU time of the frames went, per stage: kept by the renderer, read with `take_times`.
+/// The CPU waits are the figures to look at: a stage that waits is a stage that is not working
+/// (`skarn::frames` prints them next to the render cost).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderTimes {
+    /// Frames begun.
+    pub frames: u64,
+    /// Frames that found their slot's previous submit still running and waited for it.
+    pub blocked: u64,
+    /// Housekeeping and the shm uploads at the start of a frame.
+    pub housekeeping: Duration,
+    /// Waiting on the CPU for the frame slot's previous submit.
+    pub slot_wait: Duration,
+    /// `vkQueueSubmit2`.
+    pub submit: Duration,
+    /// Exporting the frame's fence as a `sync_file`.
+    pub export: Duration,
+    /// Waiting on the CPU for a client's sync point (a fence that could not go to the GPU).
+    pub sync_wait: Duration,
+    /// Importing client dma-bufs that were not known yet.
+    pub import: Duration,
+    /// Everything of a frame from `begin` to the end of `finish` (recording included).
+    pub frame: Duration,
+}
+
+impl RenderTimes {
+    /// Adds `other` to `self`.
+    pub fn add(&mut self, other: &RenderTimes) {
+        self.frames += other.frames;
+        self.blocked += other.blocked;
+        self.housekeeping += other.housekeeping;
+        self.slot_wait += other.slot_wait;
+        self.submit += other.submit;
+        self.export += other.export;
+        self.sync_wait += other.sync_wait;
+        self.import += other.import;
+        self.frame += other.frame;
     }
 }
 
@@ -253,6 +294,8 @@ pub struct VulkanFrame<'frame, 'buffer> {
     corner_clip: Option<CornerClip>,
     /// The frame's GPU timestamps, while they are on (`skarn::gpu`).
     timestamps: Option<super::gputime::FrameTimestamps>,
+    /// When `begin` was called, for [`RenderTimes::frame`].
+    begun: Instant,
     finished: bool,
 }
 
@@ -415,8 +458,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         output_size: Size<i32, Physical>,
         transform: Transform,
     ) -> Result<Self, VulkanError> {
+        let begun = Instant::now();
+        renderer.times.frames += 1;
         renderer.housekeeping()?;
         renderer.flush_uploads()?;
+        renderer.times.housekeeping += begun.elapsed();
 
         let slot = renderer.acquire_slot()?;
         renderer.prepare_slot(slot)?;
@@ -521,6 +567,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             presentation_brightness: None,
             corner_clip: None,
             timestamps,
+            begun,
             finished: false,
         })
     }
@@ -880,7 +927,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
 
         let fence = self.renderer.slots[self.slot].fence;
+        let submitted = Instant::now();
         let value = self.renderer.submit(&[cb_acquire, cb_render], fence)?;
+        self.renderer.times.submit += submitted.elapsed();
         self.renderer.slots[self.slot].value = value;
         if let Some(timestamps) = timestamps {
             self.renderer.frame_timing_submitted(self.slot, timestamps, value);
@@ -900,7 +949,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         drop(foreign);
 
         // Without an exported fence the frame has been waited for: nothing left to wait on.
-        Ok(match self.renderer.export_fence(fence, value)? {
+        let exporting = Instant::now();
+        let exported = self.renderer.export_fence(fence, value)?;
+        self.renderer.times.export += exporting.elapsed();
+        self.renderer.times.frame += self.begun.elapsed();
+        Ok(match exported {
             Some(fd) => SyncPoint::from(super::sync::VulkanFence::new(fd)),
             None => SyncPoint::signaled(),
         })
@@ -1135,6 +1188,27 @@ impl Drop for VulkanFrame<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_times_add_up() {
+        let one = RenderTimes {
+            frames: 1,
+            blocked: 1,
+            submit: Duration::from_micros(30),
+            slot_wait: Duration::from_micros(200),
+            frame: Duration::from_micros(100),
+            ..RenderTimes::default()
+        };
+        let mut total = RenderTimes::default();
+        total.add(&one);
+        total.add(&one);
+        assert_eq!(total.frames, 2);
+        assert_eq!(total.blocked, 2);
+        assert_eq!(total.submit, Duration::from_micros(60));
+        assert_eq!(total.slot_wait, Duration::from_micros(400));
+        assert_eq!(total.frame, Duration::from_micros(200));
+        assert_eq!(total.import, Duration::ZERO);
+    }
 
     #[test]
     fn the_shadow_model_is_full_inside_half_on_an_edge_and_gone_past_three_sigma() {

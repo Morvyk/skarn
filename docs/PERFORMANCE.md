@@ -294,12 +294,118 @@ compositor (`ARCHITECTURE.md`, "Backend design" and "Damage and frame accounting
   SDR output is passthrough;
 * **rounded corners or an opacity other than 1** composite the window (a fullscreen window has neither);
 * any element in front of the window (a panel surface, a toast, an overlay) composites it: `covered`;
-* the buffer's format and modifier and the plane's test commit are the driver's: `plane-refused`. XR30/AR30 are
-  withheld from the clients' dma-buf feedback (the NVIDIA red/blue swap workaround), so an HDR game offers FP16 or
-  8-bit buffers; whether the plane takes an FP16 buffer is for the real display to say.
+* the buffer's format and modifier and the plane's test commit are the driver's. The DRM compositor says which
+  (`RenderingReason`), and the summary now too: **`plane-format-unsupported`** (the buffer's fourcc and modifier are not
+  among the primary plane's: nothing was tested), **`plane-test-failed`** (they are, and the kernel's test commit with
+  the buffer on the plane failed) and **`plane-refused`** (neither: no framebuffer could be made of the buffer).
+  XR30/AR30 are withheld from the clients' dma-buf feedback (the NVIDIA red/blue swap workaround), so an HDR game
+  offers FP16 or 8-bit buffers; whether the plane takes an FP16 buffer is for the real display to say.
 
 `RUST_LOG=skarn::frames=debug` says which of these it was: `fullscreen window composited: colour-conversion=240`
-and so on (one count per word per second; `none` while it is on the plane).
+and so on (one count per word per second; `none` while it is on the plane). Each time the reason, the buffer or the
+colours change it also writes one line, `a fullscreen window is composited instead of scanned out`, with the
+buffer's fourcc, modifier and size, the window's image description, the display's, whether the pixels are in the
+output's encoding, the DRM compositor's presentation state for the window and the swapchain's format; the log at
+start-up has the primary and overlay planes' 10-bit and FP16 formats and modifiers (`plane formats`, debug level).
+
+### The fullscreen game in HDR, 2026-10-08 (the user's log)
+
+Ark: Survival Ascended (Proton, Wayland, `XB30` 3840x2160 buffers with NVIDIA's block-linear modifier
+`216172782120099860`) on the RTX 5090, 4K 240 Hz HDR (FP16 swapchain holding PQ values), VRR on while it is
+fullscreen. What `skarn::frames` said while it ran (17:24:31 to 17:25:39 UTC):
+
+| the game's image description | `fullscreen window composited` | flips/s | render cost |
+|---|---|---|---|
+| `Srgb/sRGB (max 80)` (HDR off in the game) | `colour-conversion` (every frame) | 114 to 152 | 0.13 to 0.27 ms |
+| `Pq/BT.2020 (max 10000, ref 203)` (HDR on) | `plane-refused` (every frame) | 88 to 95 | 0.14 to 0.32 ms |
+
+* The sRGB case is by design: an SDR window on an HDR output is converted (sRGB to PQ at the SDR white level),
+  which a plane cannot do (Skarn does not use NVIDIA's per-plane colour properties). One draw, 0.04 ms of GPU.
+* The PQ case is the one that should be scanned out: `is_passthrough` holds (PQ transfer and BT.2020 primaries equal
+  to the output's; the luminance numbers play no part), nothing is in front, no corner, alpha 1, planes allowed. So
+  the conditions Skarn can see all hold, and it is the DRM compositor that refuses the plane. The format list is not
+  the reason: `modetest -M nvidia-drm -p` (it only reads, no master needed) shows the primary plane (id 59) and the
+  overlay plane (id 206) both listing `XB30`, `AB30`, `AB4H` and `XB4H` with the six NVIDIA block-linear modifiers
+  `0x300000000606010` to `0x300000000606015` and linear, and the game's modifier `216172782120099860` is
+  `0x300000000606014` (height 4, kind 6, gen 2, sector 1, no compression), one of them. So the DRM compositor has
+  no `FormatUnsupported` to give, and what remains is its test commit (`plane-test-failed`), or a buffer it could
+  not make a framebuffer of (`plane-refused`); before this change the log could not tell which. Two causes are
+  likely on NVIDIA and cannot be told apart from here: the test commit with a 10-bit buffer fails because the
+  swapchain is FP16 (the display engine wants a modeset to change the plane's pixel format class, and a flip may
+  not have one), or the game's buffer is not scanout-capable (the Vulkan driver allocated it for rendering; the
+  scanout tranche of the dma-buf feedback is advisory and Wine/DXVK uses the default one). `SKARN_HDR_10BIT=1` tests
+  the first: the HDR swapchain is then `AB30` (10-bit PQ, the game's own format), and a PQ game that is scanned out
+  with it and not without it says that the FP16-to-10-bit change is what the kernel refuses.
+* The planes have NVIDIA's own colour properties (`modetest` lists them): `NV_INPUT_COLORSPACE` (`None`, `scRGB
+  Linear FP16`, `BT.2100 PQ`; now `None`), `NV_PLANE_DEGAMMA_TF`, `NV_HDR_STATIC_METADATA`, the TMO and CTM blobs, and
+  on the CRTC `NV_CRTC_REGAMMA_TF` (`Default`, `Linear`, `PQ`). Skarn leaves them at their defaults, which pass the
+  buffer's values on as they are: PQ in FP16 and PQ in 10 bits look the same on the screen.
+* **scRGB (FP16 linear) cannot be scanned out** on the FP16 plane: the plane would show its values as they are, and
+  Skarn's FP16 swapchain holds PQ-encoded ones (`is_passthrough` is false, a test pins it). Showing scRGB as it is needs
+  `NV_INPUT_COLORSPACE = scRGB Linear FP16` on the plane for that flip, which `DrmCompositor` has no way to set (it
+  commits the properties it knows), so it would take a commit of Skarn's own on a primary plane Smithay does not
+  drive.
+* In both rows the compositor's own cost is a fifth of a millisecond: it is not the CPU. What the game feels is
+  GPU sharing (below) and, in the PQ case, that a frame the display could have shown straight from the game's buffer
+  goes through a copy that has to wait for the game's GPU work first.
+
+## Sharing the GPU with a game
+
+`skarn --bench-renderer --hog SECONDS` is the other process of a shared GPU: 4K blur chains (six passes, 128 px) one
+after the other, never waited for (99 % utilisation, 480 W on the reference machine). Run beside a benchmark it gives
+what the compositor's frames cost when the GPU is a game's (RTX 5090, driver 615.71, HDR scale 1.5, 1500 frames; ms):
+
+| scenario | | alone | beside the hog |
+|---|---|---|---|
+| a-game-windowed | GPU time (p50) | 0.063 | 0.071 |
+| | CPU time, build + render (p50 / p95) | 0.025 / 0.028 | 0.046 / 0.085 |
+| | **latency, until the GPU has finished (p50 / p95)** | **0.10 / 0.11** | **1.29 / 1.53** |
+| c-cursor (cursor frame, 10 quads) | GPU time (p50) | 0.005 | 0.006 |
+| | **latency (p50 / p95)** | **0.04 / 0.05** | **1.20 / 1.31** |
+| a-game-windowed, SDR | latency (p50 / p95) | 0.07 / 0.09 | 1.25 / 1.71 |
+
+* Nothing blocks the CPU: `vkQueueSubmit2` and the fence export cost the same with and without the hog (the CPU
+  columns do not move, apart from noise). The frame's work is the same (the GPU column: its own timestamps).
+* What changes is when the frame is *done*: about **1.2 ms later, whatever the frame holds** (a cursor frame is as late
+  as a full-screen one). That is the GPU's time slice: the compositor's work waits until the other process's slice
+  ends. At 240 Hz that is 29 % of a frame, added to a render that is started `cost * 1.5 + 0.5 ms` before the vblank
+  from a cost that counts CPU time only. A game with longer draws may make it longer.
+* It does not reproduce a 10 ms stall of the render thread, and nothing in the render path waits on the CPU
+  (`render::sync::wait` is only reached when the driver cannot export a fence, which it can). That is why this
+  package adds the stage figures below instead of guessing.
+* **Queue priority**: the renderer asks for `VK_QUEUE_GLOBAL_PRIORITY_HIGH` (`SKARN_GPU_PRIORITY=default|low|medium|
+  high|realtime`, HIGH by default) and falls back to the driver's default when the device refuses. The RTX 5090 with
+  driver 615.71 answers `ERROR_NOT_PERMITTED_KHR` to an unprivileged process and lists only `medium` as allowed, so on the
+  reference machine this changes nothing until the process has `CAP_SYS_NICE`
+  (`sudo setcap cap_sys_nice+ep` on the binary, or `AmbientCapabilities=CAP_SYS_NICE` in a service). The log line
+  `created Vulkan device` says `global_priority=` and `supported_priorities=`; the benchmark's header says `queue
+  priority`. Whether the NVIDIA scheduler then lets the compositor's work in ahead of the game's slice has to be
+  measured with the hog beside the benchmark on a machine that grants it.
+
+## Where a render's time goes (`skarn::frames`)
+
+The once-a-second line ends with `stages avg ms:` (per queued frame) and `max ms:`:
+
+```
+stages avg ms: before 0.01 elements 0.12 blur 0.01 compose 1.39 (renderer 1.35: housekeeping 0.00 submit 0.03 export
+0.00 slot-wait 0.00 sync-wait 0.00 import 0.00; 0 slot waits on a busy GPU) queue 0.00 after 0.01; max ms: before 0.01
+elements 0.13 compose 3.86 queue 0.00 submit 0.05 export 0.00 slot-wait 0.00 sync-wait 0.00 import 0.00
+```
+
+* `before`: from the render's timer to its start (the commit-timing barriers, the pointer image); `elements`: the
+  pointer, the panel's scene, the windows' element list; `blur`: the blur jobs' CPU side and their submits;
+  `compose`: `DrmCompositor::render_frame`, i.e. plane assignment with its test commits **and** the renderer;
+  `queue`: `queue_frame`, the atomic commit; `after`: damage accounting and feedback.
+* Inside `compose`, `renderer` is what `VulkanFrame` took from `begin` to the end of `finish` (recording, the
+  submit and the fence export included): `housekeeping` (garbage, shm uploads), `slot-wait` (the CPU waited for the
+  frame slot's previous submit, counted in `slot waits on a busy GPU`), `submit` (`vkQueueSubmit2`), `export`
+  (`vkGetFenceFdKHR`), `sync-wait` (the CPU waited for a client's sync point: it should be 0.00), `import` (dma-bufs
+  not seen before).
+* **`compose` minus `renderer` is the DRM compositor's own time**: the test commits of the plane assignment. `queue` is
+  the atomic commit. Either one at 10 ms is the kernel (`strace -f -T -e trace=ioctl -p PID` shows the
+  `DRM_IOCTL_MODE_ATOMIC` durations); `elements` at 10 ms is Skarn's.
+* A render of 3 ms or more is also written to the log as it happens, at most four times a second:
+  `DP-1: a slow render, 10.1 ms: before ... elements ... queue ...`.
 
 ## Guards
 
