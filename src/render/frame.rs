@@ -251,6 +251,8 @@ pub struct VulkanFrame<'frame, 'buffer> {
     presentation_brightness: Option<f32>,
     /// The rounded rectangle the next draw is clipped to (cleared after every draw).
     corner_clip: Option<CornerClip>,
+    /// The frame's GPU timestamps, while they are on (`skarn::gpu`).
+    timestamps: Option<super::gputime::FrameTimestamps>,
     finished: bool,
 }
 
@@ -421,8 +423,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         renderer.stats.frames += 1;
         let pipelines = renderer.pipelines.get(&renderer.device.device, target.vk_format())?;
 
-        let device = &renderer.device;
-        let dev = &device.device;
+        let queue_family = renderer.device.queue_family;
         let (cb_acquire, cb_render) = {
             let s = &renderer.slots[slot];
             (s.cb_acquire, s.cb_render)
@@ -448,7 +449,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     old_layout,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::QUEUE_FAMILY_FOREIGN_EXT,
-                    device.queue_family,
+                    queue_family,
                     vk::PipelineStageFlags2::NONE,
                     vk::AccessFlags2::NONE,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -458,6 +459,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             // The texture is marked initialised once this frame is submitted (`finish_internal`).
             TargetBacking::Texture(texture) => offscreen_acquire_barrier(texture.0.image, texture.is_initialized()),
         };
+        let timestamps = renderer.begin_frame_timing(slot, cb_acquire);
+        let device = &renderer.device;
+        let dev = &device.device;
         // SAFETY: the slot's command buffers are in the recording state (`prepare_slot`).
         unsafe {
             cmd_image_barrier(dev, cb_acquire, acquire);
@@ -516,6 +520,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             source_color: ImageDescription::SDR_SRGB,
             presentation_brightness: None,
             corner_clip: None,
+            timestamps,
             finished: false,
         })
     }
@@ -594,6 +599,10 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let Some(scissor) = self.scissor_for(rect) else {
             return;
         };
+        if let Some(mut timestamps) = self.timestamps.take() {
+            timestamps.mark(self.renderer, self.cb_render(), pass);
+            self.timestamps = Some(timestamps);
+        }
         let counted = self.renderer.stats.pass_mut(pass);
         counted.draws += 1;
         counted.area += u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
@@ -859,6 +868,13 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             for texture in &self.foreign {
                 cmd_image_barrier(dev, cb_render, texture_release_barrier(texture.0.image, queue_family));
             }
+        }
+        let timestamps = self.timestamps.take().map(|mut timestamps| {
+            timestamps.end(self.renderer, cb_render);
+            timestamps
+        });
+        // SAFETY: as above; no rendering instance is open any more.
+        unsafe {
             dev.end_command_buffer(cb_render)?;
             dev.end_command_buffer(cb_acquire)?;
         }
@@ -866,6 +882,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let fence = self.renderer.slots[self.slot].fence;
         let value = self.renderer.submit(&[cb_acquire, cb_render], fence)?;
         self.renderer.slots[self.slot].value = value;
+        if let Some(timestamps) = timestamps {
+            self.renderer.frame_timing_submitted(self.slot, timestamps, value);
+        }
         if let Some(texture) = self.target.texture() {
             // From this submit on the texture rests in `SHADER_READ_ONLY_OPTIMAL` with content:
             // it may be sampled and read back, and the next frame into it keeps what it has.

@@ -60,6 +60,7 @@ mod dmabuf;
 mod export;
 mod format;
 mod frame;
+mod gputime;
 mod math;
 mod offscreen;
 mod pipeline;
@@ -101,6 +102,7 @@ use upload::UploadBatch;
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
 pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
+pub use gputime::{quantile, GpuSample, GpuTiming};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 
@@ -245,6 +247,8 @@ pub struct VulkanRenderer {
     blocked_waits: u64,
     /// GPU timestamps around the blur chains (`SKARN_EFFECTS_TIMING=1`; inert otherwise).
     chain_timer: blur::pass::ChainTimer,
+    /// Timestamps around the frames (`skarn::gpu`); off unless asked for.
+    gpu_timer: gputime::GpuTimer,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -315,6 +319,7 @@ impl VulkanRenderer {
             }
         };
 
+        let gpu_timing = GpuTiming::from_environment();
         let (retire_tx, retire_rx) = std::sync::mpsc::channel();
         let mut renderer = VulkanRenderer {
             device: device.clone(),
@@ -343,7 +348,10 @@ impl VulkanRenderer {
             conversion_cache: None,
             stats: RenderStats::default(),
             blocked_waits: 0,
-            chain_timer: blur::pass::ChainTimer::new(crate::effects::stats::timing_enabled()),
+            chain_timer: blur::pass::ChainTimer::new(
+                crate::effects::stats::timing_enabled() || gpu_timing != GpuTiming::Off,
+            ),
+            gpu_timer: gputime::GpuTimer::new(gpu_timing),
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -654,6 +662,7 @@ impl VulkanRenderer {
     pub(crate) fn housekeeping(&mut self) -> Result<(), VulkanError> {
         self.prune_caches();
         self.drain_garbage();
+        self.poll_gpu_timing();
         self.collect_garbage()
     }
 
@@ -851,6 +860,7 @@ impl Drop for VulkanRenderer {
                 dev.free_command_buffers(pool, &[slot.cb_acquire, slot.cb_render]);
             }
             self.chain_timer.destroy(&dev);
+            self.gpu_timer.destroy(&dev);
             self.pipelines.destroy(&dev);
             self.samplers.destroy(&dev);
             if self.timeline != vk::Semaphore::null() {
