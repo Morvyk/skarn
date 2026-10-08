@@ -642,6 +642,11 @@ struct Seen {
     sources: HashMap<ObjectId, Vec<u8>>,
     /// The sources told another selection replaced theirs.
     cancelled: Vec<ObjectId>,
+    /// Sources that take a read and never answer it, and the fds they hold.
+    silent: Vec<ObjectId>,
+    held: Vec<OwnedFd>,
+    /// How many reads each source was asked.
+    asked: HashMap<ObjectId, usize>,
 }
 
 impl Seen {
@@ -655,6 +660,11 @@ impl Seen {
 
     /// Answers a read of one of the client's sources.
     fn send(&mut self, source: ObjectId, fd: OwnedFd) {
+        *self.asked.entry(source.clone()).or_default() += 1;
+        if self.silent.contains(&source) {
+            self.held.push(fd);
+            return;
+        }
         let bytes = self.sources.get(&source).expect("a known source");
         rustix::io::write(&fd, bytes).unwrap();
     }
@@ -1551,4 +1561,410 @@ fn a_paste_cut_off_mid_char_drops_it_and_invalid_bytes_are_replaced() {
     assert_eq!(paste_text("aå".as_bytes()[..2].to_vec()), "a");
     assert_eq!(paste_text(b"a\xffb".to_vec()), "a\u{fffd}b");
     assert_eq!(paste_text(Vec::new()), "");
+}
+
+/*
+ * Persistence: the clipboard outlives its owner
+ */
+
+const KIB: usize = 1 << 10;
+const MIB_32: usize = 32 << 20;
+
+impl Harness {
+    /// A harness that keeps up to `max` bytes of the clipboard.
+    fn keeping(max: usize) -> Self {
+        let mut harness = Harness::new();
+        harness.state.keep.limits = Some(persist::Limits {
+            max_bytes: max,
+            timeout: Duration::from_millis(200),
+        });
+        harness
+    }
+
+    /// Runs the compositor and the clients for a while: reads finish, sources are noticed gone.
+    fn settle(&mut self, peers: &mut [&mut Peer]) {
+        for _ in 0..40 {
+            self.dispatch();
+            for peer in peers.iter_mut() {
+                peer.pump();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `peer` quits: its connection closes and the compositor hears of it.
+    fn quit(&mut self, peer: Peer) {
+        drop(peer);
+        self.settle(&mut []);
+    }
+
+    /// What a client with the keyboard focus reads of the clipboard as `mime_type`; `None` when
+    /// nothing is selected.
+    fn paste(&mut self, mime_type: &str) -> Option<Vec<u8>> {
+        let mut reader = self.app();
+        self.focus(&mut reader);
+        reader.sync(self);
+        reader.selection(Device::Data)?;
+        Some(reader.read(self, &mut [], Device::Data, mime_type))
+    }
+
+    /// (tracked, being read, ready) for the clipboard.
+    fn clipboard_state(&mut self) -> (bool, bool, bool) {
+        self.state.selection.persist.state(SelectionTarget::Clipboard)
+    }
+}
+
+impl Peer {
+    /// Sets the clipboard through `wl_data_device` to a source offering every one of `types`,
+    /// which serves `bytes` for all of them (a source serves one payload in these tests).
+    fn copy_all(&mut self, types: &[&str], bytes: &[u8]) -> WlDataSource {
+        let globals = self.globals.as_ref().unwrap();
+        let source = globals.data_manager.create_data_source(&self.qh, ());
+        for mime_type in types {
+            source.offer(mime_type.to_string());
+        }
+        globals
+            .data_device
+            .set_selection(Some(&source), SERIAL_COUNTER.next_serial().into());
+        self.seen.sources.insert(source.id(), bytes.to_vec());
+        source
+    }
+
+    /// Clears the clipboard through `wl_data_device`.
+    fn clear_clipboard(&mut self) {
+        let globals = self.globals.as_ref().unwrap();
+        globals
+            .data_device
+            .set_selection(None, SERIAL_COUNTER.next_serial().into());
+    }
+}
+
+#[test]
+fn a_selection_is_kept_when_its_owner_exits() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    // Several types, one set of bytes: they share one copy.
+    owner.copy_all(&["text/plain;charset=utf-8", "text/plain", "text/html"], b"kept");
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.clipboard_state(), (true, false, true), "tracked and ready");
+
+    harness.quit(owner);
+    assert_eq!(harness.state.keep.lost, []);
+    let [(SelectionTarget::Clipboard, entries)] = &harness.state.keep.taken[..] else {
+        panic!("Skarn took the clipboard over once: {:?}", harness.state.keep.taken);
+    };
+    assert_eq!(entries.len(), 1, "types with the same bytes share an entry");
+    assert_eq!(entries[0].1, b"kept");
+    assert_eq!(entries[0].0.len(), 3);
+    assert_eq!(harness.clipboard_state(), (false, false, false), "Skarn owns it now");
+    for mime_type in ["text/plain;charset=utf-8", "text/plain", "text/html"] {
+        assert_eq!(harness.paste(mime_type).as_deref(), Some(&b"kept"[..]), "{mime_type}");
+    }
+}
+
+#[test]
+fn a_source_destroyed_while_its_client_runs_leaves_the_selection_to_skarn() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    let source = owner.copy_all(&["text/plain"], b"outlives");
+    harness.settle(&mut [&mut owner]);
+    source.destroy();
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.state.keep.taken.len(), 1);
+    assert_eq!(harness.paste("text/plain").as_deref(), Some(&b"outlives"[..]));
+}
+
+#[test]
+fn an_owner_that_clears_the_selection_while_it_runs_leaves_it_cleared() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    let source = owner.copy_all(&["text/plain"], b"cleared on purpose");
+    harness.settle(&mut [&mut owner]);
+    owner.clear_clipboard();
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.clipboard_state(), (false, false, false), "the copy is dropped at once");
+    // Its source goes, and then it does: nothing to take over.
+    source.destroy();
+    harness.settle(&mut [&mut owner]);
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty() && harness.state.keep.lost.is_empty());
+    assert_eq!(harness.paste("text/plain"), None);
+}
+
+#[test]
+fn a_replaced_selection_is_not_kept_for_the_old_owner() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut first = harness.app();
+    harness.focus(&mut first);
+    first.copy_all(&["text/plain"], b"first");
+    harness.settle(&mut [&mut first]);
+    // A clipboard manager (data-control) takes over while the first still runs.
+    let mut manager = harness.app();
+    manager.wlr_copy(SelectionTarget::Clipboard, "text/plain", b"manager's");
+    harness.settle(&mut [&mut first, &mut manager]);
+    harness.quit(first);
+    assert!(harness.state.keep.taken.is_empty(), "the first owner was replaced, not lost");
+    // The manager's copy is the one that is kept when it goes.
+    harness.quit(manager);
+    assert_eq!(harness.state.keep.taken.len(), 1);
+    assert_eq!(harness.paste("text/plain").as_deref(), Some(&b"manager's"[..]));
+}
+
+#[test]
+fn a_secret_is_not_kept_and_goes_with_its_owner() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    let source = owner.copy_all(&["text/plain", "x-kde-passwordManagerHint"], b"hunter2");
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.clipboard_state(), (true, false, false), "tracked, not read");
+    assert_eq!(owner.seen.asked.get(&source.id()), None, "not even asked");
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty());
+    assert_eq!(harness.state.keep.lost, [SelectionTarget::Clipboard]);
+    assert_eq!(harness.paste("text/plain"), None);
+}
+
+#[test]
+fn an_ignored_app_is_not_kept() {
+    let mut harness = Harness::keeping(MIB_32);
+    harness.state.keep.ignore_apps = vec!["org.keepassxc.keepassxc".into(), "org.other".into()];
+    harness.state.keep.app_id = Some("org.keepassxc.KeePassXC".into());
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    owner.copy_all(&["text/plain"], b"from a password manager");
+    harness.settle(&mut [&mut owner]);
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty());
+    assert_eq!(harness.paste("text/plain"), None);
+}
+
+#[test]
+fn a_type_over_the_limit_is_dropped_not_cut() {
+    let mut harness = Harness::keeping(KIB);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    owner.copy_all(&["text/plain"], &[b'x'; 2 * KIB]);
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.clipboard_state(), (true, false, false), "over the limit: nothing kept");
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty());
+    assert_eq!(harness.state.keep.lost, [SelectionTarget::Clipboard]);
+
+    // Within the limit it is kept whole.
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    owner.copy_all(&["text/plain"], &[b'y'; KIB]);
+    harness.settle(&mut [&mut owner]);
+    harness.quit(owner);
+    assert_eq!(harness.paste("text/plain").map(|bytes| bytes.len()), Some(KIB));
+}
+
+#[test]
+fn a_source_that_never_answers_is_dropped_after_the_timeout() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    let source = owner.copy_all(&["text/plain"], b"never");
+    owner.seen.silent.push(source.id());
+    owner.pump();
+    harness.dispatch();
+    owner.pump();
+    assert_eq!(harness.clipboard_state(), (true, true, false), "reading");
+    let started = Instant::now();
+    while harness.clipboard_state().1 {
+        harness.dispatch();
+        owner.pump();
+        assert!(started.elapsed() < Duration::from_secs(5), "the timeout never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(harness.clipboard_state(), (true, false, false), "nothing was kept");
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty());
+    assert_eq!(harness.state.keep.lost, [SelectionTarget::Clipboard]);
+}
+
+#[test]
+fn nothing_is_read_or_kept_with_a_limit_of_zero() {
+    let mut harness = Harness::new();
+    assert_eq!(harness.state.keep.limits, None);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    let source = owner.copy_all(&["text/plain"], b"gone with it");
+    harness.settle(&mut [&mut owner]);
+    assert_eq!(harness.clipboard_state(), (false, false, false));
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty() && harness.state.keep.lost.is_empty());
+    let _ = source;
+}
+
+#[test]
+fn the_primary_selection_is_kept_only_when_asked() {
+    for primary in [false, true] {
+        let mut harness = Harness::keeping(MIB_32);
+        harness.state.keep.primary = primary;
+        let mut owner = harness.app();
+        owner.ext_copy(SelectionTarget::Primary, "text/plain", b"selected");
+        harness.settle(&mut [&mut owner]);
+        harness.quit(owner);
+        let taken: Vec<SelectionTarget> = harness.state.keep.taken.iter().map(|(target, _)| *target).collect();
+        assert_eq!(taken, if primary { vec![SelectionTarget::Primary] } else { vec![] });
+        let mut reader = harness.app();
+        harness.focus(&mut reader);
+        reader.sync(&mut harness);
+        assert_eq!(reader.selection(Device::Primary).is_some(), primary);
+        if primary {
+            assert_eq!(reader.read(&mut harness, &mut [], Device::Primary, "text/plain"), b"selected");
+        }
+    }
+}
+
+#[test]
+fn a_data_control_owner_is_kept_too() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    owner.wlr_copy(SelectionTarget::Clipboard, "text/plain", b"from a tool");
+    harness.settle(&mut [&mut owner]);
+    harness.quit(owner);
+    assert_eq!(harness.paste("text/plain").as_deref(), Some(&b"from a tool"[..]));
+}
+
+#[test]
+fn an_x11_owner_that_goes_away_leaves_its_selection_to_skarn() {
+    let mut harness = Harness::keeping(MIB_32);
+    harness
+        .state
+        .keep
+        .x11
+        .insert("text/plain;charset=utf-8".into(), b"from X".to_vec());
+    harness.state.keep.x11.insert("image/png".into(), b"png".to_vec());
+    let mime_types = vec![
+        "text/plain;charset=utf-8".to_string(),
+        "image/png".to_string(),
+        "TARGETS".to_string(),
+    ];
+    let (dh, seat) = (harness.display.handle(), harness.seat.clone());
+    set_data_device_selection(&dh, &seat, mime_types.clone(), SkarnSelection::X11);
+    persist::x11_selection_changed(&mut harness.state, SelectionTarget::Clipboard, mime_types);
+    harness.settle(&mut []);
+    assert_eq!(harness.clipboard_state(), (true, false, true));
+    // The XWM says the owner is gone.
+    assert!(persist::x11_cleared(&mut harness.state, SelectionTarget::Clipboard));
+    harness.settle(&mut []);
+    let [(SelectionTarget::Clipboard, entries)] = &harness.state.keep.taken[..] else {
+        panic!("taken once");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(harness.paste("image/png").as_deref(), Some(&b"png"[..]));
+    assert_eq!(harness.paste("text/plain;charset=utf-8").as_deref(), Some(&b"from X"[..]));
+}
+
+#[test]
+fn an_x11_owner_whose_selection_was_not_kept_is_cleared_as_before() {
+    let mut harness = Harness::keeping(MIB_32);
+    // The X owner answers none of its types.
+    let mime_types = vec!["text/plain;charset=utf-8".to_string()];
+    let (dh, seat) = (harness.display.handle(), harness.seat.clone());
+    set_data_device_selection(&dh, &seat, mime_types.clone(), SkarnSelection::X11);
+    persist::x11_selection_changed(&mut harness.state, SelectionTarget::Clipboard, mime_types);
+    harness.settle(&mut []);
+    assert!(
+        !persist::x11_cleared(&mut harness.state, SelectionTarget::Clipboard),
+        "the caller clears it"
+    );
+    // A Wayland owner is no X owner.
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    owner.copy_all(&["text/plain"], b"wayland");
+    harness.settle(&mut [&mut owner]);
+    assert!(!persist::x11_cleared(&mut harness.state, SelectionTarget::Clipboard));
+    assert_eq!(harness.clipboard_state(), (true, false, true), "still the client's");
+}
+
+#[test]
+fn a_selection_replaced_by_skarn_forgets_the_old_copy() {
+    let mut harness = Harness::keeping(MIB_32);
+    let mut owner = harness.app();
+    harness.focus(&mut owner);
+    owner.copy_all(&["text/plain"], b"old");
+    harness.settle(&mut [&mut owner]);
+    persist::forget(&mut harness.state, SelectionTarget::Clipboard);
+    harness.own(SelectionTarget::Clipboard, OwnedSelection::text("from Skarn"));
+    harness.settle(&mut [&mut owner]);
+    harness.quit(owner);
+    assert!(harness.state.keep.taken.is_empty(), "the old owner no longer owns anything");
+    assert_eq!(harness.paste("text/plain").as_deref(), Some(&b"from Skarn"[..]));
+}
+
+/*
+ * What is read: the pure parts
+ */
+
+#[test]
+fn the_types_read_are_the_useful_ones_once_each() {
+    let types = |list: &[&str]| list.iter().map(|mime| mime.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        persist::choose_types(types(&[
+            "application/x-foo",
+            "TARGETS",
+            "text/plain",
+            "text/plain",
+            "image/png",
+            ""
+        ])),
+        types(&["text/plain", "image/png", "application/x-foo"])
+    );
+    assert!(persist::choose_types(types(&["text/plain", "X-KDE-PasswordManagerHint"])).is_empty());
+    let many: Vec<String> = (0..40).map(|n| format!("application/x-{n}")).collect();
+    assert_eq!(persist::choose_types(many).len(), persist::MAX_TYPES);
+}
+
+#[test]
+fn an_offer_is_kept_unless_it_is_a_secret_or_of_an_ignored_app() {
+    let plain = ["text/plain".to_string()];
+    let secret = ["text/plain".to_string(), "x-kde-passwordManagerHint".to_string()];
+    let ignore = ["org.keepassxc.KeePassXC".to_string()];
+    assert!(persist::persistable(&plain, None, &ignore));
+    assert!(persist::persistable(&plain, Some("firefox"), &ignore));
+    assert!(!persist::persistable(&plain, Some("ORG.KEEPASSXC.keepassxc"), &ignore));
+    assert!(!persist::persistable(&secret, Some("firefox"), &[]));
+}
+
+#[test]
+fn the_types_read_share_the_limit() {
+    let types = vec!["a/1".to_string(), "a/2".to_string(), "a/3".to_string()];
+    let mut collect = persist::Collect::new(types, 10);
+    assert!(collect.feed(0, b"1234"));
+    assert!(collect.feed(1, b"5678"));
+    assert!(!collect.feed(2, b"9ab"), "the third would make 11");
+    assert_eq!(collect.used(), 8);
+    // A type that went over is dropped for good, and frees its bytes.
+    assert!(collect.feed(0, b"56"));
+    assert!(!collect.feed(0, b"x"), "10 + 1");
+    assert_eq!(collect.used(), 4);
+    collect.end(1);
+    collect.fail(0);
+    assert_eq!(collect.pending(), 0);
+    let selection = collect.selection().expect("the second type");
+    assert_eq!(selection.mime_types(), ["a/2"]);
+    assert_eq!(&selection.bytes("a/2").unwrap()[..], b"5678");
+}
+
+#[test]
+fn types_still_read_and_empty_ones_are_left_out() {
+    let mut collect = persist::Collect::new(vec!["a/1".into(), "a/2".into(), "a/3".into()], 100);
+    collect.feed(0, b"done");
+    collect.end(0);
+    collect.feed(1, b"half");
+    collect.end(2);
+    assert_eq!(collect.pending(), 1);
+    let selection = collect.selection().unwrap();
+    assert_eq!(selection.mime_types(), ["a/1"]);
+    let mut empty = persist::Collect::new(vec!["a/1".into()], 100);
+    empty.end(0);
+    assert!(empty.selection().is_none());
 }

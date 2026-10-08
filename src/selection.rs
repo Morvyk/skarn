@@ -938,6 +938,7 @@ impl persist::PersistHost for Skarn {
         let kept = config.persist_max_mib > 0 && (target == SelectionTarget::Clipboard || config.persist_primary);
         kept.then(|| persist::Limits {
             max_bytes: (config.persist_max_mib as usize) << 20,
+            timeout: persist::READ_TIMEOUT,
         })
     }
 

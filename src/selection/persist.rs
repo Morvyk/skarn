@@ -70,10 +70,12 @@ pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 /// X targets that name no data: asking for them gets nothing worth keeping.
 const NON_DATA_TYPES: [&str; 6] = ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "DELETE", "INSERT_SELECTION"];
 
-/// What Skarn keeps of a selection: `max_bytes` for all its types together (and so for each).
+/// What Skarn keeps of a selection: `max_bytes` for all its types together (and so for each), and
+/// `timeout` to read them in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_bytes: usize,
+    pub timeout: Duration,
 }
 
 /// Who owns the selection being kept.
@@ -535,7 +537,7 @@ fn begin<D: PersistHost>(state: &mut D, target: SelectionTarget) {
             }
         }
     }
-    let timer = handle.insert_source(Timer::from_duration(READ_TIMEOUT), move |_, _, state: &mut D| {
+    let timer = handle.insert_source(Timer::from_duration(limits.timeout), move |_, _, state: &mut D| {
         timed_out(state, target, generation);
         TimeoutAction::Drop
     });
