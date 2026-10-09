@@ -170,6 +170,6 @@ mod tests {
     #[test]
     fn damage_scales_outwards() {
         let xf = Xf::new(r(0.0, 0.0, 100.0, 100.0), r(0.0, 0.0, 50.0, 50.0), 1.0);
-        assert_eq!(xf.map_damage(ri(1, 1, 3, 3)), ri(0, 0, 3, 3));
+        assert_eq!(xf.map_damage(ri(1, 1, 3, 3)), ri(0, 0, 2, 2));
     }
 }

@@ -662,7 +662,12 @@ impl Skarn {
             ui: Ui::default(),
             foreign,
             minimized: Vec::new(),
-            anim: crate::anim::Anim::new(crate::anim::AnimConfig::default()),
+            // The in-process harnesses read pixels the moment a window shows: they start without
+            // animations (the e2e config does the same, `SessionBuilder::animations` opts in).
+            anim: crate::anim::Anim::new(crate::anim::AnimConfig {
+                enabled: !cfg!(test),
+                ..crate::anim::AnimConfig::default()
+            }),
             last_titlebar_click: None,
             decoration_hover: None,
             interactive: None,

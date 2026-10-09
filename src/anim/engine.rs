@@ -106,6 +106,7 @@ impl Tween {
     }
 
     /// Where it is going.
+    #[allow(dead_code)] // the engine's own API; the state machines reach for `retarget` in tests
     pub fn target(&self) -> f64 {
         self.to
     }
@@ -114,6 +115,7 @@ impl Tween {
     /// the current value, so the value does not jump (an animation reversed halfway comes back
     /// from halfway). The time it takes is `duration` scaled by the part of the way left to
     /// cover (at least a fifth of it), so a reversal at 10 % is quick.
+    #[allow(dead_code)] // FrameAnim turns around from its own frame; this is the general form
     pub fn retarget(&mut self, now: Duration, to: f64, duration: Duration, curve: Curve) {
         let current = self.value(now);
         let span = (self.to - self.from).abs();

@@ -78,6 +78,7 @@ clock. The target is FP16 PQ/BT.2020 (`hdr`) or 8-bit sRGB (`sdr`).
 | `g-popup` | the desktop with a panel popup (shadow, rounded) whose hover row moves |
 | `h-worst` | eight overlapping windows, three translucent, all changing completely every frame |
 | `i-switcher` | the Alt+Tab switcher: 20 thumbnails and a card over the dimmed desktop, the selection moving |
+| `l-animated` | four windows with shadows, each drawn through an animation's map (scale, fade, slide, grow) every frame: 0.16 ms GPU p95 HDR, 0.08 SDR (docs/ANIMATIONS.md) |
 | `j-capture-a`, `j-capture-b` | scenarios a and b (b without blur) with a screen capture session copying every frame |
 
 ## Results

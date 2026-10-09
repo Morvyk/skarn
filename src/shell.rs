@@ -1699,8 +1699,14 @@ impl XdgShellHandler for Skarn {
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
+        let root = surface.get_parent_surface().map(|parent| smithay::wayland::compositor::get_parent(&parent).unwrap_or(parent));
+        let parent_window = root.and_then(|root| self.window_for_surface(&root));
+        let popup_surface = surface.wl_surface().clone();
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface)) {
             warn!("failed to track popup: {err}");
+        }
+        if let Some(parent) = parent_window {
+            self.anim_popup_opened(&popup_surface, &parent);
         }
     }
 

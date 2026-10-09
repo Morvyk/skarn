@@ -316,6 +316,7 @@ impl Skarn {
             Action::CloseWindow { id: Some(id) } => {
                 ActionStart::Done(self.target_window(Some(id), "close-window").map(|window| {
                     info!("closing a window, requested by {origin}");
+                    self.anim_close_requested(&window);
                     win::send_close(&window);
                     self.reply_window(&window)
                 }))
@@ -562,6 +563,7 @@ impl Skarn {
         match focus {
             Some(KeyboardFocusTarget::Window(window)) => {
                 info!("closing the focused window");
+                self.anim_close_requested(&window);
                 crate::window::send_close(&window);
                 ActionStart::Done(Ok(self.reply_window(&window)))
             }

@@ -705,7 +705,10 @@ impl ForeignToplevelManagementHandler for Skarn {
         debug!(identifier = &**identifier, ?request, "wlr foreign toplevel request");
         match request {
             FtmRequest::Activate => self.activate_window(&window, ActivationSource::Ftm),
-            FtmRequest::Close => win::send_close(&window),
+            FtmRequest::Close => {
+                self.anim_close_requested(&window);
+                win::send_close(&window)
+            }
             FtmRequest::SetMaximized(true) => self.maximize_window(&window),
             FtmRequest::SetMaximized(false) => self.unmaximize_window(&window),
             FtmRequest::SetMinimized(true) => {

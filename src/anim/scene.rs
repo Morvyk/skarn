@@ -3,6 +3,7 @@
 use std::{rc::Rc, time::Duration};
 
 use smithay::{
+    backend::renderer::element::Element,
     desktop::Window,
     output::Output,
     utils::{Logical, Point, Scale},
@@ -48,7 +49,11 @@ impl<'a> AnimScene<'a> {
     ) -> Vec<SkarnRenderElement> {
         let width = f64::from(width) * scale.x;
         let origin = (f64::from(origin.x), f64::from(origin.y));
-        match self.anim.window_xf(window, &output.name(), self.now, frame, origin, scale.x, width) {
+        let xf = self.anim.window_xf(window, &output.name(), self.now, frame, origin, scale.x, width);
+        if xf.is_none() {
+            return self.fade_popups(group);
+        }
+        match xf {
             Some(xf) => group
                 .into_iter()
                 .filter(|element| !matches!(element, SkarnRenderElement::Backdrop(_)))
@@ -56,6 +61,22 @@ impl<'a> AnimScene<'a> {
                 .collect(),
             None => group,
         }
+    }
+
+    /// `group` with the popups that are still fading in drawn at their opacity.
+    fn fade_popups(&self, group: Vec<SkarnRenderElement>) -> Vec<SkarnRenderElement> {
+        let none = smithay::utils::Rectangle::default();
+        group
+            .into_iter()
+            .map(|element| match self.anim.popup_alpha(element.id(), self.now) {
+                Some(alpha) => SkarnRenderElement::Animated(AnimatedElement::new(
+                    Rc::new(element),
+                    crate::render::Xf::fade(none, alpha),
+                    self.frame,
+                )),
+                None => element,
+            })
+            .collect()
     }
 
     /// The groups of the ghosts on `output`, front to back, each with the window it was.

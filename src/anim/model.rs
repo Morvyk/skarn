@@ -161,6 +161,7 @@ impl FrameAnim {
     }
 
     /// When the animation certainly is over, whatever the client does.
+    #[allow(dead_code)] // read by the tests of the hard timeout
     pub fn deadline(&self) -> Duration {
         self.tween.end() + CLIENT_GRACE
     }

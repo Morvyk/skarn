@@ -162,23 +162,75 @@ impl Skarn {
             return;
         }
         if win::is_override_redirect(window) || window.geometry().size.is_empty() {
+            tracing::debug!(target: "skarn::anim", "no close animation: the window has no geometry");
             return;
         }
         if !self.space.elements().any(|shown| shown == window) {
+            tracing::debug!(target: "skarn::anim", "no close animation: the window is not on screen");
+            return;
+        }
+        let Some(output) = self.anim_output_of(window) else {
+            tracing::debug!(target: "skarn::anim", "no close animation: no output");
+            return;
+        };
+        let covering = crate::shell::fullscreen_window(&output).as_ref() == Some(window);
+        let now = self.anim_now();
+        let built = self.anim_build_ghost(window, &output);
+        // A client that left without destroying its surface first: the picture from when it was
+        // asked to close.
+        let built = built.or_else(|| {
+            let kept = self.anim.take_closing(window, now)?;
+            Some((kept.elements, kept.frame, kept.scale))
+        });
+        let Some((elements, frame, scale)) = built else {
+            tracing::debug!(target: "skarn::anim", "no close animation: the window cannot be drawn");
+            return;
+        };
+        if self
+            .anim
+            .window_closed(window.clone(), &output.name(), scale, elements, frame, covering, now)
+        {
+            self.schedule_repaint_output(&output);
+        }
+    }
+
+    /// A window was asked to close (`xdg_toplevel.close`): its picture is kept, in case the
+    /// client goes away in a way that leaves nothing to draw.
+    pub(crate) fn anim_close_requested(&mut self, window: &Window) {
+        if self.anim.timing(Kind::Close).is_none() || win::is_override_redirect(window) {
             return;
         }
         let Some(output) = self.anim_output_of(window) else {
             return;
         };
-        let covering = crate::shell::fullscreen_window(&output).as_ref() == Some(window);
         let Some((elements, frame, scale)) = self.anim_build_ghost(window, &output) else {
             return;
         };
         let now = self.anim_now();
-        if self
-            .anim
-            .window_closed(window.clone(), &output.name(), scale, elements, frame, covering, now)
-        {
+        self.anim.stash_closing(
+            Pending {
+                window: window.clone(),
+                output: output.name(),
+                scale,
+                elements,
+                frame,
+                offset: 0.0,
+            },
+            now,
+        );
+    }
+
+    /// A popup of `parent` was created: it fades in.
+    pub(crate) fn anim_popup_opened(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, parent: &Window) {
+        if self.anim.timing(Kind::Popup).is_none() {
+            return;
+        }
+        let Some(output) = self.anim_output_of(parent) else {
+            return;
+        };
+        let id = smithay::backend::renderer::element::Id::from_wayland_resource(surface);
+        let now = self.anim_now();
+        if self.anim.popup_opened(id, &output.name(), now) {
             self.schedule_repaint_output(&output);
         }
     }

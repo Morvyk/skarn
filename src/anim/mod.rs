@@ -35,7 +35,7 @@ mod scene;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use smithay::desktop::Window;
+use smithay::{backend::renderer::element::Id, desktop::Window};
 
 pub use self::{
     config::{AnimConfig, Kind},
@@ -52,6 +52,9 @@ pub type GhostElements = Vec<Rc<SkarnRenderElement>>;
 /// The most ghosts at once; the oldest give way. A ghost holds the buffers of its window's
 /// surfaces, so this caps the memory animations can hold.
 pub const MAX_GHOSTS: usize = 48;
+
+/// How long the picture of a window that was asked to close is kept for its closing animation.
+pub const CLOSING_KEPT: Duration = Duration::from_secs(3);
 
 /// What a window being on screen is doing.
 #[derive(Clone, Debug)]
@@ -148,7 +151,12 @@ pub struct Anim<W = Window, G = GhostElements> {
     live: Vec<Live<W>>,
     ghosts: Vec<Ghost<W, G>>,
     slides: Vec<Slide>,
+    /// Popups fading in, by the id of their surface's elements.
+    popups: Vec<(Id, String, Tween)>,
     pending: Vec<Pending<W, G>>,
+    /// Pictures of windows that were asked to close, with when: a client that goes away without
+    /// destroying its surface first has nothing left to draw by the time it is gone.
+    closing: Vec<(Duration, Pending<W, G>)>,
     /// The direction the user asked a workspace switch for, while one is applied.
     hint: Option<i32>,
     stats: Cell<Stats>,
@@ -179,7 +187,9 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
             live: Vec::new(),
             ghosts: Vec::new(),
             slides: Vec::new(),
+            popups: Vec::new(),
             pending: Vec::new(),
+            closing: Vec::new(),
             hint: None,
             stats: Cell::new(Stats::default()),
             frame: Cell::new(0),
@@ -205,12 +215,14 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
 
     /// Ends every animation where it stands (the final state shows from the next frame).
     pub fn clear(&mut self) {
-        let ended = self.live.len() + self.ghosts.len() + self.slides.len();
+        let ended = self.count();
         self.bump_finished(ended as u64);
         self.live.clear();
         self.ghosts.clear();
         self.slides.clear();
+        self.popups.clear();
         self.pending.clear();
+        self.closing.clear();
     }
 
     /// How long and how `kind` animates now, `None` for instant.
@@ -236,7 +248,7 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
 
     /// Whether anything is animating.
     pub fn is_active(&self) -> bool {
-        !(self.live.is_empty() && self.ghosts.is_empty() && self.slides.is_empty())
+        self.count() > 0
     }
 
     /// Whether anything animating is on `output`: the pacing keeps drawing frames for it.
@@ -244,11 +256,12 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         self.live.iter().any(|live| live.output == output)
             || self.ghosts.iter().any(|ghost| ghost.output == output)
             || self.slides.iter().any(|slide| slide.output == output)
+            || self.popups.iter().any(|(_, popup_output, _)| popup_output == output)
     }
 
     /// How many animations run (windows, ghosts and slides).
     pub fn count(&self) -> usize {
-        self.live.len() + self.ghosts.len() + self.slides.len()
+        self.live.len() + self.ghosts.len() + self.slides.len() + self.popups.len()
     }
 
     /// How many ghosts are held.
@@ -280,6 +293,25 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
             },
         });
         true
+    }
+
+    /// A popup whose surface's elements are `id` appeared on `output`: it fades in.
+    pub fn popup_opened(&mut self, id: Id, output: &str, now: Duration) -> bool {
+        let Some((duration, curve)) = self.timing(Kind::Popup) else {
+            return false;
+        };
+        self.bump_started();
+        self.popups.push((id, output.to_owned(), Tween::new(0.0, 1.0, now, duration, curve)));
+        if self.popups.len() > 64 {
+            self.popups.remove(0);
+        }
+        true
+    }
+
+    /// The opacity of the popup `id` at `now`, while it fades in.
+    pub fn popup_alpha(&self, id: &Id, now: Duration) -> Option<f32> {
+        let (_, _, tween) = self.popups.iter().find(|(popup, _, _)| popup == id)?;
+        (!tween.finished(now)).then(|| tween.value(now).clamp(0.0, 1.0) as f32)
     }
 
     /// `window`, back from its panel button `button` (global logical pixels).
@@ -402,6 +434,22 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         self.pending.push(pending);
     }
 
+    /// Keeps the picture of `pending.window`, which was asked to close, for [`Anim::take_closing`].
+    pub fn stash_closing(&mut self, pending: Pending<W, G>, now: Duration) {
+        self.closing.retain(|(_, kept)| kept.window != pending.window);
+        self.closing.push((now, pending));
+        if self.closing.len() > 8 {
+            self.closing.remove(0);
+        }
+    }
+
+    /// The picture stashed for `window`, if one was kept no more than [`CLOSING_KEPT`] ago.
+    pub fn take_closing(&mut self, window: &W, now: Duration) -> Option<Pending<W, G>> {
+        let at = self.closing.iter().position(|(_, kept)| kept.window == *window)?;
+        let (since, pending) = self.closing.remove(at);
+        (now.saturating_sub(since) <= CLOSING_KEPT).then_some(pending)
+    }
+
     /// Forgets what was stashed (a switch that does not slide).
     pub fn discard_pending(&mut self) {
         self.pending.clear();
@@ -455,6 +503,7 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         self.live.retain(|live| live.output != output);
         self.ghosts.retain(|ghost| ghost.output != output);
         self.slides.retain(|slide| slide.output != output);
+        self.popups.retain(|(_, popup_output, _)| popup_output != output);
         self.pending.retain(|pending| pending.output != output);
         self.bump_finished((before - self.count()) as u64);
     }
@@ -479,7 +528,9 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
             },
         });
         self.ghosts.retain(|ghost| now < ghost.end());
+        self.closing.retain(|(since, _)| now.saturating_sub(*since) <= CLOSING_KEPT);
         self.slides.retain(|slide| !slide.tween.finished(now));
+        self.popups.retain(|(_, _, tween)| !tween.finished(now));
         let ended = before - self.count();
         self.bump_finished(ended as u64);
         ended > 0
@@ -510,6 +561,7 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
     /// `frame` is the window's frame as the layout has it now (global logical pixels, the
     /// decoration included) and `origin` the output's corner in the same space. The result is in
     /// output-local physical pixels at `scale`; `width` is the output's width in them.
+    #[allow(clippy::too_many_arguments)]
     pub fn window_xf(&self, window: &W, output: &str, now: Duration, frame: Rect, origin: (f64, f64), scale: f64, width: f64) -> Option<Xf> {
         let mut dst = frame;
         let mut alpha = 1.0;

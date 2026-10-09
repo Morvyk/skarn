@@ -96,8 +96,10 @@ fn turning_animations_off_mid_flight_ends_them_all() {
     assert!(!anim.has_pending("A"));
     // Nothing to cut: no redraw asked.
     assert!(!anim.set_config(AnimConfig::default()));
-    let mut slower = AnimConfig::default();
-    slower.speed = 0.5;
+    let slower = AnimConfig {
+        speed: 0.5,
+        ..AnimConfig::default()
+    };
     anim.window_opened(1, "A", false, ms(0));
     assert!(!anim.set_config(slower), "a changed speed lets the running ones finish");
     assert!(anim.is_active());
