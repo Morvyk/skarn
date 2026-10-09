@@ -124,7 +124,7 @@ impl Skarn {
             .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface));
         let was_inhibited = self.shortcuts_inhibited();
         self.shortcuts_inhibit.set_active(wanted);
-        if was_inhibited != self.shortcuts_inhibited() { self.release_binds.clear(); }
+        if was_inhibited != self.shortcuts_inhibited() { self.release_binds.clear(); self.tap_bind = None; }
     }
 
     /// `toggle-shortcuts-inhibit`: the focused surface's inhibitor is suspended, so that Skarn's

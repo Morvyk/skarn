@@ -212,7 +212,7 @@ impl TestState {
                 self.portal.grabs.release(keycode, self.now);
             }
             Some(
-                KeyAction::ReleaseBind(_) | KeyAction::Bind(_)
+                KeyAction::ReleaseBind(_) | KeyAction::TapBind(_) | KeyAction::Bind(_)
                 | KeyAction::RepeatBind(_)
                 | KeyAction::VtSwitch(_)
                 | KeyAction::Swallowed

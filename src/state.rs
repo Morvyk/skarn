@@ -346,6 +346,9 @@ pub struct Skarn {
     /// Key codes whose press was intercepted by a binding; the matching release is swallowed too.
     pub suppressed_keys: Vec<Keycode>,
     pub release_binds: Vec<(Keycode, crate::config::Action, crate::input::InputSource, crate::input::RepeatScope)>,
+    /// The binding on a modifier key alone whose key is down: it runs when the key comes up,
+    /// unless another key or a button goes down first ([`crate::input::KeyAction::TapBind`]).
+    pub tap_bind: Option<(Keycode, crate::config::Action, crate::input::InputSource, crate::input::RepeatScope)>,
     /// The drag-and-drop icon surface while a drag is in progress.
     pub dnd_icon: Option<DndIcon>,
 
@@ -643,6 +646,7 @@ impl Skarn {
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
             release_binds: Vec::new(),
+            tap_bind: None,
             dnd_icon: None,
             backend,
             config,

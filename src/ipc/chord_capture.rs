@@ -17,6 +17,9 @@ pub(crate) struct Capture {
     pub owner: ConnId,
     job: JobId,
     timer: smithay::reexports::calloop::RegistrationToken,
+    /// The modifier key pressed last with no other key since: released first, it is the chord
+    /// on its own (`Super_L`, a launcher that opens on Super).
+    lone: Option<smithay::input::keyboard::Keycode>,
 }
 
 fn modifiers(mods: &ModifiersState) -> String {
@@ -62,6 +65,25 @@ fn key_result(key: &UiKey) -> Option<CaptureChordReply> {
         },
     };
     Some(reply)
+}
+
+/// The chord of a modifier key released on its own (`key` is its release): the key, with the
+/// other modifiers still held (`Ctrl+Super_L`), or `None` when it is no modifier key a bind
+/// can be on.
+fn lone_modifier(key: &UiKey) -> Option<String> {
+    let sym = key
+        .raw_latin
+        .filter(|sym| sym.is_modifier_key())
+        .unwrap_or(key.modified);
+    crate::ipc::binds::modifier_key(sym)?;
+    let chord = Chord {
+        logo: key.mods.logo,
+        ctrl: key.mods.ctrl,
+        alt: key.mods.alt,
+        shift: key.mods.shift,
+        keysym: sym,
+    };
+    Some(crate::ipc::binds::normalise(chord).canonical())
 }
 
 impl Skarn {
@@ -110,7 +132,13 @@ impl Skarn {
             };
         self.bind_repeat.stop();
         self.release_binds.clear();
-        self.ipc.chord_capture = Some(Capture { owner, job, timer });
+        self.tap_bind = None;
+        self.ipc.chord_capture = Some(Capture {
+            owner,
+            job,
+            timer,
+            lone: None,
+        });
         let mods = self
             .seat
             .get_keyboard()
@@ -146,6 +174,23 @@ impl Skarn {
         if state == KeyState::Pressed {
             if let Some(reply) = key_result(key) {
                 self.finish_chord_capture(reply);
+                return;
+            }
+            // A modifier went down: it is the chord itself if it comes up before any other key.
+            if let Some(capture) = self.ipc.chord_capture.as_mut() {
+                capture.lone = Some(key.keycode);
+            }
+        } else if self
+            .ipc
+            .chord_capture
+            .as_ref()
+            .is_some_and(|capture| capture.lone == Some(key.keycode))
+        {
+            if let Some(chord) = lone_modifier(key) {
+                self.finish_chord_capture(CaptureChordReply {
+                    chord: Some(chord),
+                    ..Default::default()
+                });
                 return;
             }
         }
@@ -198,6 +243,36 @@ impl Skarn {
 mod tests {
     use super::*;
     use smithay::input::keyboard::{Keycode, Keysym};
+    #[test]
+    fn a_modifier_released_alone_is_its_own_chord() {
+        let key = |sym: Keysym, mods: ModifiersState| UiKey {
+            keycode: Keycode::from(133u32),
+            modified: sym,
+            raw_latin: Some(sym),
+            mods,
+            text: None,
+        };
+        // Released: xkb no longer counts it, whatever the state says.
+        assert_eq!(
+            lone_modifier(&key(Keysym::Super_L, ModifiersState::default())).as_deref(),
+            Some("Super_L")
+        );
+        let held = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert_eq!(lone_modifier(&key(Keysym::Super_R, held)).as_deref(), Some("Super_R"));
+        let ctrl = ModifiersState {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            lone_modifier(&key(Keysym::Super_L, ctrl)).as_deref(),
+            Some("Ctrl+Super_L")
+        );
+        assert_eq!(lone_modifier(&key(Keysym::a, ctrl)), None);
+    }
+
     #[test]
     fn captured_chords_use_the_binding_vocabulary() {
         let mut key = UiKey {

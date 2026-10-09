@@ -321,6 +321,11 @@ binding repeat while held, fire while the session is locked, or fire while an ap
 shortcuts. Unknown keys inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors,
 as are the IPC's input actions (`key`, `type`, …).
 
+A modifier key on its own (`Super_L`, `Super_R`, `Control_R`, …) is a **tap**: `"Super_L" = {
+panel-toggle = "launcher" }` runs when Super comes up with no other key or button pressed while it
+was held, so `Super+1` and `Super`+drag keep working. The modifier itself is not swallowed. In
+Skarn Settings, tap the key on its own while a hotkey is being recorded.
+
 **With `[general] panel = true`** these are added after the set above and before `[binds]`
 (`--check-config` notes a `[binds]` entry over one): `Super+Space` the launcher, `Super+C` the
 clipboard manager, `Super+L` lock, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,

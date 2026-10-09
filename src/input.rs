@@ -171,6 +171,9 @@ pub enum KeyAction {
     RepeatBind(Action),
     /// A release-triggered binding latches its action without running it yet.
     ReleaseBind(Action),
+    /// A binding on a modifier key alone (`Super_L`): the key goes on to the client, and the
+    /// action runs when it comes up, unless another key or a button went down meanwhile.
+    TapBind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
     /// A key pressed while one of Skarn's dialogs is up: it goes to the dialog.
@@ -242,6 +245,7 @@ pub fn key_action(
 
 /// What a matching binding asks for: its action, repeated while held if it says so.
 fn fired(bind: &Keybind) -> KeyAction {
+    if bind.chord().is_tap() { return KeyAction::TapBind(bind.action.clone()); }
     if bind.on_release { return KeyAction::ReleaseBind(bind.action.clone()); }
     match bind.repeat {
         true => KeyAction::RepeatBind(bind.action.clone()),
@@ -779,6 +783,12 @@ impl Skarn {
                     observed = Some(action);
                     FilterResult::Forward
                 }
+                // A tap's modifier reaches the client like any modifier: it must know it is held.
+                Some(action @ KeyAction::TapBind(_)) => {
+                    suppressed.retain(|code| *code != keycode);
+                    observed = Some(action);
+                    FilterResult::Forward
+                }
                 Some(action) => FilterResult::Intercept(action),
                 None => FilterResult::Forward,
             }
@@ -788,6 +798,22 @@ impl Skarn {
         if let Some(key) = captured { self.capture_chord_key(&key, key_state); }
         let held = self.release_binds.iter().position(|(code, _, owner, _)| *code == keycode && *owner == source)
             .map(|index| self.release_binds.remove(index));
+        // A tap runs when its own key comes up; any other key going down meanwhile makes it a
+        // modifier of a chord (Super+1) instead.
+        match key_state {
+            KeyState::Pressed => {
+                if self.tap_bind.as_ref().is_some_and(|(code, ..)| *code != keycode) {
+                    self.tap_bind = None;
+                }
+            }
+            KeyState::Released => {
+                if let Some((_, action, owner, scope)) =
+                    self.tap_bind.take_if(|(code, _, owner, _)| *code == keycode && *owner == source)
+                {
+                    if scope == self.repeat_scope() { self.run_bind(&action, owner); }
+                }
+            }
+        }
         if key_state == KeyState::Released {
             if let Some((_, action, owner, scope)) = held {
                 if scope == self.repeat_scope() { self.run_bind(&action, owner); }
@@ -801,6 +827,7 @@ impl Skarn {
 
         match action {
             Some(KeyAction::ReleaseBind(action)) => self.release_binds.push((keycode, action, source, self.repeat_scope())),
+            Some(KeyAction::TapBind(action)) => self.tap_bind = Some((keycode, action, source, self.repeat_scope())),
             Some(KeyAction::Bind(action)) => self.run_bind(&action, source),
             // The switcher's chords step it while it is up (`passes_modal`): the first one opens it,
             // and the repeat that walks the windows while Tab is held is armed once it is.
@@ -1245,6 +1272,10 @@ impl Skarn {
         };
         if !deliver {
             return;
+        }
+        // A button pressed while a tap's modifier is held (Super+drag) makes it a chord.
+        if state == ButtonState::Pressed {
+            self.tap_bind = None;
         }
         if source == InputSource::Physical && self.capture_chord_button(button, state) {
             self.finish_seat_input();

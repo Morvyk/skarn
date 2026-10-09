@@ -299,6 +299,9 @@ vrr = "auto"
 #   on = "release"        fire once on key release (default "press"; incompatible with repeat)
 #   when-inhibited = true  also fire while an application inhibits shortcuts
 # A string action takes flags through its table form: { exit = {}, when-locked = true }.
+# A modifier key on its own is a tap: "Super_L" = { panel-toggle = "launcher" } opens the
+# launcher when Super comes up with nothing else pressed while it was held, so Super+1
+# and Super+drag still work. The key itself still reaches the application.
 #
 # Actions (see docs/IPC.md for the full list and their arguments):
 #   "exit"                      quit the compositor

@@ -701,6 +701,46 @@ fn a_synthetic_key_fires_binds_only_when_asked() {
 }
 
 #[test]
+fn a_bind_on_super_alone_fires_on_a_tap_but_not_under_a_chord() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let config = crate::config::parse("[general]\ndefault_binds = false\n[binds]\n\"Super_L\" = \"exit\"\n").unwrap();
+    (harness.state.binds, harness.state.switcher_binds) = compile_all_binds(&config);
+    const KEY_1: u32 = 10;
+    let tap = |harness: &mut Harness, between: &dyn Fn(&mut Harness)| {
+        harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+        between(harness);
+        harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    };
+
+    // Super+1: Super is the modifier of a chord, not a tap.
+    tap(&mut harness, &|harness| {
+        harness.key(KEY_1, KeyState::Pressed, InputSource::Physical, true);
+        harness.key(KEY_1, KeyState::Released, InputSource::Physical, true);
+    });
+    assert!(harness.state.running, "Super+1 is no tap");
+    // Super with a click (a Super+drag): no tap either.
+    tap(&mut harness, &|harness| {
+        harness
+            .state
+            .pointer_button(BTN_LEFT, ButtonState::Pressed, 1, InputSource::Physical);
+        harness
+            .state
+            .pointer_button(BTN_LEFT, ButtonState::Released, 2, InputSource::Physical);
+    });
+    assert!(harness.state.running, "Super+click is no tap");
+    // Its press and release reached the client: nothing is left swallowed.
+    assert!(harness.state.suppressed_keys.is_empty());
+
+    // Super alone: the bind runs when it comes up.
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+    assert!(harness.state.running, "a tap runs on the release, not the press");
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    assert!(!harness.state.running, "the Super_L bind ran");
+}
+
+#[test]
 fn a_warp_lands_exactly_across_outputs_stacked_vertically() {
     let Some(mut harness) = Harness::new() else {
         return;

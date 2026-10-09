@@ -588,12 +588,29 @@ impl Chord {
     /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts. A keypad key
     /// matches both ways too: `KP_End` is its keysym without modifiers, `KP_1` the one Num Lock
     /// gives it, so `Ctrl+KP_End` fires whatever Num Lock says and `Ctrl+KP_1` only with it on.
+    ///
+    /// A modifier key (`Super_L`) leaves its own modifier out of the comparison: xkb counts Super
+    /// as held while Super_L goes down, and `Super_L` and `Super+Super_L` are one chord.
     pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
-        mods.logo == self.logo
-            && mods.shift == self.shift
-            && mods.ctrl == self.ctrl
-            && mods.alt == self.alt
-            && (raw_latin_sym == Some(self.keysym) || keysym_to_lower(modified_sym) == self.keysym)
+        let (mut mods, chord) = (*mods, crate::ipc::binds::normalise(*self));
+        match crate::ipc::binds::modifier_key(self.keysym) {
+            Some(crate::ipc::binds::OwnModifier::Logo) => mods.logo = false,
+            Some(crate::ipc::binds::OwnModifier::Ctrl) => mods.ctrl = false,
+            Some(crate::ipc::binds::OwnModifier::Alt) => mods.alt = false,
+            Some(crate::ipc::binds::OwnModifier::Shift) => mods.shift = false,
+            Some(crate::ipc::binds::OwnModifier::None) | None => {}
+        }
+        mods.logo == chord.logo
+            && mods.shift == chord.shift
+            && mods.ctrl == chord.ctrl
+            && mods.alt == chord.alt
+            && (raw_latin_sym == Some(chord.keysym) || keysym_to_lower(modified_sym) == chord.keysym)
+    }
+
+    /// Whether the chord's key is a modifier key (`Super_L`): its binding is a tap, which runs
+    /// when the key comes up with no other key or button pressed while it was held.
+    pub fn is_tap(&self) -> bool {
+        crate::ipc::binds::modifier_key(self.keysym).is_some()
     }
 
     /// The canonical spelling: the modifiers in the order Super, Ctrl, Alt, Shift, then the xkb

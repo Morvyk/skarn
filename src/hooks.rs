@@ -248,6 +248,7 @@ impl Skarn {
     pub fn on_lock_changed(&mut self, locked: bool) {
         self.cancel_chord_capture("lock state changed");
         self.release_binds.clear();
+        self.tap_bind = None;
         self.synthetic_lock_changed(locked);
         self.ipc_session_changed();
         if locked {
@@ -266,6 +267,7 @@ impl Skarn {
     pub fn on_modal_changed(&mut self, modal: bool) {
         self.cancel_chord_capture("dialog state changed");
         self.release_binds.clear();
+        self.tap_bind = None;
         self.synthetic_refresh();
         self.ipc_modal_changed();
         self.panel_host_modal_changed(modal);
@@ -344,6 +346,7 @@ impl Skarn {
     /// with `result` saying whether it was applied or why not (the previous config then stays).
     pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
         self.release_binds.clear();
+        self.tap_bind = None;
         self.cancel_chord_capture("configuration reloaded");
         self.ipc_config_reloaded(result);
         self.effects_client_config_changed();
