@@ -161,10 +161,10 @@ scenario! {
 }
 
 scenario! {
-    /// FL-4: a maximised window ends above the bar and its gap, and follows `margin` on a reload.
+    /// FL-4: with `reactive_maximized = false` a maximised window ends above the bar and its gap (by default the bar goes flush, see panel_reactive.rs).
     fn fl4_a_maximised_window_stops_above_the_gap() -> Result<(), Skip> {
         gate()?;
-        let s = SessionBuilder::new().panel().floating_bar().start()?;
+        let s = SessionBuilder::new().panel().floating_bar().config("[panel]\nreactive_maximized = false\n").start()?;
         let logical = output(&s).logical;
         let _tall = s.solid_window_with("tall", [255, 0, 0], &["--maximized"]);
         let tall = s.wait_window(|w| w.app_id == "tall" && w.maximized && w.visible);
