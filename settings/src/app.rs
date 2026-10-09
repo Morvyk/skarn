@@ -31,7 +31,6 @@ pub enum Message {
     OutputEdit(String, usize, String),
     OutputReset(String, usize),
     OutputName(String),
-    AdvancedHdr,
     OutputPosition(String, usize, String),
     CommitPosition(String),
     OutputAdd,
@@ -84,7 +83,6 @@ pub struct App {
     pub live: Option<crate::live::Snapshot>,
     pub connection_notice: String,
     pub output_name: String,
-    pub advanced_hdr: bool,
     pub trial: Option<Trial>,
     refreshing: bool,
     refresh_again: bool,
@@ -131,7 +129,6 @@ impl App {
             live: None,
             connection_notice: "Not connected — editing the file only".into(),
             output_name: String::new(),
-            advanced_hdr: false,
             trial: None,
             refreshing: false,
             refresh_again: false,
@@ -163,7 +160,6 @@ impl App {
             }
             Message::Control(edit) => return crate::controls::update(self, edit),
             Message::Hotkey(edit) => return crate::hotkey_view::update(self, edit),
-            Message::AdvancedHdr => self.advanced_hdr = !self.advanced_hdr,
             Message::OutputPosition(name, axis, value) if !self.saving => {
                 let Some((index, _)) =
                     crate::output_editor::fields().find(|(_, f)| f.path[2] == "position")

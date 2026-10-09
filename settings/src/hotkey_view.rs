@@ -236,7 +236,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         text_input("Filter chord, action or description…", &editor.filter)
             .on_input(|v| message(Edit::Filter(v)))
             .id("hotkey-filter"),
-        button("+ Add hotkey").on_press(message(Edit::Open(None)))
+        button("+ Add hotkey")
+            .style(button::primary)
+            .on_press(message(Edit::Open(None)))
     ]
     .spacing(8)]
     .spacing(16);
@@ -291,67 +293,74 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(8),
         );
     }
+    let mut list = Vec::new();
     for bind in rows(app)
         .into_iter()
         .filter(|row| row.matches(&editor.filter) && row.matches(&app.model.search))
     {
-        let mut line = row![column![
-            text(bind.description.clone()).size(16),
-            text(bind.origin.clone()).size(12)
-        ]
-        .width(Fill)]
-        .spacing(12);
         let flags = match &bind.value {
-            BindValue::Bind { flags, .. } => format!(
-                "{}{}{}{}",
-                if flags.on_release {
-                    "release "
-                } else {
-                    "press "
-                },
-                if flags.repeat { "repeat " } else { "" },
-                if flags.when_locked {
-                    "when locked "
-                } else {
-                    ""
-                },
-                if flags.when_inhibited {
-                    "when inhibited"
-                } else {
-                    ""
-                }
-            ),
+            BindValue::Bind { flags, .. } => [
+                (flags.on_release, "on release"),
+                (flags.repeat, "repeats"),
+                (flags.when_locked, "when locked"),
+                (flags.when_inhibited, "when inhibited"),
+            ]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, label)| *label)
+            .collect::<Vec<_>>()
+            .join(", "),
             _ => String::new(),
         };
-        let details = row![
-            button(text(bind.chord.clone()))
-                .on_press_maybe(
-                    bind.editable()
-                        .then(|| message(Edit::Open(Some(bind.clone()))))
-                )
-                .width(200),
-            column![text(bind.action_name().to_owned()), text(flags).size(12)].width(Fill)
-        ]
-        .spacing(12);
+        let mut subtitle = format!("{} · {}", bind.origin, bind.action_name());
+        if lone_modifier(&bind.chord) {
+            subtitle = format!("{subtitle} · tapped on its own");
+        }
+        if !flags.is_empty() {
+            subtitle = format!("{subtitle} · {flags}");
+        }
+        let chord = button(text(bind.chord.clone()).size(14))
+            .style(button::secondary)
+            .on_press_maybe(
+                bind.editable()
+                    .then(|| message(Edit::Open(Some(bind.clone())))),
+            )
+            .width(180);
+        let mut actions = row![].spacing(2).align_y(iced::Alignment::Center);
         if bind.editable() {
             if bind.origin.starts_with("Yours") || bind.switcher.is_some() {
-                line = line
-                    .push(button("Restore default").on_press(message(Edit::Restore(bind.clone()))));
+                actions = actions.push(crate::style::quiet(
+                    "Restore default",
+                    message(Edit::Restore(bind.clone())),
+                ));
             }
-            line = line.push(
-                button(if bind.switcher.is_some() {
+            actions = actions.push(crate::style::quiet(
+                if bind.switcher.is_some() {
                     "Settings"
                 } else {
                     "Remove"
-                })
-                .on_press(message(Edit::Remove(bind))),
-            );
+                },
+                message(Edit::Remove(bind.clone())),
+            ));
         }
-        content = content.push(
-            container(column![line, details].spacing(8))
-                .padding(12)
-                .style(container::bordered_box),
+        list.push(
+            row![
+                column![
+                    text(bind.description.clone()),
+                    crate::style::subtle(subtitle)
+                ]
+                .spacing(2)
+                .width(Fill),
+                chord,
+                container(actions).width(170).align_x(iced::Alignment::End)
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center)
+            .into(),
         );
+    }
+    if !list.is_empty() {
+        content = content.push(crate::style::group(list));
     }
     content.into()
 }
@@ -378,7 +387,7 @@ fn edit_form<'a>(app: &'a App, draft: &'a Draft) -> Element<'a, Message> {
     ]
     .spacing(10);
     if editor.capture.is_some() {
-        content = content.push(row![text(format!("Press the keys… {}{}", editor.capture_modifiers, if editor.capture_modifiers.is_empty() { "" } else { "+…" })).size(20), button("Cancel capture").on_press(message(Edit::CancelCapture))].spacing(8))
+        content = content.push(row![column![text(format!("Press the keys… {}{}", editor.capture_modifiers, if editor.capture_modifiers.is_empty() { "" } else { "+…" })).size(18), crate::style::subtle("A modifier tapped on its own (Super) is a shortcut too: it runs when the key comes up.")].spacing(2), button("Cancel capture").on_press(message(Edit::CancelCapture))].spacing(8))
             .push(text("Esc cancels. Backspace/Delete clears. Mouse chords need a modifier; capture expires after ten seconds.").size(13));
     }
     if draft
@@ -512,6 +521,22 @@ fn edit_form<'a>(app: &'a App, draft: &'a Draft) -> Element<'a, Message> {
         )
         .padding(16)
         .into()
+}
+
+/// Whether `chord` is a modifier key alone (`Super_L`), which the compositor runs as a tap.
+fn lone_modifier(chord: &str) -> bool {
+    let key = chord.rsplit('+').next().unwrap_or(chord);
+    matches!(
+        key,
+        "Super_L"
+            | "Super_R"
+            | "Control_L"
+            | "Control_R"
+            | "Alt_L"
+            | "Alt_R"
+            | "Shift_L"
+            | "Shift_R"
+    )
 }
 
 #[cfg(test)]

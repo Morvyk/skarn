@@ -326,20 +326,7 @@ impl canvas::Program<Message> for Canvas<'_> {
                 (monitor.name.clone(), 10.0, 18.0),
                 (monitor.label.clone(), 34.0, 12.0),
                 (
-                    format!(
-                        "{}  ·  {:.0}%  ·  {}",
-                        if monitor.mode.is_empty() {
-                            "Preferred mode"
-                        } else {
-                            &monitor.mode
-                        },
-                        monitor.scale * 100.0,
-                        if monitor.transform.is_empty() {
-                            "normal"
-                        } else {
-                            &monitor.transform
-                        }
-                    ),
+                    mode_line(&monitor.mode, monitor.scale, &monitor.transform),
                     52.0,
                     11.0,
                 ),
@@ -458,6 +445,39 @@ impl canvas::Program<Message> for Canvas<'_> {
             mouse::Interaction::default()
         }
     }
+}
+
+/// The second line of a monitor on the canvas: `3840 × 2160 · 240 Hz · 150%`, and its rotation
+/// when it has one.
+fn mode_line(mode: &str, scale: f64, transform: &str) -> String {
+    let mut parts = Vec::new();
+    match mode.split_once('@') {
+        _ if mode.is_empty() || mode == "preferred" => parts.push("Preferred mode".to_owned()),
+        _ if mode == "max" => parts.push("Highest mode".to_owned()),
+        Some((size, hz)) => {
+            parts.push(size.replace('x', " × "));
+            let hz = hz.trim().trim_end_matches("Hz").trim();
+            let rate = hz
+                .parse::<f64>()
+                .map(|hz| format!("{} Hz", (hz * 100.0).round() / 100.0));
+            parts.push(rate.unwrap_or_else(|_| format!("{hz} Hz")));
+        }
+        None => parts.push(mode.replace('x', " × ")),
+    }
+    parts.push(format!("{:.0}%", scale * 100.0));
+    if !transform.is_empty() && transform != "normal" {
+        parts.push(
+            transform
+                .replace("flipped-", "flipped ")
+                .replace("flipped", "Flipped")
+                + if transform.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                    "°"
+                } else {
+                    ""
+                },
+        );
+    }
+    parts.join("  ·  ")
 }
 
 #[cfg(test)]

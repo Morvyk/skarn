@@ -5,7 +5,7 @@ use crate::{
     pages,
 };
 use iced::{
-    widget::{button, checkbox, column, container, pick_list, row, slider, text, text_input},
+    widget::{button, column, container, pick_list, row, slider, text, text_input, tooltip},
     Element, Fill,
 };
 use skarn_settings::{
@@ -37,7 +37,6 @@ impl Target {
 #[derive(Clone, Debug)]
 pub enum Edit {
     Set(Target, String),
-    Help(Target),
     PatternText(Target, String),
     UseList(Target, bool),
     Reset(Target),
@@ -99,11 +98,6 @@ pub fn update(app: &mut App, edit: Edit) -> iced::Task<Message> {
     let result: Result<(), String> = (|| {
         match edit {
             Edit::Set(target, value) => stage(app, &target, value),
-            Edit::Help(target) => {
-                if !app.pages.expanded_help.remove(&target.id()) {
-                    app.pages.expanded_help.insert(target.id());
-                }
-            }
             Edit::PatternText(target, value) => {
                 stage(app, &target, toml_edit::Value::from(value).to_string())
             }
@@ -297,62 +291,22 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
             .on_input(move |value| msg(Edit::Set(target.clone(), value)))
     };
     let control: Element<'a, Message> = match field.kind {
-        Kind::Bool if field.default.is_none() => {
-            let target = target.clone();
-            pick_list(
-                vec!["Automatic".to_owned(), "true".into(), "false".into()],
-                Some(if value.is_empty() {
-                    "Automatic".into()
-                } else {
-                    value.clone()
-                }),
-                move |value: String| {
-                    msg(Edit::Set(
-                        target.clone(),
-                        if value == "Automatic" {
-                            String::new()
-                        } else {
-                            value
-                        },
-                    ))
-                },
-            )
-            .font(app.pages.font)
-            .into()
-        }
+        Kind::Bool if field.default.is_none() => choice(
+            app,
+            &target,
+            &["true".to_owned(), "false".to_owned()],
+            &value,
+        ),
         Kind::Bool => {
             let target = target.clone();
-            checkbox(value == "true")
-                .label("Enabled")
-                .font(app.pages.font)
+            iced::widget::toggler(value == "true")
                 .on_toggle(move |on| msg(Edit::Set(target.clone(), on.to_string())))
+                .size(20)
                 .into()
         }
-        Kind::Enum if !field.choices.is_empty() => {
-            let target = target.clone();
-            let mut choices = field.choices.clone();
-            if field.default.is_none() {
-                choices.insert(0, "Automatic".into());
-            }
-            pick_list(
-                choices,
-                Some(if value.is_empty() {
-                    "Automatic".into()
-                } else {
-                    value.clone()
-                }),
-                move |v: String| {
-                    msg(Edit::Set(
-                        target.clone(),
-                        if v == "Automatic" { String::new() } else { v },
-                    ))
-                },
-            )
-            .font(app.pages.font)
-            .into()
-        }
+        Kind::Enum if !field.choices.is_empty() => choice(app, &target, &field.choices, &value),
         Kind::Integer | Kind::Number => {
-            let mut line = row![input("Automatic").width(140)].spacing(12);
+            let mut line = row![].spacing(10).align_y(iced::Alignment::Center);
             if let (Some(min), Some(max)) = (field.min, field.max) {
                 let target = target.clone();
                 let integer = field.kind == Kind::Integer;
@@ -372,41 +326,53 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
                         },
                     )
                     .step(if integer { 1.0 } else { (max - min) / 500.0 })
-                    .width(Fill),
+                    .width(COMPACT - NUMBER - 10.0),
                 );
-                line = line.push(text(format!("{min}–{max}")).size(12));
             }
-            line.into()
+            line.push(input("Automatic").width(NUMBER)).into()
         }
         Kind::Color => {
             let color = crate::theme::rgba(&value).unwrap_or(iced::Color::BLACK);
-            let mut group = column![row![
-                container(text("  "))
-                    .width(50)
-                    .height(30)
-                    .style(move |_| container::Style::default().background(color)),
-                input("#RRGGBBAA")
-            ]
-            .spacing(10)]
-            .spacing(5);
-            for (channel, (label, value)) in ["Red", "Green", "Blue", "Alpha"]
-                .into_iter()
-                .zip([color.r, color.g, color.b, color.a])
-                .enumerate()
-            {
-                let target = target.clone();
-                group = group.push(
-                    row![
-                        text(label).size(12).width(55),
-                        slider(0.0..=1.0, value, move |v| msg(Edit::Colour(
-                            target.clone(),
-                            channel,
-                            v
-                        )))
-                        .step(1.0_f32 / 255.0_f32)
-                    ]
-                    .spacing(8),
-                );
+            let key = format!("colour:{}", target.id());
+            let open = app.pages.advanced_open.contains(&key);
+            let swatch = button(text(" "))
+                .width(40)
+                .height(30)
+                .style(move |theme: &iced::Theme, _| button::Style {
+                    background: Some(color.into()),
+                    border: iced::Border {
+                        color: theme.extended_palette().background.strong.color,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press(Message::PageEdit(pages::Edit::ToggleAdvanced(key)));
+            let mut group = column![row![swatch, input("#RRGGBBAA").width(COMPACT - 50.0)]
+                .spacing(10)
+                .align_y(iced::Alignment::Center)]
+            .spacing(5)
+            .width(COMPACT);
+            if open {
+                for (channel, (label, value)) in ["Red", "Green", "Blue", "Alpha"]
+                    .into_iter()
+                    .zip([color.r, color.g, color.b, color.a])
+                    .enumerate()
+                {
+                    let target = target.clone();
+                    group = group.push(
+                        row![
+                            text(label).size(12).width(45),
+                            slider(0.0..=1.0, value, move |v| msg(Edit::Colour(
+                                target.clone(),
+                                channel,
+                                v
+                            )))
+                            .step(1.0_f32 / 255.0_f32)
+                        ]
+                        .spacing(8),
+                    );
+                }
             }
             group.into()
         }
@@ -448,9 +414,12 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
         Kind::Map => map(app, &target),
         Kind::Path => row![
             input("Path").width(Fill),
-            button("Browse…").on_press(msg(Edit::Browse(target.clone())))
+            button("Browse…")
+                .style(button::secondary)
+                .on_press(msg(Edit::Browse(target.clone())))
         ]
         .spacing(8)
+        .width(COMPACT + 80.0)
         .into(),
         Kind::Font => installed_picker(
             app,
@@ -473,47 +442,63 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
         _ => input(if field.kind == Kind::Union {
             "TOML value"
         } else {
-            "Automatic / inherited"
+            "Automatic"
         })
-        .width(Fill)
+        .width(COMPACT)
         .into(),
     };
-    let expanded = app.pages.expanded_help.contains(&target.id());
-    let help = if expanded || field.help.chars().count() <= 180 {
-        field.help.clone()
-    } else {
-        let short: String = field.help.chars().take(180).collect();
-        format!(
-            "{}…",
-            short.rsplit_once(' ').map(|(s, _)| s).unwrap_or(&short)
+    let (help, truncated) = summary(&field.help);
+    let wide = matches!(
+        field.kind,
+        Kind::Pattern | Kind::List | Kind::Map | Kind::Union
+    );
+    let local = app.model.drafts.contains_key(&field.id())
+        || app.model.document.value(&field.key_path()).is_some();
+    let title = tooltip(
+        text(field.label.clone()).font(app.pages.font),
+        container(text(field.id()).size(12).font(iced::Font::MONOSPACE))
+            .padding(6)
+            .style(container::rounded_box),
+        tooltip::Position::Top,
+    );
+    let description: Element<'a, Message> = if truncated {
+        tooltip(
+            crate::style::subtle(help).font(app.pages.font),
+            container(text(field.help.clone()).size(13).font(app.pages.font))
+                .max_width(460)
+                .padding(8)
+                .style(container::rounded_box),
+            tooltip::Position::Bottom,
         )
+        .into()
+    } else {
+        crate::style::subtle(help).font(app.pages.font).into()
     };
-    let mut card = column![
-        row![
-            text(field.label.clone()).font(app.pages.font).width(Fill),
-            button("Reset")
-                .style(button::text)
-                .on_press(msg(Edit::Reset(target.clone())))
-        ]
-        .spacing(8),
-        control,
-        text(help).size(13).font(app.pages.font),
-        text(field.id()).size(11)
-    ]
-    .spacing(7);
-    if field.help.chars().count() > 180 {
-        card = card.push(
-            button(if expanded {
-                "Less detail"
-            } else {
-                "More detail"
-            })
-            .style(button::text)
-            .on_press(msg(Edit::Help(target.clone()))),
-        );
-    }
+    let reset = local.then(|| crate::style::quiet("Reset", msg(Edit::Reset(target.clone()))));
+    // A switch's title flips it too: the whole row is the target, as in desktop settings.
+    let title: Element<'a, Message> = if field.kind == Kind::Bool && field.default.is_some() {
+        iced::widget::mouse_area(title)
+            .on_press(msg(Edit::Set(
+                target.clone(),
+                (value != "true").to_string(),
+            )))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into()
+    } else {
+        title.into()
+    };
+    let mut card = column![if wide {
+        crate::style::wide_setting(title, Some(description), control, reset)
+    } else {
+        crate::style::setting(title, Some(description), control, reset)
+    }]
+    .spacing(6);
     if let Some(error) = app.pages.errors.get(&field.id()) {
-        card = card.push(text(error).color(iced::Color::from_rgb8(220, 70, 80)));
+        card = card.push(
+            text(error)
+                .size(13)
+                .color(iced::Color::from_rgb8(220, 70, 80)),
+        );
     }
     if app.model.conflicts.contains(&field.id()) {
         card = card.push(
@@ -532,18 +517,70 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
             | "panel.date_format"
             | "screenshot.path"
     ) {
-        card = card.push(
-            text(format!(
-                "Preview: {}",
-                crate::choices::format_time(&value, app.pages.now).unwrap_or_else(|e| e)
-            ))
-            .size(14),
+        card = card.push(crate::style::subtle(format!(
+            "Preview: {}",
+            crate::choices::format_time(&value, app.pages.now).unwrap_or_else(|e| e)
+        )));
+    }
+    card.into()
+}
+
+/// A pick list of `choices` under readable names, with "Automatic" first when the field has
+/// no default (choosing it removes the value).
+fn choice<'a>(
+    app: &'a App,
+    target: &Target,
+    choices: &[String],
+    value: &str,
+) -> Element<'a, Message> {
+    let field = target.field();
+    let mut options: Vec<crate::style::Choice> = choices
+        .iter()
+        .map(|v| crate::style::Choice::of(v))
+        .collect();
+    if field.default.is_none() {
+        options.insert(
+            0,
+            crate::style::Choice {
+                value: String::new(),
+                label: "Automatic".into(),
+            },
         );
     }
-    container(card)
-        .padding(14)
-        .style(container::bordered_box)
-        .into()
+    let shown = options.iter().find(|c| c.value == value).cloned();
+    let target = target.clone();
+    pick_list(options, shown, move |choice: crate::style::Choice| {
+        msg(Edit::Set(target.clone(), choice.value))
+    })
+    .placeholder("Automatic")
+    .font(app.pages.font)
+    .width(COMPACT)
+    .into()
+}
+
+/// The width of a compact control (a switch's row, a choice, a slider and its number).
+pub const COMPACT: f32 = 300.0;
+/// The width of a number's text box next to its slider.
+const NUMBER: f32 = 90.0;
+
+/// The one-line description of `help`: its first sentence, cut at a word near 110 characters;
+/// whether something was left out (the whole text is the description's tooltip).
+fn summary(help: &str) -> (String, bool) {
+    let first = help
+        .split_once(". ")
+        .map(|(sentence, _)| format!("{sentence}."))
+        .unwrap_or_else(|| help.to_owned());
+    let cut = if first.chars().count() > 110 {
+        let short: String = first.chars().take(110).collect();
+        format!(
+            "{}…",
+            short.rsplit_once(' ').map(|(s, _)| s).unwrap_or(&short)
+        )
+    } else {
+        first
+    };
+    let truncated = cut.trim_end_matches('…').len() < help.trim_end_matches('.').len();
+    (cut, truncated)
 }
 fn union<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
     let value = app
@@ -619,10 +656,13 @@ fn installed_picker<'a>(
 ) -> Element<'a, Message> {
     let mut group = column![row![
         input.width(Fill),
-        button("Installed…").on_press(msg(Edit::Choices))
+        button("Installed…")
+            .style(button::secondary)
+            .on_press(msg(Edit::Choices))
     ]
     .spacing(8)]
-    .spacing(6);
+    .spacing(6)
+    .width(COMPACT + 80.0);
     if app.pages.choices_open {
         let target = target.clone();
         group = group.push(
@@ -674,7 +714,11 @@ fn list<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
         );
     }
     group
-        .push(button("+ Add entry").on_press(msg(Edit::ListAdd(target.clone()))))
+        .push(
+            button("+ Add entry")
+                .style(button::secondary)
+                .on_press(msg(Edit::ListAdd(target.clone()))),
+        )
         .into()
 }
 fn map<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
@@ -731,7 +775,9 @@ fn map<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
             row![
                 text_input("New variable name", name)
                     .on_input(move |v| msg(Edit::MapName(t.clone(), v))),
-                button("+ Add variable").on_press(msg(Edit::MapAdd(target.clone())))
+                button("+ Add variable")
+                    .style(button::secondary)
+                    .on_press(msg(Edit::MapAdd(target.clone())))
             ]
             .spacing(8),
         )
@@ -817,7 +863,7 @@ mod tests {
                     (850., 500.),
                     view(&app, target.clone()),
                 );
-                ui.click("Enabled").unwrap();
+                ui.click(target.field().label.as_str()).unwrap();
                 ui.into_messages().collect()
             };
             for message in messages {

@@ -17,8 +17,9 @@ use skarn_settings::{
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub struct State {
+    /// The pages (and monitors) whose advanced settings are shown.
+    pub advanced_open: std::collections::BTreeSet<String>,
     pub errors: BTreeMap<String, String>,
-    pub expanded_help: std::collections::BTreeSet<String>,
     pub list_inputs: BTreeMap<(String, usize), String>,
     pub map_names: BTreeMap<String, String>,
     pub map_renames: BTreeMap<(String, String), String>,
@@ -43,8 +44,8 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            advanced_open: Default::default(),
             errors: BTreeMap::new(),
-            expanded_help: Default::default(),
             list_inputs: BTreeMap::new(),
             map_names: BTreeMap::new(),
             map_renames: BTreeMap::new(),
@@ -102,6 +103,10 @@ pub enum Edit {
     ResetAll,
     ConfirmReset(bool),
     SearchPage(String),
+    /// Shows or hides the advanced settings of a page (or of a monitor, `monitor:<name>`).
+    ToggleAdvanced(String),
+    /// Hides the validator's report under the page.
+    DismissReport,
 }
 fn msg(edit: Edit) -> Message {
     Message::PageEdit(edit)
@@ -523,6 +528,12 @@ pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
                     "All settings reset in the draft. Apply to save, or Undo to restore.".into();
             }
         }
+        Edit::DismissReport => app.report.clear(),
+        Edit::ToggleAdvanced(page) => {
+            if !app.pages.advanced_open.remove(&page) {
+                app.pages.advanced_open.insert(page);
+            }
+        }
         Edit::SearchPage(page) => {
             app.model.page = page;
             app.model.search.clear();
@@ -584,72 +595,109 @@ pub fn workspace_targets(app: &App) -> Vec<Target> {
     result
 }
 pub fn extra<'a>(app: &'a App) -> Element<'a, Message> {
-    let mut body = column![].spacing(12);
+    let mut body = column![].spacing(16);
     match app.model.page.as_str() {
         "Appearance" => {
-            body = body
-                .push(
-                    row![
-                        button("Light preset").on_press(msg(Edit::Preset(true))),
-                        button("Dark preset").on_press(msg(Edit::Preset(false)))
-                    ]
-                    .spacing(8),
-                )
-                .push(crate::previews::decorations(app))
+            body = body.push(crate::previews::decorations(app)).push(
+                row![
+                    crate::style::subtle("Start from a preset, then adjust the colours below.")
+                        .width(Fill),
+                    button("Light")
+                        .style(button::secondary)
+                        .on_press(msg(Edit::Preset(true))),
+                    button("Dark")
+                        .style(button::secondary)
+                        .on_press(msg(Edit::Preset(false)))
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            )
         }
         "Effects" => body = body.push(crate::previews::blur(app)),
         "Panel" => {
-            body = body.push(text("Weather location").size(20)).push(
+            let mut rows = vec![crate::style::setting(
+                text("Find a place").into(),
+                Some(
+                    crate::style::subtle("Searches Open-Meteo and stores the place's coordinates.")
+                        .into(),
+                ),
                 row![
                     text_input("City or place name", &app.pages.weather_query)
                         .on_input(|v| msg(Edit::WeatherQuery(v)))
-                        .id("weather-search"),
+                        .on_submit_maybe(
+                            (!app.pages.weather_busy).then(|| msg(Edit::WeatherSearch))
+                        )
+                        .id("weather-search")
+                        .width(200),
                     button(if app.pages.weather_busy {
                         "Searching…"
                     } else {
-                        "Search places"
+                        "Search"
                     })
+                    .style(button::secondary)
                     .on_press_maybe((!app.pages.weather_busy).then(|| msg(Edit::WeatherSearch)))
                 ]
-                .spacing(8),
-            );
+                .spacing(8)
+                .into(),
+                None,
+            )];
             if !app.pages.weather_results.is_empty() {
-                body = body.push(
+                rows.push(crate::style::setting(
+                    text("Results").into(),
+                    None,
                     pick_list(
                         app.pages.weather_results.clone(),
                         None::<choices::Place>,
                         |place| msg(Edit::WeatherChoose(place)),
                     )
-                    .placeholder("Choose a place"),
-                );
+                    .placeholder("Choose a place")
+                    .width(controls::COMPACT)
+                    .into(),
+                    None,
+                ));
             }
-            body = body.push(text("Search uses Open-Meteo. Choosing a result stores its coordinates; clear both coordinate fields to use automatic location again.").size(13));
+            body = body.extend(crate::style::section(Some("Weather location"), rows));
         }
         "Workspaces" => {
+            body = body.push(crate::style::heading("Workspace rules"));
+            let targets = workspace_targets(app);
+            let mut names: Vec<String> = targets.iter().map(|t| t.path[2].clone()).collect();
+            names.dedup();
+            for name in names {
+                let rows = targets
+                    .iter()
+                    .filter(|t| t.path[2] == name)
+                    .map(|t| controls::view(app, t.clone()))
+                    .collect();
+                body = body.push(
+                    column![
+                        row![
+                            text(format!("Workspace {name}")).size(16).width(Fill),
+                            button("Remove")
+                                .style(button::text)
+                                .on_press(msg(Edit::WorkspaceRemove(name.clone())))
+                        ]
+                        .align_y(iced::Alignment::Center),
+                        crate::style::group(rows)
+                    ]
+                    .spacing(6),
+                );
+            }
             body = body.push(
                 row![
-                    text_input("Number or special:NAME", &app.pages.workspace_name)
-                        .id("workspace-name")
-                        .on_input(|v| msg(Edit::WorkspaceName(v))),
-                    button("+ Add workspace rule").on_press(msg(Edit::WorkspaceAdd))
+                    text_input(
+                        "Workspace number, or special:NAME",
+                        &app.pages.workspace_name
+                    )
+                    .id("workspace-name")
+                    .on_input(|v| msg(Edit::WorkspaceName(v)))
+                    .width(260),
+                    button("Add a rule")
+                        .style(button::secondary)
+                        .on_press(msg(Edit::WorkspaceAdd))
                 ]
                 .spacing(8),
             );
-            let mut previous = String::new();
-            for target in workspace_targets(app) {
-                if previous != target.path[2] {
-                    previous = target.path[2].clone();
-                    body = body.push(
-                        row![
-                            text(format!("Workspace {previous}")).size(20).width(Fill),
-                            button("Remove rule")
-                                .on_press(msg(Edit::WorkspaceRemove(previous.clone())))
-                        ]
-                        .spacing(8),
-                    );
-                }
-                body = body.push(controls::view(app, target));
-            }
         }
         "Advanced" => {
             body = body.push(
@@ -693,10 +741,12 @@ pub fn extra<'a>(app: &'a App) -> Element<'a, Message> {
             }
             if !app.pages.effective.is_empty() {
                 body = body
-                    .push(text("Effective configuration and diagnostics").size(20))
+                    .push(crate::style::heading(
+                        "Effective configuration and diagnostics",
+                    ))
                     .push(text(&app.pages.effective).font(iced::Font::MONOSPACE));
             }
-            body = body.push(text("Raw TOML").size(20));
+            body = body.push(crate::style::heading("Raw TOML"));
         }
         _ => {}
     }
@@ -767,7 +817,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app(dir.path());
         app.model.page = "Appearance".into();
-        click(&mut app, "Light preset");
+        click(&mut app, "Light");
         assert_eq!(
             app.model.field_text(field("decorations.active_background")),
             "#eff0f1ff"
@@ -777,7 +827,7 @@ mod tests {
         assert_eq!(app.model.document.text(), app.model.document.original());
         app.model.page = "Workspaces".into();
         app.pages.workspace_name = "special:dev.tools".into();
-        click(&mut app, "+ Add workspace rule");
+        click(&mut app, "Add a rule");
         let targets = workspace_targets(&app);
         assert!(!targets.is_empty());
         let output = targets

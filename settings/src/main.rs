@@ -22,7 +22,10 @@ mod output_editor;
 mod process;
 mod theme;
 mod validate;
+mod style;
 mod view;
+#[cfg(test)]
+mod preview_pages;
 mod watch;
 
 use std::path::PathBuf;

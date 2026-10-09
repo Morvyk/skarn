@@ -8,7 +8,7 @@ use iced::{
     mouse,
     widget::{
         canvas::{self, Frame, Geometry, Path, Stroke},
-        column, image, text,
+        column, image,
     },
     Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme,
 };
@@ -131,7 +131,7 @@ pub fn blur(app: &App) -> Element<'_, Message> {
         handle
     };
     column![
-        text("Blur preview (approximation)").size(20),
+        crate::style::heading("Blur preview (approximation)"),
         image(handle)
             .width(Fill)
             .height(160)

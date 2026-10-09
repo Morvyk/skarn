@@ -50,25 +50,48 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .padding(20);
     if app.model.page == "Monitors" && app.model.search.is_empty() {
         use crate::monitor_canvas::{Canvas, Edit};
-        content = content.push(iced::widget::canvas(Canvas { layout: &app.monitors }).width(Fill).height(330))
-            .push(row![button("Fit displays").on_press(Message::Monitor(Edit::Fit)), button("Identify displays").on_press_maybe(app.connection.as_ref().filter(|c| c.features.iter().any(|f| f == "identify-outputs")).map(|_| Message::Identify)), button("Arrange displays").on_press(Message::Monitor(Edit::Arrange))].spacing(8))
-            .push(text("Drag displays to connect their edges. Arrows move by 1 pixel; Shift moves by 10. Scroll to zoom, middle-drag to pan.").size(13));
-        if !app.monitors.valid() {
-            content = content.push(text("The current layout has overlaps or disconnected groups. Arrange displays to preview a connected layout."));
-        }
-        if let Some(monitor) = app.monitors.selected() {
-            content = content.push(
-                text(format!(
-                    "Selected: {}{}",
-                    monitor.name,
-                    if monitor.connected {
-                        ""
-                    } else {
-                        " (disconnected)"
-                    }
-                ))
-                .size(18),
+        let identify = app
+            .connection
+            .as_ref()
+            .filter(|c| c.features.iter().any(|f| f == "identify-outputs"))
+            .map(|_| Message::Identify);
+        let tool = |label: &'static str, message: Option<Message>| {
+            button(text(label).size(13))
+                .style(button::secondary)
+                .padding([4, 10])
+                .on_press_maybe(message)
+        };
+        content = content
+            .push(
+                container(iced::widget::canvas(Canvas { layout: &app.monitors }).width(Fill).height(260))
+                    .style(|theme: &iced::Theme| {
+                        container::Style::default()
+                            .background(theme.extended_palette().background.weakest.color)
+                            .border(iced::Border {
+                                color: theme.extended_palette().background.strong.color,
+                                width: 1.0,
+                                radius: 10.0.into(),
+                            })
+                    })
+                    .padding(8),
+            )
+            .push(
+                row![
+                    crate::style::subtle(
+                        "Click a monitor to change it; drag it to move it. Arrow keys nudge, scroll zooms."
+                    )
+                    .width(Fill),
+                    tool("Identify", identify),
+                    tool("Fix arrangement", Some(Message::Monitor(Edit::Arrange))),
+                    tool("Fit", Some(Message::Monitor(Edit::Fit))),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             );
+        if !app.monitors.valid() {
+            content = content.push(text(
+                "Monitors overlap or do not touch. Fix arrangement places them edge to edge.",
+            ));
         }
     }
     if app.model.page == "Monitors" && app.model.search.is_empty() {
@@ -85,11 +108,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     {
         content = content.push(crate::hotkey_view::view(app));
     }
-    if app.model.search.is_empty() {
+    // A page's own editors: a preview goes above its settings, the rest (rules, searches, tools)
+    // below them.
+    let extras_first = matches!(app.model.page.as_str(), "Appearance" | "Advanced");
+    if app.model.search.is_empty() && extras_first {
         content = content.push(crate::pages::extra(app));
-        if app.model.page == "Effects" {
-            content = content.push(crate::rule_view::view(app));
-        }
     }
     if app.model.page == "Advanced" && app.model.search.trim().is_empty() {
         content = content.push(
@@ -101,18 +124,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .font(iced::Font::MONOSPACE),
         );
     } else {
-        for (index, _) in schema::fields().iter().enumerate().filter(|(_, field)| {
-            !field.dynamic()
-                && if app.model.search.trim().is_empty() {
-                    field.page == app.model.page
-                } else {
-                    field.matches(&app.model.search)
+        if app.model.search.trim().is_empty() {
+            content = content.push(page_fields(app, &app.model.page));
+            if !extras_first {
+                content = content.push(crate::pages::extra(app));
+                if app.model.page == "Effects" {
+                    content = content.push(crate::rule_view::view(app));
                 }
-        }) {
-            content = content.push(crate::controls::view(
-                app,
-                crate::controls::Target::at(index),
-            ));
+            }
+        } else {
+            content = content.push(search_fields(app));
         }
         if !app.model.search.trim().is_empty() {
             for target in crate::pages::workspace_targets(app)
@@ -151,18 +172,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
     {
         apply = apply.on_press(Message::Apply);
     }
-    let mut footer = column![
-        text(app.options.config.display().to_string()).size(12),
-        row![
-            button("Undo").on_press(Message::Undo),
-            button("Redo").on_press(Message::Redo),
-            button("Discard changes").on_press(Message::Discard),
-            apply
+    let status = if app.saving {
+        "Saving…"
+    } else if app.model.dirty() {
+        "Unsaved changes"
+    } else {
+        "No unsaved changes"
+    };
+    let mut footer = column![row![
+        column![
+            text(status).size(14),
+            crate::style::subtle(app.options.config.display().to_string()).size(11)
         ]
-        .spacing(8),
+        .spacing(2)
+        .width(Fill),
+        button("Undo").style(button::text).on_press(Message::Undo),
+        button("Redo").style(button::text).on_press(Message::Redo),
+        button("Discard changes")
+            .style(button::secondary)
+            .on_press(Message::Discard),
+        apply
     ]
     .spacing(8)
-    .padding(12);
+    .align_y(iced::Alignment::Center)]
+    .spacing(8)
+    .padding([12, 20]);
     if let Some(trial) = &app.trial {
         let seconds = trial
             .deadline
@@ -198,12 +232,133 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(8),
         );
     }
-    let mut body = column![scrollable(content).height(Fill)];
+    let mut bottom = column![];
     if !app.report.is_empty() {
-        body = body.push(container(scrollable(text(&app.report).size(13)).height(100)).padding(12));
+        // The validator's report: its first line, the rest on request.
+        let open = app.pages.advanced_open.contains("report");
+        let first = app.report.lines().next().unwrap_or_default();
+        let more = app.report.lines().nth(1).is_some();
+        let mut report = row![if open {
+            Element::from(scrollable(crate::style::subtle(&app.report).size(12)).width(Fill))
+        } else {
+            crate::style::subtle(first).size(12).width(Fill).into()
+        }]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if more {
+            report = report.push(crate::style::quiet(
+                if open { "Less" } else { "Details" },
+                Message::PageEdit(crate::pages::Edit::ToggleAdvanced("report".into())),
+            ));
+        }
+        report = report.push(crate::style::quiet(
+            "Dismiss",
+            Message::PageEdit(crate::pages::Edit::DismissReport),
+        ));
+        bottom = bottom.push(
+            container(report)
+                .max_height(120)
+                .padding([6, 20])
+                .width(Fill)
+                .style(bar),
+        );
     }
-    body = body.push(footer);
+    bottom = bottom.push(container(footer).width(Fill).style(bar));
+    // The bar is drawn in a layer of its own, over the page's bottom edge: a pick list's text,
+    // which clips to the window rather than to the page, never shows through it. The page ends
+    // with room for the bar, so its last setting can always be scrolled into view.
+    let room = 90.0
+        + if app.report.is_empty() { 0.0 } else { 40.0 }
+        + if app.trial.is_some() { 110.0 } else { 0.0 }
+        + if app.pages.dialog.is_some() {
+            50.0
+        } else {
+            0.0
+        };
+    let body = iced::widget::stack![
+        scrollable(column![content, iced::widget::space().height(room)]).height(Fill),
+        column![iced::widget::space().height(Fill), bottom]
+    ];
     row![sidebar, body.width(Fill)].height(Fill).into()
+}
+
+/// The bottom bar (the validator's report, the confirmation and the footer): opaque, so the
+/// page never shows through it when the window is short.
+fn bar(theme: &iced::Theme) -> container::Style {
+    container::Style::default().background(theme.palette().background)
+}
+
+/// A page's own settings: the everyday ones in their sections, then the "Advanced" disclosure
+/// with the rest (the fields marked `advanced` in the inventory).
+fn page_fields<'a>(app: &'a App, page: &str) -> Element<'a, Message> {
+    let indices: Vec<usize> = schema::fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !field.dynamic() && field.page == page)
+        .map(|(index, _)| index)
+        .collect();
+    let (advanced, common): (Vec<usize>, Vec<usize>) = indices
+        .into_iter()
+        .partition(|index| schema::fields()[*index].advanced);
+    let mut body = column![].spacing(22);
+    for part in sections(app, &common) {
+        body = body.push(part);
+    }
+    if !advanced.is_empty() {
+        let open = app.pages.advanced_open.contains(page);
+        body = body.push(crate::style::disclosure(
+            format!("Advanced settings ({})", advanced.len()),
+            open,
+            Message::PageEdit(crate::pages::Edit::ToggleAdvanced(page.to_owned())),
+        ));
+        if open {
+            for part in sections(app, &advanced) {
+                body = body.push(part);
+            }
+        }
+    }
+    body.into()
+}
+
+/// The fields `indices` grouped by their section, in the order the sections first appear.
+fn sections<'a>(app: &'a App, indices: &[usize]) -> Vec<Element<'a, Message>> {
+    let mut order: Vec<Option<&'static str>> = Vec::new();
+    for index in indices {
+        let section = schema::fields()[*index].section.as_deref();
+        if !order.contains(&section) {
+            order.push(section);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|section| {
+            let rows = indices
+                .iter()
+                .filter(|index| schema::fields()[**index].section.as_deref() == section)
+                .map(|index| crate::controls::view(app, crate::controls::Target::at(*index)))
+                .collect();
+            crate::style::section(section, rows)
+        })
+        .collect()
+}
+
+/// The settings that match the search, advanced ones included, grouped by page.
+fn search_fields(app: &App) -> Element<'_, Message> {
+    let mut body = column![].spacing(22);
+    for page in schema::PAGES {
+        let rows: Vec<_> = schema::fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                !field.dynamic() && field.page == *page && field.matches(&app.model.search)
+            })
+            .map(|(index, _)| crate::controls::view(app, crate::controls::Target::at(index)))
+            .collect();
+        if let Some(part) = crate::style::section(Some(page), rows) {
+            body = body.push(part);
+        }
+    }
+    body.into()
 }
 
 #[cfg(test)]

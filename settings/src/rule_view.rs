@@ -285,7 +285,7 @@ pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
 }
 pub fn view(app: &App) -> Element<'_, Message> {
     let state = &app.rules;
-    let mut body=column![text("Effect rules").size(22),text("Rules run in file order. Every matching rule contributes its values; later values win per field.").size(13),pick_list(vec!["window_rule".to_owned(),"layer_rule".into(),"panel_rule".into(),"panel.effects".into()],Some(state.table.clone()),|table|msg(Edit::Table(table)))].spacing(12);
+    let mut body=column![crate::style::heading("Effect rules"),crate::style::subtle("Rules run in file order. Every matching rule contributes its values; later values win per field."),pick_list(vec!["window_rule".to_owned(),"layer_rule".into(),"panel_rule".into(),"panel.effects".into()],Some(state.table.clone()),|table|msg(Edit::Table(table)))].spacing(12);
     if app.model.conflicts.contains(&state.table) {
         body=body.push(container(column![text("This ordered rule list changed outside Settings. Choose the complete list to keep."),row![button("Keep my rule list").on_press(msg(Edit::Resolve(true))),button("Use file rule list").on_press(msg(Edit::Resolve(false)))].spacing(8)].spacing(8)).padding(12).style(container::bordered_box));
     }
@@ -304,7 +304,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             body = body.push(controls::view(app, target));
         }
     } else {
-        body = body.push(button("+ Add rule").on_press(msg(Edit::Add)));
+        body = body.push(
+            button("+ Add rule")
+                .style(button::secondary)
+                .on_press(msg(Edit::Add)),
+        );
         for index in 0..rules::count(&app.model.document, &state.table) {
             let path = vec![Segment::Key(state.table.clone()), Segment::Index(index)];
             let description = app
@@ -356,7 +360,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .selected
             .filter(|index| *index < rules::count(&app.model.document, &state.table))
         {
-            body = body.push(text(format!("{} · rule {}", state.table, index + 1)).size(20));
+            body = body.push(text(format!("{} · rule {}", state.table, index + 1)).size(16));
             body = body.push(pick_list(
                 vec!["Match".to_owned(), "Exclude".into(), "Effects".into()],
                 Some(state.section.clone()),

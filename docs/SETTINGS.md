@@ -8,6 +8,13 @@ and follows the selected file's decoration colours, font and icon theme.
 
 ## Editing and saving
 
+Each page shows the settings most people change, grouped in sections of rows: the name and a
+one-line description on the left, the control on the right. Hover a description for the whole
+explanation, and a name for its config key. The rest of a page's settings are behind its
+**Advanced settings** disclosure; search always finds all of them, advanced ones included. Which
+settings are everyday and which are advanced, their sections and labels, are the `advanced` and
+`section` keys of [the field inventory](../settings/src/fields.toml).
+
 Choose a page or press **Ctrl+F** to search by setting name, key or help text. Type numbers directly
 or use sliders; colours accept hex and RGBA controls. Longer explanations have a **More detail**
 button. **Reset** removes a local value, revealing its default. **Undo**, **Redo** and **Discard
@@ -28,19 +35,22 @@ original file in place.
 
 ![Monitor arrangement](images/settings/monitors.png)
 
-Select a named display on the canvas. Drag it to another display's edge; snapping guides show the
-candidate position and invalid overlaps or disconnected groups are rejected. Arrow keys nudge the
-selection by one logical pixel, or ten with Shift. Scroll zooms, middle-drag pans, and **Fit displays**
-centres the layout. **Arrange displays** repairs a disconnected arrangement. **Identify displays**
+Click a monitor on the canvas to change it; drag it to another monitor's edge to move it. Snapping
+guides show the candidate position and invalid overlaps or disconnected groups are rejected. Arrow
+keys nudge the selection by one logical pixel, or ten with Shift. Scroll zooms, middle-drag pans, and
+**Fit** centres the layout. **Fix arrangement** repairs a disconnected arrangement. **Identify**
 shows names briefly on the actual outputs without taking keyboard focus.
 
-Below the canvas, Display, Colour and Advanced HDR contain every output setting: enablement,
-resolution and refresh, fractional scale, rotation/flip, position, HDR, SDR white/transfer, VRR,
-brightness and optional luminance overrides. Live capability/state labels distinguish supported,
-requested and active features. Configured disconnected connectors remain editable; **Add monitor**
-creates a connector entry before it is attached. The last active display cannot be disabled.
+Below the canvas, the selected monitor's name and current mode, then its everyday settings:
+enabled, resolution, refresh rate, scale (a preset or a custom value, with the size it gives),
+orientation, HDR, variable refresh rate, brightness, and a backlight slider when the monitor or
+laptop has one. A setting the monitor does not support says so. The monitor's **Advanced** holds its
+position as numbers, SDR white level and transfer, the automatic HDR timeout and the luminance
+overrides (with what the display reports), defaults for all monitors, a connector that is not
+attached yet, and the search for hardware brightness controls. The last active display cannot be
+disabled.
 
-**Defaults for all monitors** edits `[outputs."*"]`. Each connector now inherits **each missing
+**Defaults for all monitors** (under Advanced) edits `[outputs."*"]`. Each connector now inherits **each missing
 setting** independently. A Reset on a connector removes its override; an explicit built-in value can
 still override a different wildcard value. This is a migration from the old whole-table fallback:
 if both wildcard and connector tables exist, check whether formerly ignored wildcard settings now
@@ -71,10 +81,14 @@ The Hotkeys page brings together built-in shortcuts, your overrides, switcher ke
 portal shortcuts with their owners. Filter by chord, action or description. Application entries are
 read-only; overrides can restore their default.
 
-Click a shortcut's chord button to record its replacement. **+ Add hotkey** opens a new draft;
+Hotkeys are one list: what each does and where it comes from on the left, its shortcut on the
+right. Click a shortcut's chord button to record its replacement. **+ Add hotkey** opens a new draft;
 choose **Record chord** to capture. While recording, Skarn temporarily intercepts keys before its
 normal shortcuts, including Super combinations, Alt+Tab, media keys and modified mouse buttons.
-Esc cancels, Backspace/Delete clears, and capture ends automatically after ten seconds.
+Esc cancels, Backspace/Delete clears, and capture ends automatically after ten seconds. A modifier
+pressed and released on its own records that key alone (`Super_L`): Skarn runs such a shortcut as a
+tap, when the key comes up with nothing else pressed while it was held, so Super+1 and the other
+Super shortcuts keep working.
 
 ![Shortcut conflict](images/settings/hotkey-conflict.png)
 

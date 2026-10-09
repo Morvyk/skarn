@@ -41,6 +41,13 @@ pub struct Field {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub source: String,
+    /// Shown behind the page's "Advanced" disclosure (and always in search results): settings
+    /// most people never need to touch.
+    #[serde(default)]
+    pub advanced: bool,
+    /// The heading the field is grouped under on its page (`None`: the page's first group).
+    #[serde(default)]
+    pub section: Option<String>,
 }
 
 impl Field {
