@@ -16,6 +16,7 @@
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
 mod activation;
+mod anim;
 mod backend;
 mod capture;
 mod client;

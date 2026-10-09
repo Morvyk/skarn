@@ -137,6 +137,7 @@ impl Skarn {
     /// toplevel is placed and activated before it has drawn): consumers that list windows ignore
     /// changes of windows they have not seen opened.
     pub fn on_window_opened(&mut self, window: &Window) {
+        self.anim_window_opened(window);
         self.ipc_window_opened(window);
         self.ftm.mark_dirty();
         self.panel_desk_dirty();

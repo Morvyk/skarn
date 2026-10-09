@@ -86,6 +86,23 @@ pub struct FrameCounters {
     pub presented: u64,
 }
 
+/// `anim-state`'s answer: what animates on the display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct AnimState {
+    /// Something animates (a still display is not).
+    pub active: bool,
+    /// Animations running: windows, ghosts and slides.
+    pub count: u64,
+    /// Ghosts held (closed or minimized windows, a workspace slid away from).
+    pub ghosts: u64,
+    /// Animations begun since Skarn started.
+    pub started: u64,
+    /// Animations ended.
+    pub finished: u64,
+    /// Frames drawn with animated elements.
+    pub frames: u64,
+}
+
 /// The draws of one kind and the pixels their scissors covered, in `damage-stats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct PassCounts {
@@ -507,6 +524,11 @@ impl TestCtl {
     pub fn frame_counters(&self, output: &str) -> FrameCounters {
         serde_json::from_value(self.call("frame-counters", json!({ "output": output })))
             .expect("a malformed frame-counters reply")
+    }
+
+    /// What animates.
+    pub fn anim_state(&self) -> AnimState {
+        serde_json::from_value(self.call("anim-state", json!({}))).expect("a malformed anim-state reply")
     }
 
     /// Waits until every output went three frames without a render (at most 5 s).

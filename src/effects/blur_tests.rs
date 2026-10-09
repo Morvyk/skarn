@@ -555,6 +555,7 @@ fn frame(
             None,
             None,
             Some(&mut scene),
+            None,
         )
     };
     let now = std::time::Instant::now();
@@ -1009,6 +1010,7 @@ fn list_with_blur(
         None,
         None,
         Some(&mut scene),
+        None,
     );
     (list, content)
 }

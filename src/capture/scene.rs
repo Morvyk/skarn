@@ -253,6 +253,7 @@ pub(crate) fn output_scene(
         shell,
         None,
         blur_scene.as_mut(),
+        None,
     );
     CaptureScene {
         hdr_content: content.hdr_content,

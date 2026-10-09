@@ -68,6 +68,7 @@ mod pipeline;
 mod sync;
 mod texture;
 mod upload;
+mod xform;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -106,6 +107,7 @@ pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, RenderTimes
 pub use gputime::GpuTiming;
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
+pub use xform::Xf;
 
 /// Frame slots created with the renderer: the ring the display path has always had. An output
 /// renders its next frame only after the previous one flipped, so with up to three outputs

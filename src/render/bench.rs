@@ -56,6 +56,8 @@ use smithay::backend::renderer::{Bind, Color32F, Frame, ImportDma, ImportMem, Of
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Scale, Size, Transform};
 
 use super::blur::{self, BlurImages, BlurPlan};
+use super::Xf;
+use crate::anim::AnimatedElement;
 use super::gputime::{quantile, GpuTiming};
 use super::selftest::{create_renderer, default_render_node};
 use super::{CornerClip, ShadowParams, VulkanRenderer, VulkanTexture};
@@ -103,6 +105,10 @@ pub const SCENARIOS: &[(&str, &str)] = &[
     (
         "i-switcher",
         "the Alt+Tab switcher: 20 thumbnails over the dimmed desktop, selection moving",
+    ),
+    (
+        "l-animated",
+        "4 windows with shadows opening, closing, sliding and growing at once (every element through an animation's map)",
     ),
     (
         "k-browser-shm",
@@ -753,6 +759,8 @@ enum Activity {
     Worst,
     /// The switcher's selection moves.
     Switcher,
+    /// Four windows move through animation maps (scale, fade, slide), every frame.
+    Animated,
 }
 
 struct Scene {
@@ -882,6 +890,25 @@ impl Scene {
         scene
             .layers
             .push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
+        Ok(scene)
+    }
+
+    /// Scenario l: four windows with shadows, all animating (no blur: a blurred window is
+    /// drawn without its backdrop meanwhile).
+    fn animated(env: &mut Env) -> Result<Scene, Box<dyn Error>> {
+        let mut scene = Scene::empty(Activity::Animated);
+        let specs: [(f64, f64, f64, f64); 4] = [
+            (100.0, 100.0, 900.0, 700.0),
+            (700.0, 200.0, 900.0, 700.0),
+            (1300.0, 100.0, 900.0, 700.0),
+            (300.0, 700.0, 1000.0, 700.0),
+        ];
+        for (x, y, w, h) in specs {
+            let rect = env.rect(x, y, w, h);
+            scene.layers.push(layer(env, rect, XRGB, false, 1.0, 12.0, true, false)?);
+        }
+        let wall = env.full();
+        scene.layers.push(layer(env, wall, XRGB, false, 1.0, 0.0, false, false)?);
         Ok(scene)
     }
 
@@ -1057,7 +1084,7 @@ impl Scene {
                 // Over the windows: nothing beneath a blur changes.
                 let _ = rect;
             }
-            Activity::Cursor | Activity::Idle | Activity::Switcher => {}
+            Activity::Cursor | Activity::Idle | Activity::Switcher | Activity::Animated => {}
         }
         Ok(upload)
     }
@@ -1114,7 +1141,33 @@ impl Scene {
             if target == For::Display && layers[index].blur.is_some() {
                 self.refresh_blur(env, &mut layers, index)?;
             }
+            let start = list.len();
             self.push_layer(env, color, target, &layers[index], &mut list);
+            if self.activity == Activity::Animated {
+                // Each window goes through its own map: open (scale + fade), close, slide, grow.
+                let rect = layers[index].rect;
+                let (w, h) = (f64::from(rect.size.w), f64::from(rect.size.h));
+                let src = Rectangle::<f64, Physical>::new((f64::from(rect.loc.x), f64::from(rect.loc.y)).into(), (w, h).into());
+                let t = ((self.frame + index * 7) % 30) as f64 / 30.0;
+                let xf = match index % 4 {
+                    0 => {
+                        let s = 0.9 + 0.1 * t;
+                        Xf::new(src, Rectangle::new((src.loc.x + w * (1.0 - s) / 2.0, src.loc.y + h * (1.0 - s) / 2.0).into(), (w * s, h * s).into()), t as f32)
+                    }
+                    1 => {
+                        let s = 1.0 - 0.1 * t;
+                        Xf::new(src, Rectangle::new((src.loc.x + w * (1.0 - s) / 2.0, src.loc.y + h * (1.0 - s) / 2.0).into(), (w * s, h * s).into()), (1.0 - t) as f32)
+                    }
+                    2 => Xf::shift(src, (-w * t, 0.0).into(), 1.0),
+                    _ => Xf::new(src, Rectangle::new(src.loc, (w * (0.6 + 0.4 * t), h * (0.6 + 0.4 * t)).into()), 1.0),
+                };
+                let frame = self.frame;
+                let wrapped: Vec<SkarnRenderElement> = list
+                    .drain(start..)
+                    .map(|element| SkarnRenderElement::Animated(AnimatedElement::new(Rc::new(element), xf, frame)))
+                    .collect();
+                list.extend(wrapped);
+            }
         }
         self.layers = layers;
         Ok(list)
@@ -1199,6 +1252,7 @@ fn build(env: &mut Env, name: &str) -> Result<Scene, Box<dyn Error>> {
         "g-popup" => Scene::popup(env)?,
         "h-worst" => Scene::worst(env)?,
         "i-switcher" => Scene::switcher(env)?,
+        "l-animated" => Scene::animated(env)?,
         other => return Err(format!("no scenario {other}").into()),
     })
 }

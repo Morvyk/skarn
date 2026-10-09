@@ -393,6 +393,9 @@ pub struct Skarn {
     /// Minimized windows, unmapped from the space, least recently minimized first (they stay
     /// members of their workspaces, which keep their places).
     pub minimized: Vec<MinimizedWindow>,
+    /// What is animating on the display: windows opening, closing, minimizing, resizing and
+    /// workspaces sliding (see [`crate::anim`]).
+    pub anim: crate::anim::Anim,
     /// The last left click on a titlebar, for double-click detection.
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
     /// The decoration under the pointer (hover highlight, resize cursor).
@@ -659,6 +662,12 @@ impl Skarn {
             ui: Ui::default(),
             foreign,
             minimized: Vec::new(),
+            // The in-process harnesses read pixels the moment a window shows: they start without
+            // animations (the e2e config does the same, `SessionBuilder::animations` opts in).
+            anim: crate::anim::Anim::new(crate::anim::AnimConfig {
+                enabled: !cfg!(test),
+                ..crate::anim::AnimConfig::default()
+            }),
             last_titlebar_click: None,
             decoration_hover: None,
             interactive: None,

@@ -496,6 +496,7 @@ impl Skarn {
             self.config = config.clone();
         }
         self.apply_decorations_config(&config.decorations);
+        self.anim_apply_config();
         self.effects_apply_config(config);
         self.capture.set_policy(config.capture.clients);
         self.screenshot.apply_config(&config.screenshot);

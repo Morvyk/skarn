@@ -2,6 +2,88 @@
 # Paths with {slots} are instantiated by monitor, binding and ordered-rule editors.
 
 [[field]]
+path = ["animations", "enabled"]
+kind = "bool"
+page = "Effects"
+label = "Animations"
+help = "The master switch: false makes every animation instant, and ends the running ones when the config is reloaded"
+sample = "true"
+source = "src/anim/config.rs"
+default = "true"
+
+[[field]]
+path = ["animations", "window_open"]
+kind = "union"
+page = "Effects"
+label = "Window open"
+help = "A window appears: it fades in and grows from 90 % of its size. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 180, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 180, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "window_close"]
+kind = "union"
+page = "Effects"
+label = "Window close"
+help = "A window goes away: it fades out and shrinks to 90 %. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 140, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 140, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "workspace"]
+kind = "union"
+page = "Effects"
+label = "Workspace switch"
+help = "An output shows another workspace: the windows slide sideways, the way the workspace numbers go. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 260, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 260, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "minimize"]
+kind = "union"
+page = "Effects"
+label = "Minimize"
+help = "Minimizing flies the window to its panel button and restoring flies it back. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 220, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 220, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "maximize"]
+kind = "union"
+page = "Effects"
+label = "Maximize and fullscreen"
+help = "Maximize, unmaximize and fullscreen move the window's frame to its new place while the client resizes. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 200, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 200, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "popup"]
+kind = "union"
+page = "Effects"
+label = "Popups"
+help = "A popup or a menu fades in. true/false, or a table with enabled, duration_ms (0 ... 5000) and curve (ease-out, ease-in, ease-in-out, linear, spring)"
+sample = "{ enabled = true, duration_ms = 100, curve = \"ease-out\" }"
+source = "src/anim/config.rs"
+default = "{ enabled = true, duration_ms = 100, curve = \"ease-out\" }"
+
+[[field]]
+path = ["animations", "speed"]
+kind = "number"
+page = "Effects"
+label = "Animation speed"
+help = "A multiplier on the speed of every animation (2 halves the durations); 0 is instant"
+sample = "1.0"
+source = "src/anim/config.rs"
+default = "1.0"
+min = 0
+max = 10
+
+[[field]]
 path = ["binds", "{chord}"]
 kind = "union"
 page = "Hotkeys"

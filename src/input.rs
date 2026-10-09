@@ -1216,6 +1216,7 @@ impl Skarn {
                 Button::Maximize => self.toggle_maximize(&window),
                 Button::Close => {
                     info!("close button: asking the window to close");
+                    self.anim_close_requested(&window);
                     crate::window::send_close(&window);
                 }
             }

@@ -22,6 +22,7 @@ use smithay::utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Tr
 use super::math::{self, Mat3};
 use super::pipeline::{Pipelines, PushConstants};
 use super::texture::{TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
+use super::xform::Xf;
 use super::{VulkanError, VulkanRenderer};
 use crate::color::math::Conversion;
 use super::blur::BlurLook;
@@ -292,6 +293,9 @@ pub struct VulkanFrame<'frame, 'buffer> {
     presentation_brightness: Option<f32>,
     /// The rounded rectangle the next draw is clipped to (cleared after every draw).
     corner_clip: Option<CornerClip>,
+    /// The map every draw goes through while an animated element draws ([`VulkanFrame::set_xf`]):
+    /// its opacity multiplies the draw's, and the clip, the shadow and the blur follow its scale.
+    xf: Option<Xf>,
     /// The frame's GPU timestamps, while they are on (`skarn::gpu`).
     timestamps: Option<super::gputime::FrameTimestamps>,
     /// When `begin` was called, for [`RenderTimes::frame`].
@@ -566,6 +570,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             source_color: ImageDescription::SDR_SRGB,
             presentation_brightness: None,
             corner_clip: None,
+            xf: None,
             timestamps,
             begun,
             finished: false,
@@ -584,7 +589,23 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
     /// Takes the pending corner clip (clearing it) for the draw about to be recorded.
     fn take_clip(&mut self) -> Option<CornerClip> {
-        self.corner_clip.take().filter(CornerClip::rounds)
+        let clip = self.corner_clip.take().filter(CornerClip::rounds)?;
+        // An animated element's clip goes where its window goes.
+        Some(match self.xf {
+            Some(xf) => {
+                let scale = xf.mean_scale();
+                CornerClip {
+                    rect: xf.map_rect(clip.rect),
+                    radii: clip.radii.map(|radius| radius * scale),
+                }
+            }
+            None => clip,
+        })
+    }
+
+    /// The opacity animated drawing multiplies in (1 outside it).
+    fn xf_alpha(&self) -> f32 {
+        self.xf.map_or(1.0, |xf| xf.alpha)
     }
 
     fn cb_render(&self) -> vk::CommandBuffer {
@@ -812,6 +833,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
         let clip = self.take_clip();
+        let alpha = alpha * self.xf_alpha();
         let tex_size = b.size();
         if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() || alpha <= 0.0 {
             return Ok(());
@@ -973,6 +995,14 @@ impl VulkanFrame<'_, '_> {
         self.corner_clip = clip;
     }
 
+    /// Draws everything until the next call as an animated element: through `xf`'s opacity, and with
+    /// the pending corner clip and shadows scaled by it (the destination rectangles are the
+    /// caller's to map). `None` ends it. Unlike the source description and the clip it is not
+    /// consumed by a draw.
+    pub fn set_xf(&mut self, xf: Option<Xf>) {
+        self.xf = xf;
+    }
+
     pub fn set_source_color(&mut self, description: ImageDescription) {
         self.source_color = description;
     }
@@ -999,6 +1029,16 @@ impl VulkanFrame<'_, '_> {
     ) {
         let conversion = self.take_conversion();
         let _ = self.take_clip();
+        // Through an animation's map the box, its corners and its blur scale with the window.
+        let mut shadow = *shadow;
+        if let Some(xf) = self.xf {
+            let scale = xf.mean_scale();
+            shadow.rect = xf.map_rect(shadow.rect);
+            shadow.radii = shadow.radii.map(|radius| radius * scale);
+            shadow.sigma *= scale;
+            shadow.color = shadow.color * xf.alpha;
+        }
+        let shadow = &shadow;
         if damage.is_empty() || shadow.color.a() <= 0.0 {
             return;
         }
@@ -1050,6 +1090,7 @@ impl Frame for VulkanFrame<'_, '_> {
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
         let clip = self.take_clip();
+        let color = color * self.xf_alpha();
         self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip, Pass::Solid);
         Ok(())
     }
@@ -1066,6 +1107,7 @@ impl Frame for VulkanFrame<'_, '_> {
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
         let clip = self.take_clip();
+        let alpha = alpha * self.xf_alpha();
         let tex_size = texture.size();
         if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() {
             return Ok(());
