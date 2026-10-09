@@ -281,16 +281,37 @@ pub struct RenderNote {
 pub const SLOW_RENDER: Duration = Duration::from_millis(3);
 pub const SLOW_RENDER_EVERY: Duration = Duration::from_millis(250);
 
+/// The parts of the `elements` stage, in the order they run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ElementParts {
+    /// The refresh rate mode (a VRR switch tests a commit) and the pointer's elements.
+    pub pointer: Duration,
+    /// The panel's scene: its start of frame (the image uploads left over).
+    pub panel: Duration,
+    /// Skarn's overlays and the panel's secure and popup bands.
+    pub overlays: Duration,
+    /// The windows, their decorations, the panel's bar and the backdrops' tracking.
+    pub windows: Duration,
+    /// The padding and the panel's end of frame (the uploads asked for ahead).
+    pub rest: Duration,
+}
+
 impl Stages {
     /// The stages as a log line, in ms.
     pub fn describe(&self) -> String {
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         let r = &self.renderer;
         format!(
-            "before {:.2} elements {:.2} blur {:.2} compose {:.2} (renderer {:.2}: housekeeping {:.2} slot-wait {:.2} \
-             submit {:.2} export {:.2} sync-wait {:.2} import {:.2}) queue {:.2} after {:.2}",
+            "before {:.2} elements {:.2} (pointer {:.2} panel {:.2} overlays {:.2} windows {:.2} rest {:.2}) blur {:.2} \
+             compose {:.2} (renderer {:.2}: housekeeping {:.2} slot-wait {:.2} submit {:.2} export {:.2} sync-wait {:.2} \
+             import {:.2}) queue {:.2} after {:.2}",
             ms(self.before),
             ms(self.elements),
+            ms(self.parts.pointer),
+            ms(self.parts.panel),
+            ms(self.parts.overlays),
+            ms(self.parts.windows),
+            ms(self.parts.rest),
             ms(self.blur),
             ms(self.compose),
             ms(r.frame),
@@ -314,6 +335,8 @@ pub struct Stages {
     pub before: Duration,
     /// The pointer, the element lists and the panel's scene.
     pub elements: Duration,
+    /// Where `elements` went (the slow-render line only).
+    pub parts: ElementParts,
     /// The blur jobs (CPU side, their GPU work is recorded and submitted here too).
     pub blur: Duration,
     /// `DrmCompositor::render_frame`: plane assignment with its test commits, and the renderer.

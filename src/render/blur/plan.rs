@@ -122,6 +122,34 @@ pub fn support_for(levels: u32, offset: f32) -> u32 {
     far as u32
 }
 
+/// [`support_for`], computed once per `(levels, offset)` on each thread. It walks every texel the
+/// chain touches at each of the `2^levels` alignments, which at 6 levels and the largest offsets
+/// is ~10 ms: a plan is made for every backdrop of every frame ([`BlurPlan::new`]), and with
+/// `[panel.effects.bar] blur_size = 128` at scale 1.5 that cost every display frame its vblank.
+/// The keys are the blurs the configuration and the clients ask for, a handful; the table is
+/// emptied should a client's requests make it grow past [`SUPPORT_CACHE_MAX`].
+fn cached_support(levels: u32, offset: f32) -> u32 {
+    thread_local! {
+        static SUPPORT: std::cell::RefCell<std::collections::HashMap<(u32, u32), u32>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    SUPPORT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(reach) = cache.get(&(levels, offset.to_bits())) {
+            return *reach;
+        }
+        if cache.len() >= SUPPORT_CACHE_MAX {
+            cache.clear();
+        }
+        let reach = support_for(levels, offset);
+        cache.insert((levels, offset.to_bits()), reach);
+        reach
+    })
+}
+
+/// The most `(levels, offset)` pairs [`cached_support`] keeps.
+const SUPPORT_CACHE_MAX: usize = 64;
+
 /// The kind of one pass of the chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassKind {
@@ -183,7 +211,7 @@ impl BlurPlan {
         }
         let span = f64::from(3 * (1u32 << levels) - 5);
         let offset = ((target - 1.0) / span - 0.5).clamp(f64::from(MIN_OFFSET), f64::from(MAX_OFFSET)) as f32;
-        let reach = support_for(levels, offset);
+        let reach = cached_support(levels, offset);
         BlurPlan {
             levels,
             offset,
@@ -251,6 +279,18 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn plans_are_cheap_after_the_first() {
+        let first = BlurPlan::new(128.0, 6, 1.5);
+        assert_eq!(first.reach, support_for(first.levels, first.offset));
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(BlurPlan::new(128.0, 6, 1.5), first);
+        }
+        // 100 uncached plans of this size take about a second.
+        assert!(started.elapsed() < std::time::Duration::from_millis(50), "{:?}", started.elapsed());
     }
 
     /// The three worked plans of the design (§4.3) at the user's scale of 1.5.

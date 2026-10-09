@@ -880,6 +880,13 @@ fn render_frame(
     }
     // The panel's bands, while it has surfaces: the secure band with the overlays, the others in
     // the scene.
+    stages.parts.pointer = started.elapsed();
+    let mut part = std::time::Instant::now();
+    let mut lap = |slot: &mut Duration| {
+        let now = std::time::Instant::now();
+        *slot = now - part;
+        part = now;
+    };
     let mut shell = context
         .panel
         .scene(context.now, false)
@@ -889,12 +896,14 @@ fn render_frame(
     }
     // Skarn's own overlays: behind the pointer, in front of every client. Captures build their
     // own lists and never see them.
+    lap(&mut stages.parts.panel);
     let mut overlay = OverlayContext {
         ui: context.ui,
         capture: context.capture,
         decorations: &mut *context.decorations,
     };
     custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state, shell.as_mut()));
+    lap(&mut stages.parts.overlays);
 
     let mode_size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
     let list_size = output.current_transform().invert().transform_size(mode_size);
@@ -935,6 +944,7 @@ fn render_frame(
             anim_scene.as_ref(),
         )
     };
+    lap(&mut stages.parts.windows);
     // Groups that keep their size, so what appears in front of the windows does not redraw them.
     if surface.padded_for != Some((list_size, scale.x.to_bits())) {
         surface.padding.reset();
@@ -945,6 +955,7 @@ fn render_frame(
         shell.end(&output, renderer, context.decorations);
     }
 
+    lap(&mut stages.parts.rest);
     let flags = frame_flags(surface.disable_direct_scanout || surface.color.brightness != 1.0, surface.extra_frame_flags, color_state.is_hdr());
     stages.elements = started.elapsed();
     let blur_started = std::time::Instant::now();
