@@ -639,9 +639,19 @@ pub enum RenderFailure {
     TestFailed,
     /// Anything else: log and back off.
     Other(String),
-    /// The GPU is gone (Vulkan `DEVICE_LOST` on a headless output): Skarn ends, since nothing
-    /// it would render or test from here on means anything.
+    /// The GPU is gone (Vulkan `DEVICE_LOST`): Skarn ends, since nothing it would render or
+    /// test from here on means anything. Retrying would only leave a frozen screen behind.
     DeviceLost,
+}
+
+/// A renderer error met while doing `what`: a lost device is [`RenderFailure::DeviceLost`],
+/// anything else is logged and retried.
+pub(super) fn renderer_failure(what: &str, err: &crate::render::VulkanError) -> RenderFailure {
+    if err.is_device_lost() {
+        RenderFailure::DeviceLost
+    } else {
+        RenderFailure::Other(format!("{what}: {err}"))
+    }
 }
 
 impl RenderFailure {
@@ -669,9 +679,7 @@ pub(super) fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
 pub(super) fn classify_render_error(err: &SkarnRenderFrameError) -> RenderFailure {
     match err {
         RenderFrameError::PrepareFrame(err) => classify_frame_error(err),
-        RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)) => {
-            RenderFailure::Other(format!("renderer error: {err}"))
-        }
+        RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)) => renderer_failure("renderer error", err),
         RenderFrameError::RenderFrame(OutputDamageTrackerError::OutputNoMode(_)) => {
             RenderFailure::Other("output has no mode".into())
         }
@@ -691,6 +699,8 @@ struct RenderOutcome {
     /// Blur jobs waited for the next turn (the per-turn budget): the frame after this one owes them a
     /// repaint, or their backdrops stay a frame stale until something else draws.
     blur_deferred: bool,
+    /// VRR goes off after a delay: a frame must come back then, even on an idle output.
+    vrr_wake: Option<Duration>,
     /// What the frame did to the planes, for the `skarn::frames` summary.
     cursor_plane: bool,
     primary: Primary,
@@ -776,9 +786,9 @@ fn render_frame(
     };
     // Before composing: the frame this produces is committed with the new refresh rate mode.
     let fullscreen = crate::shell::fullscreen_window(&output).is_some();
-    if let Some(drm_output) = surface.sink.drm() {
-        crate::backend::vrr::apply(&mut surface.vrr, drm_output, &output.name(), fullscreen);
-    }
+    let vrr_wake = surface.sink.drm().and_then(|drm_output| {
+        crate::backend::vrr::apply(&mut surface.vrr, drm_output, &output.name(), fullscreen, started)
+    });
     let scale = Scale::from(output.current_scale().fractional_scale());
     let color_state = surface.color.state;
     renderer.set_output_color(color_state);
@@ -1116,6 +1126,7 @@ fn render_frame(
         content,
         output_changed_surfaces,
         blur_deferred,
+        vrr_wake,
         cursor_plane: planes.cursor_plane,
         primary: planes.primary,
         pointer: pointer_shown,
@@ -1169,6 +1180,19 @@ impl Skarn {
             .unwrap_or(false);
         if scheduled {
             self.schedule_render_now(id.node, id.crtc);
+        }
+    }
+
+    /// Requests a repaint of `output` in `delay`, whatever happens until then (a one-shot timer
+    /// that nothing cancels: at worst it asks for a frame nobody needed).
+    fn repaint_output_after(&mut self, output: &Output, delay: Duration) {
+        let output = output.clone();
+        let timer = Timer::from_duration(delay);
+        if let Err(err) = self.handle.insert_source(timer, move |_, _, state| {
+            state.schedule_repaint_output(&output);
+            TimeoutAction::Drop
+        }) {
+            error!("failed to schedule a delayed repaint: {err}");
         }
     }
 
@@ -1411,6 +1435,9 @@ impl Skarn {
                 // frame is queued already, so they never delay its flip.
                 self.capture_after_output_render(node, crtc, frame_target.into());
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
+                if let Some(wait) = outcome.vrr_wake {
+                    self.repaint_output_after(&output, wait);
+                }
 
                 // Whether something time-based needs a repaint, rendered or not: an animated
                 // cursor, a commit-timing deadline, a panel surface that animates.
@@ -1528,10 +1555,11 @@ impl Skarn {
                         }
                     }
                     RenderFailure::DeviceLost => {
-                        error!(output = output.name(), "the GPU was lost; stopping");
-                        if let Some(headless) = self.backend.headless.as_mut() {
-                            headless.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
-                        }
+                        error!(
+                            output = output.name(),
+                            "the GPU was lost (the kernel log may say why: an NVRM Xid line); stopping"
+                        );
+                        self.backend.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
                         self.running = false;
                         self.loop_signal.stop();
                     }
@@ -1736,7 +1764,7 @@ impl Skarn {
                     error!(output = output.name(), "frame submission error: {message}");
                     true
                 }
-                // Only a headless render reports it, and its frames are retired without error.
+                // Only a render reports it, never a frame submission.
                 RenderFailure::DeviceLost => {
                     error!(output = output.name(), "frame submission error: {err}");
                     true
@@ -1858,6 +1886,19 @@ mod tests {
         assert!(!classify_frame_error(&FrameError::DrmError(DrmError::NoPlane)).is_transient());
         assert!(!RenderFailure::TestFailed.is_transient());
         assert!(!RenderFailure::Other("rejected".into()).is_transient());
+    }
+
+    #[test]
+    fn a_lost_device_is_fatal_on_kms_too() {
+        use crate::render::VulkanError;
+        use ash::vk;
+        let lost: SkarnRenderFrameError =
+            RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST)));
+        assert!(matches!(classify_render_error(&lost), RenderFailure::DeviceLost));
+        let other: SkarnRenderFrameError = RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(
+            VulkanError::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+        ));
+        assert!(matches!(classify_render_error(&other), RenderFailure::Other(_)));
     }
 
     #[test]

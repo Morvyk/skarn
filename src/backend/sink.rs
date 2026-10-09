@@ -8,7 +8,6 @@
 
 use std::sync::Once;
 
-use ash::vk;
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -33,7 +32,9 @@ use tracing::{trace, warn};
 use super::{
     damage::{PlaneUse, Primary},
     render_elements::SkarnRenderElement,
-    surface::{classify_frame_error, classify_render_error, FrameUserData, RenderFailure, SkarnDrmOutput},
+    surface::{
+        classify_frame_error, classify_render_error, renderer_failure, FrameUserData, RenderFailure, SkarnDrmOutput,
+    },
 };
 use crate::render::{VulkanError, VulkanRenderer, VulkanTexture};
 
@@ -434,11 +435,8 @@ fn as_physical(rect: &Rectangle<i32, BufferCoords>) -> Rectangle<i32, Physical> 
     Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into())
 }
 
-/// How a failed headless render is handled: a lost device ends Skarn (tests must not go on
-/// with a dead GPU), anything else is retried like a failed KMS render.
+/// How a failed headless render is handled: like a failed KMS render (a lost device ends
+/// Skarn, tests must not go on with a dead GPU; anything else is retried).
 fn headless_failure(err: &VulkanError) -> RenderFailure {
-    match err {
-        VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST) => RenderFailure::DeviceLost,
-        other => RenderFailure::Other(format!("renderer error: {other}")),
-    }
+    renderer_failure("renderer error", err)
 }

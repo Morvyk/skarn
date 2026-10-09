@@ -141,6 +141,8 @@ pub struct Backend {
     /// `configure-output` overrides by output name, merged over `[outputs]` by
     /// [`Skarn::output_config`] until the next config reload (02 §19.7).
     pub output_overrides: apply::OutputOverrides,
+    /// Why the loop was stopped when that is fatal (the GPU was lost): Skarn exits with 1.
+    pub fatal: Option<String>,
 }
 
 impl Backend {
@@ -292,6 +294,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         options,
         headless: None,
         output_overrides: Default::default(),
+        fatal: None,
     };
 
     let mut state = Skarn::new(display, &mut event_loop, backend)?;
@@ -403,7 +406,7 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
     state.restore_session_env();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
-    match state.backend.headless.as_mut().and_then(|headless| headless.fatal.take()) {
+    match state.backend.fatal.take() {
         Some(fatal) => Err(fatal),
         None => Ok(()),
     }

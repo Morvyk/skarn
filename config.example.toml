@@ -254,7 +254,8 @@ auto_hdr_timeout = 3.0
 # connector support it:
 #   "off"   fixed refresh rate;
 #   "on"    always adaptive;
-#   "auto"  adaptive while a window is fullscreen on this output, fixed otherwise.
+#   "auto"  adaptive while a window is fullscreen on this output, fixed otherwise
+#           (back to fixed two seconds after the fullscreen window goes away).
 # "auto" is usually what you want: games and video get adaptive sync while the desktop
 # keeps a steady rate. Booleans (true/false) are accepted as "on"/"off".
 vrr = "off"

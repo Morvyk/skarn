@@ -56,7 +56,12 @@ mod workspace;
 mod x11_helper;
 mod xwayland;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
@@ -276,6 +281,63 @@ fn init_logging(quiet: bool) -> Logging {
     logging
 }
 
+/// The log file's writer: the daily-rotated appender, and an `fsync` of the current file after
+/// an ERROR line (at most once per [`SyncOnError::INTERVAL`]) and when logging stops. The
+/// lines otherwise sit in the page cache, and a hard reset after a hung GPU lost the errors
+/// that said why, while journald, which syncs, kept them.
+struct SyncOnError {
+    appender: tracing_appender::rolling::RollingFileAppender,
+    /// The `skarn.log` symlink: the current file, whatever the rotation did.
+    latest: PathBuf,
+    last_sync: Option<Instant>,
+}
+
+impl SyncOnError {
+    const INTERVAL: Duration = Duration::from_secs(1);
+
+    fn sync(&mut self) {
+        self.last_sync = Some(Instant::now());
+        let _ = self.appender.flush();
+        if let Ok(file) = std::fs::File::open(&self.latest) {
+            let _ = file.sync_data();
+        }
+    }
+}
+
+/// Whether `line`, as the file layer formats it (`<timestamp> <LEVEL> ...`), is an ERROR.
+fn is_error_line(line: &[u8]) -> bool {
+    line.split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty())
+        .nth(1)
+        == Some(b"ERROR".as_slice())
+}
+
+impl Write for SyncOnError {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.appender.write(buf)
+    }
+
+    /// The writer thread hands each event over whole, here.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.appender.write_all(buf)?;
+        if is_error_line(buf) && self.last_sync.map_or(true, |at| at.elapsed() >= Self::INTERVAL) {
+            self.sync();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.appender.flush()
+    }
+}
+
+/// The writer thread drops it once the last line is written (the guard is dropped).
+impl Drop for SyncOnError {
+    fn drop(&mut self) {
+        self.sync();
+    }
+}
+
 /// Creates the log directory and a non-blocking, daily-rotated `skarn.<date>.log` writer with a
 /// `skarn.log` symlink to the current file.
 fn open_log_file(dir: &std::path::Path) -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), String> {
@@ -287,7 +349,11 @@ fn open_log_file(dir: &std::path::Path) -> Result<(tracing_appender::non_blockin
         .latest_symlink("skarn.log")
         .build(dir)
         .map_err(|err| format!("cannot open the log file: {err}"))?;
-    Ok(tracing_appender::non_blocking(appender))
+    Ok(tracing_appender::non_blocking(SyncOnError {
+        appender,
+        latest: dir.join("skarn.log"),
+        last_sync: None,
+    }))
 }
 
 fn main() -> ExitCode {
@@ -400,6 +466,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_lines_are_recognised_by_their_level() {
+        assert!(is_error_line(b"2026-10-09T11:12:16.857005Z ERROR drm_atomic: smithay: Failed\n"));
+        assert!(is_error_line(b"2026-10-09T11:12:16.857005Z ERROR skarn::backend::surface: rendering failed\n"));
+        assert!(!is_error_line(b"2026-10-09T11:12:16.857005Z  WARN skarn: ERROR in the message\n"));
+        assert!(!is_error_line(b"2026-10-09T11:12:16.857005Z  INFO skarn: ok\n"));
+        assert!(!is_error_line(b""));
+    }
 
     #[test]
     fn the_default_filter_leaves_the_gpu_timestamps_off() {

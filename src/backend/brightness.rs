@@ -49,7 +49,7 @@ pub(super) fn compose(
     let size = output.current_transform().transform_size(mode.size);
     let scale = output.current_scale().fractional_scale();
     let color = renderer.output_color();
-    let error = |e| RenderFailure::Other(format!("brightness composition: {e}"));
+    let error = |e| super::surface::renderer_failure("brightness composition", &e);
     if slot.as_ref().map_or(true, |scene| {
         scene.size != size || scene.scale != scale || scene.color != color
     }) {

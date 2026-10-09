@@ -17,14 +17,28 @@
 //!
 //! Switching may require a modeset on some drivers ([`VrrSupport::RequiresModeset`]), which is
 //! why the state is only changed when the desired value really differs and never per frame.
+//!
+//! In `auto`, VRR goes off [`VRR_OFF_DELAY`] after the fullscreen window stopped covering the
+//! output, not at once. The window usually goes away because the game quit, and then the
+//! game's GPU context is torn down at the moment the switch would happen. A switch is not a
+//! plain property change: Smithay tests it with an atomic commit on a full-size dumb buffer.
+//! On NVIDIA (GSP firmware, driver 615) that commit, made during the game's teardown, now and
+//! then crashes the GPU firmware (Xid 120), which loses the device. Waiting keeps the two
+//! apart. Fullscreen again before the delay is over cancels the switch.
 
-use std::fmt;
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smithay::{backend::drm::VrrSupport, reexports::drm::control::connector};
 use tracing::{debug, info, warn};
 
 use super::surface::SkarnDrmOutput;
+
+/// How long VRR stays on in `auto` after the fullscreen window stopped covering the output.
+pub const VRR_OFF_DELAY: Duration = Duration::from_secs(2);
 
 /// The `vrr` setting of an output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +128,20 @@ pub struct VrrState {
     /// The value whose last attempt failed; retried once anything else changes so a single
     /// transient error (a commit while the session is paused) cannot wedge VRR off.
     failed: Option<bool>,
+    /// When VRR, on, goes off because nothing covers the output any more ([`VRR_OFF_DELAY`]).
+    off_at: Option<Instant>,
+}
+
+/// What [`VrrState::step`] decided for the frame about to be rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The DRM compositor already has the wanted value, or the last attempt at it failed.
+    Keep,
+    /// Ask the DRM compositor for this value.
+    Switch(bool),
+    /// VRR stays on until the delay is over; `Some` the first time, the wait before a frame
+    /// should come back to switch it off.
+    Wait(Option<Duration>),
 }
 
 impl VrrState {
@@ -124,6 +152,7 @@ impl VrrState {
             support,
             applied: None,
             failed: None,
+            off_at: None,
         }
     }
 
@@ -133,6 +162,31 @@ impl VrrState {
     pub fn reset(&mut self) {
         self.applied = None;
         self.failed = None;
+        self.off_at = None;
+    }
+
+    /// What to do for a frame rendered at `now`, `fullscreen` saying whether a window covers the
+    /// output. Only switching VRR off after it was on is delayed: a mode change or a session
+    /// activation went through [`VrrState::reset`] and applies at once.
+    fn step(&mut self, fullscreen: bool, now: Instant) -> Step {
+        let wanted = self.desired(fullscreen);
+        if wanted || self.applied != Some(true) {
+            self.off_at = None;
+        } else {
+            match self.off_at {
+                None => {
+                    self.off_at = Some(now + VRR_OFF_DELAY);
+                    return Step::Wait(Some(VRR_OFF_DELAY));
+                }
+                Some(at) if now < at => return Step::Wait(None),
+                Some(_) => self.off_at = None,
+            }
+        }
+        if self.applied == Some(wanted) || self.failed == Some(wanted) {
+            Step::Keep
+        } else {
+            Step::Switch(wanted)
+        }
     }
 
     /// Whether the connector can do VRR at all.
@@ -182,12 +236,26 @@ pub fn query_support(drm_output: &SkarnDrmOutput, connector: connector::Handle, 
 /// Brings the output's VRR state in line with `state` for the frame about to be rendered.
 ///
 /// Called once per frame; the DRM compositor is only touched when the value really changes,
-/// because a change can trigger a modeset on the next commit.
-pub fn apply(state: &mut VrrState, drm_output: &SkarnDrmOutput, output_name: &str, fullscreen: bool) {
-    let wanted = state.desired(fullscreen);
-    if state.applied == Some(wanted) || state.failed == Some(wanted) {
-        return;
-    }
+/// because a change can trigger a modeset on the next commit. Returns how long to wait
+/// before a frame that switches VRR off, when one was just put off ([`VRR_OFF_DELAY`]): the
+/// caller makes sure a frame comes then, since an idle output renders none.
+pub fn apply(
+    state: &mut VrrState,
+    drm_output: &SkarnDrmOutput,
+    output_name: &str,
+    fullscreen: bool,
+    now: Instant,
+) -> Option<Duration> {
+    let wanted = match state.step(fullscreen, now) {
+        Step::Keep => return None,
+        Step::Wait(wake) => {
+            if wake.is_some() {
+                debug!(output = output_name, delay = ?VRR_OFF_DELAY, "variable refresh rate goes off after a delay");
+            }
+            return wake;
+        }
+        Step::Switch(wanted) => wanted,
+    };
     let result = drm_output.with_compositor(|compositor| {
         if compositor.vrr_enabled() == wanted {
             return Ok(());
@@ -212,6 +280,7 @@ pub fn apply(state: &mut VrrState, drm_output: &SkarnDrmOutput, output_name: &st
             warn!(output = output_name, vrr = wanted, "cannot change the refresh rate mode: {err}");
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -239,6 +308,53 @@ mod tests {
         assert!(parse("vrr = \"sometimes\"").is_err());
         assert!(parse("vrr = 3").is_err());
         assert_eq!(VrrMode::default(), VrrMode::Off);
+    }
+
+    #[test]
+    fn auto_switches_off_after_the_delay() {
+        let start = Instant::now();
+        let mut state = VrrState::new(VrrMode::Auto, VrrSupport::Supported);
+        // Nothing applied yet: whatever is wanted goes at once.
+        assert_eq!(state.step(false, start), Step::Switch(false));
+        state.applied = Some(false);
+        assert_eq!(state.step(false, start), Step::Keep);
+        // Fullscreen: on at once.
+        assert_eq!(state.step(true, start), Step::Switch(true));
+        state.applied = Some(true);
+        // The window went away: on for the delay, one wake-up asked for.
+        assert_eq!(state.step(false, start), Step::Wait(Some(VRR_OFF_DELAY)));
+        assert_eq!(state.step(false, start + VRR_OFF_DELAY / 2), Step::Wait(None));
+        assert_eq!(state.step(false, start + VRR_OFF_DELAY), Step::Switch(false));
+    }
+
+    #[test]
+    fn fullscreen_again_cancels_the_delayed_switch() {
+        let start = Instant::now();
+        let mut state = VrrState::new(VrrMode::Auto, VrrSupport::Supported);
+        state.applied = Some(true);
+        assert_eq!(state.step(false, start), Step::Wait(Some(VRR_OFF_DELAY)));
+        assert_eq!(state.step(true, start + Duration::from_millis(500)), Step::Keep);
+        // A later exit waits the whole delay again.
+        let later = start + Duration::from_secs(5);
+        assert_eq!(state.step(false, later), Step::Wait(Some(VRR_OFF_DELAY)));
+        assert_eq!(state.step(false, later + VRR_OFF_DELAY), Step::Switch(false));
+    }
+
+    #[test]
+    fn a_reset_switches_off_at_once() {
+        let start = Instant::now();
+        let mut state = VrrState::new(VrrMode::On, VrrSupport::Supported);
+        state.applied = Some(true);
+        // The mode changed to off: the reset makes it immediate.
+        state.mode = VrrMode::Off;
+        state.reset();
+        assert_eq!(state.step(false, start), Step::Switch(false));
+        // A delay in progress is forgotten by a reset.
+        let mut state = VrrState::new(VrrMode::Auto, VrrSupport::Supported);
+        state.applied = Some(true);
+        assert_eq!(state.step(false, start), Step::Wait(Some(VRR_OFF_DELAY)));
+        state.reset();
+        assert_eq!(state.step(false, start), Step::Switch(false));
     }
 
     #[test]

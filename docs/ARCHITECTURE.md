@@ -620,6 +620,19 @@ fullscreen window of what the output shows, while no other window of its workspa
 ordinary window of the stack, so `auto` is off and the element list is the composited scene. A driver that refuses the change is logged once
 and not retried until the desired value changes again.
 
+Switching `auto` off is delayed by `VRR_OFF_DELAY` (2 s): `apply` returns the wait the first
+time, and `render_surface` arms a one-shot timer that repaints the output then, since an idle
+output renders nothing. A covering window again before that cancels it. A config change or a
+session activation (`VrrState::reset`) switches at once. The reason: `use_vrr` is not a plain
+property change. Smithay tests the switch with an atomic commit on a full-size dumb buffer, and
+done while a game that just quit tears its GPU context down, that test crashed the NVIDIA GSP
+firmware now and then (`NVRM: Xid 120`, then `VK_ERROR_DEVICE_LOST` on every call).
+
+A lost device (`VK_ERROR_DEVICE_LOST` from a render, `RenderFailure::DeviceLost`) ends Skarn
+with exit status 1 on KMS as on headless: nothing comes back on that device, and retrying left
+a frozen screen. The log file is `fsync`ed after an ERROR line (at most once a second) and on
+exit, so the error survives the hard reset that tends to follow.
+
 ## Cursor and pointer constraints
 
 `Skarn::client_cursor` holds what the focused client last requested (Smithay's `cursor_image`

@@ -185,8 +185,10 @@ renders its titlebars, text and cursor at the exact physical resolution.
 ### Variable refresh rate
 
 `vrr` per output is `"off"`, `"on"` or `"auto"`. `"auto"` turns adaptive sync on while a window
-is fullscreen on that output and back off afterwards, which keeps the desktop at a steady rate
-and gives games and video players adaptive sync. The connector's support is logged at startup;
+is fullscreen on that output and back off two seconds after it stops covering the output, which
+keeps the desktop at a steady rate and gives games and video players adaptive sync. (The delay
+keeps the switch away from a quitting game's GPU teardown, which on NVIDIA could crash the GPU
+firmware.) The connector's support is logged at startup;
 on displays where switching needs a modeset it happens with the next frame after the change.
 
 ## Window management

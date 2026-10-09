@@ -309,8 +309,6 @@ pub struct HeadlessState {
     pub test_socket: Option<PathBuf>,
     /// The test control socket while it is served ([`super::testctl`]).
     pub testctl: Option<super::testctl::TestCtl>,
-    /// Why the loop was stopped when that is fatal (the GPU was lost): Skarn exits with 1.
-    pub fatal: Option<String>,
 }
 
 /// Why `skarn --headless` did not run or ended badly, by exit code.
@@ -424,9 +422,9 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
             next_index: 0,
             test_socket: options.test_socket.clone(),
             testctl: None,
-            fatal: None,
         }),
         output_overrides: Default::default(),
+        fatal: None,
     };
 
     let mut state = Skarn::with_socket(display, &mut event_loop, backend, options.socket.as_deref())
@@ -643,7 +641,6 @@ pub(crate) fn headless_for_tests(state: &mut Skarn) -> Result<(), String> {
         connectors: Vec::new(),
         test_socket: None,
         testctl: None,
-        fatal: None,
     });
     add_render_device(state, render_node, renderer);
     Ok(())

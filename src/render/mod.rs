@@ -159,6 +159,13 @@ pub enum VulkanError {
     Other(String),
 }
 
+impl VulkanError {
+    /// Whether the device is gone (`VK_ERROR_DEVICE_LOST`): nothing rendered on it works again.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST))
+    }
+}
+
 impl From<VulkanError> for SwapBuffersError {
     fn from(err: VulkanError) -> SwapBuffersError {
         match err {
