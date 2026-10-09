@@ -219,6 +219,9 @@ pub enum TestRequest {
     /// The panel's counters and its helpers' states (04 §2.2.1, A13, A30). `no-panel` with the
     /// panel off.
     PanelStats,
+    /// What animates ([`crate::anim`]): `{"active","count","ghosts","started","finished","frames"}`.
+    /// `active` is false when the display is still, which is when it renders nothing.
+    AnimState,
     /// The polkit dialog, when one is open: its title, message, the count of dots in its field
     /// and its line (never the typed text). `no-panel` with the panel off, `no-dialog` when none
     /// is open.
@@ -1235,6 +1238,18 @@ impl Skarn {
             TestRequest::PanelStats => Handled::Reply(self.testctl_panel_stats()),
             TestRequest::DamageStats { reset } => Handled::Reply(self.testctl_damage_stats(reset)),
             TestRequest::EffectsState { reset } => Handled::Reply(self.testctl_effects_state(reset)),
+            TestRequest::AnimState => {
+                let anim = self.anim_state();
+                let stats = anim.stats();
+                Handled::Reply(Ok(json!({
+                    "active": anim.is_active(),
+                    "count": anim.count(),
+                    "ghosts": anim.ghost_count(),
+                    "started": stats.started,
+                    "finished": stats.finished,
+                    "frames": stats.frames,
+                })))
+            }
             TestRequest::Dialog => Handled::Reply(self.testctl_dialog()),
         }
     }

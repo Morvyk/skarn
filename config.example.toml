@@ -1227,6 +1227,55 @@ client_requests = true
 
 
 # ---------------------------------------------------------------------------
+# [animations]: the usual set of animations. Windows grow and fade in when they open,
+# shrink and fade out when they close, fly to their button on the panel when they are
+# minimized and back when they are restored, and slide to their new place when they are
+# maximized, made fullscreen or restored. An output showing another workspace slides its
+# windows sideways, the way the workspace numbers go (also across the wrap of
+# `[workspaces] wrap`). Only what is drawn is animated: the window is where it ends up at
+# once, the keyboard and the pointer go with it, and clients are told nothing. Dragging
+# and resizing a window with the pointer, and the Alt+Tab switcher, are never animated.
+# docs/ANIMATIONS.md is the guide.
+# ---------------------------------------------------------------------------
+[animations]
+
+# The master switch: false makes everything instant. Reloading the config with it off
+# ends the running animations at once.
+enabled = true
+
+# A multiplier on every animation's speed (0 ... 10): 2 halves the durations, 0 is
+# instant.
+speed = 1.0
+
+# Each kind is a bool (`window_open = false` turns it off) or a table with any of
+# `enabled`, `duration_ms` (0 ... 5000 at speed 1; 0 is instant) and `curve`: "ease-out"
+# (the default), "ease-in", "ease-in-out", "linear" or "spring" (overshoots a little).
+# Keys a table leaves out keep the values written here.
+
+# A window appears: it fades in and grows from 90 % of its size.
+window_open = { enabled = true, duration_ms = 180, curve = "ease-out" }
+
+# A window goes away: it fades out and shrinks to 90 %.
+window_close = { enabled = true, duration_ms = 140, curve = "ease-out" }
+
+# An output shows another workspace: the old windows slide out, the new ones slide in.
+workspace = { enabled = true, duration_ms = 260, curve = "ease-out" }
+
+# Minimizing flies the window to its button on the panel (the bottom edge's middle when
+# the panel is off or has no button for it); restoring flies it back.
+minimize = { enabled = true, duration_ms = 220, curve = "ease-out" }
+
+# Maximize, unmaximize and fullscreen: the frame moves to its new place while the client
+# resizes. The last picture is stretched into the moving frame until the client's new
+# buffer arrives, and a client that does not answer is not waited for longer than a
+# quarter of a second after the frame arrived.
+maximize = { enabled = true, duration_ms = 200, curve = "ease-out" }
+
+# A popup or a menu fades in.
+popup = { enabled = true, duration_ms = 100, curve = "ease-out" }
+
+
+# ---------------------------------------------------------------------------
 # [[window_rule]], [[layer_rule]], [[panel_rule]]: opacity and blur by rule.
 #
 # A rule has match fields and effect fields. Rules are read in file order; every rule

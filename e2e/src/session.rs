@@ -225,6 +225,13 @@ impl SessionBuilder {
         self
     }
 
+    /// Turns the animations on (`[animations] enabled = true`). The generated config has them off:
+    /// a scenario reads pixels the moment a change is on screen, which a window growing from 90 %
+    /// would not have settled into yet. The scenarios of `tests/animations.rs` ask for them.
+    pub fn animations(self) -> SessionBuilder {
+        self.config("[animations]\nenabled = true\n")
+    }
+
     /// One entry of the generated `[binds]`: `bind("Super+T", r#"{ spawn = "kitty" }"#)`.
     pub fn bind(mut self, chord: &str, action_toml: &str) -> SessionBuilder {
         self.binds.push((chord.into(), action_toml.into()));
@@ -517,7 +524,8 @@ impl SessionBuilder {
     fn config_text(&self, pictures: &Path, panel: Option<&PanelDirs>) -> String {
         let mut config: toml::Table = toml::from_str(&format!(
             "[general]\nexport_environment = false\nkeyboard_layout = \"us\"\nportal = {}\nxwayland = {}\n\
-             [ipc]\nenable = true\n",
+             [ipc]\nenable = true\n\
+             [animations]\nenabled = false\n",
             self.portal, self.xwayland
         ))
         .unwrap();
