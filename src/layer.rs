@@ -146,7 +146,7 @@ impl Skarn {
         let maximized: Vec<_> = self
             .space
             .elements()
-            .filter(|window| crate::window::is_maximized(window))
+            .filter(|window| crate::window::is_maximized_pending(window))
             .filter(
                 |window| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
                     Some(shown) => shown == output.name(),

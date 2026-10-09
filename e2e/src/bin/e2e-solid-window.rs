@@ -8,7 +8,7 @@
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
 //!                  [--text TEXT] [--alpha A] [--bg-effect X,Y,W,H[;…] | --bg-effect-null]
 //!                  [--kde-blur [X,Y,W,H[;…]]] [--click-colour RRGGBB [--click-via-frame]]
-//!                  [--commit-timing]
+//!                  [--commit-timing] [--lock-pointer]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. With
@@ -27,6 +27,10 @@
 //! prints `click-painted`); `--cursor COLOUR,SIZE,SCALE` sets a solid square cursor (SIZE pixels at
 //! buffer scale SCALE, hotspot in its middle) when the pointer enters (`cursor-set`); with `--click-via-frame` the click only asks for a frame callback and the
 //! repaint is committed when it fires, as a toolkit's frame clock does.
+//!
+//! `--lock-pointer` locks the pointer to the window (zwp_pointer_constraints_v1, persistent) as
+//! soon as it enters, as a game does; `pointer-locked` and `pointer-unlocked` report the compositor
+//! activating and ending it.
 //!
 //! `--commit-timing` sets a `wp_commit_timer_v1` timestamp (a past one) on every commit that paints,
 //! as Mesa's EGL does for the windows of toolkits such as Slint and winit: the compositor holds the
@@ -74,6 +78,10 @@ use wayland_protocols::wp::presentation_time::client::{
 };
 use wayland_protocols::wp::commit_timing::v1::client::{
     wp_commit_timer_v1::WpCommitTimerV1, wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
+    zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
 };
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -136,6 +144,9 @@ struct State {
     presentation: Option<WpPresentation>,
     /// `--commit-timing`: the surface's commit timer, which every painting commit sets.
     commit_timer: Option<WpCommitTimerV1>,
+    /// `--lock-pointer`: the constraints global, and the lock once the pointer entered.
+    constraints: Option<ZwpPointerConstraintsV1>,
+    locked_pointer: Option<ZwpLockedPointerV1>,
 }
 
 /// The popup of the `popup` command.
@@ -300,6 +311,16 @@ fn run(args: &[String]) -> Result<(), String> {
         cursor_surface: None,
         presentation: globals.bind(&qh, 1..=2, ()).ok(),
         commit_timer: None,
+        constraints: if has_flag(args, "--lock-pointer") {
+            Some(
+                globals
+                    .bind(&qh, 1..=1, ())
+                    .map_err(|err| format!("no zwp_pointer_constraints_v1: {err}"))?,
+            )
+        } else {
+            None
+        },
+        locked_pointer: None,
     };
     if has_flag(args, "--commit-timing") {
         let manager: WpCommitTimingManagerV1 = globals
@@ -841,6 +862,10 @@ impl Dispatch<WlPointer, ()> for State {
                 ..
             } => {
                 emit(json!({ "event": "pointer-enter", "x": surface_x, "y": surface_y }));
+                if let (Some(constraints), None) = (&this.constraints, &this.locked_pointer) {
+                    this.locked_pointer =
+                        Some(constraints.lock_pointer(&this.surface, pointer, None, Lifetime::Persistent, qh, ()));
+                }
                 if let Some((colour, size, scale)) = this.cursor {
                     if this.cursor_surface.is_none() {
                         let surface = this.compositor.create_surface(qh, ());
@@ -897,6 +922,18 @@ impl Dispatch<WlKeyboard, ()> for State {
                 };
                 emit(json!({ "event": "key", "key": key, "state": state }));
             }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore ZwpPointerConstraintsV1);
+
+impl Dispatch<ZwpLockedPointerV1, ()> for State {
+    fn event(_: &mut Self, _: &ZwpLockedPointerV1, event: zwp_locked_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => emit(json!({ "event": "pointer-locked" })),
+            zwp_locked_pointer_v1::Event::Unlocked => emit(json!({ "event": "pointer-unlocked" })),
             _ => {}
         }
     }

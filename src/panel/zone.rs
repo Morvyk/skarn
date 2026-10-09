@@ -10,6 +10,10 @@
 //! changed, an output added) the maximized windows are fitted again ([`Skarn::refit_maximized`]),
 //! through the same comparison of the combined area the layers' changes use (`LastZone`).
 //!
+//! The zone is the bar's strip of its *target* shape (a flat bar under a maximized window
+//! reserves `height`, a floating one `height + margin`) and nothing at all while `[panel]
+//! visibility` lets the bar hide (`autohide`, `dodge`: the bar overlays the windows).
+//!
 //! The zone keeps each output's bar height rather than its rectangle: the strip is worked out
 //! from the output's current size when asked, so a mode or scale change (which has no hook,
 //! L18) can never leave a stale strip behind; the arrange that follows it re-fits the windows.
@@ -108,8 +112,14 @@ impl Skarn {
         let mut moved = Vec::new();
         for (output, name) in outputs.iter().zip(&names) {
             let shows = self.panel.enabled && self.panel.config.outputs.includes(name);
+            // What the windows lose follows the bar's *targets* (flat or floating, able to hide
+            // or not), never the animation between them: `crate::panel::react`.
             let height = if shows {
-                self.panel.theme.bar_shape().reserved()
+                crate::panel::react::zone_height(
+                    self.panel.theme.bar_shape(),
+                    self.panel.config.visibility,
+                    self.panel.host.bar_flat_target(name),
+                )
             } else {
                 0
             };

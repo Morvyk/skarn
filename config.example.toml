@@ -889,6 +889,33 @@ floating = true
 margin = 8
 # radius = 14
 
+# When the bar shows. "always" (the default): always, and it reserves its strip, so
+# windows end above it. "autohide": hidden until the pointer touches the output's bottom
+# edge, then it slides in; it goes again `autohide_delay_ms` after the pointer left it and
+# nothing in the panel is open (a popup, a menu, a tooltip, a toast). "dodge": hidden while
+# any window of the output's shown workspace overlaps the bar, shown when none does,
+# revealed at the edge like autohide. A bar that can hide reserves no strip: windows use
+# the whole output and the bar overlays them. Fullscreen windows still cover the bar, and a
+# locked pointer (a game), a window drag and the Alt+Tab switcher never reveal it.
+visibility = "always"
+
+# While a maximized window is on an output's shown workspace, that output's bar stops
+# floating and is not rounded (margin and radius 0, flush with the output's edges, the
+# maximized window filling exactly the area above it); it floats again when none is left.
+# Applies whenever the bar is shown, in every `visibility`. Does nothing with
+# floating = false.
+reactive_maximized = true
+
+# How long that change of shape, and the bar's slide in or out, take: 0 ... 2000
+# milliseconds (0: at once).
+reactive_duration_ms = 180
+
+# autohide / dodge: how long the pointer must have left the bar before it hides, 0 ... 10000
+# ms, and the height of the strip along the bottom edge that reveals it, 1 ... 16 logical
+# pixels (the screen corners included).
+autohide_delay_ms = 400
+autohide_hot_zone_px = 2
+
 # The panel's font: a family name as fc-list shows it ("" = fontconfig's monospace
 # font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are
 # Nerd Font glyphs: without a Nerd Font they show as boxes. A family that is not

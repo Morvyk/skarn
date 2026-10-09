@@ -41,6 +41,28 @@ pub struct BarShape {
 }
 
 impl BarShape {
+    /// Whether the bar has anything to lose under a maximized window: it floats and has a gap or
+    /// a rounding (a docked bar, or a floating one with margin and radius 0, is flush already).
+    pub fn can_flatten(self) -> bool {
+        self.floating && (self.margin > 0 || self.radius > 0)
+    }
+
+    /// The shape `flat` of the way (0: this one, 1: flush and square) to the flush bar, in whole
+    /// logical pixels. It floats (draws as a card) until it is all the way there.
+    pub fn flattened(self, flat: f32) -> BarShape {
+        if !self.can_flatten() {
+            return self;
+        }
+        let keep = 1.0 - flat.clamp(0.0, 1.0);
+        let scaled = |value: i32| (value as f32 * keep).round() as i32;
+        BarShape {
+            margin: scaled(self.margin),
+            radius: scaled(self.radius),
+            floating: keep > 0.0,
+            ..self
+        }
+    }
+
     /// The strip's height: the card and the gap below it.
     pub fn reserved(self) -> i32 {
         self.height + self.margin

@@ -257,6 +257,12 @@ impl EffectsState {
 pub struct PanelLayout {
     /// `None` while the output shows no bar (none configured, a fullscreen window, locked).
     pub bar: Option<LogicalRect>,
+    /// `shown` or `hidden`: the reactive bar's target (`[panel] visibility`).
+    #[serde(default)]
+    pub bar_visibility: String,
+    /// Whether the bar is (going to be) flush and square under a maximized window.
+    #[serde(default)]
+    pub bar_flat: bool,
     /// Back to front: the bar's, the toasts', the popups', the lock's.
     pub anchors: Vec<Anchor>,
     pub popups: Vec<PanelSurface>,

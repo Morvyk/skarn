@@ -1253,13 +1253,18 @@ impl Skarn {
         let anchors: Vec<Value> = self.panel_anchors(output).iter().map(anchor_value).collect();
         let phase = phase_name(self.lock.phase());
         let visible = self.panel.host.visible(output);
+        let now: std::time::Duration = self.clock.now().into();
         let (host, source) = self.panel.host_and_source();
         let host = &*host;
+        // A hidden bar (autohide, dodge) is not on screen either.
+        let drawn = host.bar_drawn(output, now);
         let bar = host
             .bar(output)
-            .filter(|_| visible.bar)
+            .filter(|_| visible.bar && drawn)
             .and_then(|id| host.rect(id))
             .map(rect_value);
+        let bar_visibility = if drawn && host.bar_takes_input(output) { "shown" } else { "hidden" };
+        let bar_flat = host.bar_flat_target(output);
         // A popup or toast is named by its whole-surface anchor (`launcher`, `toast:<id>`, …).
         let surfaces = |band: Band| -> Vec<Value> {
             if !visible.band(band) {
@@ -1283,6 +1288,10 @@ impl Skarn {
         };
         Ok(json!({
             "bar": bar,
+            // The reactive bar's targets (docs/PANEL.md): `shown` or `hidden`, and whether it is
+            // (going to be) flush and square under a maximized window.
+            "bar_visibility": bar_visibility,
+            "bar_flat": bar_flat,
             "anchors": anchors,
             "popups": surfaces(Band::Popup),
             "toasts": surfaces(Band::Toast),

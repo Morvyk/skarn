@@ -63,6 +63,7 @@ pub mod focus;
 pub mod input;
 pub mod place;
 pub mod preview;
+pub mod react;
 pub mod scene;
 pub mod timers;
 
@@ -94,7 +95,11 @@ pub use self::anchors::{Anchor, AnchorSpec, AnchorState};
 pub use self::input::ShellHit;
 #[allow(unused_imports)]
 pub use self::place::{BarShape, CrossAlign, Edge, Place, ToastStack};
-use super::{stats::PanelStats, theme::PanelTheme};
+use super::{
+    react::{BarReact, Settings as ReactSettings},
+    stats::PanelStats,
+    theme::PanelTheme,
+};
 use crate::{
     decor::{Decorations, Rgba},
     effects::{
@@ -500,6 +505,8 @@ struct LayoutKey {
     host: Size<i32, Logical>,
     scale: u32,
     bar: Option<Rect>,
+    /// The bar's own shape as drawn (it moves while the bar flattens), for the bar.
+    shape: Option<BarShape>,
     state: WidgetState,
 }
 
@@ -638,6 +645,12 @@ pub struct ShellHost {
     /// How many surface resolutions the host ran, for the tests: a hover or a repaint must not
     /// run the engine.
     resolutions: u64,
+    /// Each output's bar: how flat and how shown it is ([`react`]).
+    react: BTreeMap<String, BarReact>,
+    /// What the bars read of `[panel]`.
+    react_settings: ReactSettings,
+    /// The timer of a running hide delay, and when it fires.
+    pub(crate) react_timer: Option<(smithay::reexports::calloop::RegistrationToken, Duration)>,
 }
 
 impl Default for ShellHost {
@@ -658,6 +671,9 @@ impl Default for ShellHost {
             input: input::HostInput::default(),
             rules: PanelRules::none(),
             resolutions: 0,
+            react: BTreeMap::new(),
+            react_settings: ReactSettings::default(),
+            react_timer: None,
         }
     }
 }
@@ -778,6 +794,7 @@ impl ShellHost {
     pub fn dismiss_output(&mut self, output: &str) {
         self.dismiss_where(|spec| spec.output == output);
         self.outputs.remove(output);
+        self.react.remove(output);
         self.frames.remove(output);
         self.repaint.remove(output);
     }
@@ -1084,7 +1101,7 @@ impl ShellHost {
         let bounds = Rectangle::from_size(known.size);
         Some(place::place(
             &Place::BarStrip,
-            (known.size.w, theme.bar_shape().reserved()).into(),
+            (known.size.w, self.bar_target_shape(output, theme).reserved()).into(),
             bounds,
             None,
         ))
@@ -1113,6 +1130,8 @@ impl ShellHost {
         } else {
             self.bar_strip(&surface.spec.output, theme)
         };
+        // The bar is laid out at the shape it has now, which moves while it flattens.
+        let shape = self.bar_shape_at(&surface.spec.output, theme, now);
         let key = LayoutKey {
             revision: source.revision(id),
             theme: theme.generation,
@@ -1120,6 +1139,7 @@ impl ShellHost {
             host: known.size,
             scale: (known.scale * 1000.0).round() as u32,
             bar,
+            shape: (surface.spec.band == Band::Bar).then_some(shape),
             state: surface.state.clone(),
         };
         let due = surface.due.is_some_and(|due| due <= now);
@@ -1141,14 +1161,13 @@ impl ShellHost {
             scale: known.scale,
         };
         let asked = match spec.place {
-            Place::BarStrip => Size::from((known.size.w, theme.bar_shape().reserved())),
+            Place::BarStrip => Size::from((known.size.w, shape.reserved())),
             Place::Cover => known.size,
             _ => source.size(id, &mut cx),
         };
         let mut placed = place::place(&spec.place, asked, bounds, bar);
         // The bar's card inside its strip, and what shapes it: the shadow and the blurred
         // backdrop follow the theme, so a reload needs no other hook.
-        let shape = theme.bar_shape();
         let corner = if spec.band == Band::Bar && shape.floating {
             placed = shape.card(placed);
             shape.corner(placed)
@@ -1318,6 +1337,8 @@ impl Skarn {
             return;
         }
         self.panel_host_outputs();
+        // The bars follow the windows and the pointer (`[panel] visibility`, `reactive_maximized`).
+        self.panel_react_update();
         let now: Duration = self.clock.now().into();
         if self.panel.clock.is_attached() && self.panel.clock.sync_offsets(&mut self.decorations) {
             // The local offset is known now (or changed): whatever shows the time is redrawn.
@@ -1422,6 +1443,7 @@ impl Skarn {
         }
         if diff.layout {
             self.panel_host_sync_surfaces();
+            self.panel_react_update();
         }
         if diff.layout || diff.clock {
             // A new height moves every placement; a new clock format changes the bar.

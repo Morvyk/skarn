@@ -145,6 +145,7 @@ pub fn desk() -> DeskView {
             scale: 1.0,
             lit: true,
             fullscreen_shown: false,
+            bar_flat: false,
         }],
         focused_output: Some(OUTPUT.to_owned()),
         locked: false,
