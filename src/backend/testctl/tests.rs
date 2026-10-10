@@ -1032,13 +1032,13 @@ mod panel {
         let err = harness.state.testctl_panel_stats().unwrap_err();
         assert_eq!(err.code, ErrorCode::NoPanel, "{err}");
         // Switched on, and off again by a reload.
-        let mut on = Config::default();
+        let mut on = Config::without_panel();
         on.general.panel = true;
-        harness.state.apply_panel_config(&Config::default(), &on);
+        harness.state.apply_panel_config(&Config::without_panel(), &on);
         harness.dispatch();
         assert!(harness.state.testctl_panel_layout(OUT).is_ok());
         assert!(harness.state.testctl_panel_stats().is_ok());
-        harness.state.apply_panel_config(&on, &Config::default());
+        harness.state.apply_panel_config(&on, &Config::without_panel());
         harness.dispatch();
         assert_eq!(
             harness.state.testctl_panel_layout(OUT).unwrap_err().code,

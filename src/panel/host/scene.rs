@@ -502,9 +502,9 @@ mod tests {
             .expect("the output is enabled");
         let source = Rc::new(TestSource::default());
         harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
-        let mut on = Config::default();
+        let mut on = Config::without_panel();
         on.general.panel = true;
-        harness.state.apply_panel_config(&Config::default(), &on);
+        harness.state.apply_panel_config(&Config::without_panel(), &on);
         harness.dispatch();
 
         // The popup band's elements, front to back, and the shadows among them.

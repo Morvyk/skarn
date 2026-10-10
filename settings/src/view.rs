@@ -406,9 +406,9 @@ mod tests {
             .unwrap();
         drop(ui);
         app.model.page = "General".into();
-        app.model.search = "close-window".into();
+        app.model.search = "screenshot".into();
         let mut ui = Simulator::with_size(iced::Settings::default(), (1100., 900.), view(&app));
-        ui.click("Alt+F4").unwrap();
+        ui.click("Print").unwrap();
         assert!(ui.into_messages().any(|message| matches!(
             message,
             Message::Hotkey(crate::hotkey_view::Edit::Open(Some(_)))

@@ -213,10 +213,11 @@ scenario! {
 
 scenario! {
     /// HL-5: test-socket input: a click focuses and raises the lower of two windows, `Super+Q`
-    /// closes the focused one, `Ctrl+Alt+F2` switches nothing and says so.
+    /// (bound here: no default closes a window) closes the focused one, `Ctrl+Alt+F2` switches
+    /// nothing and says so.
     fn hl5_synthetic_input() -> Result<(), Skip> {
         gate()?;
-        let s = SessionBuilder::new().start()?;
+        let s = SessionBuilder::new().bind("Super+Q", r#""close-window""#).start()?;
         let lower = s.solid_window_with("lower", [255, 0, 0], &["--size", "900x700"]);
         let first = s.wait_window(|w| w.app_id == "lower" && w.visible);
         let _upper = s.solid_window_with("upper", [0, 0, 255], &["--size", "300x200"]);

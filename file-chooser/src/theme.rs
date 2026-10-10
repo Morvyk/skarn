@@ -143,14 +143,14 @@ impl Default for Decorations {
             font: String::new(),
             font_size: 13.0,
             icon_theme: String::new(),
-            active_background: Rgba::rgb(0x27, 0x2c, 0x31),
+            active_background: Rgba::rgb(0x29, 0x2c, 0x30),
             active_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
-            inactive_background: Rgba::rgb(0x20, 0x24, 0x28),
+            inactive_background: Rgba::rgb(0x20, 0x23, 0x26),
             inactive_text: Rgba::rgb(0xa1, 0xa9, 0xb1),
             button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
             close_hover: Rgba::rgb(0xda, 0x44, 0x53),
             active_border: Rgba::rgb(0x3d, 0xae, 0xe9),
-            inactive_border: Rgba::rgb(0x20, 0x24, 0x28),
+            inactive_border: Rgba::rgb(0x20, 0x23, 0x26),
         }
     }
 }
@@ -556,12 +556,12 @@ mod tests {
     #[test]
     fn the_default_theme() {
         let theme = Theme::new(&Decorations::default());
-        assert_eq!(theme.background, Color::from_rgb8(0x20, 0x24, 0x28));
-        assert_eq!(theme.surface, Color::from_rgb8(0x27, 0x2c, 0x31));
+        assert_eq!(theme.background, Color::from_rgb8(0x20, 0x23, 0x26));
+        assert_eq!(theme.surface, Color::from_rgb8(0x29, 0x2c, 0x30));
         assert_eq!(theme.text, Color::from_rgb8(0xfc, 0xfc, 0xfc));
         assert_eq!(theme.dim_text, Color::from_rgb8(0xa1, 0xa9, 0xb1));
         assert_eq!(theme.accent, Color::from_rgb8(0x3d, 0xae, 0xe9));
-        assert_eq!(theme.separator, Color::from_rgb8(0x20, 0x24, 0x28));
+        assert_eq!(theme.separator, Color::from_rgb8(0x20, 0x23, 0x26));
         assert_eq!(theme.danger, Color::from_rgb8(0xda, 0x44, 0x53));
         assert_eq!(theme.font, Font::DEFAULT);
         assert_eq!(theme.text_size, 14.0);

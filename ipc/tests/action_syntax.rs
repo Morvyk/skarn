@@ -749,6 +749,13 @@ fn every_action_parses_in_its_three_forms() {
     ] {
         forms(Action::Media { command }, &[&format!("{{ media = \"{word}\" }}")], &[]);
     }
+    add(forms(
+        Action::Brightness {
+            change: VolumeChange::Lower(5),
+        },
+        &[r#"{ brightness = "-5" }"#, r#"{ brightness = { change = "-5" } }"#],
+        &[r#"{"brightness":"-5"}"#],
+    ));
 
     let all: BTreeSet<&str> = Action::NAMES.iter().copied().collect();
     assert_eq!(seen, all, "every action of 00 §1.4 is exercised");
@@ -928,44 +935,16 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
     let example = toml::from_str::<TomlBinds>(include_str!("../../config.example.toml"))
         .unwrap()
         .binds;
-    let shell = |line: &str| BindValue::action(Action::spawn(Command::Shell(line.into())));
-    let maximize = |state| BindValue::action(Action::MaximizeWindow { state, id: None });
     let focus = |workspace| {
         BindValue::action(Action::FocusWorkspace {
             workspace,
             output: None,
         })
     };
-    let to_output = |direction| {
-        BindValue::action(Action::MoveWindowToOutput {
-            output: OutputRef::Direction(direction),
-            id: None,
-            follow: true,
-        })
-    };
-    let shot = |target| {
-        BindValue::action(Action::Screenshot(ScreenshotAction {
-            target,
-            ..ScreenshotAction::default()
-        }))
-    };
-    let relative = |delta| WorkspaceRef::Relative {
-        delta,
-        scope: RelScope::Output,
-    };
     let mut expected: BTreeMap<String, BindValue> = BTreeMap::from(
         [
-            ("Alt+F4", BindValue::action(Action::CloseWindow { id: None })),
-            ("Super+Up", maximize(Toggle::On)),
-            ("Super+Down", maximize(Toggle::Off)),
-            ("Super+Page_Up", focus(relative(-1))),
-            ("Super+Page_Down", focus(relative(1))),
-            ("Super+Shift+Left", to_output(Direction::Left)),
-            ("Super+Shift+Right", to_output(Direction::Right)),
-            ("Print", shot(ShotTarget::Interactive)),
-            ("Shift+Print", shot(ShotTarget::FocusedOutput)),
-            ("Alt+Print", shot(ShotTarget::FocusedWindow)),
-            ("Super+Escape", BindValue::action(Action::ToggleShortcutsInhibit {})),
+            ("Super+Shift+E", BindValue::action(Action::EXIT)),
+            ("Print", BindValue::action(Action::Screenshot(ScreenshotAction::default()))),
         ]
         .map(|(chord, value)| (chord.to_owned(), value)),
     );
@@ -978,30 +957,6 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
         };
         expected.insert(format!("Super+Shift+{n}"), BindValue::action(moved));
     }
-    expected.extend(
-        [
-            ("Super+Shift+E", BindValue::action(Action::EXIT)),
-            ("Super+Return", shell("${TERMINAL:-kitty}")),
-            ("Super+Q", BindValue::action(Action::CloseWindow { id: None })),
-            ("Super+H", BindValue::action(Action::toggle_hdr(OutputRef::All))),
-            ("Super+Shift+R", BindValue::action(Action::ReloadConfig {})),
-            ("Super+M", BindValue::action(Action::ToggleMaximize {})),
-            ("Super+F", BindValue::action(Action::ToggleFullscreen {})),
-            (
-                "Super+N",
-                BindValue::action(Action::MinimizeWindow {
-                    state: Toggle::On,
-                    id: None,
-                }),
-            ),
-            ("Super+Shift+N", BindValue::action(Action::RestoreWindow { id: None })),
-            ("Super+Tab", BindValue::action(Action::CycleWindow {})),
-            ("Super+Shift+Escape", BindValue::action(Action::StopSharing {})),
-            ("Super+MouseLeft", BindValue::action(Action::MoveWindowInteractive {})),
-            ("Super+MouseRight", BindValue::action(Action::ResizeWindowInteractive {})),
-        ]
-        .map(|(chord, value)| (chord.to_owned(), value)),
-    );
     for (chord, value) in &example {
         assert_eq!(expected.get(chord.as_str()), Some(value), "{chord}");
     }
@@ -1129,7 +1084,9 @@ fn bindable_pointer_only_and_classes_are_exact() {
     let class_of = |name: &str| match name {
         "exit" | "vt" | "lock" => Class::Session,
         "reload-config" | "spawn" => Class::Exec,
-        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" => Class::Output,
+        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" => {
+            Class::Output
+        }
         "screenshot" | "stop-sharing" | "stop-capture" => Class::Capture,
         name if ipc_only.contains(&name) => Class::Input,
         _ => Class::Window,

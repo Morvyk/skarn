@@ -1093,12 +1093,12 @@ mod tests {
     }
 
     #[test]
-    fn super_space_opens_the_launcher() {
+    fn a_tap_of_super_opens_the_launcher() {
         let Some(mut h) = PanelHarness::new() else {
             return;
         };
-        let _watchdog = Watchdog::new("Super+Space");
-        h.key("Super+Space");
+        let _watchdog = Watchdog::new("Super_L");
+        h.key("Super_L");
         assert!(h.state.panel.ui.popup.is_some(), "the panel's default layer bound it");
         assert!(keys(&mut h).iter().any(|key| key == "launcher:search"));
     }

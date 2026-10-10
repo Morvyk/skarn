@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn the_default_binds_open_the_switcher_and_repeat() {
-        let (binds, switcher) = compile_all_binds(&Config::default());
+        let (binds, switcher) = compile_all_binds(&Config::without_panel());
         let forward = bound(&switcher, "Alt+Tab").expect("Alt+Tab is the switcher's");
         assert_eq!(
             forward.action,
@@ -569,8 +569,8 @@ mod tests {
         );
         // They are not among `[binds]`: runtime binds and global shortcuts are not refused their chords.
         assert!(bound(&binds, "Alt+Tab").is_none() && bound(&binds, "Alt+Shift+Tab").is_none());
-        // Skarn's own Super+Tab is still there.
-        assert_eq!(bound(&binds, "Super+Tab").unwrap().action, Action::CycleWindow {});
+        // Skarn's own binds are still there.
+        assert_eq!(bound(&binds, "Super+Shift+E").unwrap().action, Action::EXIT);
     }
 
     #[test]
@@ -605,20 +605,20 @@ mod tests {
         assert!(said[0].contains("forward") && said[0].contains("spawn"), "{}", said[0]);
 
         // A chord only Skarn's defaults bind is the switcher's once it names it.
-        let config = parse("[switcher]\nforward = \"Super+Tab\"\n").unwrap();
+        let config = parse("[switcher]\nforward = \"Super+1\"\n").unwrap();
         let (binds, switcher) = compile_all_binds(&config);
         assert_eq!(
-            bound(&switcher, "Super+Tab").unwrap().action,
+            bound(&switcher, "Super+1").unwrap().action,
             Action::SwitchWindow {
                 direction: SwitchDirection::Forward
             },
             "an explicit [switcher] chord replaces Skarn's default"
         );
-        assert!(bound(&binds, "Super+Tab").is_none(), "cycle-window gave the chord up");
+        assert!(bound(&binds, "Super+1").is_none(), "focus-workspace gave the chord up");
         let said = notes(&config);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
-            said[0].contains("replaces the default Super+Tab = cycle-window"),
+            said[0].contains("replaces the default Super+1 = "),
             "{}",
             said[0]
         );

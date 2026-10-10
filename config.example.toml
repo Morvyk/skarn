@@ -63,7 +63,7 @@ portal = true
 # (skarn-panel-helper) and check passwords (skarn-auth). false: none of it exists, as with
 # a bar of your own (Quickshell, waybar). Switching it on while another panel runs: see
 # docs/PANEL.md. Its settings are [panel] below, its colours are in [decorations].
-panel = false
+panel = true
 
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
 # D-Bus-activated services and the systemd user manager, and let the portal restart an
@@ -163,12 +163,12 @@ fullscreen_unfocus = "lower"
 [input]
 
 # Pointer acceleration profile:
-#   "adaptive" (libinput's default) - the pointer travels further the faster the
+#   "adaptive" (libinput's own default) - the pointer travels further the faster the
 #              device is moved, so a quick flick crosses the screen;
 #   "flat"     - no acceleration at all: the pointer follows the device exactly.
 #              With accel_speed = 0 that is raw 1:1 motion, which is what games
-#              and drawing applications want.
-accel_profile = "adaptive"
+#              and drawing applications want. Skarn's default.
+accel_profile = "flat"
 
 # Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is
 # the only value that leaves flat motion truly 1:1.
@@ -269,9 +269,9 @@ vrr = "auto"
 
 
 # ---------------------------------------------------------------------------
-# [binds]: key bindings. Skarn has a default set, listed below as the table it is:
-# a universal set for a floating compositor that needs nothing but Skarn and a
-# terminal ($TERMINAL, else kitty). This table is merged over it chord by chord:
+# [binds]: key bindings. Skarn has a small default set, listed below as the table it
+# is: exit, the workspaces and the screenshot, and nothing that needs a particular
+# program (more you may want are commented out after it). This table is merged over it chord by chord:
 # an entry replaces the default of the same chord (however it is spelt:
 # "super+shift+e" is "Super+Shift+E"), "none" removes one ("Alt+F4" = "none"), and
 # every other entry is added. So list only what you add or change; the lines below
@@ -366,21 +366,28 @@ vrr = "auto"
 #                               microphone
 #   { media = "play-pause" }    the media player (the first that is playing, else the first
 #                               listed): "play-pause", "next", "previous", "stop"
+#   { brightness = "+5" }       a laptop screen's backlight through logind: "+5", "-5" or
+#                               "40" (percent); nothing on a machine without one
 # and a second set of default bindings, added after the one below (so this table
 # overrides them the same way, and default_binds = false drops them too;
 # `skarn --check-config` notes an entry here that overrides one):
-#   "Super+Space" = { panel-toggle = "launcher" }
-#   "Super+C" = { panel-toggle = "clipboard" }
-#   "Super+L" = "lock"
+#   "Super_L" = { panel-toggle = "launcher" }
 #   "Super+W" = { panel-toggle = "wallpaper" }
+#   "Super+C" = { panel-toggle = "clipboard" }
 #   "XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
 #   "XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
 #   "XF86AudioMute" = { toggle-mute = "output", when-locked = true }
 #   "XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
-#   "XF86AudioPlay" and "XF86AudioPause" = { media = "play-pause", when-locked = true }
+#   "XF86AudioPlay" = { media = "play-pause", when-locked = true }
+#   "XF86AudioPause" = { media = "play-pause", when-locked = true }
+#   "XF86AudioStop" = { media = "stop", when-locked = true }
 #   "XF86AudioNext" = { media = "next", when-locked = true }
 #   "XF86AudioPrev" = { media = "previous", when-locked = true }
+#   "XF86MonBrightnessUp" = { brightness = "+5", repeat = true, when-locked = true }
+#   "XF86MonBrightnessDown" = { brightness = "-5", repeat = true, when-locked = true }
 # Other panel bindings to add yourself, for example:
+#   "Super+Space" = { panel-toggle = "launcher" }
+#   "Super+L" = "lock"
 #   "Super+A" = { panel-toggle = "control-centre" }
 #   "Super+Shift+P" = { panel-toggle = "power" }
 #
@@ -396,17 +403,6 @@ vrr = "auto"
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
-"Super+Shift+R" = "reload-config"
-"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
-"Super+Q" = "close-window"
-"Alt+F4" = "close-window"
-"Super+M" = "toggle-maximize"
-"Super+Up" = { maximize-window = "on" }
-"Super+Down" = { maximize-window = "off" }
-"Super+F" = "toggle-fullscreen"
-"Super+N" = "minimize-window"
-"Super+Shift+N" = "restore-window"
-"Super+Tab" = "cycle-window"
 "Super+1" = { focus-workspace = 1 }
 "Super+2" = { focus-workspace = 2 }
 "Super+3" = { focus-workspace = 3 }
@@ -425,18 +421,28 @@ vrr = "auto"
 "Super+Shift+7" = { move-window-to-workspace = 7 }
 "Super+Shift+8" = { move-window-to-workspace = 8 }
 "Super+Shift+9" = { move-window-to-workspace = 9 }
-"Super+Page_Up" = { focus-workspace = "-1" }
-"Super+Page_Down" = { focus-workspace = "+1" }
-"Super+Shift+Left" = { move-window-to-output = "left" }
-"Super+Shift+Right" = { move-window-to-output = "right" }
 "Print" = "screenshot"
-"Shift+Print" = { screenshot = "focused-output" }
-"Alt+Print" = { screenshot = "focused-window" }
-"Super+H" = { toggle-hdr = "*" }
-"Super+Escape" = "toggle-shortcuts-inhibit"
-"Super+Shift+Escape" = "stop-sharing"
-"Super+MouseLeft" = "move-window-interactive"
-"Super+MouseRight" = "resize-window-interactive"
+# More you may want (none is bound by default):
+# "Super+Return" = { spawn = "${TERMINAL:-kitty}" }
+# "Super+Q" = "close-window"
+# "Alt+F4" = "close-window"
+# "Super+M" = "toggle-maximize"
+# "Super+F" = "toggle-fullscreen"
+# "Super+N" = "minimize-window"
+# "Super+Shift+N" = "restore-window"
+# "Super+Tab" = "cycle-window"
+# "Super+Page_Up" = { focus-workspace = "-1" }
+# "Super+Page_Down" = { focus-workspace = "+1" }
+# "Super+Shift+Left" = { move-window-to-output = "left" }
+# "Super+Shift+Right" = { move-window-to-output = "right" }
+# "Shift+Print" = { screenshot = "focused-output" }
+# "Alt+Print" = { screenshot = "focused-window" }
+# "Super+H" = { toggle-hdr = "*" }
+# "Super+Escape" = "toggle-shortcuts-inhibit"
+# "Super+Shift+Escape" = "stop-sharing"
+# "Super+Shift+R" = "reload-config"
+# "Super+MouseLeft" = "move-window-interactive"
+# "Super+MouseRight" = "resize-window-interactive"
 # Examples of your own:
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
@@ -452,9 +458,9 @@ vrr = "auto"
 # Clients that draw their own decorations keep them: a window is only given a Skarn
 # titlebar if it asks for server-side decorations (or is an X11 window that does not
 # say otherwise). GTK and Electron windows therefore keep their header bars instead
-# of getting a second titlebar on top. They still get the border below (rounded with
-# the same corner_radius, so it follows the window's own outline); set border_width = 0
-# to leave them bare. Either way they can be resized by dragging an edge.
+# of getting a second titlebar on top. With a border_width above 0 they get the border
+# below too (rounded with the same corner_radius, so it follows the window's own
+# outline). Either way they can be resized by dragging an edge.
 # The titlebar is dragged to move the window (double click maximizes), the edges to
 # resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
@@ -466,10 +472,10 @@ vrr = "auto"
 [decorations]
 
 # Titlebar height and border width in logical pixels. The border surrounds the whole
-# frame (above the titlebar too). 0 removes the border; the window stays resizable
-# (see resize_handle_width).
+# frame (above the titlebar too). 0 (the default) draws no border; the window stays
+# resizable (see resize_handle_width).
 titlebar_height = 30
-border_width = 4
+border_width = 0
 
 # Width of the resize handle around every window in logical pixels: dragging anywhere
 # within this distance of the window's edge resizes it, and a 12 px zone at each end of
@@ -486,7 +492,7 @@ resize_handle_width = 8
 # radius minus the border width, so the border keeps its thickness around the curve.
 # Fullscreen and maximized windows are never rounded, so their buffers can still be
 # put straight on a display plane; a rounded window has to be composited instead.
-corner_radius = 10
+corner_radius = 6
 
 # Title font: a family name ("" = the fontconfig sans-serif default), size in logical
 # pixels, bold or not.
@@ -502,10 +508,12 @@ icon_theme = ""
 # (/usr/share/color-schemes/BreezeDark.colors), its names in brackets.
 
 # Colours of the focused window's bar and title, and of the other windows'
-# ([WM] activeBackground, activeForeground, inactiveBackground, inactiveForeground).
-active_background = "#272c31"
+# ([Colors:Header] BackgroundNormal and ForegroundNormal, [Colors:Header][Inactive]
+# BackgroundNormal and ForegroundInactive: what KWin's Breeze titlebars are painted
+# with, so a titlebar matches the header bar of the application under it).
+active_background = "#292c30"
 active_text = "#fcfcfc"
-inactive_background = "#202428"
+inactive_background = "#202326"
 inactive_text = "#a1a9b1"
 
 # Highlight behind the hovered minimize/maximize button, and behind the close button
@@ -516,7 +524,7 @@ close_hover = "#da4453"
 # Border colour of the focused window (DecorationFocus) and of the others (the inactive
 # titlebar's). Only borders: the accent below is what Skarn's dialogs and the panel use.
 active_border = "#3daee9"
-inactive_border = "#202428"
+inactive_border = "#202326"
 
 # The accent of Skarn's dialogs and of the panel: selections, focus rings, primary
 # buttons, switches, progress (DecorationFocus).

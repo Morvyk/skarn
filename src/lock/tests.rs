@@ -186,7 +186,7 @@ fn the_lock_table_parses_with_positions() {
     assert_eq!(shell.lock.recovery, Some(Command::Shell("qs -c skarn".into())));
     assert_eq!(shell.lock.color, Rgba::rgb(0, 0, 0));
 
-    assert_eq!(crate::config::Config::default().lock, LockConfig::default());
+    assert_eq!(crate::config::Config::without_panel().lock, LockConfig::default());
     assert_eq!(
         LockConfig::default().describe(),
         "color=#000000 recovery=unset pam_service=skarn-lock pam_config_dir=unset lock_on_sleep=true \
@@ -1369,9 +1369,9 @@ fn a_locked_output_shows_the_panels_secure_band_and_its_capture_only_the_lock() 
     // The panel on, with a lock card standing in for the native lock screen (CMP.14).
     let source = std::rc::Rc::new(TestSource::default());
     harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
-    let mut on = crate::config::Config::default();
+    let mut on = crate::config::Config::without_panel();
     on.general.panel = true;
-    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    harness.state.apply_panel_config(&crate::config::Config::without_panel(), &on);
     let mut locker = Locker::regular(&mut harness, Some(GREEN));
     locker.lock(&mut harness);
     locker.wait_locked(&mut harness);
@@ -1436,9 +1436,9 @@ fn a_lock_closes_the_panels_popups_and_the_unlock_gives_the_keyboard_to_their_wi
     let (_app, window) = red_window(&mut harness);
     let source = std::rc::Rc::new(TestSource::default());
     harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
-    let mut on = crate::config::Config::default();
+    let mut on = crate::config::Config::without_panel();
     on.general.panel = true;
-    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    harness.state.apply_panel_config(&crate::config::Config::without_panel(), &on);
     let now: Duration = harness.state.clock.now().into();
     let spec = SurfaceSpec {
         keyboard: KeyboardMode::OnOpen,
@@ -1486,10 +1486,10 @@ fn the_lock_screen_is_on_the_display_and_in_no_capture() {
     };
     let dir = Dir::new("lock-screen");
     let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
-    let mut on = crate::config::Config::default();
+    let mut on = crate::config::Config::without_panel();
     on.general.panel = true;
     harness.state.config = on.clone();
-    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    harness.state.apply_panel_config(&crate::config::Config::without_panel(), &on);
     // Both helpers faked, skarn-auth's PAM ready: locking is allowed.
     let (mut helper, helper_fd) = FakeHelper::pair();
     let (mut auth, auth_fd) = FakeAuth::pair();

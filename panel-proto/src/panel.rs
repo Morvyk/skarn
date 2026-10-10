@@ -472,6 +472,11 @@ pub enum Req {
     ClipboardRead {
         entry: ClipId,
     },
+    /// Appended with the `brightness` action: the backlight's brightness, through logind's
+    /// `SetBrightness` (the power service).
+    Brightness {
+        change: BrightnessChange,
+    },
 }
 
 /// A successful reply.
@@ -1283,6 +1288,14 @@ pub enum PowerAction {
     PowerOff,
 }
 
+/// A change of the backlight's brightness, in percent points of its range: by `-100 ..= 100`
+/// (not 0), or to `0 ..= 100`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BrightnessChange {
+    By(i8),
+    To(u8),
+}
+
 // ---------------------------------------------------------------------------------------------
 // Network and Bluetooth (docs/design/panel/05-network-bluetooth.md §2.2)
 // ---------------------------------------------------------------------------------------------
@@ -1882,6 +1895,11 @@ impl Validate for Req {
             Req::NotifDismiss { ids } => count("dismissed notifications", ids.len(), bounds::DISMISS_IDS),
             Req::SetVolume { volume, .. } => within("volume", f64::from(*volume), 0.0..=f64::from(MAX_VOLUME)),
             Req::MprisSetPosition { track, .. } => text("track id", track, bounds::STRING),
+            Req::Brightness { change } => match *change {
+                BrightnessChange::By(step) if step != 0 && (-100..=100).contains(&step) => Ok(()),
+                BrightnessChange::To(percent) if percent <= 100 => Ok(()),
+                _ => Err(BoundError::OutOfRange { what: "brightness" }),
+            },
             Req::Calc { query, .. } => text("calculator query", query, bounds::STRING),
             Req::WallpaperThumbs { ids } => count("wallpaper thumbnails", ids.len(), bounds::WALLPAPER_THUMBS),
             Req::WallpaperDecode {
@@ -3965,6 +3983,23 @@ mod tests {
             43
         );
         assert_eq!(encode(&Req::ClipboardRead { entry: ClipId(1) }).unwrap()[0], 44);
+        assert_eq!(
+            encode(&Req::Brightness {
+                change: BrightnessChange::By(-5)
+            })
+            .unwrap()[0],
+            45
+        );
+        for (change, valid) in [
+            (BrightnessChange::By(5), true),
+            (BrightnessChange::By(-100), true),
+            (BrightnessChange::By(0), false),
+            (BrightnessChange::By(101), false),
+            (BrightnessChange::To(100), true),
+            (BrightnessChange::To(101), false),
+        ] {
+            assert_eq!(Req::Brightness { change }.validate().is_ok(), valid, "{change:?}");
+        }
         assert_eq!(
             encode(&ToHelper::PromptSecret {
                 prompt: PromptRef::Net(PromptId(1)),

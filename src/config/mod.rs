@@ -90,6 +90,16 @@ pub struct Config {
     pub animations: crate::anim::AnimConfig,
 }
 
+impl Config {
+    /// The defaults with `[general] panel = false`: what the panel's start, which is applied as a
+    /// change of config, starts from ([`Skarn::start_panel`]).
+    pub fn without_panel() -> Config {
+        let mut config = Config::default();
+        config.general.panel = false;
+        config
+    }
+}
+
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -154,11 +164,11 @@ impl Default for InputConfig {
 pub enum PointerAccel {
     /// libinput's default: the pointer travels further the faster the device is moved, so
     /// the same hand movement crosses more of the screen when made quickly.
-    #[default]
     #[serde(rename = "adaptive", alias = "default")]
     Adaptive,
     /// No acceleration: pointer motion follows the device exactly, which with
-    /// `accel_speed = 0` is 1:1. What games and drawing applications expect.
+    /// `accel_speed = 0` is 1:1. What games and drawing applications expect. Skarn's default.
+    #[default]
     #[serde(rename = "flat", alias = "none", alias = "linear", alias = "raw")]
     Flat,
 }
@@ -313,7 +323,7 @@ impl Default for GeneralConfig {
             startup: Vec::new(),
             xwayland: true,
             portal: true,
-            panel: false,
+            panel: true,
             export_environment: true,
             chromium_prefer_qt6: true,
             env: BTreeMap::new(),
@@ -1775,9 +1785,9 @@ mod tests {
         assert_eq!(config.input.accel_profile.profile(), AccelProfile::Flat);
         assert_eq!(config.input.speed(), 0.0);
 
-        // The default is libinput's own behaviour, so a config without [input] changes nothing.
+        // The default is no acceleration: the pointer follows the device 1:1.
         let default = Config::default();
-        assert_eq!(default.input.accel_profile, PointerAccel::Adaptive);
+        assert_eq!(default.input.accel_profile, PointerAccel::Flat);
         assert_eq!(default.input.speed(), 0.0);
         assert_eq!(parse("").unwrap().input, default.input);
 
@@ -1787,6 +1797,7 @@ mod tests {
         assert_eq!(parse("[input]\naccel_speed = nan\n").unwrap().input.speed(), 0.0);
 
         assert_eq!(parse("[input]\naccel_profile = \"linear\"\n").unwrap().input.accel_profile, PointerAccel::Flat);
+        assert_eq!(parse("[input]\naccel_profile = \"adaptive\"\n").unwrap().input.accel_profile, PointerAccel::Adaptive);
         assert!(parse("[input]\naccel_profile = \"turbo\"\n").is_err());
         assert!(parse("[input]\nspeed = 1\n").is_err(), "unknown keys are rejected");
     }
@@ -1797,7 +1808,7 @@ mod tests {
         assert!(parse("[input]\n").unwrap().input.virtual_devices);
         let off = parse("[input]\nvirtual_devices = false\n").unwrap().input;
         assert!(!off.virtual_devices);
-        assert_eq!(off.accel_profile, PointerAccel::Adaptive, "the other keys keep their defaults");
+        assert_eq!(off.accel_profile, PointerAccel::Flat, "the other keys keep their defaults");
         assert!(parse("[input]\nvirtual_devices = \"yes\"\n").is_err());
     }
 
@@ -2295,9 +2306,9 @@ mod tests {
         assert_eq!(config.input, InputConfig::default());
         // The file chooser copies these defaults and checks them against the example.
         assert_eq!(config.decorations, crate::decor::DecorationsConfig::default());
-        // The panel's tables write out their defaults too, with the panel off.
+        // The panel's tables write out their defaults too, with the panel on.
         assert_eq!(config.panel, crate::panel::config::PanelConfig::default());
-        assert!(!config.general.panel);
+        assert!(config.general.panel);
     }
 
     #[test]
@@ -2644,9 +2655,9 @@ button_hover = "#ffffff40"
         assert_eq!(config.binds["Super+Shift+R"], BindValue::action(Action::ReloadConfig {}));
         assert_eq!(config.binds["Super+F3"], BindValue::action(Action::vt(3)));
 
-        // Super+T and Super+F3 are added; the others replace defaults.
+        // Super+Shift+E replaces its default; the other eight are added, after the panel's layer.
         let binds = compile_binds(&config);
-        assert_eq!(binds.len(), default_binds().len() + 2);
+        assert_eq!(binds.len(), default_binds().len() + panel_default_binds().len() + 8);
         assert!(parse("[decorations]\nactive_background = \"red\"\n").is_err());
         assert!(parse("[decorations]\nnope = 1\n").is_err());
     }
@@ -2674,7 +2685,9 @@ button_hover = "#ffffff40"
     #[test]
     fn empty_config_is_default_and_errors_carry_positions() {
         assert_eq!(parse("").unwrap(), Config::default());
-        assert_eq!(compile_binds(&Config::default()), default_binds());
+        let defaults: Vec<Keybind> = default_binds().into_iter().chain(panel_default_binds()).collect();
+        assert_eq!(compile_binds(&Config::default()), defaults);
+        assert_eq!(compile_binds(&Config::without_panel()), default_binds());
         let err = parse("[general]\nrepeat_delay = \"fast\"\n").unwrap_err();
         assert!(err.starts_with("line 2, column "), "{err}");
         let err = parse("[general]\nnope = 1\n").unwrap_err();
@@ -2710,12 +2723,13 @@ button_hover = "#ffffff40"
         assert!(bind.logo && bind.shift && !bind.ctrl && !bind.alt);
         let underscore = parse("[binds]\n\"Super+X\" = \"stop_sharing\"\n");
         assert!(underscore.is_err(), "spelt with a hyphen");
-        // The example config binds it.
-        let example = parse(include_str!("../../config.example.toml")).unwrap();
-        assert!(example
-            .binds
-            .values()
-            .any(|value| *value == BindValue::action(stop.clone())));
+        // The example config suggests it.
+        assert!(include_str!("../../config.example.toml").contains("# \"Super+Shift+Escape\" = \"stop-sharing\"\n"));
+    }
+
+    /// How many binds the defaults make with the panel on (as it is by default).
+    fn every_default() -> usize {
+        default_binds().len() + panel_default_binds().len()
     }
 
     /// A config with only `[binds]`, without Skarn's defaults.
@@ -2762,7 +2776,7 @@ button_hover = "#ffffff40"
         let exit = bound(&binds, "Super+Shift+E").unwrap();
         assert_eq!(exit.action, Action::EXIT);
         assert_eq!(exit.origin, BindOrigin::Default);
-        assert_eq!(binds.len(), default_binds().len());
+        assert_eq!(binds.len(), every_default());
         // Rebinding the exit chord to something else: the exit bind replaces it, as the chord
         // cannot hold two binds.
         let binds = compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"toggle-maximize\"\n").unwrap());
@@ -2808,11 +2822,7 @@ button_hover = "#ffffff40"
         )
         .unwrap();
         let binds = compile_binds(&config);
-        assert_eq!(
-            binds.len(),
-            default_binds().len() + 1,
-            "two defaults replaced, one added"
-        );
+        assert_eq!(binds.len(), every_default() + 1, "two defaults replaced, one added");
         let find = |keysym: Keysym| binds.iter().find(|bind| bind.keysym == keysym).unwrap();
         let volume = find(Keysym::XF86_AudioRaiseVolume);
         assert!(volume.repeat && volume.locked && !volume.inhibited);
@@ -2844,9 +2854,9 @@ button_hover = "#ffffff40"
         let mut config = Config::default();
         config
             .binds
-            .insert("Super+M".into(), BindValue::action(Action::MoveWindowInteractive {}));
+            .insert("Print".into(), BindValue::action(Action::MoveWindowInteractive {}));
         let binds = compile_binds(&config);
-        assert_eq!(bound(&binds, "Super+M").unwrap().action, Action::ToggleMaximize {});
+        assert_eq!(bound(&binds, "Print").unwrap().action.name(), "screenshot");
         // The new spellings of the catalogue parse too.
         let config = table_only("\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 2);
@@ -2856,10 +2866,20 @@ button_hover = "#ffffff40"
     fn the_default_binds_are_the_examples() {
         let example = parse(include_str!("../../config.example.toml")).unwrap();
         assert!(example.general.default_binds, "the example shows the default");
-        // The example's table alone is the default set: same chords, actions and flags.
+        // The example's table alone is the default set: same chords, actions and flags. Without
+        // the panel, whose layer the example lists in its comments.
+        let without_panel = |config: Config| Config {
+            general: GeneralConfig {
+                panel: false,
+                ..config.general
+            },
+            ..config
+        };
+        let merged_example = without_panel(example.clone());
         let example = Config {
             general: GeneralConfig {
                 default_binds: false,
+                panel: false,
                 ..GeneralConfig::default()
             },
             ..example
@@ -2887,41 +2907,19 @@ button_hover = "#ffffff40"
         let chords: BTreeSet<String> = defaults.iter().map(|bind| bind.chord().canonical()).collect();
         assert_eq!(chords.len(), defaults.len());
         // The example's table over the defaults changes nothing but the origin.
-        let merged = compile_binds(&parse(include_str!("../../config.example.toml")).unwrap());
+        let merged = compile_binds(&merged_example);
         assert_eq!(spell(merged.clone()), spell(defaults.clone()));
         assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
         // No config at all is exactly the defaults.
-        assert_eq!(compile_binds(&Config::default()), defaults);
+        assert_eq!(compile_binds(&Config::without_panel()), defaults);
 
-        // The pointer binds too (contract A34): the example lists Skarn's two.
-        let pointer = |binds: Vec<crate::pointer_binds::PointerBind>| -> Vec<(String, &'static str)> {
-            let mut spelt: Vec<_> = binds
-                .into_iter()
-                .map(|bind| (bind.chord.describe(), bind.action.name()))
-                .collect();
-            spelt.sort();
-            spelt
-        };
-        let pointer_defaults = crate::pointer_binds::compile_pointer_binds(&Config::default());
-        let expected = vec![
-            ("Super+MouseLeft".to_owned(), "move-window-interactive"),
-            ("Super+MouseRight".to_owned(), "resize-window-interactive"),
-        ];
-        assert_eq!(pointer(pointer_defaults.clone()), expected);
-        assert!(pointer_defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
-        assert_eq!(
-            pointer(crate::pointer_binds::compile_pointer_binds(&example)),
-            expected,
-            "the example's table alone"
-        );
-        let merged =
-            crate::pointer_binds::compile_pointer_binds(&parse(include_str!("../../config.example.toml")).unwrap());
-        assert_eq!(pointer(merged.clone()), expected);
-        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
+        // There are no default pointer binds, and the example binds none.
+        assert!(crate::pointer_binds::compile_pointer_binds(&Config::default()).is_empty());
+        assert!(crate::pointer_binds::compile_pointer_binds(&merged_example).is_empty());
     }
 
     #[test]
-    fn the_default_set_is_a33s() {
+    fn the_default_set_is_small() {
         let binds = default_binds();
         let action = |chord: &str| {
             bound(&binds, chord)
@@ -2930,8 +2928,6 @@ button_hover = "#ffffff40"
                 .clone()
         };
         assert_eq!(action("Super+Shift+E"), Action::EXIT);
-        assert_eq!(action("Super+Q"), Action::CloseWindow { id: None });
-        assert_eq!(action("Alt+F4"), Action::CloseWindow { id: None });
         for n in 1..=9 {
             let focus = action(&format!("Super+{n}"));
             assert_eq!(
@@ -2947,16 +2943,9 @@ button_hover = "#ffffff40"
         }
         assert!(bound(&binds, "Super+0").is_none(), "the user's to add");
         assert_eq!(action("Print").name(), "screenshot");
-        assert_eq!(action("Super+Escape").name(), "toggle-shortcuts-inhibit");
-        // No default needs anything but Skarn and a terminal: the only spawn is $TERMINAL, else
-        // kitty, and no default is a pointer or IPC-only action.
-        let spawns: Vec<_> = binds.iter().filter(|bind| bind.action.name() == "spawn").collect();
-        assert_eq!(spawns.len(), 1);
-        assert_eq!(
-            spawns[0].action,
-            Action::spawn(Command::Shell("${TERMINAL:-kitty}".into()))
-        );
-        assert_eq!(spawns[0].chord(), parse_chord("Super+Return").unwrap());
+        assert_eq!(binds.len(), 20, "exit, nine workspaces, nine moves and the screenshot");
+        // No default needs a program of its own, nor is a pointer or IPC-only action.
+        assert!(binds.iter().all(|bind| bind.action.name() != "spawn"));
         assert!(binds
             .iter()
             .all(|bind| bind.action.bindable() && !bind.action.pointer_only()));
@@ -2971,24 +2960,24 @@ button_hover = "#ffffff40"
         assert_eq!(replaced.origin, BindOrigin::Config);
         assert_eq!(binds.iter().filter(|bind| bind.chord() == replaced.chord()).count(), 1);
         // Replaced in place, the new chord added after the defaults.
-        assert_eq!(binds.len(), default_binds().len() + 1);
+        assert_eq!(binds.len(), every_default() + 1);
         assert_eq!(binds.last().unwrap().chord(), parse_chord("Super+Shift+X").unwrap());
         // Every other default is untouched.
         let others = binds.iter().filter(|bind| bind.origin == BindOrigin::Default).count();
-        assert_eq!(others, default_binds().len() - 1);
+        assert_eq!(others, every_default() - 1);
     }
 
     #[test]
     fn none_removes_a_default() {
-        let config = parse("[binds]\n\"alt+f4\" = \"none\"\n\"Super+F12\" = \"none\"\n").unwrap();
+        let config = parse("[binds]\n\"print\" = \"none\"\n\"Super+F12\" = \"none\"\n").unwrap();
         let binds = compile_binds(&config);
-        assert!(bound(&binds, "Alt+F4").is_none());
+        assert!(bound(&binds, "Print").is_none());
         assert_eq!(
             binds.len(),
-            default_binds().len() - 1,
+            every_default() - 1,
             "an unbound chord that had no bind is fine"
         );
-        assert!(bound(&binds, "Super+Q").is_some(), "the other close-window bind stays");
+        assert!(bound(&binds, "Super+1").is_some(), "the other defaults stay");
     }
 
     #[test]
@@ -3005,6 +2994,7 @@ button_hover = "#ffffff40"
     /// A5's table (L2): chord, action, `repeat`, `when-locked`.
     fn panel_layer() -> Vec<(&'static str, Action, bool, bool)> {
         use skarn_ipc::action::{AudioTarget, MediaCommand, PanelPopupName, VolumeChange};
+        let brightness = |change| Action::Brightness { change };
         let toggle = |popup| Action::PanelToggle {
             popup,
             output: OutputRef::Focused,
@@ -3015,10 +3005,9 @@ button_hover = "#ffffff40"
         };
         let media = |command| Action::Media { command };
         vec![
-            ("Super+Space", toggle(PanelPopupName::Launcher), false, false),
-            ("Super+C", toggle(PanelPopupName::Clipboard), false, false),
-            ("Super+L", Action::Lock {}, false, false),
+            ("Super_L", toggle(PanelPopupName::Launcher), false, false),
             ("Super+W", toggle(PanelPopupName::Wallpaper), false, false),
+            ("Super+C", toggle(PanelPopupName::Clipboard), false, false),
             ("XF86AudioRaiseVolume", volume(VolumeChange::Raise(5)), true, true),
             ("XF86AudioLowerVolume", volume(VolumeChange::Lower(5)), true, true),
             (
@@ -3039,8 +3028,11 @@ button_hover = "#ffffff40"
             ),
             ("XF86AudioPlay", media(MediaCommand::PlayPause), false, true),
             ("XF86AudioPause", media(MediaCommand::PlayPause), false, true),
+            ("XF86AudioStop", media(MediaCommand::Stop), false, true),
             ("XF86AudioNext", media(MediaCommand::Next), false, true),
             ("XF86AudioPrev", media(MediaCommand::Previous), false, true),
+            ("XF86MonBrightnessUp", brightness(VolumeChange::Raise(5)), true, true),
+            ("XF86MonBrightnessDown", brightness(VolumeChange::Lower(5)), true, true),
         ]
     }
 
@@ -3063,34 +3055,34 @@ button_hover = "#ffffff40"
         for bind in default_binds() {
             assert_eq!(bound(&binds, &bind.chord().describe()), Some(&bind));
         }
-        // The panel off (the default): S1's set, unchanged.
+        // The panel off: S1's set, unchanged. On is the default.
         assert_eq!(compile_binds(&parse("[general]\npanel = false\n").unwrap()), default_binds());
-        assert_eq!(compile_binds(&Config::default()), default_binds());
+        assert_eq!(compile_binds(&Config::default()), binds);
         // No default layers at all: neither set.
         let bare = parse("[general]\npanel = true\ndefault_binds = false\n").unwrap();
         let binds = compile_binds(&bare);
         assert_eq!(binds.len(), 1, "only the exit bind put back");
-        assert!(bound(&binds, "Super+Space").is_none());
+        assert!(bound(&binds, "Super_L").is_none());
     }
 
     #[test]
     fn binds_override_the_panel_layer_chord_by_chord() {
         let config = parse(
-            "[general]\npanel = true\n\n[binds]\n\"Super+Space\" = { spawn = \"rofi -show drun\" }\n\
-             \"super+l\" = \"none\"\n\"XF86AudioMute\" = { spawn = \"wpctl\" }\n",
+            "[general]\npanel = true\n\n[binds]\n\"Super+W\" = { spawn = \"rofi -show drun\" }\n\
+             \"super+c\" = \"none\"\n\"XF86AudioMute\" = { spawn = \"wpctl\" }\n",
         )
         .unwrap();
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), default_binds().len() + panel_layer().len() - 1);
-        let space = bound(&binds, "Super+Space").unwrap();
-        assert_eq!(space.action, Action::spawn(Command::Shell("rofi -show drun".into())));
-        assert_eq!(space.origin, BindOrigin::Config);
-        assert!(bound(&binds, "Super+L").is_none(), "\"none\" removes a panel default");
+        let w = bound(&binds, "Super+W").unwrap();
+        assert_eq!(w.action, Action::spawn(Command::Shell("rofi -show drun".into())));
+        assert_eq!(w.origin, BindOrigin::Config);
+        assert!(bound(&binds, "Super+C").is_none(), "\"none\" removes a panel default");
         // The entry's own flags: none.
         let mute = bound(&binds, "XF86AudioMute").unwrap();
         assert!(!mute.locked && mute.origin == BindOrigin::Config);
         // The rest of the layer stays.
-        assert_eq!(bound(&binds, "Super+C").unwrap().origin, BindOrigin::Default);
+        assert_eq!(bound(&binds, "Super_L").unwrap().origin, BindOrigin::Default);
         assert!(bound(&binds, "XF86AudioRaiseVolume").unwrap().repeat);
     }
 
@@ -3301,7 +3293,7 @@ longitude = 18.07
         assert_eq!(at("panel.launcher.favourites_file"), "$XDG_STATE_HOME/favs.json");
         assert_eq!(at("panel.weather.longitude"), 18.07);
         assert_eq!(at("panel.wallpaper.folder"), "$XDG_PICTURES_DIR/Wallpapers");
-        assert_eq!(at("general.panel"), false);
+        assert_eq!(at("general.panel"), true);
         assert_eq!(at("decorations.accent"), "#3daee9ff");
         assert_eq!(at("general.repeat_rate"), 30);
         assert_eq!(at("general.env.QT_QPA_PLATFORMTHEME"), "qt6ct");

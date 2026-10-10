@@ -10,8 +10,8 @@
 //! test failed or `SKARN_E2E_KEEP=1`, in which case its path is printed.
 //!
 //! **The config.** The harness writes `$XDG_CONFIG_HOME/skarn/config.toml` as one TOML document:
-//! its own settings (no environment export, the `us` layout, no portal and no XWayland unless
-//! asked, each output's scale, the private screenshot path), then every snippet of
+//! its own settings (no environment export, the `us` layout, no portal, no XWayland and no panel
+//! unless asked, each output's scale, the private screenshot path), then every snippet of
 //! [`SessionBuilder::config`] merged over them (a snippet's keys win), then one `[binds]` table:
 //! the per-output still binds (contract A32) and those of [`SessionBuilder::bind`]. Skarn's
 //! default binds stay in force. A snippet with a `[binds]` table is refused.
@@ -523,7 +523,7 @@ impl SessionBuilder {
     /// The config file's text; `panel` holds a panel session's files.
     fn config_text(&self, pictures: &Path, panel: Option<&PanelDirs>) -> String {
         let mut config: toml::Table = toml::from_str(&format!(
-            "[general]\nexport_environment = false\nkeyboard_layout = \"us\"\nportal = {}\nxwayland = {}\n\
+            "[general]\nexport_environment = false\nkeyboard_layout = \"us\"\nportal = {}\nxwayland = {}\npanel = false\n\
              [ipc]\nenable = true\n\
              [animations]\nenabled = false\n",
             self.portal, self.xwayland
@@ -2016,7 +2016,7 @@ mod tests {
     fn a_session_without_the_panel_leaves_it_off() {
         let text = builder().config_text(Path::new("/tmp/p"), None);
         let config: toml::Table = toml::from_str(&text).unwrap();
-        assert!(config["general"].get("panel").is_none());
+        assert_eq!(config["general"].get("panel"), Some(&toml::Value::Boolean(false)), "off unless asked");
         assert!(config.get("panel").is_none());
         assert!(config.get("lock").is_none());
     }

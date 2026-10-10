@@ -285,6 +285,13 @@ impl Session {
         let _ = self.locked_hint_changed(&emitter).await;
     }
 
+    /// What the backlight is set to; the fake has no device, so it only records the call.
+    fn set_brightness(&self, subsystem: String, name: String, brightness: u32) {
+        self.state
+            .calls
+            .push(format!("SetBrightness {subsystem} {name} {brightness}"));
+    }
+
     /// `loginctl lock-session`: logind emits `Lock` on the session.
     async fn lock(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         self.state.calls.push("Lock");

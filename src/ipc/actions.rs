@@ -496,6 +496,7 @@ impl Skarn {
             | Action::Volume { .. }
             | Action::ToggleMute { .. }
             | Action::Media { .. }
+            | Action::Brightness { .. }
                 if !self.panel.enabled =>
             {
                 unsupported("panel")
@@ -525,6 +526,11 @@ impl Skarn {
             Action::Media { command } => match self.panel_media_action(*command) {
                 Ok(()) => done(),
                 Err(_) => unsupported("media"),
+            },
+            // The backlight, through the helper's logind session; a machine without one: nothing.
+            Action::Brightness { change } => match self.panel_brightness_action(*change) {
+                Ok(()) => done(),
+                Err(_) => unsupported("backlight"),
             },
         }
     }

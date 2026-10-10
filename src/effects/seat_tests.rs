@@ -281,7 +281,7 @@ fn a_reload_reevaluates_every_window_and_keeps_the_override() {
     assert_eq!(resolved(&window).blur, BlurMode::Default);
 
     // A reload to no rules removes what the rules gave.
-    harness.state.effects_apply_config(&Config::default());
+    harness.state.effects_apply_config(&Config::without_panel());
     assert_eq!(opacity_of(&window), None);
     assert!(WindowEffects::of(&window).matched().is_empty());
 }
@@ -438,7 +438,7 @@ fn panel_surfaces_are_resolved_by_kind_with_the_generation() {
     );
     assert!(panel_subject(&SurfaceSpec::new(Band::Wallpaper, "A", Place::BarStrip)).is_none());
     // A reload moves the generation: a host re-resolves a surface whose own is older.
-    harness.state.effects_apply_config(&Config::default());
+    harness.state.effects_apply_config(&Config::without_panel());
     assert_eq!(harness.state.effects.generation(), generation + 1);
     assert_eq!(harness.state.effects.resolve_panel(&subject).resolved().opacity, None);
 }

@@ -1525,11 +1525,11 @@ mod tests {
         harness.add_output(OUT, (1280, 720), (0, 0));
         let menus = Rc::new(Menus::default());
         harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(menus.clone()))));
-        let mut on = Config::default();
+        let mut on = Config::without_panel();
         on.general.panel = true;
         // Docked: the bar's buttons are where `open` anchors the menu.
         on.panel.floating = false;
-        harness.state.apply_panel_config(&Config::default(), &on);
+        harness.state.apply_panel_config(&Config::without_panel(), &on);
         harness.dispatch();
         Some((harness, menus))
     }

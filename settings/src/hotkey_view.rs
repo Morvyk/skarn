@@ -595,7 +595,7 @@ mod tests {
         let _ = app.update(message(Edit::Captured(
             7,
             Ok(CaptureChordReply {
-                chord: Some("Super+l".into()),
+                chord: Some("Super+c".into()),
                 ..Default::default()
             }),
         )));
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(
             app.model
                 .document
-                .description(&key_path(&["binds", "Super+l"]))
+                .description(&key_path(&["binds", "Super+c"]))
                 .as_deref(),
             Some("My custom shortcut")
         );

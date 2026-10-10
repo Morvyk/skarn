@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use skarn_panel_proto::common::Unavailable;
 use skarn_panel_proto::panel::{
-    Answer, Can, Domain, Event, Failure, Object, PowerAction, PowerCaps, Req, Service, ServiceState,
+    Answer, BrightnessChange, Can, Domain, Event, Failure, Object, PowerAction, PowerCaps, Req, Service, ServiceState,
 };
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath};
@@ -81,6 +81,7 @@ trait Manager {
 )]
 trait Session {
     fn set_locked_hint(&self, locked: bool) -> zbus::Result<()>;
+    fn set_brightness(&self, subsystem: &str, name: &str, brightness: u32) -> zbus::Result<()>;
     #[zbus(signal)]
     fn lock(&self) -> zbus::Result<()>;
 }
@@ -249,15 +250,59 @@ async fn power(cx: ServiceCx) {
     };
     let mut caps = None;
     refresh(&cx, &manager, &mut caps).await;
+    // The session, for the backlight: looked up on the first `Brightness`.
+    let mut session_proxy: Option<Option<SessionProxy<'static>>> = None;
     while let Some(request) = cx.next_request().await {
-        let Req::Power { action } = request.body else {
-            request.reply.send(Err(Failure::Invalid("not a power request".into())));
-            continue;
+        let action = match request.body {
+            Req::Power { action } => action,
+            Req::Brightness { change } => {
+                let bus = cx.buses.system.as_ref().expect("the manager is on the system bus");
+                if session_proxy.is_none() {
+                    session_proxy = Some(session(bus, &manager).await);
+                }
+                let result = brightness(&cx, session_proxy.as_ref().and_then(Option::as_ref), change).await;
+                request.reply.send(result);
+                continue;
+            }
+            _ => {
+                request.reply.send(Err(Failure::Invalid("not a power request".into())));
+                continue;
+            }
         };
         // The grid was drawn from the caps Skarn has; they may have changed since (01 §7.3.12).
         refresh(&cx, &manager, &mut caps).await;
         let result = act(&manager, caps, action).await;
         request.reply.send(result);
+    }
+}
+
+/// Changes the backlight ([`super::backlight`]) through `session`: `Unavailable` without a
+/// backlight or a session.
+async fn brightness(
+    cx: &ServiceCx,
+    session: Option<&SessionProxy<'static>>,
+    change: BrightnessChange,
+) -> Result<Answer, Failure> {
+    let dir = cx
+        .seams
+        .backlight
+        .clone()
+        .unwrap_or_else(|| super::backlight::SYS_BACKLIGHT.into());
+    let Some(light) = super::backlight::find(&dir) else {
+        tracing::debug!("brightness: no backlight in {}", dir.display());
+        return Err(Failure::Unavailable(Service::Power));
+    };
+    let Some(session) = session else {
+        return Err(Failure::Unavailable(Service::Power));
+    };
+    let level = super::backlight::target(&light, change);
+    tracing::debug!("brightness: {} {} -> {level} of {}", light.name, light.brightness, light.max);
+    match patiently(session.set_brightness("backlight", &light.name, level)).await {
+        Ok(()) => Ok(Answer::Ok),
+        Err(err) => {
+            tracing::warn!("brightness: logind refused {}: {err}", light.name);
+            Err(Failure::Failed(err))
+        }
     }
 }
 
@@ -558,11 +603,22 @@ mod tests {
             lock_on_logind_request: bool,
             prepare: impl FnOnce(&FakeLogind),
         ) -> Option<Helper> {
+            Helper::start_with(Seams::default(), lock_on_sleep, lock_on_logind_request, prepare)
+        }
+
+        /// [`Helper::start`] with `seams`.
+        fn start_with(
+            seams: Seams,
+            lock_on_sleep: bool,
+            lock_on_logind_request: bool,
+            prepare: impl FnOnce(&FakeLogind),
+        ) -> Option<Helper> {
             let bus = PrivateBus::system().ok()?;
             let logind = FakeLogind::start(bus.address());
             prepare(&logind);
             let system = Some(bus.address().to_owned());
             Some(Helper::spawn(
+                seams,
                 system,
                 Some(logind),
                 Some(bus),
@@ -572,6 +628,7 @@ mod tests {
         }
 
         fn spawn(
+            seams: Seams,
             system: Option<String>,
             logind: Option<FakeLogind>,
             bus: Option<PrivateBus>,
@@ -583,7 +640,7 @@ mod tests {
             peer.set_timeout(WAIT);
             let root = dir.path().to_owned();
             let env = Environment {
-                seams: Seams::default().into(),
+                seams: seams.into(),
                 dirs: Dirs {
                     state_root: root.join("state/skarn"),
                     state: root.join("state/skarn/panel"),
@@ -722,6 +779,46 @@ mod tests {
             ToSkarn::Event(Event::SleepImminent { cookie }) => Some(*cookie),
             _ => None,
         }
+    }
+
+    #[test]
+    fn brightness_sets_the_backlight_through_the_session() {
+        let backlight = tempfile::tempdir().unwrap();
+        let device = backlight.path().join("intel_backlight");
+        std::fs::create_dir(&device).unwrap();
+        std::fs::write(device.join("brightness"), "500\n").unwrap();
+        std::fs::write(device.join("max_brightness"), "1000\n").unwrap();
+        std::fs::write(device.join("type"), "raw\n").unwrap();
+        let seams = Seams {
+            backlight: Some(backlight.path().to_owned()),
+            ..Seams::default()
+        };
+        let Some(mut helper) = Helper::start_with(seams, false, false, |_| {}) else {
+            return;
+        };
+        let brightness = |helper: &mut Helper, req: u32, change: BrightnessChange| {
+            helper.send(ToHelper::Request {
+                req: ReqId(req),
+                body: Req::Brightness { change },
+            });
+            helper.until("the reply", |msg| match msg {
+                ToSkarn::Reply { req: r, result } if *r == ReqId(req) => Some(result.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(brightness(&mut helper, 1, BrightnessChange::By(5)), Ok(Answer::Ok));
+        helper.logind().wait_call("SetBrightness backlight intel_backlight 550");
+        assert_eq!(brightness(&mut helper, 2, BrightnessChange::To(20)), Ok(Answer::Ok));
+        helper.logind().wait_call("SetBrightness backlight intel_backlight 200");
+        // No backlight (a desktop): unavailable, and logind is not asked.
+        std::fs::remove_dir_all(&device).unwrap();
+        assert_eq!(
+            brightness(&mut helper, 3, BrightnessChange::By(-5)),
+            Err(Failure::Unavailable(Service::Power))
+        );
+        let sets = helper.logind().calls().into_iter().filter(|call| call.starts_with("SetBrightness")).count();
+        assert_eq!(sets, 2);
+        helper.finish();
     }
 
     #[test]
@@ -943,7 +1040,7 @@ mod tests {
     /// Without a system bus both services say so, and a power request is answered at once.
     #[test]
     fn no_system_bus_means_unavailable() {
-        let mut helper = Helper::spawn(None, None, None, true, true);
+        let mut helper = Helper::spawn(Seams::default(), None, None, None, true, true);
         let unavailable = |reason| ServiceState::Unavailable {
             reason,
             detail: String::new(),

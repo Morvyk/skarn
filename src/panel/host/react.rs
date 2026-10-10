@@ -314,7 +314,7 @@ mod tests {
 
     /// `config` with the panel on and the delay of a hiding bar 0, so one step decides.
     fn panel(visibility: &str) -> Config {
-        let mut config = Config::default();
+        let mut config = Config::without_panel();
         config.general.panel = true;
         config.panel.visibility = serde_json::from_value(serde_json::json!(visibility)).unwrap();
         config.panel.autohide_delay_ms = 0;
@@ -354,7 +354,7 @@ mod tests {
             return;
         };
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
-        let (off, on) = (Config::default(), panel("always"));
+        let (off, on) = (Config::without_panel(), panel("always"));
         apply(&mut harness, &off, &on);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 666)));
         let mut app = harness.connect();
@@ -404,7 +404,7 @@ mod tests {
         };
         let a = harness.add_output("A", (1280, 720), (0, 0));
         let b = harness.add_output("B", (1280, 720), (1280, 0));
-        apply(&mut harness, &Config::default(), &panel("always"));
+        apply(&mut harness, &Config::without_panel(), &panel("always"));
         let mut app = harness.connect();
         app.window(&mut harness, 400, 300);
         let window = harness.state.space.elements().next().cloned().expect("the window");
@@ -435,7 +435,7 @@ mod tests {
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
         let mut on = panel("always");
         on.panel.reactive_maximized = false;
-        apply(&mut harness, &Config::default(), &on);
+        apply(&mut harness, &Config::without_panel(), &on);
         let mut app = harness.connect();
         app.window(&mut harness, 400, 300);
         let window = harness.state.space.elements().next().cloned().expect("the window");
@@ -459,7 +459,7 @@ mod tests {
             return;
         };
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
-        let (off, autohide) = (Config::default(), panel("autohide"));
+        let (off, autohide) = (Config::without_panel(), panel("autohide"));
         apply(&mut harness, &off, &autohide);
         harness.state.pointer_motion_to(point(640.0, 300.0), 0, InputSource::Physical);
         settle(&mut harness);
@@ -498,7 +498,7 @@ mod tests {
             return;
         };
         harness.add_output("OUT-1", (1280, 720), (0, 0));
-        apply(&mut harness, &Config::default(), &panel("autohide"));
+        apply(&mut harness, &Config::without_panel(), &panel("autohide"));
         harness.state.pointer_motion_to(point(640.0, 300.0), 0, InputSource::Physical);
         settle(&mut harness);
         assert!(!harness.state.panel.host.bar_takes_input("OUT-1"));
@@ -534,7 +534,7 @@ mod tests {
             return;
         };
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
-        apply(&mut harness, &Config::default(), &panel("dodge"));
+        apply(&mut harness, &Config::without_panel(), &panel("dodge"));
         let mut app = harness.connect();
         app.window(&mut harness, 400, 300);
         let window = harness.state.space.elements().next().cloned().expect("the window");
@@ -566,7 +566,7 @@ mod tests {
             return;
         };
         harness.add_output("OUT-1", (1280, 720), (0, 0));
-        apply(&mut harness, &Config::default(), &panel("autohide"));
+        apply(&mut harness, &Config::without_panel(), &panel("autohide"));
         let mut app = harness.connect();
         app.window(&mut harness, 400, 300);
         let window = harness.state.space.elements().next().cloned().expect("the window");
@@ -587,7 +587,7 @@ mod tests {
         };
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
         let (autohide, always) = (panel("autohide"), panel("always"));
-        apply(&mut harness, &Config::default(), &autohide);
+        apply(&mut harness, &Config::without_panel(), &autohide);
         settle(&mut harness);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 720)));
         apply(&mut harness, &autohide, &always);

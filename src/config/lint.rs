@@ -978,21 +978,21 @@ mod tests {
 
     #[test]
     fn a_bind_over_a_panel_chord_is_noted_only_with_the_panel_on() {
-        let binds = "[binds]\n\"Super+Space\" = { spawn = \"rofi -show drun\" }\n\"super+l\" = \"none\"\n\
+        let binds = "[binds]\n\"Super+W\" = { spawn = \"rofi -show drun\" }\n\"super+c\" = \"none\"\n\
                      \"Super+D\" = { spawn = \"fuzzel\" }\n";
         let on = panel_on(binds);
         let notes = notes(&on);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(
             notes[0]
-                .starts_with("[binds] \"Super+Space\" replaces the panel's default Super+Space = {\"panel-toggle\":"),
+                .starts_with("[binds] \"Super+W\" replaces the panel's default Super+W = {\"panel-toggle\":"),
             "{}",
             notes[0]
         );
         assert_eq!(
             notes[1],
-            "[binds] \"super+l\" removes the panel's default Super+L = {\"lock\":{}}; delete the entry to use \
-             the panel's"
+            "[binds] \"super+c\" removes the panel's default Super+C = {\"panel-toggle\":{\"popup\":\"clipboard\",\"output\":\"focused\"}}; \
+             delete the entry to use the panel's"
         );
         // report() prints them last.
         let lines = report(Path::new("config.toml"), &on, &env(), &facts());
@@ -1046,9 +1046,9 @@ mod tests {
         assert_eq!(found, tables);
         assert!(lines[0].starts_with("config.example.toml: OK ("));
         assert!(!lines.iter().any(|line| line.contains("note:")), "{lines:#?}");
-        // The panel is off in the example: said, and its keys listed all the same.
+        // The panel is on in the example, as by default.
         let panel = lines.iter().find(|line| line.starts_with("  panel: ")).unwrap();
-        assert!(panel.starts_with("  panel: off (the [panel] keys apply when panel = true) "));
+        assert!(panel.starts_with("  panel: position="), "{panel}");
     }
 
     #[test]

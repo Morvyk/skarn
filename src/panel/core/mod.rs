@@ -510,10 +510,10 @@ impl Skarn {
             return;
         }
         // `apply_panel_config` runs on reloads only (L8): the start is a change from the
-        // defaults, which every body of `on_panel_config_changed` hears as such. The helper's
+        // defaults with the panel off, which every body of `on_panel_config_changed` hears as such. The helper's
         // switch is only recorded then (the core is not started yet).
         let config = self.config.clone();
-        self.apply_panel_config(&Config::default(), &config);
+        self.apply_panel_config(&Config::without_panel(), &config);
         self.panel.core.helper.enabled = self.panel.enabled;
         self.panel.core.started = true;
         if !self.panel.enabled {

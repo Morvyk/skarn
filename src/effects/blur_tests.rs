@@ -1078,7 +1078,7 @@ fn backdrops_are_in_the_list_only_where_they_can_show() {
     world
         .harness
         .state
-        .effects_apply_config(&crate::config::Config::default());
+        .effects_apply_config(&crate::config::Config::without_panel());
     let (list, _) = list_with_blur(&mut world, &mut context);
     assert_eq!(backdrops_in(&list), 1, "and they are back with it");
 

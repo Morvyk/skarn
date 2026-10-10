@@ -1498,7 +1498,7 @@ scenario! {
         let (mut under, wu) = place(&s, "under", LEFT, (100, 80), (700, 590), &[]);
         under.send_line("patch 348 0 352x590 d0d0d0");
         let edge = wu.geometry.x + 348;
-        s.ctl().tap("Super+space");
+        s.ctl().tap("Super_L");
         s.anchor(OUT, "launcher:search");
         let popup = eventually("the launcher's card", || {
             s.panel_layout(OUT).popup("launcher").map(|p| p.rect).ok_or_else(|| "no launcher popup".to_owned())
@@ -1532,7 +1532,7 @@ scenario! {
         let blurred = on_text(&s, "[panel.effects.launcher]\nblur = false", "[panel.effects.launcher]\nblur = true");
         reload(&s, &blurred).expect("reload-config failed");
         if s.panel_layout(OUT).popup("launcher").is_none() {
-            s.ctl().tap("Super+space");
+            s.ctl().tap("Super_L");
         }
         eventually("the launcher over the window, blurred", || {
             let fx = settle(&s);

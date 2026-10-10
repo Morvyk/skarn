@@ -90,8 +90,8 @@ The documents:
   WirePlumber), polkit 126+ and PAM 1.4+ (`libpam`); optionally `libqalculate` (`qalc`), `curl`
   (weather, exchange rates), `xdg-utils` and `xdg-terminal-exec`.
 * Optional at run time: `tesseract` for the screenshot editor's OCR, a notification server for
-  screenshot notifications (they go through the portal), and a terminal: the default `Super+Return`
-  runs `$TERMINAL`, else `kitty`.
+  screenshot notifications (they go through the portal), and a terminal for `{ spawn = "${TERMINAL:-kitty}" }`
+  if you bind one.
 
 ## Building
 
@@ -153,14 +153,14 @@ Skarn takes the seat through libseat, opens the primary GPU, enables every conne
 preferred mode and creates a Wayland socket (the name is logged and exported as `WAYLAND_DISPLAY`)
 and, next to it, the IPC socket (`$XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock`, exported as
 `SKARN_SOCKET`). Clients started from another console can connect with that `WAYLAND_DISPLAY` and the
-same `XDG_RUNTIME_DIR`. `Super+Return` opens a terminal and `Super+Shift+E` leaves; the other keys are
-under [Key bindings](#key-bindings).
+same `XDG_RUNTIME_DIR`. A tap of `Super` opens the panel's launcher and `Super+Shift+E` leaves; the other
+keys are under [Key bindings](#key-bindings).
 
 Pointer: click focuses and raises a window; `Super` + left drag moves the window under the pointer
 and `Super` + right drag resizes it; wheel, finger and continuous scroll are forwarded with v120
 information. `[input] focus_follows_mouse = true` gives the keyboard to the window the pointer moves
-onto, without raising it. `[input] accel_profile` picks libinput's acceleration (`"adaptive"`, its
-default, or `"flat"` for raw 1:1 motion) and `accel_speed` the speed within it (-1 to 1, 0 being the
+onto, without raising it. `[input] accel_profile` picks libinput's acceleration (`"flat"`, Skarn's
+default, for raw 1:1 motion, or libinput's own `"adaptive"`) and `accel_speed` the speed within it (-1 to 1, 0 being the
 device's own rate); both apply to every pointing device, including one plugged in later, and are
 re-applied on reload. Cursor images come from the Xcursor theme (`[general] cursor_theme`/`cursor_size`
 in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
@@ -212,7 +212,7 @@ antialiased edge; the border keeps its thickness around the curve.
   their buffers can still go straight onto a display plane. Rounding a window means compositing it
   instead, so set `corner_radius = 0` if you want direct scanout for every window.
 * Minimized windows leave the screen (and are told they are suspended, so they stop rendering).
-  Bring them back with `restore-window` (`Super+Shift+N`) or `cycle-window` (`Super+Tab`), which
+  Bring them back with `restore-window` (the minimize button's window list, or a bind) or `cycle-window`, which
   also walks through the windows of the focused output in least-recently-used order, like Alt+Tab
   without a switcher.
 * The icon comes from `xdg_toplevel_icon_v1` (a themed name, or pixel buffers the client
@@ -263,30 +263,18 @@ it was showing. `docs/WORKSPACES.md` has every rule, the reference syntax (`"+1"
 
 ## Key bindings
 
-Skarn has a universal default set, made for a floating compositor that needs nothing but Skarn and
-a terminal. It binds no media or volume keys, launcher, lock screen or special workspace: those
-depend on what you run, and are yours to add. (With the native panel on, a second set adds a
-launcher, the clipboard manager, the lock, the wallpaper picker and the media keys: see below.)
+Skarn's default set is small on purpose: leaving, the workspaces and the screenshot. Everything else
+(a terminal, closing and maximizing by key, moving windows between outputs...) is yours to add;
+`config.example.toml` lists the common ones commented out under its `[binds]`. With the native panel
+on (the default), a second set adds the launcher, the clipboard manager, the wallpaper picker, the
+media keys and the brightness keys: see below.
 
 | Chord | Action |
 |-------|--------|
-| `Super+Shift+E` / `Super+Shift+R` | exit / reload the config |
-| `Super+Return` | a terminal (`$TERMINAL`, else `kitty`) |
-| `Super+Q`, `Alt+F4` | close the focused window |
-| `Super+M`, `Super+Up` / `Super+Down` | toggle maximize, maximize / restore |
-| `Super+F` | toggle fullscreen |
-| `Super+N` / `Super+Shift+N` | minimize / restore the last minimized window |
-| `Super+Tab` | cycle through the windows, least recently used first |
+| `Super+Shift+E` | exit |
 | `Super+1` … `Super+9` | show workspace 1 … 9 |
 | `Super+Shift+1` … `Super+Shift+9` | move the focused window to workspace 1 … 9, and follow it |
-| `Super+Page_Up` / `Super+Page_Down` | the previous / next workspace of the focused output |
-| `Super+Shift+Left` / `Super+Shift+Right` | move the focused window to the output on the left / right |
-| `Print` | the screenshot editor |
-| `Shift+Print` / `Alt+Print` | a screenshot of the focused output / window, at once |
-| `Super+H` | toggle HDR on the output under the pointer |
-| `Super+Escape` | take the keyboard back from an application that inhibits shortcuts (a virtual machine), or give it back |
-| `Super+Shift+Escape` | end every screen capture |
-| `Super` + left / right drag | move / resize the window under the pointer |
+| `Print` | the screenshot editor (frozen screen; saved to `$XDG_PICTURES_DIR/Screenshots` and copied) |
 
 `Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
 
@@ -327,18 +315,20 @@ was held, so `Super+1` and `Super`+drag keep working. The modifier itself is not
 Skarn Settings, tap the key on its own while a hotkey is being recorded.
 
 **With `[general] panel = true`** these are added after the set above and before `[binds]`
-(`--check-config` notes a `[binds]` entry over one): `Super+Space` the launcher, `Super+C` the
-clipboard manager, `Super+L` lock, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,
-`XF86AudioLowerVolume` (repeating), `XF86AudioMute`, `XF86AudioMicMute`, `XF86AudioPlay`,
-`XF86AudioPause`, `XF86AudioNext` and `XF86AudioPrev`, which work while locked. There is no default
-for the control centre or the power grid: `"Super+A" = { panel-toggle = "control-centre" }` is
-yours to add. `docs/PANEL.md` has the table.
+(`--check-config` notes a `[binds]` entry over one): a tap of `Super` (`Super_L`) the launcher, `Super+C` the
+clipboard manager, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,
+`XF86AudioLowerVolume`, `XF86MonBrightnessUp`, `XF86MonBrightnessDown` (repeating), `XF86AudioMute`,
+`XF86AudioMicMute`, `XF86AudioPlay`, `XF86AudioPause`, `XF86AudioStop`, `XF86AudioNext` and
+`XF86AudioPrev`, which work while locked. The brightness keys change a laptop screen's backlight
+through logind (nothing on a machine without one). There is no default for the lock, the control
+centre or the power grid: `"Super+L" = "lock"` and `"Super+A" = { panel-toggle = "control-centre" }`
+are yours to add. `docs/PANEL.md` has the table.
 
 The actions are the IPC's: `config.example.toml` lists the common ones, `docs/IPC.md` every one with
 its arguments, and `docs/WORKSPACES.md` the order a key goes through (VT switch, the lock, Skarn's
 dialogs, shortcuts inhibit, the bindings, applications' global shortcuts, the focused client). Global
 shortcuts that applications request through the portal come after the bindings, so a chord a
-default uses (`Super+1`, `Print`, `Alt+F4`) is not available to them until `"none"` frees it.
+default uses (`Super+1`, `Print`) is not available to them until `"none"` frees it.
 
 Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
 compositor once they exit, so they never become zombies; a program that cannot be started (a typo
@@ -581,7 +571,7 @@ Skarn draws a desktop panel itself: one bar along the bottom of each output (46 
 workspace pills, the open applications (live previews on hover, per-application volume and media
 controls), the system tray, the notification bell, the volume button, the control centre and the clock;
 above it the popups, and around it the toasts, the lock screen, the polkit password dialog, the
-clipboard manager and the wallpaper and its picker. It is opt-in: with `panel = false` (the default)
+clipboard manager and the wallpaper and its picker. It is on by default; with `panel = false`
 nothing of it exists, no helper runs and no D-Bus name is claimed.
 
 Skarn holds all of its state and draws every pixel; two unprivileged programs it starts next to itself
@@ -684,9 +674,9 @@ The tables, briefly (see the example file for details):
 |-------|------|
 | `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `brightness` (0.05–1.0), `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
-| `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
+| `[input]` | `accel_profile` (`"flat"`/`"adaptive"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`), `accent` and fourteen `panel_*` colours (the panel's; Breeze Dark defaults); Skarn's dialogs, the screenshot editor, the file chooser and the panel use them too |
+| `[decorations]` | `titlebar_height` (30), `border_width` (0), `resize_handle_width` (8), `corner_radius` (6), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`), `accent` and fourteen `panel_*` colours (the panel's; Breeze Dark defaults); Skarn's dialogs, the screenshot editor, the file chooser and the panel use them too |
 | `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator), `indicator_previews` (false: live window previews do not count as sharing) |
 | `[workspaces]` | `on_other_output` (`"swap"`/`"pull"`/`"jump"`), `back_and_forth` (false), `wrap` (true), `hide_special_on_switch` (true), `suspend_hidden` (true), `focus_follows_pointer` (true), `rules` (per workspace: `name`, `output`, `persistent`); see `docs/WORKSPACES.md` |
 | `[ipc]` | `enable` (true), `allow` (every class), `sandboxed_read` (none), `audit` (true); see `docs/IPC.md` |

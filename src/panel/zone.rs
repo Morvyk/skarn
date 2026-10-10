@@ -243,7 +243,7 @@ mod tests {
         let tall = asked_height(&window);
 
         // On: the bar's 46 px are taken, from the work area and the maximized window.
-        let off = Config::default();
+        let off = Config::without_panel();
         let on = panel(true, &off);
         apply(&mut harness, &off, &on);
         assert_eq!(harness.state.panel.zone.height("OUT-1"), 46);
@@ -282,7 +282,7 @@ mod tests {
             return;
         };
         let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
-        let off = Config::default();
+        let off = Config::without_panel();
         // The default is floating: the 46 px card and the 8 px gap under it are the zone.
         let mut on = off.clone();
         on.general.panel = true;
@@ -325,7 +325,7 @@ mod tests {
         };
         harness.add_output("OUT-1", (1280, 720), (0, 0));
         let second = harness.add_output("OUT-2", (800, 600), (1280, 0));
-        let off = Config::default();
+        let off = Config::without_panel();
         apply(&mut harness, &off, &panel(true, &off));
         assert_eq!(harness.state.panel.zone.height("OUT-2"), 46);
         harness.state.space.unmap_output(&second);

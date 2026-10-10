@@ -481,6 +481,35 @@ impl Skarn {
     }
 }
 
+// ---- the brightness action -----------------------------------------------------------------
+
+impl Skarn {
+    /// The `brightness` action: the backlight changed by the helper through logind (its power
+    /// service, [`Req::Brightness`]). Without a backlight the helper only answers `Unavailable`,
+    /// which nobody waits for; without the helper there is nothing to ask.
+    pub(crate) fn panel_brightness_action(
+        &mut self,
+        change: skarn_ipc::action::VolumeChange,
+    ) -> Result<(), super::control_centre::media::NoHelper> {
+        use skarn_ipc::action::VolumeChange;
+        use skarn_panel_proto::panel::BrightnessChange;
+        if !self.panel.enabled || !self.panel.core.connected() {
+            return Err(super::control_centre::media::NoHelper);
+        }
+        let change = match change {
+            VolumeChange::Raise(n) => BrightnessChange::By(n as i8),
+            VolumeChange::Lower(n) => BrightnessChange::By(-(n as i8)),
+            VolumeChange::Set(n) => BrightnessChange::To(n),
+        };
+        let intent = Intent::Helper {
+            body: Req::Brightness { change },
+            target: ReplyTarget::None,
+        };
+        self.panel_apply_intents(vec![intent], None);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

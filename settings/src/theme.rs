@@ -112,7 +112,7 @@ pub fn from_document(doc: &Document) -> Theme {
             .and_then(rgba)
             .unwrap_or_else(|| rgba(default).expect("valid built-in colour"))
     };
-    let mut background = color("inactive_background", "#202428");
+    let mut background = color("inactive_background", "#202326");
     background.a = 1.0;
     Theme::custom(
         "Skarn",

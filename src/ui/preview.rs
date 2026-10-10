@@ -2461,7 +2461,7 @@ fn paragraph_card(
     frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
     frame.paragraph((id, 1), body_rect, body, font, BODY_TEXT, LINK, 3, Align::Start);
     frame.paragraph((id, 2), line_rect, body, font, BODY_TEXT, LINK, 1, Align::Centre);
-    frame.fill((id, 3), field, Rgba::rgb(0x20, 0x24, 0x28), [4.0; 4]);
+    frame.fill((id, 3), field, Rgba::rgb(0x20, 0x23, 0x26), [4.0; 4]);
     let dots = inset(field, 8);
     frame.dots((id, 4), dots, secret_len, font, BODY_TEXT, Align::Start);
     (frame, metrics, body_rect, dots)

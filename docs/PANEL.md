@@ -7,7 +7,7 @@ clipboard history, the wallpaper and the wallpaper picker. It is the S2 mileston
 port ([README](../README.md#a-desktop-shell-the-quickshell-port)) is what it replaces, and still
 works beside it or instead of it.
 
-It is **off by default**. `[general] panel = false` is exactly S1: no helper is started, no D-Bus
+It is **on by default**. `[general] panel = false` is exactly S1: no helper is started, no D-Bus
 name is claimed, no space is reserved, no key is bound. Everything below applies with
 `[general] panel = true`.
 
@@ -147,7 +147,7 @@ over `reactive_duration_ms`. It stays while the pointer is over the bar's strip,
 (400) after the pointer left it, and nothing in the panel is open, it slides away again; the pointer
 coming back before the delay ends cancels it. A popup, a menu, a tooltip, a toast or an OSD of the
 panel on that output, or a panel surface holding the keyboard, keeps the bar shown (so the
-keyboard-driven ones, `Super+Space`, `Super+C` and `skarn msg panel-toggle`, show it, and an
+keyboard-driven ones, a tap of `Super`, `Super+C` and `skarn msg panel-toggle`, show it, and an
 incoming toast shows it for as long as the toast is up). The delay counts from when the last of them
 closes. A hidden bar is not in the scene (nothing is drawn, nothing is damaged, no frame is asked
 for), takes no input (clicks in its place go to the windows below), and is not in screenshots or
@@ -182,7 +182,7 @@ the virtual devices and the typist never reach them.
 
 ### Launcher
 
-`Super+Space` or the button. A card above the button (8 px from the output's left edge) with a
+a tap of `Super` or the button. A card above the button (8 px from the output's left edge) with a
 search field, a left pane (Favourites, All Apps and the XDG categories that have applications) and a
 grid of applications. Favourites is selected on every open.
 
@@ -487,7 +487,7 @@ lock screen shows the same picture, blurred. The picker is captured like any pop
 
 ### The lock screen
 
-`Super+L`, the `lock` action, the power grid, `[idle] lock_after`, `loginctl lock-session` and the
+the `lock` action (`"Super+L" = "lock"` in `[binds]`), the power grid, `[idle] lock_after`, `loginctl lock-session` and the
 machine going to sleep (`[lock] lock_on_sleep`) lock the session. Every output shows the blurred
 wallpaper, the time and date, and one password field; type the password and press `Enter`. It is
 checked by PAM, in skarn-auth, against the `skarn-lock` service. A wrong password says "Wrong
@@ -500,7 +500,7 @@ password" and clears the field; nothing locks you out. `Esc` clears the field.
   session, and `screen_off_after` turn the outputs off (a key turns them on, still locked); both are
   held off by idle inhibitors (a playing video). With the panel off, they do nothing. The lock alone
   is also held off while a window is fullscreen and covers its output and while a media player
-  (MPRIS) is playing, see `[idle]` below; the lock action (`Super+L`, `skarn msg lock`) is never
+  (MPRIS) is playing, see `[idle]` below; the lock action (a bind, `skarn msg lock`) is never
   held.
 * **Sleep.** Before the machine suspends, the lock is drawn first (Skarn holds logind's delay
   inhibitor for at most four seconds) and it wakes to the lock screen, with the current time.
@@ -539,24 +539,25 @@ from `skarn msg`. With the panel off they answer `unsupported` with `data.featur
 | `{ media = "play-pause" }` | `play-pause`, `next`, `previous`, `stop` on the media player: the first one that is playing, else the first listed; nothing happens with no player |
 
 **The panel's default binds**, added after Skarn's own defaults and before `[binds]` (so an entry in
-`[binds]` replaces one chord by chord, and `"Super+Space" = "none"` removes it), only with the panel on
+`[binds]` replaces one chord by chord, and `"Super_L" = "none"` removes it), only with the panel on
 and `[general] default_binds = true`:
 
 | Chord | Action | Flags |
 |-------|--------|-------|
-| `Super+Space` | `{ panel-toggle = "launcher" }` | |
+| `Super_L` (a tap of Super on its own) | `{ panel-toggle = "launcher" }` | |
 | `Super+C` | `{ panel-toggle = "clipboard" }` | |
-| `Super+L` | `"lock"` | |
 | `Super+W` | `{ panel-toggle = "wallpaper" }` | |
 | `XF86AudioRaiseVolume`, `XF86AudioLowerVolume` | `{ volume = "+5" }`, `{ volume = "-5" }` | `repeat`, `when-locked` |
 | `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` |
 | `XF86AudioMicMute` | `{ toggle-mute = "input" }` | `when-locked` |
 | `XF86AudioPlay`, `XF86AudioPause` | `{ media = "play-pause" }` | `when-locked` |
+| `XF86AudioStop` | `{ media = "stop" }` | `when-locked` |
 | `XF86AudioNext`, `XF86AudioPrev` | `{ media = "next" }`, `{ media = "previous" }` | `when-locked` |
+| `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | `{ brightness = "+5" }`, `{ brightness = "-5" }` | `repeat`, `when-locked` |
 
-There is no default for the control centre or the power grid: add
-`"Super+A" = { panel-toggle = "control-centre" }` yourself if you want one. If your `[binds]` already
-uses `Super+Space` (for rofi, say), it keeps the chord until you delete it; `--check-config` says so.
+There is no default for the lock, the control centre or the power grid: add `"Super+L" = "lock"` or
+`"Super+A" = { panel-toggle = "control-centre" }` yourself if you want them. If your `[binds]` already
+uses `Super+C` (for something else, say), it keeps the chord until you delete it; `--check-config` says so.
 See [WORKSPACES.md](WORKSPACES.md#key-bindings) for the order a key goes through.
 
 ## Configuration
@@ -817,8 +818,8 @@ opacity = 0.95
 The panel's colours are `[decorations]` keys with Breeze Dark defaults (from `BreezeDark.colors`), so
 one table styles the titlebars, Skarn's dialogs and the panel, and each keeps its alpha. `accent` is
 what selections, focus rings and primary buttons use everywhere in Skarn; `active_border` is only a
-border now. The titlebar defaults are Breeze Dark's too (`active_background = "#272c31"`,
-`inactive_background = "#202428"`, `close_hover = "#da4453"`, `active_border = "#3daee9"`): a config
+border now. The titlebar defaults are Breeze Dark's too (`active_background = "#292c30"`,
+`inactive_background = "#202326"`, `close_hover = "#da4453"`, `active_border = "#3daee9"`): a config
 that sets the eight titlebar colours explicitly keeps them, delete those lines for the new look.
 Translucent panels over HDR are discussed in [HDR.md](HDR.md); blurring what is behind them is
 [`[panel.effects]`](#paneleffects) and [EFFECTS.md](EFFECTS.md).
@@ -984,7 +985,7 @@ only the real machine shows is [S2-TTY-CHECKLIST.md](S2-TTY-CHECKLIST.md).
    --timeout 30 org.freedesktop.Notifications && arch-update --tray` (the helper claims the name they
    wait for). Remove `[lock] recovery = "qs -c skarn"`.
 2. **Binds.** Delete the rofi `"Super+Space"` bind (or the port's `qs -c skarn ipc call launcher
-   toggle`): the panel's defaults are `Super+Space`, `Super+C`, `Super+L` and `Super+W` and the media
+   toggle`): the panel's defaults are a tap of `Super`, `Super+C` and `Super+W` and the media
    keys. Add `"Super+A" = { panel-toggle = "control-centre" }` if you want it. `Print` stays S1's.
 3. **Settings.** The port's weather place and search URL become `[panel.weather] place` (or
    `latitude` and `longitude`), `units` and `[panel.launcher] search_url`; its wallpaper folder
@@ -1031,4 +1032,4 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 | The wallpaper does not show | `[panel.wallpaper] enable = false`, the folder does not exist (the picker says so), or a wallpaper program covers it |
 | `[panel.effects]` blur is not visible | the panel is drawn over the blur: lower the alpha of `panel_background` or `panel_popup_background` (`--check-config` notes an opaque one); `[blur] enabled = false` switches blur off everywhere; see `docs/EFFECTS.md`, "Troubleshooting" |
 | A second bar is over or under the panel | a layer-shell bar of your own overlaps the native one; remove it or use `[panel] outputs` to exclude an output |
-| Media keys or `Super+L` do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |
+| Media or brightness keys do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |

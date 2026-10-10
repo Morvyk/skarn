@@ -1482,5 +1482,21 @@
         ]
       }
     ]
+  },
+  {
+    "name": "brightness",
+    "label": "Brightness",
+    "seed": {
+      "change": "+5"
+    },
+    "fields": [
+      {
+        "name": "change",
+        "kind": "string",
+        "optional": false,
+        "sample": "+5",
+        "choices": []
+      }
+    ]
   }
 ]

@@ -1333,6 +1333,11 @@ pub enum Action {
     Media {
         command: MediaCommand,
     },
+    /// Change the brightness of the backlight (a laptop's built-in screen), in percent points
+    /// of its range, through logind.
+    Brightness {
+        change: VolumeChange,
+    },
 }
 
 fn kill() -> Signal {
@@ -1416,6 +1421,7 @@ impl Action {
         "volume",
         "toggle-mute",
         "media",
+        "brightness",
     ];
 
     /// The only alias: the American spelling of `centre-window`.
@@ -1502,6 +1508,7 @@ impl Action {
             Action::Volume { .. } => "volume",
             Action::ToggleMute { .. } => "toggle-mute",
             Action::Media { .. } => "media",
+            Action::Brightness { .. } => "brightness",
         }
     }
 
@@ -1543,6 +1550,7 @@ impl Action {
             "volume" => "change",
             "toggle-mute" => "target",
             "media" => "command",
+            "brightness" => "change",
             _ => return None,
         })
     }
@@ -1595,7 +1603,8 @@ impl Action {
             | Action::SetOutputPower { .. }
             | Action::ConfigureOutput(_)
             | Action::ToggleHdr { .. }
-            | Action::InhibitIdle { .. } => Class::Output,
+            | Action::InhibitIdle { .. }
+            | Action::Brightness { .. } => Class::Output,
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }

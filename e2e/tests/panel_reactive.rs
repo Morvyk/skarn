@@ -130,7 +130,7 @@ scenario! {
         wait_hidden(&s);
 
         // A popup opened by key keeps it, the pointer being away.
-        s.ctl().tap("Super+space");
+        s.ctl().tap("Super_L");
         wait_until("the launcher", PATIENCE, || layout(&s).popup("launcher").map(|_| ()));
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(layout(&s).bar_visibility, "shown", "an open popup keeps the bar");

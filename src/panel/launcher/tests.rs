@@ -562,7 +562,7 @@ fn a_calculation_is_copied_and_the_web_row_searches() {
     };
     let _watchdog = Watchdog::new("the launcher's strip");
     catalogue(&mut h);
-    h.key("Super+Space");
+    h.key("Super_L");
     assert!(h.state.panel.ui.popup.is_some());
     h.key("6");
     let (req, _) = h.helper_request();
@@ -588,7 +588,7 @@ fn a_calculation_is_copied_and_the_web_row_searches() {
 
     // Again: the web row offers the query (a click on it is the unit test's: it would start
     // the opener).
-    h.key("Super+Space");
+    h.key("Super_L");
     h.key("q");
     let (_, web) = h.anchor("launcher:web");
     assert_eq!(web.label.as_deref(), Some("Search the web for “q”"));
@@ -607,7 +607,7 @@ fn launcher_takes_and_returns_focus() {
     let window = h.state.space.elements().last().cloned().expect("the window is mapped");
     assert!(h.state.keyboard_focus().is_some_and(|focus| focus.same_window(&window)));
 
-    h.key("Super+Space");
+    h.key("Super_L");
     let id = card(&h);
     assert!(matches!(h.state.keyboard_focus(), Some(KeyboardFocusTarget::Shell(focus)) if focus.id == id));
     // Escape with a query clears it; again, it closes, and the window has the keyboard back.

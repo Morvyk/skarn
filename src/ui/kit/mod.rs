@@ -1131,14 +1131,14 @@ mod tests {
     fn default_theme_follows_the_decorations() {
         let theme = Theme::new(&DecorationsConfig::default(), 7);
         // Breeze Dark (contract A4).
-        assert_eq!(theme.card, Rgba::rgb(0x27, 0x2c, 0x31));
-        assert_eq!(theme.tile, Rgba::rgb(0x20, 0x24, 0x28));
+        assert_eq!(theme.card, Rgba::rgb(0x29, 0x2c, 0x30));
+        assert_eq!(theme.tile, Rgba::rgb(0x20, 0x23, 0x26));
         assert_eq!(theme.text, Rgba::rgb(0xfc, 0xfc, 0xfc));
         assert_eq!(theme.accent, Rgba::rgb(0x3d, 0xae, 0xe9));
         assert_eq!(theme.danger, Rgba::rgb(0xda, 0x44, 0x53));
         assert_eq!(theme.hover, Rgba::rgba(0xff, 0xff, 0xff, 0x28));
         assert_eq!(theme.hover_overlay(true).a, 0x58);
-        assert_eq!(theme.radius, 10);
+        assert_eq!(theme.radius, 6);
         assert_eq!(theme.generation, 7);
         // 13 px: body lines of 17 px (13 * 1.25 rounded up), titles 1.4u bold.
         assert_eq!(theme.line(TextStyle::Body), 17);

@@ -73,7 +73,7 @@ fn world_in(scale: f64, effects: &str, decorations: &str, panel: &str) -> Option
     config.general.panel = true;
     harness.state.config = config.clone();
     harness.state.effects_apply_config(&config);
-    harness.state.apply_panel_config(&Config::default(), &config);
+    harness.state.apply_panel_config(&Config::without_panel(), &config);
     harness.dispatch();
     let wallpaper = harness.state.panel.host.wallpaper(HEADLESS).expect("a wallpaper");
     source.set(wallpaper, TestSurface::Split);

@@ -154,7 +154,7 @@ pub fn rows(doc: &Document, live: &[Bind]) -> Vec<Row> {
             ("Default", include_str!("../data/default-binds.toml")),
             ("Panel default", include_str!("../data/panel-binds.toml")),
         ] {
-            if source == "Panel default" && !configured_bool(doc, "general", "panel", false) {
+            if source == "Panel default" && !configured_bool(doc, "general", "panel", true) {
                 continue;
             }
             for (chord, value) in bind_table(&Document::parse(text).unwrap()) {
@@ -639,14 +639,14 @@ mod tests {
         assert!(canonical("Caps+L").is_err());
         let doc = Document::parse("[general]\npanel = true\n").unwrap();
         let live = vec![Bind {
-            chord: "Super+l".into(),
+            chord: "Super+c".into(),
             id: "client:1".into(),
             source: BindSource::Client,
             ..Default::default()
         }];
         let rows = rows(&doc, &live);
         let mut draft = Draft::new(None);
-        draft.chord = "Win+L".into();
+        draft.chord = "Win+C".into();
         assert_eq!(draft.conflicts(&rows).len(), 2);
         assert!(!rows.iter().find(|r| r.id == "client:1").unwrap().editable());
     }
@@ -654,17 +654,17 @@ mod tests {
     fn rebinding_a_default_disables_the_old_chord_and_is_one_undo() {
         let mut model = Model::new("# hand-written header\n[input]\naccel_speed = 0.2\n").unwrap();
         let all = rows(&model.document, &[]);
-        let old = all.iter().find(|r| r.id == "Super+Return").unwrap().clone();
+        let old = all.iter().find(|r| r.id == "Print").unwrap().clone();
         let mut draft = Draft::new(Some(old));
         draft.chord = "Super+T".into();
-        draft.description = "My terminal".into();
+        draft.description = "My screenshot".into();
         model
             .transaction(|doc| draft.write(doc, false, &all))
             .unwrap();
         assert_eq!(
             model
                 .document
-                .value(&key_path(&["binds", "Super+Return"]))
+                .value(&key_path(&["binds", "Print"]))
                 .unwrap()
                 .as_str(),
             Some("none")
@@ -674,7 +674,7 @@ mod tests {
                 .document
                 .description(&key_path(&["binds", "Super+t"]))
                 .as_deref(),
-            Some("My terminal")
+            Some("My screenshot")
         );
         assert!(model.document.text().contains("# hand-written header"));
         assert!(model.document.text().contains("accel_speed = 0.2"));
@@ -690,16 +690,16 @@ mod tests {
         let all = rows(&doc, &[]);
         let old = all.iter().find(|r| r.id == "Super+t").unwrap().clone();
         let mut draft = Draft::new(Some(old));
-        draft.chord = "Super+Q".into();
+        draft.chord = "Print".into();
         assert!(draft.write(&mut doc, false, &all).is_err());
-        draft.form = Form::new("close-window");
+        draft.form = Form::new("screenshot");
         draft.write(&mut doc, true, &all).unwrap();
         assert!(doc.text().contains("# keep note"));
         let all = rows(&doc, &[]);
-        let row = all.iter().find(|r| r.id == "Super+q").unwrap().clone();
+        let row = all.iter().find(|r| r.id == "Print").unwrap().clone();
         let draft = Draft::new(Some(row));
         draft.write(&mut doc, false, &all).unwrap();
-        assert!(doc.value(&key_path(&["binds", "Super+Q"])).is_none());
+        assert!(doc.value(&key_path(&["binds", "Print"])).is_none());
     }
     #[test]
     fn switcher_rebinding_updates_its_setting_and_a_clear_unbinds_an_existing_shortcut() {
@@ -711,9 +711,9 @@ mod tests {
             .unwrap()
             .clone();
         let mut draft = Draft::new(Some(old));
-        draft.chord = "Super+Tab".into();
+        draft.chord = "Super+1".into();
         assert!(!draft.conflicts(&all).is_empty());
-        // Default cycle-window is overridden by the switcher in Skarn; use a free chord here.
+        // Super+1 is a default bind; use a free chord here.
         draft.chord = "Super+grave".into();
         draft.write(&mut doc, false, &all).unwrap();
         assert_eq!(
@@ -723,12 +723,12 @@ mod tests {
             Some("Super+grave")
         );
         let all = rows(&doc, &[]);
-        let old = all.iter().find(|r| r.id == "Super+Return").unwrap().clone();
+        let old = all.iter().find(|r| r.id == "Print").unwrap().clone();
         let mut clear = Draft::new(Some(old));
         clear.chord.clear();
         clear.write(&mut doc, false, &all).unwrap();
         assert_eq!(
-            doc.value(&key_path(&["binds", "Super+Return"]))
+            doc.value(&key_path(&["binds", "Print"]))
                 .unwrap()
                 .as_str(),
             Some("none")

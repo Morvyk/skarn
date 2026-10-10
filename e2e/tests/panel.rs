@@ -1552,7 +1552,7 @@ mod test7 {
     /// Opens the launcher with its bind and waits until its search field is there and the popup
     /// has taken the keyboard.
     fn open_launcher(s: &Session) {
-        s.ctl().tap("Super+space");
+        s.ctl().tap("Super_L");
         anchor(s, "launcher:search");
         s.wait_idle();
     }
@@ -1582,7 +1582,7 @@ mod test7 {
     }
 
     scenario! {
-        /// PN-9: `Super+Space` opens the launcher above its bar button (its left edge at least 8
+        /// PN-9: a tap of `Super` opens the launcher above its bar button (its left edge at least 8
         /// px in, its bottom 5 px above the bar); typing `fix` finds the fixture app, and Enter
         /// starts its window, which takes the keyboard focus, and closes the popup.
         fn pn_9_the_launcher_starts_an_application() -> Result<(), Skip> {
@@ -2431,7 +2431,7 @@ mod test8 {
         /// the window has the focus again. Neither password is left in any log, record or label.
         fn panel_lock_unlock_with_pam() -> Result<(), Skip> {
             gate()?;
-            let s = SessionBuilder::new().panel().start()?;
+            let s = SessionBuilder::new().panel().bind("Super+L", r#""lock""#).start()?;
             let out = output(&s);
             let _window = s.solid_window("secret", [255, 0, 0]);
             s.wait_window(|w| w.app_id == "secret" && w.visible && w.focused);
@@ -2854,7 +2854,7 @@ mod test8 {
         /// test password answers it.
         fn panel_polkit_request_waits_for_the_unlock() -> Result<(), Skip> {
             gate()?;
-            let s = SessionBuilder::new().panel().start()?;
+            let s = SessionBuilder::new().panel().bind("Super+L", r#""lock""#).start()?;
             let out = output(&s);
             wait_agent(&s);
             s.ctl().tap("Super+L");
@@ -3054,7 +3054,7 @@ mod test8 {
         /// is restarted, and afterwards the test password unlocks.
         fn panel_lock_survives_the_auth_helper_dying() -> Result<(), Skip> {
             gate()?;
-            let s = SessionBuilder::new().panel().start()?;
+            let s = SessionBuilder::new().panel().bind("Super+L", r#""lock""#).start()?;
             let out = output(&s);
             s.ctl().tap("Super+L");
             wait_locked(&s, &out);
@@ -3093,6 +3093,7 @@ mod test8 {
         fn panel_missing_auth_helper_refuses_to_lock() -> Result<(), Skip> {
             gate()?;
             let s = SessionBuilder::new()
+                .bind("Super+L", r#""lock""#)
                 .config("[idle]\nlock_after = 2\n")
                 .skarn_env("SKARN_AUTH_HELPER", "/nonexistent/skarn-auth")
                 .skarn_alone()
@@ -3129,7 +3130,7 @@ mod test8 {
         fn panel_missing_pam_service_refuses_to_lock() -> Result<(), Skip> {
             gate()?;
             // The portal carries Skarn's own notifications to the panel's daemon.
-            let s = SessionBuilder::new().portal().panel().start()?;
+            let s = SessionBuilder::new().portal().panel().bind("Super+L", r#""lock""#).start()?;
             let out = output(&s);
             assert_eq!(pam_state(&s).as_deref(), Some("ready"));
 
@@ -3275,7 +3276,7 @@ mod test8 {
         /// own `type` request is the test typing, not something the product kept.
         fn panel_no_secret_anywhere() -> Result<(), Skip> {
             gate()?;
-            let s = SessionBuilder::new().panel().start()?;
+            let s = SessionBuilder::new().panel().bind("Super+L", r#""lock""#).start()?;
             let out = output(&s);
             let secrets = [PANEL_PASSWORD, SENTINEL];
             let mut labels = Vec::new();

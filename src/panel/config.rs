@@ -1714,7 +1714,7 @@ mod tests {
     fn every_default_is_04s_with_the_contracts_amendments() {
         let config = panel("").unwrap();
         assert_eq!(config, PanelConfig::default());
-        assert!(!parse("").unwrap().general.panel, "L1: the panel is off by default");
+        assert!(parse("").unwrap().general.panel, "the panel is on by default");
         // `[panel.effects]`: a table for every group and kind, all empty (built apart: the `json!`
         // macro's recursion limit).
         let tables = [
@@ -2339,6 +2339,9 @@ gpu = "nvidia"
     fn everything_set() -> Config {
         parse(
             r#"
+[general]
+panel = false
+
 [decorations]
 icon_theme = " Papirus-Dark "
 
@@ -2538,7 +2541,7 @@ gpu = "nvidia"
 
     #[test]
     fn a_change_of_each_key_lands_in_its_class() {
-        let base = Config::default();
+        let base = Config::without_panel();
         assert!(PanelConfigDiff::between(&base, &base, &env()).is_empty());
         assert!(PanelConfigDiff::between(&example(), &example(), &env()).is_empty());
 
@@ -2682,7 +2685,7 @@ gpu = "nvidia"
 
     #[test]
     fn the_diff_carries_the_new_helper_configs() {
-        let old = Config::default();
+        let old = Config::without_panel();
         let new = everything_set();
         let diff = PanelConfigDiff::between(&old, &new, &env());
         assert_eq!(
@@ -2704,7 +2707,7 @@ gpu = "nvidia"
 
         let Some(mut harness) = Harness::new() else { return };
         let state = &mut harness.state;
-        let old = Config::default();
+        let old = Config::without_panel();
         let new = changed(
             &old,
             &[("general.panel", json!(true)), ("panel.font", json!(" Inter "))],

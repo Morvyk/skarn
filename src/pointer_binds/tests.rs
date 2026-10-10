@@ -150,50 +150,45 @@ fn pointer_bind_mistakes_are_errors_with_their_line_and_column() {
     assert_eq!(config.binds["Super+MouseLeft"], BindValue::Unbind);
 }
 
+/// The usual pair: `Super` + left drag moves, `Super` + right drag resizes.
+fn super_drag() -> Config {
+    parse(
+        "[binds]\n\"Super+MouseLeft\" = \"move-window-interactive\"\n\
+         \"Super+MouseRight\" = \"resize-window-interactive\"\n",
+    )
+    .unwrap()
+}
+
 #[test]
-fn binds_merge_over_the_two_defaults_chord_by_chord() {
+fn pointer_binds_come_from_the_table_alone() {
     let describe = |binds: Vec<PointerBind>| -> Vec<(String, &'static str, BindOrigin)> {
         binds
             .into_iter()
             .map(|bind| (bind.chord.describe(), bind.action.name(), bind.origin))
             .collect()
     };
-    let defaults = compile_pointer_binds(&Config::default());
+    // There are none by default.
+    assert!(compile_pointer_binds(&Config::default()).is_empty());
     assert_eq!(
-        describe(defaults),
+        describe(compile_pointer_binds(&super_drag())),
         [
-            (
-                "Super+MouseLeft".to_owned(),
-                "move-window-interactive",
-                BindOrigin::Default
-            ),
-            (
-                "Super+MouseRight".to_owned(),
-                "resize-window-interactive",
-                BindOrigin::Default
-            ),
+            ("Super+MouseLeft".to_owned(), "move-window-interactive", BindOrigin::Config),
+            ("Super+MouseRight".to_owned(), "resize-window-interactive", BindOrigin::Config),
         ]
     );
-    // An entry replaces the default of its chord however it is spelt, "none" removes one, and
-    // a new chord is added.
+    // However a chord is spelt it is one chord, and "none" binds nothing.
     let config = parse(
         "[binds]\n\"super+mouseleft\" = \"resize-window-interactive\"\n\"Super+MouseRight\" = \"none\"\n\
          \"Alt+MouseLeft\" = \"move-window-interactive\"\n",
     )
     .unwrap();
+    let mut described = describe(compile_pointer_binds(&config));
+    described.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
-        describe(compile_pointer_binds(&config)),
+        described,
         [
-            (
-                "Super+MouseLeft".to_owned(),
-                "resize-window-interactive",
-                BindOrigin::Config
-            ),
-            (
-                "Alt+MouseLeft".to_owned(),
-                "move-window-interactive",
-                BindOrigin::Config
-            ),
+            ("Alt+MouseLeft".to_owned(), "move-window-interactive", BindOrigin::Config),
+            ("Super+MouseLeft".to_owned(), "resize-window-interactive", BindOrigin::Config),
         ]
     );
     // Without the defaults only the table binds buttons.
@@ -211,7 +206,7 @@ fn binds_merge_over_the_two_defaults_chord_by_chord() {
         )]
     );
     // Key binds never see a pointer chord.
-    assert!(crate::config::compile_binds(&Config::default())
+    assert!(crate::config::compile_binds(&Config::without_panel())
         .iter()
         .all(|bind| !bind.action.pointer_only()));
 }
@@ -231,7 +226,7 @@ fn a_resize_drags_the_edges_of_the_quarter_the_pointer_is_in() {
 
 #[test]
 fn the_example_config_documents_focus_follows_mouse_off() {
-    assert!(!Config::default().input.focus_follows_mouse, "click to focus");
+    assert!(!Config::without_panel().input.focus_follows_mouse, "click to focus");
     let example = parse(include_str!("../../config.example.toml")).unwrap();
     assert!(!example.input.focus_follows_mouse);
     assert!(
@@ -257,6 +252,7 @@ fn one_window() -> Option<(Harness, App, Window)> {
 /// [`one_window`] and the client's side of the window.
 fn one_window_and_toplevel() -> Option<(Harness, App, Window, Toplevel)> {
     let mut harness = Harness::new()?;
+    harness.state.pointer_binds = compile_pointer_binds(&super_drag());
     harness.add_output("A", (1920, 1080), (0, 0));
     let mut app = harness.connect();
     let toplevel = app.window(&mut harness, 300, 200);

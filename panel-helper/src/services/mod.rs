@@ -21,6 +21,7 @@ pub mod desktop;
 pub mod audio;
 pub mod mpris;
 pub mod power;
+pub mod backlight;
 pub mod stats;
 pub mod clipboard;
 pub mod bluetooth;
@@ -322,7 +323,7 @@ pub fn route(req: &Req) -> Service {
         Req::WallpaperScan | Req::WallpaperThumbs { .. } | Req::WallpaperSet { .. } | Req::WallpaperDecode { .. } => {
             Service::Wallpapers
         }
-        Req::Power { .. } => Service::Power,
+        Req::Power { .. } | Req::Brightness { .. } => Service::Power,
         Req::NetSetWifi { .. }
         | Req::NetScan
         | Req::NetSetAirplane { .. }

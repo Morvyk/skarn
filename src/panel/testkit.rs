@@ -561,7 +561,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             outputs: vec![TestOutput::new(OUT, (1280, 720), 1.0)],
-            config: Config::default(),
+            config: Config::without_panel(),
             stand_in: None,
             services: vec![
                 Service::SessionBus,
@@ -678,7 +678,7 @@ impl PanelHarness {
         harness.state.binds = compile_binds(&config);
         harness.state.config = config.clone();
         harness.state.panel.stand_in = options.stand_in.map(StandIn);
-        harness.state.apply_panel_config(&Config::default(), &config);
+        harness.state.apply_panel_config(&Config::without_panel(), &config);
         harness.dispatch();
 
         let (mut helper, helper_fd) = FakeHelper::pair();

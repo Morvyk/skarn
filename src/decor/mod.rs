@@ -186,17 +186,19 @@ impl Default for DecorationsConfig {
     fn default() -> Self {
         DecorationsConfig {
             titlebar_height: 30,
-            border_width: 4,
+            border_width: 0,
             resize_handle_width: 8,
-            corner_radius: 10,
+            corner_radius: 6,
             font: String::new(),
             font_size: 13.0,
             bold: false,
             icon_theme: String::new(),
-            // Breeze Dark (`/usr/share/color-schemes/BreezeDark.colors`, contract A4): `[WM]`
-            // activeBackground, inactiveBackground, activeForeground, inactiveForeground.
-            active_background: Rgba::rgb(0x27, 0x2c, 0x31),
-            inactive_background: Rgba::rgb(0x20, 0x24, 0x28),
+            // Breeze Dark (`/usr/share/color-schemes/BreezeDark.colors`, contract A4) as KWin's
+            // Breeze titlebars paint it: `[Colors:Header]` BackgroundNormal, `[Colors:Header]
+            // [Inactive]` BackgroundNormal, ForegroundNormal and ForegroundInactive (the scheme's
+            // `[WM]` colours are only used by schemes without a Header group).
+            active_background: Rgba::rgb(0x29, 0x2c, 0x30),
+            inactive_background: Rgba::rgb(0x20, 0x23, 0x26),
             active_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
             inactive_text: Rgba::rgb(0xa1, 0xa9, 0xb1),
             button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
@@ -204,7 +206,7 @@ impl Default for DecorationsConfig {
             close_hover: Rgba::rgb(0xda, 0x44, 0x53),
             // DecorationFocus, and the inactive titlebar's colour.
             active_border: Rgba::rgb(0x3d, 0xae, 0xe9),
-            inactive_border: Rgba::rgb(0x20, 0x24, 0x28),
+            inactive_border: Rgba::rgb(0x20, 0x23, 0x26),
             accent: Rgba::rgb(0x3d, 0xae, 0xe9),
             // `[Colors:Window] BackgroundNormal` at 94 % and 96 %; white at 5, 10, 25 (the accent),
             // 8 and 10 %; ForegroundNormal and ForegroundInactive; the port's text on the accent
@@ -1786,8 +1788,22 @@ impl Skarn {
 mod tests {
     use super::*;
 
+    /// The defaults with a 4 px border and a 10 px radius, the geometry these tests measure.
     fn cfg() -> DecorationsConfig {
-        DecorationsConfig::default()
+        DecorationsConfig {
+            border_width: 4,
+            corner_radius: 10,
+            ..DecorationsConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_borderless_with_a_6_px_radius() {
+        let defaults = DecorationsConfig::default();
+        assert_eq!((defaults.border_width, defaults.corner_radius), (0, 6));
+        // Breeze Dark's header colours, as KWin paints its titlebars.
+        assert_eq!(defaults.active_background, Rgba::rgb(0x29, 0x2c, 0x30));
+        assert_eq!(defaults.inactive_background, Rgba::rgb(0x20, 0x23, 0x26));
     }
 
     #[test]
@@ -2025,14 +2041,14 @@ mod tests {
 
     /// Contract A4: the titlebars' and the panel's defaults are Breeze Dark's.
     const BREEZE_DARK: [(&str, &str); 23] = [
-        ("active_background", "#272c31"),
+        ("active_background", "#292c30"),
         ("active_text", "#fcfcfc"),
-        ("inactive_background", "#202428"),
+        ("inactive_background", "#202326"),
         ("inactive_text", "#a1a9b1"),
         ("button_hover", "#ffffff28"),
         ("close_hover", "#da4453"),
         ("active_border", "#3daee9"),
-        ("inactive_border", "#202428"),
+        ("inactive_border", "#202326"),
         ("accent", "#3daee9"),
         ("panel_background", "#202326f0"),
         ("panel_popup_background", "#202326f5"),

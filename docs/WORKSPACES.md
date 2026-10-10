@@ -225,34 +225,18 @@ but moves nothing: workspaces go home when their output is next plugged in.
 
 ### The default set
 
-Skarn binds a universal set for a floating compositor that needs nothing but Skarn and a terminal
-(`$TERMINAL`, else kitty). It does not bind media or volume keys, a launcher, a lock screen,
-special workspaces or `Super+0`: those depend on what the user runs, and are the user's to add.
-With the native panel on (`[general] panel = true`, [docs/PANEL.md](PANEL.md)) a second set adds a
-launcher, the clipboard manager, the lock, the wallpaper picker and the media keys, below.
+Skarn binds a small set: leaving, the workspaces and the screenshot. Everything else (a terminal,
+window keys, outputs, HDR, the pointer binds) is the user's to add; `config.example.toml` lists the
+common ones commented out. With the native panel on (`[general] panel = true`, the default,
+[docs/PANEL.md](PANEL.md)) a second set adds the launcher, the clipboard manager, the wallpaper
+picker, the media keys and the brightness keys, below.
 
 | Chord | Action | |
 |-------|--------|-|
 | `Super+Shift+E` | `"exit"` | leave Skarn |
-| `Super+Shift+R` | `"reload-config"` | reload the config file now |
-| `Super+Return` | `{ spawn = "${TERMINAL:-kitty}" }` | a terminal |
-| `Super+Q`, `Alt+F4` | `"close-window"` | ask the focused window to close |
-| `Super+M` | `"toggle-maximize"` | |
-| `Super+Up` / `Super+Down` | `{ maximize-window = "on" }` / `"off"` | maximize / restore |
-| `Super+F` | `"toggle-fullscreen"` | fullscreen on the window's output |
-| `Super+N` / `Super+Shift+N` | `"minimize-window"` / `"restore-window"` | |
-| `Super+Tab` | `"cycle-window"` | |
 | `Super+1` … `Super+9` | `{ focus-workspace = 1 }` … `9` | |
 | `Super+Shift+1` … `Super+Shift+9` | `{ move-window-to-workspace = 1 }` … `9` | the window goes there and the focus follows it |
-| `Super+Page_Up` / `Super+Page_Down` | `{ focus-workspace = "-1" }` / `"+1"` | the focused output's previous and next workspace |
-| `Super+Shift+Left` / `Super+Shift+Right` | `{ move-window-to-output = "left" }` / `"right"` | |
 | `Print` | `"screenshot"` | the screenshot editor |
-| `Shift+Print` / `Alt+Print` | `{ screenshot = "focused-output" }` / `"focused-window"` | at once |
-| `Super+H` | `{ toggle-hdr = "*" }` | HDR on the output under the pointer |
-| `Super+Escape` | `"toggle-shortcuts-inhibit"` | take the keyboard back from a virtual machine or remote desktop |
-| `Super+Shift+Escape` | `"stop-sharing"` | end every screen capture |
-| `Super+MouseLeft` | `"move-window-interactive"` | drag a window from anywhere in it |
-| `Super+MouseRight` | `"resize-window-interactive"` | resize it from the nearest corner |
 
 `Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
 
@@ -265,22 +249,23 @@ that overrides one. With the panel off none exists, and the actions answer `unsu
 
 | Chord | Action | Flags | |
 |-------|--------|-------|-|
-| `Super+Space` | `{ panel-toggle = "launcher" }` | | the launcher, above its button |
+| `Super_L` (a tap of Super) | `{ panel-toggle = "launcher" }` | | the launcher, above its button |
 | `Super+C` | `{ panel-toggle = "clipboard" }` | | the clipboard manager, at the pointer |
-| `Super+L` | `"lock"` | | the panel's lock screen |
 | `Super+W` | `{ panel-toggle = "wallpaper" }` | | the wallpaper picker |
 | `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` | `{ volume = "+5" }` / `{ volume = "-5" }` | `repeat`, `when-locked` | the default output's volume |
 | `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` | mute the default output |
 | `XF86AudioMicMute` | `{ toggle-mute = "input" }` | `when-locked` | mute the microphone |
 | `XF86AudioPlay`, `XF86AudioPause` | `{ media = "play-pause" }` | `when-locked` | the first playing player, else the first |
+| `XF86AudioStop` | `{ media = "stop" }` | `when-locked` | pauses |
 | `XF86AudioNext` / `XF86AudioPrev` | `{ media = "next" }` / `{ media = "previous" }` | `when-locked` | |
+| `XF86MonBrightnessUp` / `XF86MonBrightnessDown` | `{ brightness = "+5" }` / `{ brightness = "-5" }` | `repeat`, `when-locked` | a laptop screen's backlight, through logind |
 
 There is no default for the control centre or the power grid (`"Super+A" = { panel-toggle =
 "control-centre" }` is the user's to add). A `"Super+Space" = { spawn = "rofi -show drun" }` in
 `[binds]` keeps that chord until it is deleted.
 
 Global shortcuts that applications request through the portal come after Skarn's bindings, so a
-chord the defaults use (`Super+1`, `Print`, `Alt+F4`) is not available to them; `"none"` frees it.
+chord the defaults use (`Super+1`, `Print`) is not available to them; `"none"` frees it.
 
 ### How `[binds]` is merged over it
 
@@ -288,7 +273,7 @@ chord the defaults use (`Super+1`, `Print`, `Alt+F4`) is not available to them; 
 
 * an entry replaces the default of the same chord, however it is spelt (`"super+shift+e"` is
   `"Super+Shift+E"`, `Mod4` is `Super`);
-* the value `"none"` removes a default (`"Alt+F4" = "none"`);
+* the value `"none"` removes a default (`"Print" = "none"`);
 * every other entry is added.
 
 The merge order is the universal set, then the panel's layer (chord by chord, only with the panel
@@ -371,7 +356,8 @@ two actions, without flags:
 | `move-window-interactive` | starts the titlebar's move: the window follows the pointer once it has moved past the drag threshold (a click alone moves nothing); a maximized window is restored under the pointer |
 | `resize-window-interactive` | starts a resize from the corner of the quarter of the window the pointer is in (top-left quarter: the top and left edges, …) |
 
-The defaults are `Super+MouseLeft` (move) and `Super+MouseRight` (resize). The window is focused
+There are none by default; `"Super+MouseLeft" = "move-window-interactive"` and
+`"Super+MouseRight" = "resize-window-interactive"` are the usual pair. The window is focused
 and raised, and the application sees neither the press nor the release; the drag ends when that
 button comes up. Anything else on a pointer chord (another action, a flag, no modifier, a key
 action such as `"Super+MouseLeft" = "close-window"`) is a config error with its line and column, as

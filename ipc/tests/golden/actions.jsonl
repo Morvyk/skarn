@@ -81,3 +81,5 @@
 {"volume":{"change":"40","target":"input"}}
 {"toggle-mute":{"target":"input"}}
 {"media":{"command":"play-pause"}}
+{"brightness":{"change":"+5"}}
+{"brightness":{"change":"40"}}

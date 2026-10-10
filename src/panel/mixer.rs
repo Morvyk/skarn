@@ -2156,7 +2156,7 @@ mod tests {
             config::Config,
             panel::testkit::{Options, TestOutput, OUT},
         };
-        let mut config = Config::default();
+        let mut config = Config::without_panel();
         config.panel.mixer.max_volume = max;
         PanelHarness::with(Options {
             outputs: vec![TestOutput::new(OUT, (2560, 1440), scale)],

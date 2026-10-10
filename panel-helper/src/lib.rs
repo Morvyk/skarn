@@ -118,6 +118,9 @@ pub struct Seams {
     pub rfkill: Option<PathBuf>,
     /// `SKARN_PANEL_BT_SYSFS`: a directory that stands in for `/sys/class/bluetooth`.
     pub bt_sysfs: Option<PathBuf>,
+    /// `SKARN_PANEL_BACKLIGHT`: a directory that stands in for `/sys/class/backlight`
+    /// ([`services::backlight`]).
+    pub backlight: Option<PathBuf>,
     /// `SKARN_PANEL_DUMPABLE=1`: keep the process dumpable (and core-dumpable), so that a test
     /// harness or a debugger can read its `/proc/<pid>/environ` ([`sandbox::harden`]).
     pub dumpable: bool,
@@ -156,6 +159,9 @@ impl Seams {
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
             bt_sysfs: var("SKARN_PANEL_BT_SYSFS")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+            backlight: var("SKARN_PANEL_BACKLIGHT")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from),
             dumpable: flag_on(text("SKARN_PANEL_DUMPABLE").as_deref()),
@@ -426,6 +432,7 @@ mod tests {
             ("SKARN_PANEL_QALC", "none"),
             ("SKARN_PANEL_RFKILL", "/tmp/rfkill"),
             ("SKARN_PANEL_BT_SYSFS", "/tmp/bt"),
+            ("SKARN_PANEL_BACKLIGHT", "/tmp/backlight"),
             ("SKARN_PANEL_DUMPABLE", "1"),
         ]));
         assert!(seams.offline);
@@ -443,6 +450,7 @@ mod tests {
         assert_eq!(seams.proc_dir.as_deref(), Some(Path::new("/tmp/proc")));
         assert_eq!(seams.qalc, Some(Qalc::None));
         assert_eq!(seams.rfkill.as_deref(), Some(Path::new("/tmp/rfkill")));
+        assert_eq!(seams.backlight.as_deref(), Some(Path::new("/tmp/backlight")));
         assert_eq!(seams.bt_sysfs.as_deref(), Some(Path::new("/tmp/bt")));
         assert!(seams.dumpable);
         assert!(seams.test_urls());

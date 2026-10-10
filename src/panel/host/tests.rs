@@ -776,7 +776,7 @@ fn panel_harness() -> Option<(Harness, Rc<TestSource>)> {
     harness.add_output(OUT, (1280, 720), (0, 0));
     let source = Rc::new(TestSource::default());
     harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
-    apply(&mut harness, &Config::default(), &panel(true, &Config::default()));
+    apply(&mut harness, &Config::without_panel(), &panel(true, &Config::without_panel()));
     Some((harness, source))
 }
 
@@ -796,7 +796,7 @@ fn switching_the_panel_opens_and_closes_its_surfaces_and_clock() {
     assert!(matches!(clock.armed(), Some(Deadline::Realtime { unix_ms }) if unix_ms % 60_000 == 0));
 
     // A second output gets its own; one the config does not list gets none.
-    let on = panel(true, &Config::default());
+    let on = panel(true, &Config::without_panel());
     let mut only = on.clone();
     only.panel.outputs = crate::panel::config::PanelOutputs::Only(vec![OUT.into()]);
     apply(&mut harness, &on, &only);
@@ -808,7 +808,7 @@ fn switching_the_panel_opens_and_closes_its_surfaces_and_clock() {
     assert!(harness.state.panel.host.bar("OUT-2").is_some());
 
     // Off: everything closes, reported, and no timer is left.
-    apply(&mut harness, &on, &Config::default());
+    apply(&mut harness, &on, &Config::without_panel());
     let host = &mut harness.state.panel.host;
     assert!(host.is_empty());
     let dismissed = host.dismissed();
@@ -954,7 +954,7 @@ fn rendering() -> Option<(Harness, Output, Rc<TestSource>)> {
         .expect("the output is enabled");
     let source = Rc::new(TestSource::default());
     harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
-    apply(&mut harness, &Config::default(), &panel(true, &Config::default()));
+    apply(&mut harness, &Config::without_panel(), &panel(true, &Config::without_panel()));
     Some((harness, output, source))
 }
 
@@ -2577,7 +2577,7 @@ fn the_compositors_config_apply_hands_the_host_its_rules() {
     let popup = opened(&mut harness.state.panel.host, popup_of(PanelKind::Calendar));
     source.set(popup, TestSurface::Popup);
 
-    let mut config = panel(true, &Config::default());
+    let mut config = panel(true, &Config::without_panel());
     config.panel.effects = toml::from_str("[popups]\nopacity = 0.75\n[bar]\nopacity = 0.95\n").unwrap();
     harness.state.effects_apply_config(&config);
     assert_eq!(harness.state.panel.host.opacity(bar), 0.95);
@@ -2590,7 +2590,7 @@ fn the_compositors_config_apply_hands_the_host_its_rules() {
         .panel_rule;
     harness.state.effects_apply_config(&config);
     assert_eq!(harness.state.panel.host.opacity(popup), 0.5);
-    harness.state.effects_apply_config(&panel(true, &Config::default()));
+    harness.state.effects_apply_config(&panel(true, &Config::without_panel()));
     assert_eq!(harness.state.panel.host.opacity(popup), 1.0);
     assert_eq!(harness.state.panel.host.opacity(bar), 1.0);
 }
@@ -2649,7 +2649,7 @@ fn the_rules_opacity_multiplies_into_the_painted_alpha_and_damages_only_its_surf
 
     // The launcher (`left`, the back one) gets a rule: the alpha of its fills follows, and the
     // other surface's elements are the very same at the same commits.
-    let mut config = Config::default();
+    let mut config = Config::without_panel();
     config.panel.effects = toml::from_str("[launcher]\nopacity = 0.5\n").unwrap();
     harness.state.effects_apply_config(&config);
     let after = popup_band(&mut harness, &output);

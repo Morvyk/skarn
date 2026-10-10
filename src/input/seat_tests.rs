@@ -171,7 +171,9 @@ impl Harness {
         let mut event_loop = EventLoop::try_new().expect("an event loop");
         let display = Display::new().expect("a display");
         let mut state = Skarn::new(display, &mut event_loop, backend).expect("the compositor");
-        (state.binds, state.switcher_binds) = compile_all_binds(&Config::default());
+        // A compositor with the panel off, as the tests switch it on themselves.
+        state.config = Config::without_panel();
+        (state.binds, state.switcher_binds) = compile_all_binds(&Config::without_panel());
         let keyboard = state.seat.get_keyboard().expect("a keyboard");
         let us = XkbConfig {
             layout: "us",
@@ -986,7 +988,8 @@ fn runtime_binds_notify_their_owner_alone_and_a_reload_revokes_them() {
     );
 
     // A reload whose `[binds]` takes Alt+Tab revokes that bind; Alt+Tab is the config's now.
-    let config = crate::config::parse("[binds]\n\"Alt+Tab\" = \"toggle-maximize\"\n").unwrap();
+    let config =
+        crate::config::parse("[general]\npanel = false\n\n[binds]\n\"Alt+Tab\" = \"toggle-maximize\"\n").unwrap();
     harness.state.apply_input_config(&config);
     assert_eq!(
         shell.lines(&mut harness),
