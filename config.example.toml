@@ -407,6 +407,10 @@ vrr = "auto"
 "Super+Shift+E" = "exit"
 "Alt+F4" = "close-window"
 "Super+F11" = "toggle-fullscreen"
+"Super+Left" = { snap-window = "left" }
+"Super+Right" = { snap-window = "right" }
+"Super+Up" = { snap-window = "up" }
+"Super+Down" = { snap-window = "down" }
 "Super+1" = { focus-workspace = 1 }
 "Super+2" = { focus-workspace = 2 }
 "Super+3" = { focus-workspace = 3 }
@@ -801,6 +805,29 @@ include_minimized = true
 
 # Each picture's title and application icon under it.
 show_titles = true
+
+
+# ---------------------------------------------------------------------------
+# [snap]: edge snapping. Drag a window (by its titlebar, or with Super + drag) to
+# the top of an output and it is maximized there, to the left or right side and it
+# takes that half, to a corner and it takes that quarter. While the pointer is at
+# such an edge a ghost shows where the window will go; letting go puts it there.
+# Dragging a snapped window away gives it back its size. Super+Left, Super+Right,
+# Super+Up and Super+Down do the same from the keyboard ({ snap-window = "left" }).
+# ---------------------------------------------------------------------------
+[snap]
+
+# false: dragging never snaps (the snap-window action still works).
+enabled = true
+
+# An edge another output continues across is a way to that output: it only snaps
+# once the pointer has rested at it this long, so moving windows between monitors
+# never flashes a ghost. 0 ... 5000 ms; 0 = at once, as an outer edge.
+shared_edge_delay_ms = 400
+
+# How far from an output's corner, along either edge, its corner (a quarter of the
+# output) is. 0 ... 1000 logical pixels; 0 = no quarters by dragging.
+corner_size = 64
 
 
 # ---------------------------------------------------------------------------

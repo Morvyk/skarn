@@ -353,6 +353,12 @@ impl Skarn {
             Action::FullscreenWindow { state, id, output } => {
                 ActionStart::Done(self.fullscreen_window_action(*state, id.as_deref(), output.as_ref(), origin))
             }
+            Action::SnapWindow { target, id } => {
+                ActionStart::Done(self.target_window(id.as_deref(), "snap-window").map(|window| {
+                    self.snap_window_to(&window, *target);
+                    self.reply_window(&window)
+                }))
+            }
             Action::RaiseWindow { id } => {
                 ActionStart::Done(self.target_window(id.as_deref(), "raise-window").map(|window| {
                     self.raise_window(&window);

@@ -710,3 +710,129 @@ delegate_noop!(SideSeen: ignore WlBuffer);
 delegate_noop!(SideSeen: ZwlrLayerShellV1);
 delegate_noop!(SideSeen: ExtSessionLockManagerV1);
 delegate_noop!(SideSeen: ignore ExtSessionLockV1);
+
+/// The size the window was last asked to take (its pending configure).
+fn asked_size(window: &Window) -> Option<smithay::utils::Size<i32, Logical>> {
+    window.toplevel().and_then(|toplevel| toplevel.with_pending_state(|state| state.size))
+}
+
+#[test]
+fn a_drag_to_the_left_edge_snaps_to_the_left_half_and_a_drag_away_restores_it() {
+    use crate::snap::SnapZone;
+    let Some((mut harness, mut app, window)) = one_window() else {
+        return;
+    };
+    let start = geometry(&harness, &window);
+    at(&mut harness, 550.0, 400.0, 1);
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+    button(&mut harness, BTN_LEFT, ButtonState::Pressed, 2, InputSource::Physical);
+    at(&mut harness, 300.0, 450.0, 3);
+    assert!(harness.state.snap.active.is_none(), "away from the edges nothing shows");
+    // The move's cursor while it runs.
+    assert_eq!(
+        harness.state.cursor_status,
+        smithay::input::pointer::CursorImageStatus::Named(smithay::input::pointer::CursorIcon::Move)
+    );
+    // At the left edge (an outer one): the zone and its ghost show at once.
+    at(&mut harness, 0.0, 540.0, 4);
+    let active = harness.state.snap.active.clone().expect("the left zone shows");
+    assert_eq!(active.zone, SnapZone::Left);
+    assert_eq!(active.rect, Rectangle::new((0, 0).into(), (960, 1080).into()));
+    assert!(harness.state.snap.ghost.as_ref().is_some_and(|ghost| !ghost.leaving));
+    // Trembling a little stays in it.
+    at(&mut harness, 20.0, 545.0, 5);
+    assert_eq!(harness.state.snap.active.as_ref().map(|active| active.zone), Some(SnapZone::Left));
+    // Let go: the left half.
+    at(&mut harness, 0.0, 540.0, 6);
+    button(&mut harness, BTN_LEFT, ButtonState::Released, 7, InputSource::Physical);
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    assert_eq!(crate::shell::snapped_zone(&window), Some(SnapZone::Left));
+    assert_eq!(harness.state.grab_cursor, None, "the move's cursor goes with it");
+    assert_eq!(geometry(&harness, &window).loc, Point::from((0, 0)));
+    assert_eq!(asked_size(&window), Some((960, 1080).into()));
+    assert!(harness.state.snap.active.is_none());
+    assert!(harness.state.snap.ghost.as_ref().is_some_and(|ghost| ghost.leaving), "the ghost fades");
+    app.sync(&mut harness);
+
+    // Dragged away, it gets its size back (the client still draws its old size at the corner).
+    at(&mut harness, 150.0, 100.0, 8);
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+    button(&mut harness, BTN_LEFT, ButtonState::Pressed, 9, InputSource::Physical);
+    at(&mut harness, 600.0, 500.0, 10);
+    button(&mut harness, BTN_LEFT, ButtonState::Released, 11, InputSource::Physical);
+    assert!(harness.state.snap.active.is_none(), "the middle of the output is no zone");
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    assert_eq!(crate::shell::snapped_zone(&window), None);
+    assert_eq!(asked_size(&window), Some(start.size));
+}
+
+#[test]
+fn a_shared_edge_snaps_only_after_a_rest_and_never_on_the_way_across() {
+    use crate::snap::SnapZone;
+    let Some((mut harness, _app, window)) = one_window() else {
+        return;
+    };
+    harness.add_output("B", (1920, 1080), (1920, 0));
+    harness.state.config.snap.shared_edge_delay_ms = 30;
+    at(&mut harness, 550.0, 400.0, 1);
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+    button(&mut harness, BTN_LEFT, ButtonState::Pressed, 2, InputSource::Physical);
+    // On the way to B: past the shared edge without a stop, nothing shows.
+    at(&mut harness, 1917.0, 500.0, 3);
+    assert!(harness.state.snap.active.is_none(), "a shared edge waits");
+    assert!(harness.state.snap.pending.is_some());
+    at(&mut harness, 2400.0, 500.0, 4);
+    assert!(harness.state.snap.active.is_none());
+    assert!(harness.state.snap.pending.is_none(), "leaving the edge stops the wait");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    harness.dispatch();
+    assert!(harness.state.snap.active.is_none(), "the wait never ends in a zone");
+
+    // Resting at it: after the wait, A's right half.
+    at(&mut harness, 1917.0, 500.0, 5);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    harness.dispatch();
+    let active = harness.state.snap.active.clone().expect("the zone shows after the rest");
+    assert_eq!((active.zone, active.output.as_str()), (SnapZone::Right, "A"));
+    // B's outer right edge snaps at once.
+    at(&mut harness, 3839.0, 500.0, 6);
+    let active = harness.state.snap.active.clone().expect("an outer edge shows at once");
+    assert_eq!((active.zone, active.output.as_str()), (SnapZone::Right, "B"));
+    button(&mut harness, BTN_LEFT, ButtonState::Released, 7, InputSource::Physical);
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    assert_eq!(geometry(&harness, &window).loc, Point::from((1920 + 960, 0)));
+}
+
+#[test]
+fn the_arrow_keys_snap_and_walk_between_outputs() {
+    use crate::snap::SnapZone;
+    use skarn_ipc::action::SnapTarget;
+    let Some((mut harness, mut app, window)) = one_window() else {
+        return;
+    };
+    harness.add_output("B", (1920, 1080), (1920, 0));
+    let start = geometry(&harness, &window);
+    harness.state.snap_window_to(&window, SnapTarget::Right);
+    assert_eq!(crate::shell::snapped_zone(&window), Some(SnapZone::Right));
+    assert_eq!(geometry(&harness, &window).loc, Point::from((960, 0)));
+    // Right again: B's left half.
+    harness.state.snap_window_to(&window, SnapTarget::Right);
+    assert_eq!(geometry(&harness, &window).loc, Point::from((1920, 0)));
+    assert_eq!(crate::shell::snapped_zone(&window), Some(SnapZone::Left));
+    // Up: its top quarter; Down: the half again; Left from the left half on B: A's right half.
+    harness.state.snap_window_to(&window, SnapTarget::Up);
+    assert_eq!(crate::shell::snapped_zone(&window), Some(SnapZone::TopLeft));
+    assert_eq!(asked_size(&window), Some((960, 540).into()));
+    harness.state.snap_window_to(&window, SnapTarget::Down);
+    assert_eq!(crate::shell::snapped_zone(&window), Some(SnapZone::Left));
+    // Right from the left half: back to where it was.
+    harness.state.snap_window_to(&window, SnapTarget::Right);
+    assert_eq!(crate::shell::snapped_zone(&window), None);
+    assert_eq!(asked_size(&window), Some(start.size));
+    // Up maximizes, down restores.
+    harness.state.snap_window_to(&window, SnapTarget::Up);
+    assert!(crate::window::is_maximized_pending(&window));
+    app.sync(&mut harness);
+    harness.state.snap_window_to(&window, SnapTarget::Down);
+    assert!(!crate::window::is_maximized_pending(&window));
+}

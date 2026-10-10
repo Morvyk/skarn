@@ -215,6 +215,23 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Where `snap-window` puts a window: a zone of its output, or a direction from where it is
+    /// (`Super+Arrow`), or back to where it was.
+    pub enum SnapTarget {
+        Left = "left",
+        Right = "right",
+        Up = "up",
+        Down = "down",
+        Maximize = "maximize",
+        TopLeft = "top-left",
+        TopRight = "top-right",
+        BottomLeft = "bottom-left",
+        BottomRight = "bottom-right",
+        Restore = "restore",
+    }
+}
+
+keyword_enum! {
     /// What `media` asks the preferred player to do.
     pub enum MediaCommand { PlayPause = "play-pause", Next = "next", Previous = "previous", Stop = "stop" }
 }
@@ -1167,6 +1184,15 @@ pub enum Action {
         #[serde(default = "yes")]
         follow: bool,
     },
+    /// Snap a window to a part of its output, as dragging it to an edge does: `"left"` and
+    /// `"right"` halves (from the other half: back where it was; from its own half: to the next
+    /// output over), `"up"` (maximize, or the top quarter of a half), `"down"` (back where it
+    /// was, or the bottom quarter of a half), a zone by name, or `"restore"`.
+    SnapWindow {
+        target: SnapTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
     /// Move a window to an output's active workspace.
     MoveWindowToOutput {
         output: OutputRef,
@@ -1422,6 +1448,7 @@ impl Action {
         "toggle-mute",
         "media",
         "brightness",
+        "snap-window",
     ];
 
     /// The only alias: the American spelling of `centre-window`.
@@ -1509,6 +1536,7 @@ impl Action {
             Action::ToggleMute { .. } => "toggle-mute",
             Action::Media { .. } => "media",
             Action::Brightness { .. } => "brightness",
+            Action::SnapWindow { .. } => "snap-window",
         }
     }
 
@@ -1551,6 +1579,7 @@ impl Action {
             "toggle-mute" => "target",
             "media" => "command",
             "brightness" => "change",
+            "snap-window" => "target",
             _ => return None,
         })
     }
@@ -1587,6 +1616,7 @@ impl Action {
             | Action::SetWindowBlur { .. }
             | Action::MoveWindowToWorkspace { .. }
             | Action::MoveWindowToOutput { .. }
+            | Action::SnapWindow { .. }
             | Action::FocusWorkspace { .. }
             | Action::ToggleSpecialWorkspace { .. }
             | Action::RenameWorkspace { .. }

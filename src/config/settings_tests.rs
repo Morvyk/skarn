@@ -61,6 +61,7 @@ fn reference() -> BTreeMap<String, Value> {
     add::<crate::workspace::config::WorkspaceRule>(&mut out, "workspaces.rules.{workspace}");
     add::<crate::ipc::IpcConfig>(&mut out, "ipc");
     add::<crate::switcher::SwitcherConfig>(&mut out, "switcher");
+    add::<crate::snap::SnapConfig>(&mut out, "snap");
     add::<crate::screenshot::ScreenshotConfig>(&mut out, "screenshot");
     add::<crate::power::IdleConfig>(&mut out, "idle");
     add::<crate::lock::LockConfig>(&mut out, "lock");

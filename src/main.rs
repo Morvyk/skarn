@@ -45,6 +45,7 @@ mod render;
 mod screenshot;
 mod selection;
 mod shell;
+mod snap;
 mod shortcuts_inhibit;
 mod state;
 mod switcher;

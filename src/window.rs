@@ -345,6 +345,29 @@ pub fn set_suspended(window: &Window, suspended: bool) {
     }
 }
 
+/// Tells a Wayland client which of its edges are against something (`xdg_toplevel`'s `tiled_*`
+/// states, which square a client-side frame's corners there): left, right, top, bottom. X11 has no
+/// such notion.
+pub fn set_tiled(window: &Window, edges: [bool; 4]) {
+    if let WindowSurface::Wayland(toplevel) = window.underlying_surface() {
+        toplevel.with_pending_state(|state| {
+            let states = [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ];
+            for (state_flag, on) in states.into_iter().zip(edges) {
+                if on {
+                    state.states.set(state_flag);
+                } else {
+                    state.states.unset(state_flag);
+                }
+            }
+        });
+    }
+}
+
 /// Asks the client for a new size (a Wayland configure, an X11 reconfigure).
 pub fn set_size(window: &Window, size: Option<Size<i32, Logical>>, geometry: Option<Rectangle<i32, Logical>>) {
     match window.underlying_surface() {

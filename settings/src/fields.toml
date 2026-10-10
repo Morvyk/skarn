@@ -3401,3 +3401,42 @@ help = "Persistent for workspaces. Reset removes the local override."
 sample = "false"
 source = "src/workspace/config.rs"
 default = "false"
+
+[[field]]
+path = ["snap", "enabled"]
+kind = "bool"
+page = "General"
+label = "Snap windows at the edges"
+help = "Drag a window to the top of an output to maximize it there, to a side for that half, to a corner for that quarter; a ghost shows where it will go. false: dragging never snaps (the snap-window action still works)."
+sample = "true"
+source = "src/snap.rs"
+default = "true"
+section = "Window snapping"
+
+[[field]]
+path = ["snap", "shared_edge_delay_ms"]
+kind = "integer"
+page = "General"
+label = "Wait at an edge between monitors (ms)"
+help = "An edge another output continues across is a way to that output: it only snaps once the pointer has rested at it this long, so moving windows between monitors never flashes a ghost. 0 ... 5000 ms; 0 = at once, as an outer edge."
+sample = "400"
+source = "src/snap.rs"
+default = "400"
+min = 0
+max = 5000
+advanced = true
+section = "Window snapping"
+
+[[field]]
+path = ["snap", "corner_size"]
+kind = "integer"
+page = "General"
+label = "Corner size"
+help = "How far from an output's corner, along either edge, its corner (a quarter of the output) is. 0 ... 1000 logical pixels; 0 = no quarters by dragging."
+sample = "64"
+source = "src/snap.rs"
+default = "64"
+min = 0
+max = 1000
+advanced = true
+section = "Window snapping"

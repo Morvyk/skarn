@@ -1498,5 +1498,39 @@
         "choices": []
       }
     ]
+  },
+  {
+    "name": "snap-window",
+    "label": "Snap window",
+    "seed": {
+      "target": "left"
+    },
+    "fields": [
+      {
+        "name": "target",
+        "kind": "enum",
+        "optional": false,
+        "sample": "left",
+        "choices": [
+          "left",
+          "right",
+          "up",
+          "down",
+          "maximize",
+          "top-left",
+          "top-right",
+          "bottom-left",
+          "bottom-right",
+          "restore"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
   }
 ]

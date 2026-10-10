@@ -339,6 +339,10 @@ pub struct Skarn {
     /// The shape the panel shows while the pointer is over one of its surfaces (or drags on
     /// one); `None` otherwise. Below the dialogs', above the decorations' (02 §9.2).
     pub shell_cursor: Option<CursorIcon>,
+    /// The shape an interactive move or resize shows while it runs (the move arrows, the
+    /// resize arrow of its edges), wherever the pointer is; `None` otherwise. Below the
+    /// dialogs', above everything else.
+    pub grab_cursor: Option<CursorIcon>,
     /// `wp_cursor_shape_manager_v1` state.
     pub cursor_shape_manager_state: CursorShapeManagerState,
     /// `zwp_pointer_constraints_v1` state (pointer lock/confine for games).
@@ -366,6 +370,8 @@ pub struct Skarn {
     /// The switcher's chords, which the key filter tries after the runtime binds and the global
     /// shortcuts ([`crate::switcher::claim_binds`]).
     pub switcher_binds: Vec<Keybind>,
+    /// The window drag's edge snapping: the zone shown and its ghost ([`crate::snap`]).
+    pub snap: crate::snap::SnapState,
     /// Pointer bindings (`Super` + drag) compiled from the configuration: Skarn's defaults until
     /// the config file is applied ([`crate::pointer_binds`]).
     pub pointer_binds: Vec<crate::pointer_binds::PointerBind>,
@@ -642,6 +648,7 @@ impl Skarn {
             decoration_cursor: None,
             ui_cursor: None,
             shell_cursor: None,
+            grab_cursor: None,
             cursor_shape_manager_state,
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
@@ -654,6 +661,7 @@ impl Skarn {
             keyboard_settings,
             binds: Vec::new(),
             switcher_binds: Vec::new(),
+            snap: crate::snap::SnapState::default(),
             pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
             cursor_selection: (None, None),
             children: Vec::new(),
@@ -731,7 +739,12 @@ impl Skarn {
     /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the UI, panel and
     /// decoration overrides and repaints when it changed.
     pub fn refresh_cursor_status(&mut self) {
-        let effective = match self.ui_cursor.or(self.shell_cursor).or(self.decoration_cursor) {
+        let effective = match self
+            .ui_cursor
+            .or(self.grab_cursor)
+            .or(self.shell_cursor)
+            .or(self.decoration_cursor)
+        {
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor.clone(),
         };

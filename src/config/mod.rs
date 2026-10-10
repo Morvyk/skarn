@@ -69,6 +69,8 @@ pub struct Config {
     pub ipc: crate::ipc::IpcConfig,
     /// The Alt+Tab window switcher.
     pub switcher: crate::switcher::SwitcherConfig,
+    /// Edge snapping while a window is dragged (see [`crate::snap`]).
+    pub snap: crate::snap::SnapConfig,
     /// The native screenshot tool.
     #[serde(deserialize_with = "crate::screenshot::config::checked")]
     pub screenshot: crate::screenshot::ScreenshotConfig,
@@ -2967,10 +2969,12 @@ button_hover = "#ffffff40"
         assert_eq!(action("Alt+F4"), Action::CloseWindow { id: None });
         assert_eq!(action("Super+F11"), Action::ToggleFullscreen {});
         assert_eq!(action("Super+Escape").name(), "toggle-shortcuts-inhibit");
+        assert_eq!(action("Super+Left").name(), "snap-window");
         assert_eq!(
             binds.len(),
-            23,
-            "exit, close, fullscreen, nine workspaces, nine moves, the screenshot and the inhibitor's way out"
+            27,
+            "exit, close, fullscreen, four snaps, nine workspaces, nine moves, the screenshot and the \
+             inhibitor's way out"
         );
         // No default needs a program of its own, nor is a pointer or IPC-only action.
         assert!(binds.iter().all(|bind| bind.action.name() != "spawn"));

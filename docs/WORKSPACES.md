@@ -237,6 +237,8 @@ picker, the media keys and the brightness keys, below.
 | `Super+Shift+E` | `"exit"` | leave Skarn |
 | `Alt+F4` | `"close-window"` | ask the focused window to close |
 | `Super+F11` | `"toggle-fullscreen"` | fullscreen on the window's output |
+| `Super+Left` / `Super+Right` | `{ snap-window = "left" }` / `"right"` | that half; from the other half, back; from its own, the next output over |
+| `Super+Up` / `Super+Down` | `{ snap-window = "up" }` / `"down"` | maximize or a top quarter / restore or a bottom quarter |
 | `Super+1` … `Super+9` | `{ focus-workspace = 1 }` … `9` | |
 | `Super+Shift+1` … `Super+Shift+9` | `{ move-window-to-workspace = 1 }` … `9` | the window goes there and the focus follows it |
 | `Print` | `"screenshot"` | the screenshot editor |
@@ -347,6 +349,31 @@ Every key press goes to the first of these that wants it:
 
 A key whose press was taken by one of these has its release taken too, so clients never see half a
 chord.
+
+## Snapping
+
+Drag a window (by its titlebar, its header bar, or with `Super` + drag) to an edge of an output and
+a ghost, a translucent card in the accent colour, grows from the window to where it will go; let
+go and it goes there. The top edge maximizes; the left and right edges give that half of the
+output's work area (what the bar leaves); a corner gives that quarter. Corners reach
+`[snap] corner_size` (64 px) along each edge, so the top edge near a side is that top quarter and a
+side near the top or bottom is that quarter; the bottom edge snaps only at its corners. A snapped
+window is told it is tiled against those edges, so applications that draw their own frames square
+their corners there.
+
+An edge another output continues across is a way to that output: there the zone only shows once
+the pointer has rested within 6 px of the edge for `[snap] shared_edge_delay_ms` (400 ms), so
+moving a window between monitors never flashes a ghost. An outer edge, where the pointer stops by
+itself, shows its zone at once. A zone that shows stays while the pointer is within 32 px of its
+edge.
+
+Dragging a snapped window away gives it back the size it had before it was snapped, under the
+pointer, as a maximized window's drag does; resizing it by hand keeps the new size and forgets the
+snap. `Super+Left`, `Super+Right`, `Super+Up` and `Super+Down` do the same from the keyboard
+(`snap-window`, docs/IPC.md): `Super+Left` on a right half restores the window, on a left half moves
+it to the right half of the output to the left. `[snap] enabled = false` turns dragging's snapping
+off; the action still works.
+
 
 ---
 

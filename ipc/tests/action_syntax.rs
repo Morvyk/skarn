@@ -756,6 +756,29 @@ fn every_action_parses_in_its_three_forms() {
         &[r#"{ brightness = "-5" }"#, r#"{ brightness = { change = "-5" } }"#],
         &[r#"{"brightness":"-5"}"#],
     ));
+    add(forms(
+        Action::SnapWindow {
+            target: SnapTarget::Left,
+            id: None,
+        },
+        &[r#"{ snap-window = "left" }"#, r#"{ snap-window = { target = "left" } }"#],
+        &[r#"{"snap-window":"left"}"#],
+    ));
+    for (word, target) in [
+        ("right", SnapTarget::Right),
+        ("up", SnapTarget::Up),
+        ("down", SnapTarget::Down),
+        ("maximize", SnapTarget::Maximize),
+        ("top-left", SnapTarget::TopLeft),
+        ("bottom-right", SnapTarget::BottomRight),
+        ("restore", SnapTarget::Restore),
+    ] {
+        forms(
+            Action::SnapWindow { target, id: None },
+            &[&format!("{{ snap-window = \"{word}\" }}")],
+            &[],
+        );
+    }
 
     let all: BTreeSet<&str> = Action::NAMES.iter().copied().collect();
     assert_eq!(seen, all, "every action of 00 §1.4 is exercised");
@@ -946,6 +969,10 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
             ("Super+Shift+E", BindValue::action(Action::EXIT)),
             ("Alt+F4", BindValue::action(Action::CloseWindow { id: None })),
             ("Super+F11", BindValue::action(Action::ToggleFullscreen {})),
+            ("Super+Left", BindValue::action(Action::SnapWindow { target: SnapTarget::Left, id: None })),
+            ("Super+Right", BindValue::action(Action::SnapWindow { target: SnapTarget::Right, id: None })),
+            ("Super+Up", BindValue::action(Action::SnapWindow { target: SnapTarget::Up, id: None })),
+            ("Super+Down", BindValue::action(Action::SnapWindow { target: SnapTarget::Down, id: None })),
             ("Print", BindValue::action(Action::Screenshot(ScreenshotAction::default()))),
             ("Super+Escape", BindValue::action(Action::ToggleShortcutsInhibit {})),
             ("Super+MouseLeft", BindValue::action(Action::MoveWindowInteractive {})),

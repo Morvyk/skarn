@@ -276,6 +276,8 @@ media keys and the brightness keys: see below.
 | `Super+Shift+E` | exit |
 | `Alt+F4` | close the focused window |
 | `Super+F11` | toggle fullscreen |
+| `Super+Left` / `Super+Right` | snap the focused window to the left / right half (again: on to the next output, or back) |
+| `Super+Up` / `Super+Down` | maximize (a half: its top quarter) / restore (a half: its bottom quarter) |
 | `Super+1` … `Super+9` | show workspace 1 … 9 |
 | `Super+Shift+1` … `Super+Shift+9` | move the focused window to workspace 1 … 9, and follow it |
 | `Print` | the screenshot editor (frozen screen; saved to `$XDG_PICTURES_DIR/Screenshots` and copied) |

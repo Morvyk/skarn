@@ -282,6 +282,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  ipc: {}", cfg.ipc.describe()));
     lines.push(format!("  screenshot: {}", cfg.screenshot.describe()));
     lines.push(format!("  switcher: {}", cfg.switcher.describe()));
+    lines.push(format!("  snap: {}", cfg.snap.describe()));
     let panel_effects = &cfg.panel.effects;
     lines.push(format!("  blur: {}", cfg.blur.describe()));
     for line in Rules::from_config(cfg, panel_effects).describe() {
@@ -1018,6 +1019,7 @@ mod tests {
             "ipc",
             "screenshot",
             "switcher",
+            "snap",
             "blur",
             "window_rules",
             "layer_rules",

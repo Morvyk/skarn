@@ -122,14 +122,21 @@ struct WindowState {
     awaiting_placement: bool,
     /// The window has not received keyboard focus yet.
     awaiting_focus: bool,
-    /// Location and size before maximize/fullscreen, restored afterwards.
+    /// Location and size before maximize/fullscreen/snapping, restored afterwards.
     saved_geometry: Option<Rectangle<i32, Logical>>,
+    /// The zone the window was snapped to ([`crate::snap`]); `None` once it is moved or resized.
+    snapped: Option<crate::snap::SnapZone>,
     /// The size of the window's geometry at its last commit: a commit that changes it reports a
     /// `GEOMETRY` change ([`finish_resize`]).
     committed_size: Size<i32, Logical>,
 }
 
 type WindowStateCell = RefCell<WindowState>;
+
+/// The zone `window` is snapped to, if it is ([`crate::snap`]).
+pub(crate) fn snapped_zone(window: &Window) -> Option<crate::snap::SnapZone> {
+    with_window_state(window, |state| state.snapped)
+}
 
 fn with_window_state<T>(window: &Window, f: impl FnOnce(&mut WindowState) -> T) -> T {
     window.user_data().insert_if_missing(WindowStateCell::default);
@@ -376,6 +383,9 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
             self.dragged = true;
             // A drag is not the first half of a double click.
             data.last_titlebar_click = None;
+            // The move's own cursor for as long as it runs.
+            data.grab_cursor = Some(smithay::input::pointer::CursorIcon::Move);
+            data.refresh_cursor_status();
             if self.restore_on_drag {
                 self.restore_on_drag = false;
                 self.initial_window_location = data.restore_for_drag(&self.window, self.start_data.location);
@@ -394,6 +404,8 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
         data.map_window(&self.window, new_location.to_i32_round(), true);
         // X clients need to know where they ended up (they place their own menus).
         data.configure_x11_from_space(&self.window);
+        // At an edge of an output, the zone it would snap to shows ([`crate::snap`]).
+        data.snap_drag_moved(&self.window, event.location);
         data.schedule_repaint_all();
     }
 
@@ -413,6 +425,10 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
             return;
         }
         let notify = self.start_data.focus.is_some();
+        // Let go in a zone: the window snaps there.
+        if self.dragged {
+            data.snap_drag_released(&self.window);
+        }
         end_grab(self, data, handle, event, notify);
     }
 
@@ -463,6 +479,9 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
     fn unset(&mut self, data: &mut Skarn) {
         debug!(dragged = self.dragged, "move grab ended");
         data.interactive = None;
+        data.snap_drag_ended();
+        data.grab_cursor = None;
+        data.refresh_cursor_status();
     }
 }
 
@@ -645,6 +664,8 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
 
     fn unset(&mut self, data: &mut Skarn) {
         data.interactive = None;
+        data.grab_cursor = None;
+        data.refresh_cursor_status();
         // Another grab took the pointer before the button came up (one of Skarn's dialogs
         // appeared): the resize ends where it is.
         if !std::mem::replace(&mut self.ended, true) {
@@ -975,6 +996,10 @@ impl Skarn {
         if let Some((_, geometry)) = self.maximized_geometry(window, None) {
             let from = self.anim_frame_of(window);
             self.save_geometry(window);
+            // A snapped window is maximized from its snap; its geometry before that is kept.
+            if with_window_state(window, |state| state.snapped.take()).is_some() {
+                win::set_tiled(window, [false; 4]);
+            }
             win::set_maximized(window, true, Some(geometry));
             self.map_window(window, geometry.loc, true);
             win::send_configure(window, false);
@@ -984,9 +1009,10 @@ impl Skarn {
         }
     }
 
-    /// Restores a maximized `window` to the geometry it had before.
+    /// Restores a maximized `window` to the geometry it had before (also one whose maximize the
+    /// client has not acknowledged yet).
     pub fn unmaximize_window(&mut self, window: &Window) {
-        if !win::is_maximized(window) {
+        if !win::is_maximized(window) && !win::is_maximized_pending(window) {
             return;
         }
         let from = self.anim_frame_of(window);
@@ -994,6 +1020,84 @@ impl Skarn {
         let geometry = saved.or_else(|| self.space.element_bbox(window));
         win::set_maximized(window, false, geometry);
         if let Some(rect) = saved {
+            self.map_window(window, rect.loc, true);
+        }
+        win::send_configure(window, false);
+        if let Some(rect) = saved {
+            self.anim_frame_changed(window, from, rect);
+        }
+        self.on_window_changed(window, WindowChange::STATE);
+        self.schedule_repaint_all();
+    }
+
+    /// Snaps `window` to `zone` of `output` (else the output it is on): maximized for
+    /// [`SnapZone::Maximize`](crate::snap::SnapZone), else sized and placed to that part of the
+    /// output's work area, told it is tiled there. What it was before is kept, so
+    /// [`Skarn::unsnap_window`] (or dragging it away) restores it.
+    pub fn snap_window(&mut self, window: &Window, zone: crate::snap::SnapZone, output: Option<Output>) {
+        use crate::snap::SnapZone;
+        if win::is_override_redirect(window) {
+            return;
+        }
+        if win::is_fullscreen(window) {
+            self.unfullscreen_window(window);
+        }
+        let Some((output, _)) = self.output_geometry_of(window, output) else {
+            return;
+        };
+        let Some(area) = self.work_area(&output) else {
+            return;
+        };
+        if zone == SnapZone::Maximize {
+            // On that output: the window goes there first, so it is maximized there.
+            if !self.space.outputs_for_element(window).contains(&output) {
+                let at = area.loc + Point::from((area.size.w / 4, area.size.h / 4));
+                self.save_geometry(window);
+                self.map_window(window, at, false);
+            }
+            self.maximize_window(window);
+            return;
+        }
+        let from = self.anim_frame_of(window);
+        if win::is_maximized(window) {
+            // From maximized to a half: the geometry before the maximize stays the one to restore.
+            win::set_maximized(window, false, None);
+        }
+        self.save_geometry(window);
+        let frame = zone.rect(area);
+        let client = if wants_decorations(window) {
+            let config = self.decorations.config();
+            let layout = FrameLayout::new(config, client_size_for_frame(config, frame.size, false), false, true);
+            Rectangle::new(frame.loc + layout.client.loc, layout.client.size)
+        } else {
+            frame
+        };
+        with_window_state(window, |state| state.snapped = Some(zone));
+        win::set_tiled(window, zone.tiled());
+        win::set_size(window, Some(client.size), Some(client));
+        self.map_window(window, client.loc, true);
+        win::send_configure(window, false);
+        self.anim_frame_changed(window, from, client);
+        debug!(zone = zone.as_str(), output = output.name(), ?client, "window snapped");
+        self.on_window_changed(window, WindowChange::STATE);
+        self.schedule_repaint_all();
+    }
+
+    /// Restores a maximized or snapped `window` to the geometry it had before; nothing for a
+    /// window that is neither.
+    pub fn unsnap_window(&mut self, window: &Window) {
+        if win::is_maximized(window) || win::is_maximized_pending(window) {
+            self.unmaximize_window(window);
+            return;
+        }
+        if with_window_state(window, |state| state.snapped.take()).is_none() {
+            return;
+        }
+        let from = self.anim_frame_of(window);
+        let saved = self.take_saved_geometry(window);
+        win::set_tiled(window, [false; 4]);
+        if let Some(rect) = saved {
+            win::set_size(window, Some(rect.size), Some(rect));
             self.map_window(window, rect.loc, true);
         }
         win::send_configure(window, false);
@@ -1313,7 +1417,8 @@ impl Skarn {
             debug!("move request for a window that is not mapped");
             return;
         };
-        let maximized = win::is_maximized(window);
+        // A maximized or snapped window is restored as the drag starts.
+        let maximized = win::is_maximized(window) || snapped_zone(window).is_some();
         debug!(
             anchor = ?start_data.location,
             window_at = ?initial_window_location,
@@ -1329,7 +1434,11 @@ impl Skarn {
     /// frame is centred horizontally under the pointer with the titlebar still under it.
     /// Returns the geometry location the drag continues from.
     fn restore_for_drag(&mut self, window: &Window, pointer: Point<f64, Logical>) -> Point<i32, Logical> {
-        let saved = with_window_state(window, |state| state.saved_geometry.take());
+        let (saved, snapped) = with_window_state(window, |state| (state.saved_geometry.take(), state.snapped.take()));
+        if snapped.is_some() {
+            win::set_tiled(window, [false; 4]);
+            win::set_size(window, saved.map(|rect| rect.size), saved);
+        }
         win::set_maximized(window, false, saved);
         win::send_configure(window, true);
         let location = pointer.to_i32_round::<i32>();
@@ -1356,10 +1465,22 @@ impl Skarn {
         if self.ui.is_modal() || self.is_locked() {
             return;
         }
+        // Resized by hand, a snapped window is no longer in its zone: it keeps this size.
+        if with_window_state(window, |state| {
+            state.saved_geometry = None;
+            state.snapped.take()
+        })
+        .is_some()
+        {
+            win::set_tiled(window, [false; 4]);
+        }
         let initial_rect = Rectangle::new(location, window.geometry().size);
         if let Some(grab) = ResizeSurfaceGrab::start(start_data, window.clone(), edges, initial_rect) {
             pointer.set_grab(self, grab, serial, Focus::Clear);
             self.interactive = Some(Interactive::Resize(window.clone()));
+            // The edges' arrow for as long as the resize runs, whatever is under the pointer.
+            self.grab_cursor = Some(crate::input::resize_cursor(edges));
+            self.refresh_cursor_status();
         }
     }
 

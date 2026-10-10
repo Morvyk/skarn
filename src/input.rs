@@ -149,7 +149,7 @@ fn surface_mapping(state: &Skarn, surface: &WlSurface, local: Point<f64, Logical
 }
 
 /// The cursor shape for dragging `edges`.
-fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
+pub(crate) fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
     match edges {
         ResizeEdge::TOP => CursorIcon::NResize,
         ResizeEdge::BOTTOM => CursorIcon::SResize,

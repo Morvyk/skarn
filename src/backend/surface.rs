@@ -734,6 +734,8 @@ struct RenderContext<'a> {
     /// What is animating, and the instant the frame is for (its target time).
     anim: &'a crate::anim::Anim,
     anim_now: Duration,
+    /// The window drag's snap ghost ([`crate::snap`]).
+    snap: &'a mut crate::snap::SnapState,
     /// The largest buffer of the device's cursor plane.
     cursor_plane_max: Option<(u32, u32)>,
 }
@@ -944,6 +946,21 @@ fn render_frame(
             anim_scene.as_ref(),
         )
     };
+    // The snap ghost, beneath the window being dragged (display only: never in a capture).
+    let (mut elements, mut content) = (elements, content);
+    let config = context.decorations.config();
+    let (accent, radius) = (config.accent, config.corner_radius as f32);
+    if let Some((window, ghost)) = context.snap.ghost_elements(
+        &output.name(),
+        output_geometry.loc,
+        scale,
+        context.anim_now,
+        accent,
+        radius,
+        &color_state,
+    ) {
+        crate::snap::insert_ghost(&mut elements, &mut marks, &mut content.xray_start, &window, ghost);
+    }
     lap(&mut stages.parts.windows);
     // Groups that keep their size, so what appears in front of the windows does not redraw them.
     if surface.padded_for != Some((list_size, scale.x.to_bits())) {
@@ -1421,6 +1438,7 @@ impl Skarn {
             now: now.into(),
             anim: &self.anim,
             anim_now: frame_target.into(),
+            snap: &mut self.snap,
             cursor_plane_max,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
@@ -1470,7 +1488,7 @@ impl Skarn {
                 // An animation on this output: the next frame is drawn at the refresh, and the
                 // frame after the last animated one is the settled one (the animation is over by
                 // then, so nothing asks for a frame after it).
-                if self.anim.is_active_on(&output.name()) {
+                if self.anim.is_active_on(&output.name()) || self.snap.animating_on(&output.name(), frame_target.into()) {
                     delay = Some(delay.map_or(frame_duration, |delay| delay.min(frame_duration)));
                 }
                 // Blur jobs the budget left for this turn: one more frame finishes them.
