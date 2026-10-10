@@ -1,9 +1,10 @@
 //! The task menu (03 §6.4.4): what a right click on an opened app offers, 240 px wide, above
 //! its cell. In order: the desktop entry's own actions (`[Desktop Action …]`, each with its icon
-//! or the app's), **New window** (the entry launched again) while the app has an entry, a
-//! separator after either, **Close window** or **Close all windows**, which is always there, and
-//! **Force kill** in the danger colour, disabled when no window has a pid. The kit's menu does
-//! the keys (↑/↓, Enter, Esc).
+//! or the app's), **New window** (the entry launched again) and **Pin to panel** (or **Unpin from
+//! panel**) while the app has an entry, a separator after them, **Close window** or **Close all
+//! windows**, and **Force kill** in the danger colour, disabled when no window has a pid; a
+//! pinned app that is not running has neither of the last two. The kit's menu does the keys
+//! (↑/↓, Enter, Esc). Pinning is the component's to do ([`super::Tasks`]).
 //!
 //! The app's desktop entry is the one Skarn matched for its titlebar icon (`icon.desktop_id`),
 //! else the catalogue's entry whose id or `StartupWMClass` is the app id, ignoring case
@@ -26,6 +27,8 @@ pub const NEW_WINDOW: u32 = 1;
 pub const CLOSE: u32 = 2;
 pub const FORCE_KILL: u32 = 3;
 const SEPARATOR: u32 = 4;
+/// **Pin to panel** / **Unpin from panel**.
+pub const PIN: u32 = 5;
 pub const ACTIONS: u32 = 100;
 
 /// A desktop action of an app, as the menu shows and launches it.
@@ -109,14 +112,24 @@ pub fn model(group: &TaskGroup, entry: Option<&TaskApp>) -> MenuModel {
             });
         }
         items.push(MenuItem::new(NEW_WINDOW, strings::TASK_NEW_WINDOW));
-        items.push(MenuItem::separator(SEPARATOR));
+        let pin = if group.pinned.is_some() {
+            strings::TASK_UNPIN
+        } else {
+            strings::TASK_PIN
+        };
+        items.push(MenuItem::new(PIN, pin));
+        if !group.windows.is_empty() {
+            items.push(MenuItem::separator(SEPARATOR));
+        }
     }
-    items.push(MenuItem::new(CLOSE, strings::task_close(group.windows.len())));
-    items.push(MenuItem {
-        danger: true,
-        enabled: group.pid().is_some(),
-        ..MenuItem::new(FORCE_KILL, strings::TASK_FORCE_KILL)
-    });
+    if !group.windows.is_empty() {
+        items.push(MenuItem::new(CLOSE, strings::task_close(group.windows.len())));
+        items.push(MenuItem {
+            danger: true,
+            enabled: group.pid().is_some(),
+            ..MenuItem::new(FORCE_KILL, strings::TASK_FORCE_KILL)
+        });
+    }
     MenuModel::new(items, MENU_WIDTH)
 }
 

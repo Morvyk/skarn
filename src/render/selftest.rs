@@ -810,6 +810,7 @@ fn shadow_checks(
         radii: [10.0; 4],
         sigma,
         color: WHITE,
+        hole: None,
     };
     let reach = ShadowParams::reach(sigma);
     let dst = rect(bx - reach, by - reach, bw + 2 * reach, bh + 2 * reach);

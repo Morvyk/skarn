@@ -657,6 +657,7 @@ mod tests {
                         dnd: step % 2 == 0,
                         wallpaper: None,
                         launcher_size: None,
+                        pinned: Vec::new(),
                     })),
                     8 => Staged::Remove(ObjectRef::ClipEntry(ClipId(id))),
                     9 => Staged::Remove(ObjectRef::Notification(NotifId(id as u32))),

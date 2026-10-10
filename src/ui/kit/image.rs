@@ -575,6 +575,11 @@ impl ImageStore {
         }
     }
 
+    /// Whether an upload [`ImageStore::prefetch`] asked for is unfinished.
+    pub fn uploads_wanted(&self) -> bool {
+        !self.wanted.is_empty()
+    }
+
     /// Goes on with the uploads [`ImageStore::prefetch`] asked for, within the frame's budget;
     /// returns whether any is still unfinished (paint again next frame).
     pub fn upload_wanted(&mut self, renderer: &mut VulkanRenderer) -> bool {

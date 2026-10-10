@@ -130,7 +130,28 @@ enum Command {
         xid: u32,
         token: u64,
     },
+    /// Merges these X resources into the root window's `RESOURCE_MANAGER` ([`merge_resources`]).
+    SetResources {
+        entries: Vec<(String, String)>,
+    },
     Shutdown,
+}
+
+/// `existing` (an `xrdb` database: `name:\tvalue` lines) with `entries` set: a line of the same
+/// name is replaced, the rest kept in order, the new names added at the end.
+pub fn merge_resources(existing: &str, entries: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for line in existing.lines() {
+        let name = line.split(':').next().unwrap_or("").trim();
+        if !line.trim().is_empty() && !entries.iter().any(|(ours, _)| ours == name) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (name, value) in entries {
+        out.push_str(&format!("{name}:\t{value}\n"));
+    }
+    out
 }
 
 /// A result of the helper thread.
@@ -214,6 +235,11 @@ impl X11Helper {
         token
     }
 
+    /// Sets X resources (`Xcursor.size`, ...) on the root window ([`merge_resources`]).
+    pub fn set_resources(&self, entries: Vec<(String, String)>) {
+        self.send(Command::SetResources { entries });
+    }
+
     /// Tells the thread to stop. It is not waited for: it may be inside a round trip that an X
     /// client's server grab holds up.
     pub fn shutdown(&self) {
@@ -248,6 +274,8 @@ fn run(display: &str, commands: &mpsc::Receiver<Command>, wake: &OwnedFd, events
 /// The helper thread's state.
 struct Worker {
     conn: RustConnection,
+    /// The root window, which carries `RESOURCE_MANAGER`.
+    root: u32,
     net_wm_icon: Atom,
     /// Whether the server has the X-Resource extension (1.2, for client ids).
     xres: bool,
@@ -257,7 +285,8 @@ struct Worker {
 
 impl Worker {
     fn connect(display: &str, events: channel::Sender<X11Event>) -> Result<Self, Box<dyn std::error::Error>> {
-        let (conn, _screen) = RustConnection::connect(Some(display))?;
+        let (conn, screen) = RustConnection::connect(Some(display))?;
+        let root = conn.setup().roots[screen].root;
         let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON")?.reply()?.atom;
         let xres = match conn.extension_information(res::X11_EXTENSION_NAME)? {
             Some(_) => {
@@ -271,6 +300,7 @@ impl Worker {
         }
         Ok(Self {
             conn,
+            root,
             net_wm_icon,
             xres,
             watched: HashSet::new(),
@@ -340,6 +370,26 @@ impl Worker {
                     Err(err) => return Err(err.into()),
                 };
                 let _ = self.events.send(X11Event::Killed { token, ok });
+            }
+            Command::SetResources { entries } => {
+                use smithay::reexports::x11rb::{
+                    protocol::xproto::{AtomEnum, PropMode},
+                    wrapper::ConnectionExt as _,
+                };
+                let existing = self
+                    .conn
+                    .get_property(false, self.root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, u32::MAX / 4)?
+                    .reply()?;
+                let merged = merge_resources(&String::from_utf8_lossy(&existing.value), &entries);
+                self.conn.change_property8(
+                    PropMode::REPLACE,
+                    self.root,
+                    AtomEnum::RESOURCE_MANAGER,
+                    AtomEnum::STRING,
+                    merged.as_bytes(),
+                )?;
+                self.conn.flush()?;
+                debug!(?entries, "x11 resources set");
             }
             Command::Shutdown => {}
         }
@@ -556,6 +606,32 @@ impl Skarn {
         }
     }
 
+    /// Publishes the cursor and the DPI as X resources, for the X clients that read them rather
+    /// than XSETTINGS: libXcursor (`Xcursor.size`, `Xcursor.theme`), which otherwise guesses a size
+    /// from the screen's, and the clients that read `Xft.dpi`. The size is in X pixels, so the
+    /// configured size times the scale X clients run at, which maps back to the configured size.
+    pub(crate) fn update_x11_resources(&mut self) {
+        let scale = self.xwayland_scale();
+        let size = self.config.general.cursor_size.filter(|size| *size > 0).unwrap_or(24);
+        let theme = self
+            .config
+            .general
+            .cursor_theme
+            .clone()
+            .filter(|theme| !theme.is_empty())
+            .or_else(|| std::env::var("XCURSOR_THEME").ok());
+        let mut entries = vec![
+            ("Xcursor.size".to_owned(), ((f64::from(size) * scale).round() as u32).to_string()),
+            ("Xft.dpi".to_owned(), (crate::xwayland::dpi_for_scale(scale).round() as u32).to_string()),
+        ];
+        if let Some(theme) = theme {
+            entries.push(("Xcursor.theme".to_owned(), theme));
+        }
+        if let Some(link) = self.x11_link() {
+            link.helper.set_resources(entries);
+        }
+    }
+
     /// Follows `_NET_WM_ICON` of a managed X11 window (from `map_window_request`).
     pub(crate) fn x11_helper_watch(&mut self, xid: u32) {
         if let Some(link) = self.x11_link() {
@@ -620,6 +696,21 @@ impl Skarn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_are_merged_by_name() {
+        let ours = vec![
+            ("Xcursor.size".to_owned(), "36".to_owned()),
+            ("Xft.dpi".to_owned(), "144".to_owned()),
+        ];
+        assert_eq!(merge_resources("", &ours), "Xcursor.size:\t36\nXft.dpi:\t144\n");
+        // The user's own resources stay, ours replace theirs of the same name.
+        let existing = "Xft.antialias:\t1\nXcursor.size:\t48\n\nXft.hinting:\t1\n";
+        assert_eq!(
+            merge_resources(existing, &ours),
+            "Xft.antialias:\t1\nXft.hinting:\t1\nXcursor.size:\t36\nXft.dpi:\t144\n"
+        );
+    }
 
     /// `_NET_WM_ICON` words for a `width × height` image whose every pixel is `argb`.
     fn image(width: u32, height: u32, argb: u32) -> Vec<u32> {

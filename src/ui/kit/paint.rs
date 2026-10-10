@@ -775,6 +775,7 @@ impl Painter {
                     spread,
                     offset,
                     color,
+                    hole,
                     ..
                 } => {
                     let unique = used.shadows.insert(*key);
@@ -783,7 +784,7 @@ impl Painter {
                         warn!(?key, "two shadows of a frame share a key");
                     }
                     let Some((geometry, shadow)) =
-                        shadow_geometry(physical(*rect), *radii, *blur, *spread, *offset, sf, clip)
+                        shadow_geometry(physical(*rect), *radii, *blur, *spread, *offset, sf, clip, *hole)
                     else {
                         continue;
                     };
@@ -1176,6 +1177,7 @@ fn icon_hash(source: &IconSource) -> u64 {
 /// shadow (transparent; its box relative to that place): the box is the card grown by `spread`
 /// and moved by `offset`, its corners grown with it, and the shadow reaches 3σ past it. `None`
 /// when there is no box or nothing of it shows.
+#[allow(clippy::too_many_arguments)]
 fn shadow_geometry(
     card: Rectangle<i32, Physical>,
     radii: [f32; 4],
@@ -1184,6 +1186,7 @@ fn shadow_geometry(
     offset: (i32, i32),
     sf: f64,
     clip: Option<Rectangle<i32, Physical>>,
+    hole: Option<f32>,
 ) -> Option<(Rectangle<i32, Physical>, ShadowParams)> {
     let px = |v: f64| (v * sf).round() as i32;
     let grow = px(f64::from(spread));
@@ -1220,11 +1223,17 @@ fn shadow_geometry(
             0.0
         }
     });
+    // The card itself, where a surface's own shadow is not drawn: its corner as the card's.
+    let hole = hole.map(|radius| {
+        let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        (Rectangle::new(card.loc - geometry.loc, card.size), (f64::from(radius) * sf) as f32)
+    });
     let shadow = ShadowParams {
         rect: Rectangle::new(boxed.loc - geometry.loc, boxed.size),
         radii,
         sigma,
         color: Color32F::TRANSPARENT,
+        hole,
     };
     Some((geometry, shadow))
 }
@@ -2173,7 +2182,7 @@ mod tests {
     fn a_shadow_reaches_three_sigma_past_its_grown_and_moved_box() {
         // A card at (30, 60) 150 x 90 physical (100 x 60 at 1.5), σ 12, spread 2, 4 down.
         let card = prect(30, 60, 150, 90);
-        let (geometry, shadow) = shadow_geometry(card, [8.0, 8.0, 0.0, 8.0], 12.0, 2, (0, 4), 1.5, None).unwrap();
+        let (geometry, shadow) = shadow_geometry(card, [8.0, 8.0, 0.0, 8.0], 12.0, 2, (0, 4), 1.5, None, None).unwrap();
         // The box: grown by 3 px and moved by 6 px, all physical; σ 18 reaches 54 px.
         let boxed = prect(27, 63, 156, 96);
         assert_eq!(shadow.sigma, 18.0);
@@ -2184,14 +2193,14 @@ mod tests {
         assert_eq!(shadow.color, Color32F::TRANSPARENT);
         // A clip cuts the element but not the box: the part that shows is the same shadow.
         let clip = prect(0, 0, 100, 100);
-        let (cut, cut_shadow) = shadow_geometry(card, [8.0; 4], 12.0, 2, (0, 4), 1.5, Some(clip)).unwrap();
+        let (cut, cut_shadow) = shadow_geometry(card, [8.0; 4], 12.0, 2, (0, 4), 1.5, Some(clip), None).unwrap();
         assert_eq!(cut, prect(0, 9, 100, 91));
         assert_eq!(cut_shadow.rect.loc + cut.loc, boxed.loc);
         // Nothing to cast, or nothing of it showing: no element.
-        assert!(shadow_geometry(card, [0.0; 4], 12.0, -80, (0, 0), 1.0, None).is_none());
-        assert!(shadow_geometry(card, [0.0; 4], 12.0, 0, (0, 0), 1.0, Some(prect(0, 0, 5, 5))).is_none());
+        assert!(shadow_geometry(card, [0.0; 4], 12.0, -80, (0, 0), 1.0, None, None).is_none());
+        assert!(shadow_geometry(card, [0.0; 4], 12.0, 0, (0, 0), 1.0, Some(prect(0, 0, 5, 5)), None).is_none());
         // No blur, or a nonsense one, still reaches the half-pixel floor's 2 px.
-        let (sharp, _) = shadow_geometry(card, [0.0; 4], f32::NAN, 0, (0, 0), 1.0, None).unwrap();
+        let (sharp, _) = shadow_geometry(card, [0.0; 4], f32::NAN, 0, (0, 0), 1.0, None, None).unwrap();
         assert_eq!(sharp, prect(28, 58, 154, 94));
     }
 
@@ -2200,7 +2209,7 @@ mod tests {
         use smithay::backend::renderer::element::Element;
 
         let mut part = ShadowPart::new();
-        let (geometry, shadow) = shadow_geometry(prect(0, 0, 100, 60), [8.0; 4], 12.0, 0, (0, 4), 1.0, None).unwrap();
+        let (geometry, shadow) = shadow_geometry(prect(0, 0, 100, 60), [8.0; 4], 12.0, 0, (0, 4), 1.0, None, None).unwrap();
         let shadow = ShadowParams {
             color: faded_premultiplied(Rgba::rgba(0, 0, 0, 102), 1.0),
             ..shadow

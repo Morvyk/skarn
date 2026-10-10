@@ -1038,6 +1038,7 @@ mod tests {
                 dnd: false,
                 wallpaper: Some(path.into()),
                 launcher_size: None,
+                pinned: Vec::new(),
             })),
             ToSkarn::Done { seq },
         ] {

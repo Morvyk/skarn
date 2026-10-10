@@ -468,7 +468,9 @@ pub enum Prim {
     /// The soft shadow of the rounded box `rect` (02 §6.2), drawn by the GPU: the box grown by
     /// `spread` and moved by `offset` (logical pixels), blurred by a Gaussian of standard
     /// deviation `blur` (logical pixels), in `color` where the box covers fully. It reaches 3σ
-    /// past its box; `rect` is the card's, and a card drawn after its shadow covers it.
+    /// past its box; `rect` is the card's, and a card drawn after its shadow covers it. With a
+    /// `hole` (the card's corner radius, logical) none of it is drawn under the card itself (a
+    /// surface's own shadow, so a translucent card does not show its shadow through itself).
     Shadow {
         key: PrimKey,
         rect: Rect,
@@ -478,6 +480,7 @@ pub enum Prim {
         offset: (i32, i32),
         color: Rgba,
         clip: Option<Rect>,
+        hole: Option<f32>,
     },
 }
 
@@ -886,6 +889,7 @@ impl Frame {
             offset,
             color,
             clip,
+            hole: None,
         });
     }
 

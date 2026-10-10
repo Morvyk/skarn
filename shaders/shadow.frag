@@ -12,8 +12,12 @@
 //   color        the premultiplied shadow colour, converted like solid.frag's (color.glsl)
 //   corner_rect  the box, in the frame's physical space (like v_pos), not a clip
 //   corner_radii its corner radii (top-left, top-right, bottom-right, bottom-left)
-//   uv_off.x     sigma in physical pixels (uv_off.y is reserved and 0); quad.vert only turns
-//                uv_off into v_uv, which this shader ignores
+//   uv_off.x     sigma in physical pixels; quad.vert only turns uv_off into v_uv, which this
+//                shader ignores
+//   uv_mat       the hole: a rounded rectangle (xy origin, zw size, frame's physical space)
+//                where no shadow is drawn, the box that casts it, so a translucent card does not
+//                show its own shadow through itself; zw = 0: no hole
+//   uv_off.y     the hole's corner radius
 // `render::frame::shadow_coverage` mirrors this function by function: keep the two in sync.
 #include "push_constants.glsl"
 #include "color.glsl"
@@ -73,11 +77,25 @@ float shadow_coverage(vec2 p, vec4 rect, vec4 radii, float sigma) {
     return clamp(value, 0.0, 1.0);
 }
 
+// How much of the shadow shows at p outside the hole (a rounded rectangle of corner radius r):
+// none inside it, all outside, a pixel's antialiasing at its edge.
+float outside_hole(vec2 p, vec4 hole, float r) {
+    if (hole.z <= 0.0 || hole.w <= 0.0) {
+        return 1.0;
+    }
+    vec2 half_size = hole.zw * 0.5;
+    float radius = clamp(r, 0.0, min(half_size.x, half_size.y));
+    vec2 q = abs(p - (hole.xy + half_size)) - (half_size - radius);
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    return clamp(d + 0.5, 0.0, 1.0);
+}
+
 void main() {
     // Below half a pixel the blur is invisible; the floor keeps the division finite.
     float sigma = max(pc.uv_off.x, 0.5);
     out_color = color_convert(
         pc.color, pc.color_params, pc.color_params2,
         pc.color_matrix[0], pc.color_matrix[1], pc.color_matrix[2])
-        * shadow_coverage(v_pos, pc.corner_rect, pc.corner_radii, sigma);
+        * shadow_coverage(v_pos, pc.corner_rect, pc.corner_radii, sigma)
+        * outside_hole(v_pos, pc.uv_mat, pc.uv_off.y);
 }

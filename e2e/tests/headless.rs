@@ -679,3 +679,33 @@ scenario! {
         Ok(())
     }
 }
+
+scenario! {
+    /// HL-X1: X clients that read the X resources rather than XSETTINGS (libXcursor: Steam's own
+    /// interface, older toolkits) get the cursor size in X pixels: the configured size times the
+    /// scale X clients run at (here 32 × 1.5), and the DPI that scale is.
+    fn hl_x1_the_x_resources_carry_the_cursor_size_and_dpi() -> Result<(), Skip> {
+        use x11rb::{connection::Connection, protocol::xproto::{AtomEnum, ConnectionExt}};
+        gate()?;
+        let s = SessionBuilder::new()
+            .config("[general]\ncursor_size = 32\ncursor_theme = \"Adwaita\"\n")
+            .xwayland()
+            .start()?;
+        let display = wait_until("XWayland", PATIENCE, || s.x_display().map(str::to_owned));
+        let (conn, screen) = x11rb::connect(Some(&display)).expect("a connection to XWayland");
+        let root = conn.setup().roots[screen].root;
+        let resources = wait_until("the X resources", PATIENCE, || {
+            let reply = conn
+                .get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 4096)
+                .ok()?
+                .reply()
+                .ok()?;
+            let text = String::from_utf8_lossy(&reply.value).into_owned();
+            text.contains("Xcursor.size").then_some(text)
+        });
+        assert!(resources.contains("Xcursor.size:\t48\n"), "{resources:?}");
+        assert!(resources.contains("Xcursor.theme:\tAdwaita\n"), "{resources:?}");
+        assert!(resources.contains("Xft.dpi:\t144\n"), "{resources:?}");
+        Ok(())
+    }
+}

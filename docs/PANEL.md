@@ -214,8 +214,14 @@ wheel over the pills moves to the previous or next one without wrapping; an urge
 One cell per application (its windows grouped), in the order they appeared, with an accent bar
 under the focused one and a dot per extra window. Left click focuses the application (again: the
 next window); middle click closes; right click opens a menu of its desktop actions, "New window",
-"Close window" (or "Close all windows") and "Force kill". More cells than fit end in a `…` cell whose
-popup holds the rest.
+"Pin to panel" (or "Unpin from panel"), "Close window" (or "Close all windows") and "Force kill".
+More cells than fit end in a `…` cell whose popup holds the rest.
+
+**Pinned apps** come first, in the order they were pinned, whether they run or not. A running pinned
+app is its usual cell; one that does not run shows its desktop entry's icon, starts on a left or
+middle click, and its menu offers its actions, "New window" and "Unpin from panel". Pinning needs a
+desktop entry (an app without one has no "Pin to panel"); the list is kept in the helper's
+`prefs.json` (`pinned`).
 
 **Hovering** a cell for 300 ms shows a live preview of each window, minimised ones and ones on other
 workspaces included, at up to 30 frames a second (the screenshot and screen-share pickers keep 15).
@@ -902,7 +908,7 @@ Written by the helper, directories 0700 and files 0600, each atomically, and nev
 |------|---------|
 | `$XDG_STATE_HOME/skarn/panel/notifications.json` | the notification history |
 | `$XDG_STATE_HOME/skarn/panel/favourites.json` | the launcher's favourites (or `favourites_file`) |
-| `$XDG_STATE_HOME/skarn/panel/prefs.json` | Do Not Disturb, the chosen wallpaper, the launcher's size, the port-import marker |
+| `$XDG_STATE_HOME/skarn/panel/prefs.json` | Do Not Disturb, the chosen wallpaper, the launcher's size, the pinned apps, the port-import marker |
 | `$XDG_STATE_HOME/skarn/panel/weather-place.json`, `weather.json`, `rates.xml` | the located place, the last forecast, the exchange rates |
 | `$XDG_STATE_HOME/skarn/panel/clipboard/` | the clipboard history: **unencrypted** contents |
 | `$XDG_CACHE_HOME/skarn/panel/` | notification images and cover art |

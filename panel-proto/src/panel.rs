@@ -483,6 +483,11 @@ pub enum Req {
         width: u32,
         height: u32,
     },
+    /// Appended with pinned apps: the apps pinned to the bar, in their order, to keep in `Prefs`
+    /// (the apps service).
+    SetPinned {
+        apps: Vec<AppId>,
+    },
 }
 
 /// A successful reply.
@@ -870,6 +875,8 @@ pub struct Prefs {
     pub wallpaper: Option<String>,
     /// The launcher's card as the user last resized it, logical pixels (`None`: the default).
     pub launcher_size: Option<(u32, u32)>,
+    /// The apps pinned to the bar's opened apps, in their order.
+    pub pinned: Vec<AppId>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1903,6 +1910,10 @@ impl Validate for Req {
             Req::NotifDismiss { ids } => count("dismissed notifications", ids.len(), bounds::DISMISS_IDS),
             Req::SetVolume { volume, .. } => within("volume", f64::from(*volume), 0.0..=f64::from(MAX_VOLUME)),
             Req::MprisSetPosition { track, .. } => text("track id", track, bounds::STRING),
+            Req::SetPinned { apps } => {
+                count("pinned apps", apps.len(), bounds::PINNED)?;
+                apps.iter().try_for_each(AppId::validate)
+            }
             Req::SetLauncherSize { width, height } => {
                 let side = 1..=bounds::WALLPAPER_SIDE;
                 if side.contains(width) && side.contains(height) {
@@ -2221,7 +2232,9 @@ impl Validate for RichText {
 
 impl Validate for Prefs {
     fn validate(&self) -> Result<(), BoundError> {
-        opt_text("wallpaper", &self.wallpaper, bounds::PATH)
+        opt_text("wallpaper", &self.wallpaper, bounds::PATH)?;
+        count("pinned apps", self.pinned.len(), bounds::PINNED)?;
+        self.pinned.iter().try_for_each(AppId::validate)
     }
 }
 
@@ -2570,6 +2583,7 @@ pub(crate) mod samples {
                 dnd: true,
                 wallpaper: Some("/w/a.png".into()),
                 launcher_size: None,
+                pinned: Vec::new(),
             }),
             Object::AudioNode(audio_node()),
             Object::AudioDevice(AudioDevice {
@@ -4016,6 +4030,7 @@ mod tests {
             46
         );
         assert!(Req::SetLauncherSize { width: 0, height: 620 }.validate().is_err());
+        assert_eq!(encode(&Req::SetPinned { apps: Vec::new() }).unwrap()[0], 47);
         for (change, valid) in [
             (BrightnessChange::By(5), true),
             (BrightnessChange::By(-100), true),
@@ -4203,7 +4218,7 @@ mod tests {
         "030101056f72672e61",
         "0302010201740173010202a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a500010154014201010103",
         "030305016e01016e01016e02640101730101620100010100010968747470733a2f2f7801016b014c010001a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5020102696d00010180a0abfef96201",
-        "03040101082f772f612e706e6700",
+        "03040101082f772f612e706e670000",
         "03052802016e01640101690000003f010103012901010746697265666f78010766697265666f78020a010001016d",
         "03060304616c73610443617264000101036f7574034f7574090001",
         "0307012800",

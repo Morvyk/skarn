@@ -181,12 +181,51 @@ fn labels(model: &MenuModel) -> Vec<&str> {
 }
 
 #[test]
+fn pinned_apps_come_first_and_start_when_not_running() {
+    let desk = fixtures::desk();
+    let running = groups(&desk, &next_order(&[], &desk));
+    let apps = apps();
+    let firefox = entry(&running[0], &apps).expect("Firefox's entry").clone();
+    let absent = TaskApp {
+        id: AppId("org.example.absent".into()),
+        startup_wm_class: None,
+        icon: skarn_panel_proto::panel::IconRef::Name("absent-icon".into()),
+        actions: Vec::new(),
+    };
+    // Nothing pinned: the bar as before.
+    assert_eq!(with_pinned(running.clone(), &[]), running);
+    // An app that is not running, then Firefox (running): both first, in the pinned order.
+    let all = with_pinned(running.clone(), &[absent.clone(), firefox.clone()]);
+    assert_eq!(all.len(), running.len() + 1);
+    assert_eq!(all[0].key, "pin:org.example.absent");
+    assert!(all[0].windows.is_empty());
+    assert_eq!(all[1].key, running[0].key, "the running group takes its pinned place");
+    assert_eq!(all[1].pinned.as_ref().map(|app| app.id.clone()), Some(firefox.id.clone()));
+    assert_eq!(all[1].windows, running[0].windows);
+    // The one not running shows its entry's icon and starts on a click.
+    let icon = all[0].icon(&desk);
+    assert_eq!((icon.name.as_deref(), icon.app_id.as_str()), (Some("absent-icon"), "org.example.absent"));
+    assert_eq!(
+        all[0].click(&desk, MouseButton::Left),
+        [Intent::Launch {
+            app: AppId("org.example.absent".into()),
+            action: None,
+        }]
+    );
+    assert!(all[0].click(&desk, MouseButton::Right).is_empty());
+    // Its menu: unpin, and nothing to close.
+    let model = menu::model(&all[0], all[0].pinned.as_ref());
+    assert_eq!(labels(&model), ["New window", "Unpin from panel"]);
+    assert_eq!(labels(&menu::model(&all[1], all[1].pinned.as_ref()))[3], "Unpin from panel");
+}
+
+#[test]
 fn menu_entries_with_and_without_actions() {
     let desk = fixtures::desk();
     let all = groups(&desk, &next_order(&[], &desk));
     let apps = apps();
 
-    // Firefox: its two desktop actions, New window, a separator, the close entry, Force kill.
+    // Firefox: its two desktop actions, New window, Pin, a separator, the close entry, Force kill.
     let firefox = entry(&all[0], &apps).expect("Firefox's entry");
     let model = menu::model(&all[0], Some(firefox));
     assert_eq!(model.min_width, MENU_WIDTH);
@@ -196,6 +235,7 @@ fn menu_entries_with_and_without_actions() {
             "New Window",
             "New Private Window",
             "New window",
+            "Pin to panel",
             "--",
             "Close all windows",
             "Force kill"
@@ -604,4 +644,62 @@ fn the_task_menu_opens_above_its_cell_and_closes_all_windows() {
         .collect();
     assert_eq!(closed.len(), 2, "{:?}", h.state.panel.ui.applied);
     assert!(h.state.panel.ui.menus.is_empty());
+}
+
+#[test]
+fn a_pinned_app_has_a_cell_that_starts_it_and_its_menu_unpins_it() {
+    use skarn_panel_proto::panel::{Domain, Object, Prefs, Req};
+    let Some(mut h) = PanelHarness::new() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a pinned app");
+    let kate = crate::panel::core::model::tests_support::app("org.example.kate", "Kate");
+    h.helper.snapshot(Domain::Apps, [Object::App(kate)]);
+    h.helper.snapshot(
+        Domain::Prefs,
+        [Object::Prefs(Prefs {
+            dnd: false,
+            wallpaper: None,
+            launcher_size: None,
+            pinned: vec![AppId("org.example.kate".into())],
+        })],
+    );
+    h.helper.done();
+    h.turn_until("the pinned app", |state| {
+        state.panel.core.model.prefs().is_some_and(|prefs| !prefs.pinned.is_empty())
+    });
+    h.turn();
+    let key = "task:pin:org.example.kate";
+    // Not running: a click starts it.
+    h.state.panel.ui.applied.clear();
+    h.click(key);
+    assert!(
+        h.state.panel.ui.applied.contains(&Intent::Launch {
+            app: AppId("org.example.kate".into()),
+            action: None,
+        }),
+        "{:?}",
+        h.state.panel.ui.applied
+    );
+    // Its menu unpins it: the helper is told, and the cell goes at once.
+    let point = h.anchor_point(key);
+    h.click_at(point, MouseButton::Right);
+    let root = h.state.panel.ui.menus[0].stack.root().expect("the menu's root");
+    h.anchors();
+    let row = h.state.panel.host.widget_rect(root, row_id(PIN)).expect("the unpin row");
+    h.state.panel.ui.applied.clear();
+    h.click_at(
+        (f64::from(row.loc.x + row.size.w / 2), f64::from(row.loc.y + row.size.h / 2)),
+        MouseButton::Left,
+    );
+    assert!(
+        h.state.panel.ui.applied.iter().any(|intent| matches!(
+            intent,
+            Intent::Helper { body: Req::SetPinned { apps }, .. } if apps.is_empty()
+        )),
+        "{:?}",
+        h.state.panel.ui.applied
+    );
+    h.turn();
+    assert!(h.anchors().iter().all(|(_, anchor)| anchor.key != key), "the cell is gone");
 }

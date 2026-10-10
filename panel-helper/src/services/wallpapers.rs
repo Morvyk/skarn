@@ -243,6 +243,9 @@ pub struct PrefsFile {
     /// The launcher's size as the user last resized it, `[width, height]` (the apps service's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_size: Option<[u32; 2]>,
+    /// The desktop ids of the apps pinned to the bar, in their order (the apps service's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -258,6 +261,7 @@ impl PrefsFile {
             dnd: self.dnd,
             wallpaper,
             launcher_size: self.launcher_size.map(|[w, h]| (w, h)),
+            pinned: self.pinned.iter().cloned().map(skarn_panel_proto::panel::AppId).collect(),
         })
     }
 }
@@ -1140,6 +1144,7 @@ mod tests {
                 dnd: true,
                 wallpaper: Some("/w/new.png".into()),
                 launcher_size: None,
+                pinned: Vec::new(),
             })
         );
         let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1375,6 +1380,7 @@ mod tests {
                 dnd: false,
                 wallpaper: Some(red.path.clone()),
                 launcher_size: None,
+                pinned: Vec::new(),
             })
         );
         let (result, _) = helper.request(Req::WallpaperSet { id: WallpaperId(1) });

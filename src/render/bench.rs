@@ -1230,6 +1230,7 @@ impl Scene {
                 radii: [item.radius; 4],
                 sigma,
                 color: Color32F::new(0.0, 0.0, 0.0, 0.45),
+                hole: None,
             };
             let element = ShadowElement::new(item.shadow_id.clone(), CommitCounter::default(), geometry, params);
             list.push(ColorManaged::new(element, ImageDescription::SDR_SRGB, color).into());

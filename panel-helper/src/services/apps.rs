@@ -741,20 +741,26 @@ fn handle(
                 Err(failure) => reply.send(Err(failure)),
             }
         }
-        // Written at once, read-modify-write as the wallpaper's choice is, so the fields the
-        // other services keep in `prefs.json` stay as they are on disk; then `Prefs` goes out
-        // whole.
-        Req::SetLauncherSize { width, height } => {
+        // The launcher's size and the pinned apps, written at once, read-modify-write as the
+        // wallpaper's choice is, so the fields the other services keep in `prefs.json` stay as
+        // they are on disk; then `Prefs` goes out whole.
+        body @ (Req::SetLauncherSize { .. } | Req::SetPinned { .. }) => {
+            let body_copy = body;
             let path = cx.dirs.state.join(super::prefs::FILE);
             let publish = cx.publish.clone();
             tokio::task::spawn_blocking(move || {
-                match super::wallpapers::update_prefs(&path, |prefs| prefs.launcher_size = Some([width, height])) {
+                let change = |prefs: &mut super::wallpapers::PrefsFile| match body_copy {
+                    Req::SetLauncherSize { width, height } => prefs.launcher_size = Some([width, height]),
+                    Req::SetPinned { apps } => prefs.pinned = apps.into_iter().map(|app| app.0).collect(),
+                    _ => {}
+                };
+                match super::wallpapers::update_prefs(&path, change) {
                     Ok(prefs) => {
                         publish.snapshot(Domain::Prefs, [prefs.object()]);
                         reply.send(Ok(Answer::Ok));
                     }
                     Err(err) => {
-                        tracing::warn!("cannot keep the launcher's size in {}: {err}", path.display());
+                        tracing::warn!("cannot keep the preference in {}: {err}", path.display());
                         reply.send(Err(Failure::Failed(err.to_string())));
                     }
                 }

@@ -146,6 +146,8 @@ pub fn year_percent(fraction: f64) -> String {
 pub const TASK_NEW_WINDOW: &str = "New window";
 /// The task menu's entry that kills the app's processes (`kill-window`).
 pub const TASK_FORCE_KILL: &str = "Force kill";
+pub const TASK_PIN: &str = "Pin to panel";
+pub const TASK_UNPIN: &str = "Unpin from panel";
 
 // The window menu (a right click on a titlebar).
 pub const WINDOW_MINIMIZE: &str = "Minimize";

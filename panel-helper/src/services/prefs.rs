@@ -32,6 +32,9 @@ pub struct PrefsFile {
     /// The launcher's size as the user last resized it, `[width, height]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_size: Option<[u32; 2]>,
+    /// The desktop ids of the apps pinned to the bar, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported: Option<serde_json::Value>,
 }
@@ -89,6 +92,7 @@ impl PrefsStore {
             dnd: state.dnd,
             wallpaper: state.wallpaper.clone(),
             launcher_size: state.launcher_size.map(|[w, h]| (w, h)),
+            pinned: state.pinned.iter().cloned().map(skarn_panel_proto::panel::AppId).collect(),
         }
     }
 
@@ -108,6 +112,7 @@ impl PrefsStore {
         if let Some(disk) = persist::load_json::<PrefsFile>(self.file.path()).ok() {
             state.wallpaper = disk.wallpaper;
             state.launcher_size = disk.launcher_size;
+            state.pinned = disk.pinned;
         }
         let before = state.clone();
         change(&mut state);
@@ -172,6 +177,7 @@ mod tests {
                 wallpaper: Some("/w.png".into()),
                 imported: Some(marker.clone()),
                 launcher_size: None,
+                pinned: Vec::new(),
             },
         )
         .unwrap();
@@ -188,6 +194,7 @@ mod tests {
                 dnd: true,
                 wallpaper: Some("/w.png".into()),
                 launcher_size: None,
+                pinned: Vec::new(),
             }
         );
         drop((a, b));
@@ -228,6 +235,7 @@ mod tests {
                 dnd: true,
                 wallpaper: Some("/new.png".into()),
                 launcher_size: Some((1000, 700)),
+                pinned: Vec::new(),
             }
         );
         drop(store);

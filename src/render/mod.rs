@@ -103,6 +103,8 @@ use upload::UploadBatch;
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
+#[cfg(test)]
+pub use frame::outside_hole;
 pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, RenderTimes, ShadowParams, VulkanFrame};
 pub use gputime::GpuTiming;
 pub use sync::VulkanFence;

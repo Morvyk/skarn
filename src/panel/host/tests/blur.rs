@@ -416,12 +416,11 @@ fn error_against_reference(
                     card.size.w as f32,
                     card.size.h as f32,
                 ];
-                let coverage = crate::render::shadow_coverage(
-                    (x as f32 + 0.5, y as f32 + 0.5),
-                    rect,
-                    style.radii.map(|r| r * f),
-                    style.blur * f,
-                );
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                // Not under the card itself (its hole, the card's corner).
+                let hole = [card.loc.x as f32, card.loc.y as f32, card.size.w as f32, card.size.h as f32];
+                let coverage = crate::render::shadow_coverage(p, rect, style.radii.map(|r| r * f), style.blur * f)
+                    * crate::render::outside_hole(p, hole, style.radii[0] * f);
                 for value in &mut expected {
                     *value *= 1.0 - coverage * f32::from(style.color.a) / 255.0;
                 }

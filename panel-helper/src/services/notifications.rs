@@ -1573,6 +1573,7 @@ mod tests {
             dnd: true,
             wallpaper: None,
             launcher_size: None,
+            pinned: Vec::new(),
         }));
         assert!(helper.seen.contains(&dnd));
         helper.finish();

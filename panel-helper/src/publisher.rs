@@ -447,6 +447,7 @@ mod tests {
             dnd: true,
             wallpaper: None,
             launcher_size: None,
+            pinned: Vec::new(),
         }));
         let taken = publisher.lock().take(Instant::now()).0;
         assert_eq!(
@@ -455,7 +456,7 @@ mod tests {
                 "status Wallpapers Ready",
                 "status Apps Starting",
                 "image-gone",
-                "Upsert(Prefs(Prefs { dnd: true, wallpaper: None, launcher_size: None }))"
+                "Upsert(Prefs(Prefs { dnd: true, wallpaper: None, launcher_size: None, pinned: [] }))"
             ]
         );
         assert_eq!(kinds(&taken)[4..], ["upsert 1@1", "done 1", "reply 7"]);

@@ -141,8 +141,11 @@ pub fn task_widget(key: &str) -> WidgetId {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskGroup {
     pub key: String,
-    /// By workspace number, then x, then y: the order a click cycles through.
+    /// By workspace number, then x, then y: the order a click cycles through. Empty for a pinned
+    /// app that is not running.
     pub windows: Vec<TaskWindow>,
+    /// The pinned app this group is ([`with_pinned`]), running or not.
+    pub pinned: Option<TaskApp>,
 }
 
 impl TaskGroup {
@@ -179,10 +182,18 @@ impl TaskGroup {
         self.windows.iter().find_map(|window| window.pid)
     }
 
-    /// The icon its cell shows: its first window's, as that window's titlebar draws it.
+    /// The icon its cell shows: its first window's, as that window's titlebar draws it; a pinned
+    /// app that is not running, its desktop entry's.
     pub fn icon(&self, desk: &DeskView) -> IconSource {
         let Some(first) = self.windows.first() else {
-            return IconSource::default();
+            return self.pinned.as_ref().map_or_else(IconSource::default, |app| IconSource {
+                name: match &app.icon {
+                    skarn_panel_proto::panel::IconRef::Name(name) => Some(name.clone()),
+                    _ => None,
+                },
+                app_id: app.id.0.clone(),
+                ..IconSource::default()
+            });
         };
         desk.icons.get(&first.id).cloned().unwrap_or_else(|| IconSource {
             name: first.icon.name.clone(),
@@ -197,6 +208,16 @@ impl TaskGroup {
     /// is minimised is restored by `focus-window`); the middle one closes the active window, else
     /// the one focused last; the right one is the menu's ([`Tasks`]).
     pub fn click(&self, desk: &DeskView, button: MouseButton) -> Vec<Intent> {
+        // A pinned app that is not running: the left and middle buttons start it.
+        if self.windows.is_empty() {
+            return match (&self.pinned, button) {
+                (Some(app), MouseButton::Left | MouseButton::Middle) => vec![Intent::Launch {
+                    app: app.id.clone(),
+                    action: None,
+                }],
+                _ => Vec::new(),
+            };
+        }
         let target = match button {
             MouseButton::Left => match self.active(desk) {
                 Some(active) => {
@@ -248,6 +269,7 @@ pub fn groups(desk: &DeskView, order: &[String]) -> Vec<TaskGroup> {
             None => groups.push(TaskGroup {
                 key,
                 windows: vec![window.clone()],
+                pinned: None,
             }),
         }
     }
@@ -259,6 +281,34 @@ pub fn groups(desk: &DeskView, order: &[String]) -> Vec<TaskGroup> {
     // Stable: the groups `order` does not know keep their listing order, after the rest.
     groups.sort_by_key(|group| order.iter().position(|key| *key == group.key).unwrap_or(usize::MAX));
     groups
+}
+
+/// `groups` with the `pinned` apps first, in their order: a running group whose desktop entry is a
+/// pinned app ([`menu::entry`]) takes its pinned place, a pinned app that is not running gets an
+/// empty group (`pin:<desktop id>`) that starts it; the other groups follow as they were.
+pub fn with_pinned(groups: Vec<TaskGroup>, pinned: &[TaskApp]) -> Vec<TaskGroup> {
+    if pinned.is_empty() {
+        return groups;
+    }
+    let mut rest = groups;
+    let mut first = Vec::with_capacity(pinned.len());
+    for app in pinned {
+        let running = rest
+            .iter()
+            .position(|group| menu::entry(group, std::slice::from_ref(app)).is_some());
+        let mut group = match running {
+            Some(at) => rest.remove(at),
+            None => TaskGroup {
+                key: format!("pin:{}", app.id.0),
+                windows: Vec::new(),
+                pinned: None,
+            },
+        };
+        group.pinned = Some(app.clone());
+        first.push(group);
+    }
+    first.extend(rest);
+    first
 }
 
 /// `order` brought up to `desk`: the groups gone leave, the ones still there keep their places,
@@ -425,12 +475,22 @@ pub struct Tasks {
     media: Media,
     /// The group whose task menu is open: no preview opens meanwhile (CMP.6).
     menu_open: Option<String>,
+    /// The apps pinned to the bar, in their order (the helper's `Prefs`).
+    pinned: Vec<skarn_panel_proto::panel::AppId>,
 }
 
 impl Tasks {
-    /// The groups in the bar's order.
+    /// The groups in the bar's order: the pinned apps first ([`with_pinned`]).
     pub fn groups(&self, desk: &DeskView) -> Vec<TaskGroup> {
-        groups(desk, &self.order)
+        with_pinned(groups(desk, &self.order), &self.pinned_apps())
+    }
+
+    /// The pinned apps the catalogue has, in their order.
+    fn pinned_apps(&self) -> Vec<TaskApp> {
+        self.pinned
+            .iter()
+            .filter_map(|id| self.apps.iter().find(|app| app.id == *id).cloned())
+            .collect()
     }
 
     /// Brings the order and the cells' views up to `world`'s desk: whether the bar shows
@@ -450,7 +510,7 @@ impl Tasks {
     /// The task menu of group `key` above `anchor` (output-local), the open popup (a preview,
     /// the overflow) closed first.
     fn menu_intents(&self, cx: &Cx<'_>, group: &TaskGroup, anchor: Rect) -> Vec<Intent> {
-        let entry = menu::entry(group, &self.apps);
+        let entry = group.pinned.as_ref().or_else(|| menu::entry(group, &self.apps));
         vec![
             Intent::ClosePopup,
             Intent::Menu {
@@ -475,6 +535,7 @@ impl Tasks {
     /// another cell's, unless another popup or the task menu is open; it closes once the pointer
     /// is on neither the cell nor the card (see the module documentation).
     fn cell_hovered(&mut self, cx: &Cx<'_>, widget: WidgetId, how: &PanelActivation) -> Vec<Intent> {
+        // A pinned app that is not running has nothing to preview.
         let Some(key) = self.order.iter().find(|key| task_widget(key) == widget).cloned() else {
             return Vec::new();
         };
@@ -588,7 +649,12 @@ impl Component for Tasks {
     }
 
     fn owns(&self, widget: WidgetId) -> bool {
-        widget == OVERFLOW || self.order.iter().any(|key| task_widget(key) == widget)
+        widget == OVERFLOW
+            || self.order.iter().any(|key| task_widget(key) == widget)
+            || self
+                .pinned
+                .iter()
+                .any(|app| task_widget(&format!("pin:{}", app.0)) == widget)
     }
 
     fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
@@ -638,7 +704,11 @@ impl Component for Tasks {
         if Media::concerned(world) {
             self.media = Media::of(model);
         }
-        false
+        // The pinned apps are cells of the bar.
+        let pinned = model.prefs().map(|prefs| prefs.pinned.clone()).unwrap_or_default();
+        let changed = pinned != self.pinned;
+        self.pinned = pinned;
+        changed
     }
 
     fn popup(&mut self, id: &PopupId, cx: &Cx<'_>) -> Option<Box<dyn PanelPopup>> {
@@ -662,6 +732,7 @@ impl Component for Tasks {
             Box::new(OverflowPopup {
                 keys: placed.hidden,
                 apps: self.apps.clone(),
+                pinned: self.pinned_apps(),
                 anchor,
             }) as Box<dyn PanelPopup>
         })
@@ -691,7 +762,26 @@ impl Component for Tasks {
         let Some(item) = path.first() else {
             return Vec::new();
         };
-        menu::intents(&group, menu::entry(&group, &self.apps), *item)
+        let entry = group.pinned.clone().or_else(|| menu::entry(&group, &self.apps).cloned());
+        if *item == menu::PIN {
+            let Some(entry) = entry else {
+                return Vec::new();
+            };
+            let mut pinned = self.pinned.clone();
+            match pinned.iter().position(|id| *id == entry.id) {
+                Some(at) => {
+                    pinned.remove(at);
+                }
+                None => pinned.push(entry.id.clone()),
+            }
+            // Shown at once; the helper's `Prefs` confirms it.
+            self.pinned = pinned.clone();
+            return vec![Intent::Helper {
+                body: skarn_panel_proto::panel::Req::SetPinned { apps: pinned },
+                target: super::core::ReplyTarget::None,
+            }];
+        }
+        menu::intents(&group, entry.as_ref(), *item)
     }
 }
 
@@ -701,6 +791,8 @@ impl Component for Tasks {
 struct OverflowPopup {
     keys: Vec<String>,
     apps: Vec<TaskApp>,
+    /// The pinned apps, so a pinned one that did not fit is there too.
+    pinned: Vec<TaskApp>,
     /// The `…` cell, output-local.
     anchor: Rect,
 }
@@ -708,7 +800,7 @@ struct OverflowPopup {
 impl OverflowPopup {
     /// Its groups still there, in the order they had.
     fn groups(&self, desk: &DeskView) -> Vec<TaskGroup> {
-        let mut all = groups(desk, &self.keys);
+        let mut all = with_pinned(groups(desk, &self.keys), &self.pinned);
         all.retain(|group| self.keys.contains(&group.key));
         all
     }
@@ -781,7 +873,7 @@ impl PanelPopup for OverflowPopup {
         };
         match button {
             MouseButton::Right => {
-                let entry = menu::entry(&group, &self.apps);
+                let entry = group.pinned.as_ref().or_else(|| menu::entry(&group, &self.apps));
                 vec![
                     Intent::ClosePopup,
                     Intent::Menu {

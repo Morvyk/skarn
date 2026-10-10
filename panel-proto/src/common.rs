@@ -291,6 +291,8 @@ pub mod bounds {
     pub const HELD_IMAGES: usize = 4096;
     pub const IMAGE_IDS: usize = 4096;
     pub const WALLPAPER_THUMBS: usize = 256;
+    /// The most apps pinned to the bar.
+    pub const PINNED: usize = 64;
     /// Services one helper names in its `Hello`.
     pub const SERVICES: usize = 32;
     /// Notification ids of one dismissal.

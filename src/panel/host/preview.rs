@@ -431,6 +431,7 @@ fn with_shadow(frame: &Frame, style: ShadowStyle) -> Frame {
         offset: style.offset,
         color: style.color,
         clip: None,
+        hole: Some(style.radii[0]),
     });
     modelled.prims.extend(frame.prims.iter().cloned());
     modelled
@@ -457,6 +458,7 @@ fn shadow_params(card: Rect, style: ShadowStyle, scale: f64) -> ShadowParams {
             .map(|radius| (f64::from(radius) * scale) as f32 + grow as f32),
         sigma: (f64::from(style.blur) * scale) as f32,
         color: style.color.to_color32f(),
+        hole: Some((card, (f64::from(style.radii[0]) * scale) as f32)),
     }
 }
 

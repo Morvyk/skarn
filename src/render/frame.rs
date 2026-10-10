@@ -381,6 +381,9 @@ pub struct ShadowParams {
     pub sigma: f32,
     /// The shadow's premultiplied colour where the box covers fully.
     pub color: Color32F,
+    /// A rounded rectangle (like `rect`, and its corner radius) where no shadow is drawn: the card
+    /// casting it, so a translucent card does not show its own shadow through itself.
+    pub hole: Option<(Rectangle<i32, Physical>, f32)>,
 }
 
 impl ShadowParams {
@@ -392,6 +395,9 @@ impl ShadowParams {
     /// The same shadow with its box moved by `by`.
     pub fn moved(mut self, by: Point<i32, Physical>) -> ShadowParams {
         self.rect.loc += by;
+        if let Some((hole, _)) = self.hole.as_mut() {
+            hole.loc += by;
+        }
         self
     }
 }
@@ -402,6 +408,24 @@ const SHADOW_MIN_SIGMA: f32 = 0.5;
 /// The coverage of the rounded box `rect` (`[x, y, w, h]`, radii as [`ShadowParams::radii`])
 /// blurred by `sigma`, at the point `p` of the same space: `shaders/shadow.frag` function by
 /// function, so the self test and the previews can model its pixels.
+/// The shader's `outside_hole`: how much of a shadow shows at `p` outside `hole` (origin and
+/// size), a rounded rectangle of corner radius `radius`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn outside_hole(p: (f32, f32), hole: [f32; 4], radius: f32) -> f32 {
+    if hole[2] <= 0.0 || hole[3] <= 0.0 {
+        return 1.0;
+    }
+    let half = (hole[2] * 0.5, hole[3] * 0.5);
+    let radius = radius.clamp(0.0, half.0.min(half.1));
+    let q = (
+        (p.0 - (hole[0] + half.0)).abs() - (half.0 - radius),
+        (p.1 - (hole[1] + half.1)).abs() - (half.1 - radius),
+    );
+    let outside = (q.0.max(0.0).powi(2) + q.1.max(0.0).powi(2)).sqrt();
+    let d = outside + q.0.max(q.1).min(0.0) - radius;
+    (d + 0.5).clamp(0.0, 1.0)
+}
+
 pub fn shadow_coverage(p: (f32, f32), rect: [f32; 4], radii: [f32; 4], sigma: f32) -> f32 {
     let sigma = sigma.max(SHADOW_MIN_SIGMA);
     let gaussian = |x: f32| (-(x * x) / (2.0 * sigma * sigma)).exp() / ((2.0 * std::f32::consts::PI).sqrt() * sigma);
@@ -1035,6 +1059,7 @@ impl VulkanFrame<'_, '_> {
             let scale = xf.mean_scale();
             shadow.rect = xf.map_rect(shadow.rect);
             shadow.radii = shadow.radii.map(|radius| radius * scale);
+            shadow.hole = shadow.hole.map(|(hole, radius)| (xf.map_rect(hole), radius * scale));
             shadow.sigma *= scale;
             shadow.color = shadow.color * xf.alpha;
         }
@@ -1053,7 +1078,15 @@ impl VulkanFrame<'_, '_> {
             shadow.rect.size.h as f32,
         ];
         pc.corner_radii = shadow.radii;
-        pc.uv_off = [shadow.sigma, 0.0, 1.0, 0.0];
+        let (hole, hole_radius) = match shadow.hole {
+            Some((hole, radius)) => (
+                [hole.loc.x as f32, hole.loc.y as f32, hole.size.w as f32, hole.size.h as f32],
+                radius,
+            ),
+            None => ([0.0; 4], 0.0),
+        };
+        pc.uv_mat = hole;
+        pc.uv_off = [shadow.sigma, hole_radius, 1.0, 0.0];
         for rect in damage {
             let rect = clamp_damage(*rect, dst.size);
             let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
@@ -1230,6 +1263,18 @@ impl Drop for VulkanFrame<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hole_hides_the_shadow_under_its_card_only() {
+        let hole = [10.0, 10.0, 100.0, 50.0];
+        assert_eq!(outside_hole((60.0, 35.0), hole, 8.0), 0.0, "under the card");
+        assert_eq!(outside_hole((5.0, 35.0), hole, 8.0), 1.0, "beside it");
+        assert_eq!(outside_hole((10.0, 35.0), hole, 8.0), 0.5, "on its edge, antialiased");
+        // A rounded corner leaves its outer wedge to the shadow.
+        assert_eq!(outside_hole((11.0, 11.0), hole, 8.0), 1.0);
+        assert_eq!(outside_hole((11.0, 11.0), hole, 0.0), 0.0, "a square card covers its corner");
+        assert_eq!(outside_hole((60.0, 35.0), [0.0; 4], 8.0), 1.0, "no hole");
+    }
 
     #[test]
     fn render_times_add_up() {

@@ -72,8 +72,10 @@ use crate::{
 /// The key of a surface's own shadow in its painter (no widget of a source has it).
 const SHADOW: PrimKey = (widget_id("host/shadow"), 0);
 
-/// The shadow `style` of the card `frame` lays out, behind everything in it.
-fn surface_shadow(frame: &Frame, style: ShadowStyle) -> Prim {
+/// The shadow `style` of the card `frame` lays out, behind everything in it, and not under the card
+/// itself (corner `card_radius`): a translucent bar or popup does not show its own shadow through
+/// itself, so it looks the same with a shadow (floating) and without one (flat).
+fn surface_shadow(frame: &Frame, style: ShadowStyle, card_radius: f32) -> Prim {
     Prim::Shadow {
         key: SHADOW,
         rect: frame.bounds(),
@@ -83,6 +85,7 @@ fn surface_shadow(frame: &Frame, style: ShadowStyle) -> Prim {
         offset: style.offset,
         color: style.color,
         clip: None,
+        hole: Some(card_radius),
     }
 }
 
@@ -179,12 +182,15 @@ impl ShellScene<'_> {
     }
 
     /// After `output`'s list: the uploads asked for ahead of drawing go on within the frame's
-    /// budget, and another frame is wanted while any is unfinished.
+    /// budget, and another frame is wanted while any is unfinished, and once more after the last
+    /// one finished: the turn of that frame is where the panel sees it complete (a wallpaper
+    /// waiting for its upload shows then), which nothing else would bring on an idle desktop.
     pub fn end(&mut self, output: &Output, renderer: &mut VulkanRenderer, deco: &mut Decorations) {
         if self.capture {
             return;
         }
-        if deco.images_mut().upload_wanted(renderer) {
+        let uploading = deco.images().uploads_wanted();
+        if deco.images_mut().upload_wanted(renderer) || uploading {
             self.wish(&output.name(), self.now);
         }
     }
@@ -296,7 +302,8 @@ impl ShellScene<'_> {
             thumbs: &thumbs,
             output_color,
         };
-        let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style));
+        let card_radius = surface.spec.corner_radii[0];
+        let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style, card_radius));
         let mut elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
         if let (Some(blur), Some(fx)) = (blur, surface.fx.as_ref().filter(|fx| fx.blurred())) {
             let card = physical_rect(rect.loc + Point::from((0, slide.round() as i32)), laid.frame.bounds(), scale);

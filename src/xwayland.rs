@@ -263,6 +263,7 @@ impl Skarn {
         if let Some(state) = self.xwayland.as_mut() {
             state.helper = helper;
         }
+        self.update_x11_resources();
     }
 
     /// XWayland is gone for good (it could not start, or exited and is not restarted): the
@@ -284,6 +285,7 @@ impl Skarn {
             return;
         }
         state.apply_scale(scale, cursor);
+        self.update_x11_resources();
         // An output's logical size is per client (X clients count in pixels), and it is only
         // re-sent when the output's state changes, so ask every output to send it again;
         // otherwise XWayland keeps the screen size it was given at bind time.
@@ -316,7 +318,8 @@ impl Skarn {
         }
     }
 
-    /// Publishes the cursor theme to X clients (they read it from XSETTINGS).
+    /// Publishes the cursor theme to X clients (they read it from XSETTINGS, and libXcursor from
+    /// the X resources).
     pub fn update_xwayland_cursor(&mut self) {
         let scale = self.xwayland_scale();
         let cursor = self.xwayland_cursor();
@@ -325,6 +328,7 @@ impl Skarn {
                 state.apply_scale(scale, cursor);
             }
         }
+        self.update_x11_resources();
     }
 
     /// The X11 window manager, if XWayland is running.
