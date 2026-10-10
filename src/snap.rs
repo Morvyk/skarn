@@ -35,10 +35,10 @@ use smithay::{
 };
 
 use crate::{
-    backend::render_elements::{ColorManaged, SkarnRenderElement},
+    backend::render_elements::{ColorManaged, ShadowElement, SkarnRenderElement},
     color::{ImageDescription, OutputColorState},
     decor::Rgba,
-    render::CornerClip,
+    render::{CornerClip, ShadowParams},
 };
 
 /// How close to an edge (logical pixels) the pointer has to come for its zone.
@@ -374,9 +374,9 @@ pub struct SnapState {
     /// A zone on a shared edge the pointer rests at, and the timer that shows it.
     pub pending: Option<(Active, smithay::reexports::calloop::RegistrationToken)>,
     pub ghost: Option<Ghost>,
-    /// The ghost's elements' identities (fill, outline top/right/bottom/left) and the
+    /// The ghost's elements' identities (fill, outline) and the
     /// commit that moves when it changes.
-    ids: [Id; 5],
+    ids: [Id; 2],
     commit: CommitCounter,
     last: Option<(Rectangle<i32, Physical>, u32)>,
 }
@@ -446,39 +446,50 @@ impl SnapState {
             self.commit.increment();
         }
         let sf = scale.x as f32;
-        let corner = CornerClip::uniform(physical, (radius + 4.0).max(radius) * sf);
+        let outer_radius = (radius + 4.0) * sf;
         let outline = (f64::from(GHOST_OUTLINE) * scale.x).round().max(1.0) as i32;
         let colour = |a: f32| {
             let c = accent.to_color32f();
             let k = a * alpha / c.a().max(f32::EPSILON);
             Color32F::new(c.r() * k, c.g() * k, c.b() * k, c.a() * k)
         };
-        let solid = |id: &Id, geometry: Rectangle<i32, Physical>, color: Color32F, commit: CommitCounter| {
-            SkarnRenderElement::Solid(
-                ColorManaged::new(
-                    SolidColorRenderElement::new(id.clone(), geometry, commit, color, Kind::Unspecified),
-                    ImageDescription::SDR_SRGB,
-                    output_color,
-                )
-                .with_corner(Some(corner)),
-            )
-        };
-        let (x, y, w, h) = (physical.loc.x, physical.loc.y, physical.size.w, physical.size.h);
-        let line = colour(GHOST_OUTLINE_ALPHA);
-        let rect = |x, y, w, h| Rectangle::<i32, Physical>::new((x, y).into(), (w, h).into());
+        let (w, h) = (physical.size.w, physical.size.h);
+        let inner = Rectangle::<i32, Physical>::new(
+            (physical.loc.x + outline, physical.loc.y + outline).into(),
+            ((w - 2 * outline).max(1), (h - 2 * outline).max(1)).into(),
+        );
+        let inner_radius = (outer_radius - outline as f32).max(0.0);
         let commit = self.commit;
-        let elements = vec![
-            solid(&self.ids[1], rect(x, y, w, outline), line, commit),
-            solid(&self.ids[2], rect(x + w - outline, y + outline, outline, (h - 2 * outline).max(0)), line, commit),
-            solid(&self.ids[3], rect(x, y + h - outline, w, outline), line, commit),
-            solid(&self.ids[4], rect(x, y + outline, outline, (h - 2 * outline).max(0)), line, commit),
-            solid(
-                &self.ids[0],
-                rect(x + outline, y + outline, (w - 2 * outline).max(0), (h - 2 * outline).max(0)),
-                colour(GHOST_FILL_ALPHA),
-                commit,
-            ),
-        ];
+        // The outline: a rounded box with its inside cut out, both edges round and antialiased
+        // (the shadow shader at its sharpest, with a hole).
+        let ring = ShadowParams {
+            rect: Rectangle::from_size(physical.size),
+            radii: [outer_radius; 4],
+            sigma: 0.0,
+            color: colour(GHOST_OUTLINE_ALPHA),
+            hole: Some((Rectangle::new((outline, outline).into(), inner.size), inner_radius)),
+        };
+        // The fill: inside the outline, rounded as its inner edge.
+        let fill = SkarnRenderElement::Solid(
+            ColorManaged::new(
+                SolidColorRenderElement::new(
+                    self.ids[0].clone(),
+                    inner,
+                    commit,
+                    colour(GHOST_FILL_ALPHA),
+                    Kind::Unspecified,
+                ),
+                ImageDescription::SDR_SRGB,
+                output_color,
+            )
+            .with_corner(Some(CornerClip::uniform(inner, inner_radius))),
+        );
+        let ring = SkarnRenderElement::Shadow(ColorManaged::new(
+            ShadowElement::new(self.ids[1].clone(), commit, physical, ring),
+            ImageDescription::SDR_SRGB,
+            output_color,
+        ));
+        let elements = vec![ring, fill];
         Some((window, elements))
     }
 }

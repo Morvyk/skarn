@@ -739,6 +739,31 @@ fn a_drag_to_the_left_edge_snaps_to_the_left_half_and_a_drag_away_restores_it() 
     assert_eq!(active.zone, SnapZone::Left);
     assert_eq!(active.rect, Rectangle::new((0, 0).into(), (960, 1080).into()));
     assert!(harness.state.snap.ghost.as_ref().is_some_and(|ghost| !ghost.leaving));
+    // Drawn, once grown: an outline ring with a rounded hole, the fill inside its inner curve.
+    let later = harness.state.snap.ghost.as_ref().unwrap().start + std::time::Duration::from_secs(1);
+    let (beneath, elements) = harness
+        .state
+        .snap
+        .ghost_elements(
+            "A",
+            Point::from((0, 0)),
+            smithay::utils::Scale::from(1.0),
+            later,
+            crate::decor::Rgba::rgb(0x3d, 0xae, 0xe9),
+            6.0,
+            &crate::color::OutputColorState::SDR,
+        )
+        .expect("the ghost is drawn");
+    assert_eq!(beneath, window);
+    let crate::backend::render_elements::SkarnRenderElement::Shadow(ring) = &elements[0] else {
+        panic!("the outline is a ring: {:?}", elements[0]);
+    };
+    let ring = ring.inner().shadow();
+    let (hole, hole_radius) = ring.hole.expect("the ring has a hole");
+    assert_eq!(ring.radii, [10.0; 4], "the ghost's corner, a little rounder than a window's");
+    assert_eq!(hole_radius, 8.0, "the inside rounded as the outline's inner edge");
+    assert_eq!(hole.loc - ring.rect.loc, Point::from((2, 2)));
+    assert!(matches!(elements[1], crate::backend::render_elements::SkarnRenderElement::Solid(_)));
     // Trembling a little stays in it.
     at(&mut harness, 20.0, 545.0, 5);
     assert_eq!(harness.state.snap.active.as_ref().map(|active| active.zone), Some(SnapZone::Left));

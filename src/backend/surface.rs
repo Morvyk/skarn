@@ -537,7 +537,17 @@ impl SurfaceData {
             tight_argb8888(bytes, &data).map(|pixels| (pixels, data.width, data.height))
         })
         .ok()??;
-        let (logical, physical) = crate::cursor::client_cursor_sizes((width, height), scale, output_scale);
+        // An X client's cursor is in X pixels: XWayland's client scale maps it back, as its windows.
+        let client_scale = surface
+            .client()
+            .and_then(|client| {
+                client
+                    .get_data::<smithay::xwayland::XWaylandClientData>()
+                    .map(|data| data.compositor_state.client_scale())
+            })
+            .unwrap_or(1.0);
+        let (logical, physical) =
+            crate::cursor::client_cursor_sizes((width, height), scale, client_scale, output_scale);
         let resampled = crate::cursor::resample_argb8888(&pixels, (width, height), physical);
         let converted = ClientCursor {
             buffer: MemoryRenderBuffer::from_slice(

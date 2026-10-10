@@ -388,15 +388,23 @@ fn fallback_image() -> Image {
 }
 
 /// The size a client's cursor image is drawn at on an output of `output_scale`: its logical size
-/// (the buffer's pixels over its buffer scale, whole units) and the physical pixels that is.
+/// (the buffer's pixels over its buffer scale and its client's scale, whole units) and the
+/// physical pixels that is. The client scale is XWayland's: X clients draw at the scale of the
+/// outputs, so a 48 px X cursor at 1.5 is 32 logical pixels, as their windows are.
 ///
 /// The cursor plane shows a buffer at exactly its own size, so a client's image (24 px at buffer
 /// scale 1 from an X11 program, 48 px at scale 2 from a Wayland one) is resampled to that physical
 /// size on the CPU ([`resample_argb8888`]) and the element is drawn 1:1. The physical size is
 /// what the element's logical size rounds to at the output's scale, which is what lets the DRM
 /// compositor take the copy.
-pub fn client_cursor_sizes(buffer: (i32, i32), buffer_scale: i32, output_scale: f64) -> ((i32, i32), (i32, i32)) {
-    let scale = f64::from(buffer_scale.max(1));
+pub fn client_cursor_sizes(
+    buffer: (i32, i32),
+    buffer_scale: i32,
+    client_scale: f64,
+    output_scale: f64,
+) -> ((i32, i32), (i32, i32)) {
+    let client_scale = if client_scale.is_finite() && client_scale > 0.0 { client_scale } else { 1.0 };
+    let scale = f64::from(buffer_scale.max(1)) * client_scale;
     let logical = |pixels: i32| (f64::from(pixels) / scale).round().max(1.0) as i32;
     let physical = |logical: i32| (f64::from(logical) * output_scale).round().max(1.0) as i32;
     let logical = (logical(buffer.0), logical(buffer.1));
@@ -489,17 +497,21 @@ mod tests {
     #[test]
     fn a_client_cursor_is_drawn_at_the_physical_size_its_logical_size_rounds_to() {
         // An X11 program's 24 px image at buffer scale 1 on a 1.5 output: 36 px.
-        assert_eq!(client_cursor_sizes((24, 24), 1, 1.5), ((24, 24), (36, 36)));
+        assert_eq!(client_cursor_sizes((24, 24), 1, 1.0, 1.5), ((24, 24), (36, 36)));
         // A Wayland client's 48 px at scale 2: the same 24 logical, 36 physical.
-        assert_eq!(client_cursor_sizes((48, 48), 2, 1.5), ((24, 24), (36, 36)));
+        assert_eq!(client_cursor_sizes((48, 48), 2, 1.0, 1.5), ((24, 24), (36, 36)));
         // 32 px at scale 1 on 1.25: 40 px.
-        assert_eq!(client_cursor_sizes((32, 32), 1, 1.25), ((32, 32), (40, 40)));
+        assert_eq!(client_cursor_sizes((32, 32), 1, 1.0, 1.25), ((32, 32), (40, 40)));
         // Odd buffers at scale 2 round to whole logical units; never zero.
-        assert_eq!(client_cursor_sizes((47, 3), 2, 1.0), ((24, 2), (24, 2)));
-        assert_eq!(client_cursor_sizes((1, 1), 4, 1.0), ((1, 1), (1, 1)));
+        assert_eq!(client_cursor_sizes((47, 3), 2, 1.0, 1.0), ((24, 2), (24, 2)));
+        assert_eq!(client_cursor_sizes((1, 1), 4, 1.0, 1.0), ((1, 1), (1, 1)));
+        // An X client at XWayland's scale 1.5: Breeze's 48 px image of nominal 36 (24 × 1.5) is
+        // 32 logical pixels, the size Skarn draws its own 24 at, not 48.
+        assert_eq!(client_cursor_sizes((48, 48), 1, 1.5, 1.5), ((32, 32), (48, 48)));
+        assert_eq!(client_cursor_sizes((48, 48), 1, f64::NAN, 1.0), ((48, 48), (48, 48)));
         // The physical size is what `fits_cursor_plane` accepts.
         for (px, scale, output) in [(24, 1, 1.5), (48, 2, 1.5), (32, 1, 1.25), (64, 2, 1.75), (24, 1, 2.0)] {
-            let (_, physical) = client_cursor_sizes((px, px), scale, output);
+            let (_, physical) = client_cursor_sizes((px, px), scale, 1.0, output);
             assert!(crate::backend::render_elements::fits_cursor_plane(physical.0 as u32, output), "{px} {scale} {output}");
         }
     }
