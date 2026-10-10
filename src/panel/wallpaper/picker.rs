@@ -418,12 +418,17 @@ impl Picker {
         moved
     }
 
-    /// Scrolls by `delta` logical pixels (down positive); whether it moved.
+    /// Scrolls by `delta` logical pixels (down positive); whether it moved. The picker stops
+    /// following the current wallpaper: the thumbnails that arrive for the rows scrolled into
+    /// view change the listing, which would otherwise scroll the current one back into view.
     pub fn scroll_by(&mut self, delta: i32) -> bool {
         let max = self.geometry().max_offset(self.shown.len());
         let offset = (self.offset + delta).clamp(0, max);
         let moved = offset != self.offset;
         self.offset = offset;
+        if moved {
+            self.follow_current = false;
+        }
         moved
     }
 
@@ -930,6 +935,22 @@ mod tests {
         picker.navigate(NavKey::First);
         picker.set_catalogue(catalogue(41, Some(30)));
         assert_eq!(picker.selected().map(|entry| entry.id), Some(WallpaperId(0)));
+    }
+
+    #[test]
+    fn thumbnails_arriving_do_not_scroll_the_wheel_back() {
+        // Open on the 5th, scroll down with the wheel: the thumbnails of the rows that came into
+        // view change the listing, and the grid stays where the wheel put it.
+        let mut picker = Picker::new(catalogue(200, Some(5)), HOST.into());
+        assert_eq!(picker.offset(), 0);
+        assert!(picker.scroll_by(1000));
+        let mut thumbed = Catalogue::clone(&catalogue(200, Some(5)));
+        for entry in &mut thumbed.entries[20..40] {
+            entry.thumb = Some(ImageId([entry.id.0 as u8; 16]));
+        }
+        picker.set_catalogue(Arc::new(thumbed));
+        assert_eq!(picker.offset(), 1000);
+        assert_eq!(picker.selected().map(|entry| entry.id), Some(WallpaperId(5)));
     }
 
     #[test]
