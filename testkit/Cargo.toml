@@ -3,7 +3,7 @@ name = "skarn-testkit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Private buses, a private PipeWire and fake desktop services for the panel's tests"
 

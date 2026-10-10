@@ -2,7 +2,7 @@
 name = "skarn-panel-proto-fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Fuzz targets of skarn-panel-proto: cargo fuzz run decode_to_skarn or decode_to_helper (nightly, cargo-fuzz)"
 

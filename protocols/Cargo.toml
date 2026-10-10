@@ -2,7 +2,7 @@
 name = "skarn-protocols"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Skarn's private Wayland protocols (skarn_portal_v1) and vendored ones (hyprland_toplevel_export_v1)"
 

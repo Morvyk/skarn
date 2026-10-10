@@ -1,0 +1,103 @@
+# Skarn, built from this repository's committed history (`makepkg -si` in this directory).
+#
+# The dependencies come from the binaries, not from guesses: the shared libraries in each
+# program's DT_NEEDED (readelf -d) and the ones it dlopens (Vulkan through ash, libwayland-client
+# and libxkbcommon through the iced apps' toolkit), mapped to their packages with `pacman -Qo`;
+# then the programs Skarn starts and the files its defaults need. Everything a feature uses only
+# when present is an optdepend, with what it brings.
+
+pkgname=skarn-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='KMS/DRM-only Wayland compositor with its own Vulkan renderer, panel, portal and settings'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+provides=('skarn')
+conflicts=('skarn')
+backup=('etc/pam.d/skarn-lock')
+# Rust links its own LTO (fat, Cargo.toml's release profile); makepkg's `lto` would compile the C of
+# the -sys crates with GCC's LTO for a link that goes through clang and mold.
+options=('!lto')
+
+depends=(
+  # DT_NEEDED of the programs
+  'gcc-libs'           # libgcc_s.so.1: every program
+  'glibc'              # libc.so.6, libm.so.6: every program
+  'seatd'              # libseat.so.1: skarn (the seat, through logind or seatd)
+  'systemd-libs'       # libudev.so.1: skarn
+  'libinput'           # libinput.so.10: skarn
+  'libxkbcommon'       # libxkbcommon.so.0: skarn, skarn-settings, skarn-file-chooser
+  'mesa'               # libgbm.so.1: skarn, xdg-desktop-portal-skarn
+  'libpipewire'        # libpipewire-0.3.so.0: xdg-desktop-portal-skarn, skarn-panel-helper
+  'pam'                # libpam.so.0: skarn-auth; the lock's service uses pam_unix
+  # dlopened
+  'vulkan-icd-loader'  # libvulkan.so.1: skarn's renderer (ash, loaded)
+  'vulkan-driver'      # an ICD for the GPU (vulkan-radeon, vulkan-intel, nvidia-utils, ...)
+  'wayland'            # libwayland-client.so.0: skarn-settings, skarn-file-chooser, the portal
+  # What the defaults run or draw with
+  'xorg-xwayland'      # [general] xwayland = true: X11 applications
+  'xdg-desktop-portal' # [general] portal = true: the frontend xdg-desktop-portal-skarn serves
+  'polkit'             # the panel's polkit agent (skarn-auth talks to polkit-agent-helper)
+  'ttf-jetbrains-mono-nerd' # [panel] font: the panel's text and its Nerd Font icons
+)
+optdepends=(
+  'pipewire: screen sharing, and the panel'"'"'s volume and mixer'
+  'wireplumber: PipeWire'"'"'s session manager, for the default devices'
+  'xdg-desktop-portal-gtk: every portal Skarn does not serve itself (skarn-portals.conf: default=gtk)'
+  'libqalculate: the launcher'"'"'s calculator through qalc (a built-in engine answers without it)'
+  'curl: the panel'"'"'s weather and exchange rates'
+  'xdg-utils: xdg-open for links and web searches'
+  'xdg-terminal-exec: applications that ask for a terminal (Terminal=true)'
+  'tesseract: text recognition in the screenshot editor'
+  'tesseract-data-eng: English for tesseract'
+  'glib2: gsettings, for the icon theme GNOME settings name'
+  'fontconfig: fc-list, for the font choices in skarn-settings'
+  'networkmanager: the panel'"'"'s Wi-Fi and Ethernet'
+  'bluez: the panel'"'"'s Bluetooth'
+  'nvidia-utils: NVML, for the GPU dials of the system monitor'
+)
+makedepends=(
+  'cargo'              # the build
+  'clang'              # the linker (.cargo/config.toml) and libclang for the -sys crates' bindgen
+  'mold'               # the link
+  'shaderc'            # glslc; prebuilt SPIR-V is used without it
+  'git'
+)
+
+source=("skarn::git+file://$(realpath "${startdir:-$PWD}/../..")")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd skarn
+  printf '%s.r%s.g%s' \
+    "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" \
+    "$(git rev-list --count HEAD)" \
+    "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd skarn
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd skarn
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # makepkg's RUSTFLAGS replace .cargo/config.toml's (Cargo does not merge them): the CPU target is
+  # makepkg.conf's choice, the mold link is added back.
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
+  make build PREFIX=/usr LIBEXECDIR=/usr/lib CARGO_TARGET_DIR=target CARGO="cargo --frozen"
+}
+
+package() {
+  cd skarn
+  export RUSTUP_TOOLCHAIN=stable
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
+  make install DESTDIR="$pkgdir" PREFIX=/usr LIBEXECDIR=/usr/lib PAMDIR=/etc/pam.d \
+    CARGO_TARGET_DIR=target CARGO="cargo --frozen"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/skarn/README.md"
+  install -Dm644 config.example.toml "$pkgdir/usr/share/doc/skarn/config.example.toml"
+}

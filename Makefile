@@ -69,7 +69,10 @@ install: build
 	install -Dm644 data/skarn.portal               $(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/skarn.portal
 	install -Dm644 data/skarn-portals.conf         $(DESTDIR)$(DATADIR)/xdg-desktop-portal/skarn-portals.conf
 	install -Dm644 data/skarn.desktop              $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop
-	install -Dm644 data/skarn-file-chooser.desktop $(DESTDIR)$(DATADIR)/applications/skarn-file-chooser.desktop
+	# The file chooser is not on PATH: its entry (for its app id's icon and name) runs it where
+	# it is.
+	sed 's|^Exec=.*|Exec=$(SKARN_LIBEXECDIR)/skarn-file-chooser|' data/skarn-file-chooser.desktop | \
+		install -Dm644 /dev/stdin $(DESTDIR)$(DATADIR)/applications/skarn-file-chooser.desktop
 	install -Dm644 data/skarn-settings.desktop     $(DESTDIR)$(DATADIR)/applications/skarn-settings.desktop
 	install -Dm644 data/skarn-settings.svg         $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/skarn-settings.svg
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Skarn: a KMS/DRM-only Wayland compositor with a custom Vulkan renderer, built on Smithay."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 # No `backend_vulkan`: the renderer has its own ash instance and device (src/render/device.rs).

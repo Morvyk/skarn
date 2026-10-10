@@ -1,0 +1,6 @@
+# makepkg's work: the clone, the build tree, the staged package and the result.
+/skarn/
+/src/
+/pkg/
+*.pkg.tar.*
+*.log

@@ -3,7 +3,7 @@ name = "skarn-panel-proto"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "The private protocol between Skarn and its panel helpers (skarn-panel-helper, skarn-auth)"
 

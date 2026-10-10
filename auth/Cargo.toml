@@ -3,7 +3,7 @@ name = "skarn-auth"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Skarn's authentication helper: PAM for the native lock screen, and the polkit agent"
 

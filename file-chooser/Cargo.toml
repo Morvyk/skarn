@@ -3,7 +3,7 @@ name = "skarn-file-chooser"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "File chooser dialog for xdg-desktop-portal-skarn (iced)."
 

@@ -3,7 +3,7 @@ name = "skarn-e2e"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Skarn's headless end-to-end harness: the real binary, real clients, private everything"
 
