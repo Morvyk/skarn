@@ -95,6 +95,17 @@ The documents:
 
 ## Building
 
+**Arch Linux:** `packaging/arch/PKGBUILD` builds the committed tree in release and installs
+everything `make install` does (Skarn, the panel's helpers, skarn-auth and its PAM service, the
+portal and its file chooser, skarn-settings, the session entry for display managers):
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+Its dependencies are the libraries the programs link and load and what the defaults run (XWayland,
+xdg-desktop-portal, polkit, the panel's Nerd Font); the rest are optdepends.
+
 ```sh
 cargo build --release --workspace
 ```
