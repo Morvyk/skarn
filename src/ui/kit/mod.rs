@@ -595,6 +595,9 @@ pub struct DragArea {
     /// Already cut to the scroll viewport the widget is in.
     pub rect: Rect,
     pub axis: Axis,
+    /// The points it hears are not clamped to it: a resize handle follows the pointer out of
+    /// its own few pixels ([`Frame::drag_free`]).
+    pub unclamped: bool,
 }
 
 /// A widget the keyboard can focus.
@@ -909,7 +912,31 @@ impl Frame {
                 cursor,
                 opts: HitOpts::default(),
             });
-            self.drags.push(DragArea { id, rect, axis });
+            self.drags.push(DragArea {
+                id,
+                rect,
+                axis,
+                unclamped: false,
+            });
+        }
+    }
+
+    /// [`Frame::drag`] whose points are not clamped to `rect` (they are still `rect`-local): a
+    /// resize handle, dragged far past its own few pixels.
+    pub fn drag_free(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon) {
+        if let Some(rect) = self.cut(rect) {
+            self.hits.push(Hit {
+                id,
+                rect,
+                cursor,
+                opts: HitOpts::default(),
+            });
+            self.drags.push(DragArea {
+                id,
+                rect,
+                axis: Axis::default(),
+                unclamped: true,
+            });
         }
     }
 

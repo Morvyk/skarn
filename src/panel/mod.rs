@@ -45,6 +45,7 @@ pub mod control_centre;
 pub mod power_grid;
 // The clipboard manager (CMP.12).
 pub mod clipboard;
+pub mod window_menu;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

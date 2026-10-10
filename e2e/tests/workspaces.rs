@@ -297,10 +297,7 @@ scenario! {
     /// lock` holds the session nothing moves.
     fn ws6_pointer_binds_move_and_resize() -> Result<(), Skip> {
         gate()?;
-        let s = SessionBuilder::new()
-            .bind("Super+MouseLeft", r#""move-window-interactive""#)
-            .bind("Super+MouseRight", r#""resize-window-interactive""#)
-            .start()?;
+        let s = SessionBuilder::new().start()?;
         let ipc = s.require_ipc()?;
         let client = s.solid_window_with("dragged", [255, 0, 0], &["--size", "400x300"]);
         let start = s.wait_window(|w| w.app_id == "dragged" && w.visible && w.focused);
@@ -421,13 +418,12 @@ scenario! {
 }
 
 scenario! {
-    /// WS-8 (A33): with no binds of its own (the harness adds only its per-output still binds,
-    /// and `Alt+F4`: no default closes a window), Skarn's defaults work: `Super+3` shows
-    /// workspace 3, `Super+Shift+2` moves the focused window to 2 and follows it, and
-    /// `Super+Shift+E` exits Skarn.
+    /// WS-8 (A33): with no binds of its own (the harness adds only its per-output still binds),
+    /// Skarn's defaults work: `Super+3` shows workspace 3, `Super+Shift+2` moves the focused
+    /// window to 2 and follows it, `Alt+F4` closes it and `Super+Shift+E` exits Skarn.
     fn ws8_default_binds() -> Result<(), Skip> {
         gate()?;
-        let s = SessionBuilder::new().bind("Alt+F4", r#""close-window""#).start()?;
+        let s = SessionBuilder::new().start()?;
         s.require_ipc()?;
         let _window = s.solid_window("defaults", [0, 255, 0]);
         s.wait_window(|w| w.app_id == "defaults" && w.visible && w.focused);

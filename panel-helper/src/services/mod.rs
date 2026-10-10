@@ -304,7 +304,9 @@ impl Notice {
 /// The service a request is for.
 pub fn route(req: &Req) -> Service {
     match req {
-        Req::DbusActivate { .. } | Req::SetFavourite { .. } | Req::Launched { .. } => Service::Apps,
+        Req::DbusActivate { .. } | Req::SetFavourite { .. } | Req::Launched { .. } | Req::SetLauncherSize { .. } => {
+            Service::Apps
+        }
         Req::TrayActivate { .. }
         | Req::TrayScroll { .. }
         | Req::MenuOpen { .. }

@@ -477,6 +477,12 @@ pub enum Req {
     Brightness {
         change: BrightnessChange,
     },
+    /// Appended with the resizable launcher: the card's size to keep in `Prefs` (the apps
+    /// service), logical pixels.
+    SetLauncherSize {
+        width: u32,
+        height: u32,
+    },
 }
 
 /// A successful reply.
@@ -862,6 +868,8 @@ pub struct Prefs {
     pub dnd: bool,
     /// The chosen wallpaper's absolute path.
     pub wallpaper: Option<String>,
+    /// The launcher's card as the user last resized it, logical pixels (`None`: the default).
+    pub launcher_size: Option<(u32, u32)>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1895,6 +1903,14 @@ impl Validate for Req {
             Req::NotifDismiss { ids } => count("dismissed notifications", ids.len(), bounds::DISMISS_IDS),
             Req::SetVolume { volume, .. } => within("volume", f64::from(*volume), 0.0..=f64::from(MAX_VOLUME)),
             Req::MprisSetPosition { track, .. } => text("track id", track, bounds::STRING),
+            Req::SetLauncherSize { width, height } => {
+                let side = 1..=bounds::WALLPAPER_SIDE;
+                if side.contains(width) && side.contains(height) {
+                    Ok(())
+                } else {
+                    Err(BoundError::OutOfRange { what: "launcher size" })
+                }
+            }
             Req::Brightness { change } => match *change {
                 BrightnessChange::By(step) if step != 0 && (-100..=100).contains(&step) => Ok(()),
                 BrightnessChange::To(percent) if percent <= 100 => Ok(()),
@@ -2553,6 +2569,7 @@ pub(crate) mod samples {
             Object::Prefs(Prefs {
                 dnd: true,
                 wallpaper: Some("/w/a.png".into()),
+                launcher_size: None,
             }),
             Object::AudioNode(audio_node()),
             Object::AudioDevice(AudioDevice {
@@ -3990,6 +4007,15 @@ mod tests {
             .unwrap()[0],
             45
         );
+        assert_eq!(
+            encode(&Req::SetLauncherSize {
+                width: 880,
+                height: 620
+            })
+            .unwrap()[0],
+            46
+        );
+        assert!(Req::SetLauncherSize { width: 0, height: 620 }.validate().is_err());
         for (change, valid) in [
             (BrightnessChange::By(5), true),
             (BrightnessChange::By(-100), true),
@@ -4177,7 +4203,7 @@ mod tests {
         "030101056f72672e61",
         "0302010201740173010202a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a500010154014201010103",
         "030305016e01016e01016e02640101730101620100010100010968747470733a2f2f7801016b014c010001a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5020102696d00010180a0abfef96201",
-        "03040101082f772f612e706e67",
+        "03040101082f772f612e706e6700",
         "03052802016e01640101690000003f010103012901010746697265666f78010766697265666f78020a010001016d",
         "03060304616c73610443617264000101036f7574034f7574090001",
         "0307012800",

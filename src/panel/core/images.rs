@@ -1037,6 +1037,7 @@ mod tests {
             ToSkarn::Upsert(Object::Prefs(Prefs {
                 dnd: false,
                 wallpaper: Some(path.into()),
+                launcher_size: None,
             })),
             ToSkarn::Done { seq },
         ] {

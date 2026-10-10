@@ -147,6 +147,21 @@ pub const TASK_NEW_WINDOW: &str = "New window";
 /// The task menu's entry that kills the app's processes (`kill-window`).
 pub const TASK_FORCE_KILL: &str = "Force kill";
 
+// The window menu (a right click on a titlebar).
+pub const WINDOW_MINIMIZE: &str = "Minimize";
+pub const WINDOW_MAXIMIZE: &str = "Maximize";
+pub const WINDOW_RESTORE: &str = "Restore";
+pub const WINDOW_FULLSCREEN: &str = "Fullscreen";
+pub const WINDOW_LEAVE_FULLSCREEN: &str = "Leave fullscreen";
+pub const WINDOW_MOVE_TO_WORKSPACE: &str = "Move to workspace";
+pub const WINDOW_MOVE_TO_OUTPUT: &str = "Move to monitor";
+pub const WINDOW_CLOSE: &str = "Close";
+
+/// A row of the window menu's workspace submenu.
+pub fn window_workspace(n: u32) -> String {
+    format!("Workspace {n}")
+}
+
 /// The task menu's close entry for an app with `windows` windows: "Close window" for one,
 /// "Close all windows" for more.
 pub fn task_close(windows: usize) -> &'static str {

@@ -453,13 +453,8 @@ fn an_inhibitor_is_active_only_while_its_surface_has_the_keyboard_focus() {
     assert!(harness.state.running, "Super+Shift+E went to the client");
     assert_eq!(client.keys(), [KEY_SUPER_L - 8, KEY_SHIFT_L - 8, KEY_E - 8]);
 
-    // `toggle-shortcuts-inhibit` (bound to Super+Escape here) takes the keyboard back, and
-    // gives it back; the client never sees the chord's key.
-    let config = crate::config::parse(
-        "[general]\npanel = false\n\n[binds]\n\"Super+Escape\" = \"toggle-shortcuts-inhibit\"\n",
-    )
-    .unwrap();
-    harness.state.binds = crate::config::compile_binds(&config);
+    // `toggle-shortcuts-inhibit` (Super+Escape by default) takes the keyboard back, and gives
+    // it back; the client never sees the chord's key.
     chord(&mut harness, &[KEY_SUPER_L, KEY_ESCAPE]);
     assert!(client.sync(&mut harness));
     assert_eq!(client.inhibitor_events(), [(first_id, false)]);

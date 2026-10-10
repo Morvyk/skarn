@@ -182,9 +182,14 @@ the virtual devices and the typist never reach them.
 
 ### Launcher
 
-a tap of `Super` or the button. A card above the button (8 px from the output's left edge) with a
+a tap of `Super` or the button. A card above the button (its left edge on the button's) with a
 search field, a left pane (Favourites, All Apps and the XDG categories that have applications) and a
 grid of applications. Favourites is selected on every open.
+
+* **Resizing**: drag the card's top edge, right edge or top-right corner. It keeps its bottom-left
+  corner, never gets smaller than the size its whole pane and three columns of applications fit in
+  (628 × 501), nor larger than its output leaves it above the bar. The size is kept in the helper's
+  `prefs.json` (`launcher_size`) and used on every open after.
 
 * **Search** ranks by name prefix, word prefix, substring, generic name, keywords and comment, as you
   type. Typing always edits the field; the arrows move through the grid, `Ctrl+Tab` through the
@@ -485,9 +490,19 @@ the arrows and `Enter` or a click; the picture cross-fades in over `transition_m
 restarts. `fill` decides what a picture of another shape does: `cover`, `contain` or `stretch`. The
 lock screen shows the same picture, blurred. The picker is captured like any popup.
 
+### Window menu
+
+A right click on a window's titlebar opens its menu at the pointer: Minimize, Maximize (Restore
+while maximized), Fullscreen (Leave fullscreen), Move to workspace (1 to 9, the window's own
+marked), Move to monitor (with more than one, the window's own marked), Close and Force kill
+(disabled for a window without a pid). Applications that draw their own titlebar (GTK, libadwaita)
+open the same menu from a right click on their header bar (`xdg_toplevel.show_window_menu`). A row
+shows the key bound to its action (`Alt+F4`, `Super+F11` by default). Every row acts on the window
+the menu was opened for, through the IPC's window actions. With the panel off there is no menu.
+
 ### The lock screen
 
-the `lock` action (`"Super+L" = "lock"` in `[binds]`), the power grid, `[idle] lock_after`, `loginctl lock-session` and the
+`Super+L`, the `lock` action, the power grid, `[idle] lock_after`, `loginctl lock-session` and the
 machine going to sleep (`[lock] lock_on_sleep`) lock the session. Every output shows the blurred
 wallpaper, the time and date, and one password field; type the password and press `Enter`. It is
 checked by PAM, in skarn-auth, against the `skarn-lock` service. A wrong password says "Wrong
@@ -500,7 +515,7 @@ password" and clears the field; nothing locks you out. `Esc` clears the field.
   session, and `screen_off_after` turn the outputs off (a key turns them on, still locked); both are
   held off by idle inhibitors (a playing video). With the panel off, they do nothing. The lock alone
   is also held off while a window is fullscreen and covers its output and while a media player
-  (MPRIS) is playing, see `[idle]` below; the lock action (a bind, `skarn msg lock`) is never
+  (MPRIS) is playing, see `[idle]` below; the lock action (`Super+L`, `skarn msg lock`) is never
   held.
 * **Sleep.** Before the machine suspends, the lock is drawn first (Skarn holds logind's delay
   inhibitor for at most four seconds) and it wakes to the lock screen, with the current time.
@@ -546,6 +561,7 @@ and `[general] default_binds = true`:
 |-------|--------|-------|
 | `Super_L` (a tap of Super on its own) | `{ panel-toggle = "launcher" }` | |
 | `Super+C` | `{ panel-toggle = "clipboard" }` | |
+| `Super+L` | `"lock"` | |
 | `Super+W` | `{ panel-toggle = "wallpaper" }` | |
 | `XF86AudioRaiseVolume`, `XF86AudioLowerVolume` | `{ volume = "+5" }`, `{ volume = "-5" }` | `repeat`, `when-locked` |
 | `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` |
@@ -555,8 +571,8 @@ and `[general] default_binds = true`:
 | `XF86AudioNext`, `XF86AudioPrev` | `{ media = "next" }`, `{ media = "previous" }` | `when-locked` |
 | `XF86MonBrightnessUp`, `XF86MonBrightnessDown` | `{ brightness = "+5" }`, `{ brightness = "-5" }` | `repeat`, `when-locked` |
 
-There is no default for the lock, the control centre or the power grid: add `"Super+L" = "lock"` or
-`"Super+A" = { panel-toggle = "control-centre" }` yourself if you want them. If your `[binds]` already
+There is no default for the control centre or the power grid: add
+`"Super+A" = { panel-toggle = "control-centre" }` yourself if you want one. If your `[binds]` already
 uses `Super+C` (for something else, say), it keeps the chord until you delete it; `--check-config` says so.
 See [WORKSPACES.md](WORKSPACES.md#key-bindings) for the order a key goes through.
 
@@ -886,7 +902,7 @@ Written by the helper, directories 0700 and files 0600, each atomically, and nev
 |------|---------|
 | `$XDG_STATE_HOME/skarn/panel/notifications.json` | the notification history |
 | `$XDG_STATE_HOME/skarn/panel/favourites.json` | the launcher's favourites (or `favourites_file`) |
-| `$XDG_STATE_HOME/skarn/panel/prefs.json` | Do Not Disturb, the chosen wallpaper, the port-import marker |
+| `$XDG_STATE_HOME/skarn/panel/prefs.json` | Do Not Disturb, the chosen wallpaper, the launcher's size, the port-import marker |
 | `$XDG_STATE_HOME/skarn/panel/weather-place.json`, `weather.json`, `rates.xml` | the located place, the last forecast, the exchange rates |
 | `$XDG_STATE_HOME/skarn/panel/clipboard/` | the clipboard history: **unencrypted** contents |
 | `$XDG_CACHE_HOME/skarn/panel/` | notification images and cover art |
@@ -985,7 +1001,7 @@ only the real machine shows is [S2-TTY-CHECKLIST.md](S2-TTY-CHECKLIST.md).
    --timeout 30 org.freedesktop.Notifications && arch-update --tray` (the helper claims the name they
    wait for). Remove `[lock] recovery = "qs -c skarn"`.
 2. **Binds.** Delete the rofi `"Super+Space"` bind (or the port's `qs -c skarn ipc call launcher
-   toggle`): the panel's defaults are a tap of `Super`, `Super+C` and `Super+W` and the media
+   toggle`): the panel's defaults are a tap of `Super`, `Super+C`, `Super+L` and `Super+W` and the media
    keys. Add `"Super+A" = { panel-toggle = "control-centre" }` if you want it. `Print` stays S1's.
 3. **Settings.** The port's weather place and search URL become `[panel.weather] place` (or
    `latitude` and `longitude`), `units` and `[panel.launcher] search_url`; its wallpaper folder
@@ -1032,4 +1048,4 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 | The wallpaper does not show | `[panel.wallpaper] enable = false`, the folder does not exist (the picker says so), or a wallpaper program covers it |
 | `[panel.effects]` blur is not visible | the panel is drawn over the blur: lower the alpha of `panel_background` or `panel_popup_background` (`--check-config` notes an opaque one); `[blur] enabled = false` switches blur off everywhere; see `docs/EFFECTS.md`, "Troubleshooting" |
 | A second bar is over or under the panel | a layer-shell bar of your own overlaps the native one; remove it or use `[panel] outputs` to exclude an output |
-| Media or brightness keys do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |
+| Media or brightness keys or `Super+L` do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |

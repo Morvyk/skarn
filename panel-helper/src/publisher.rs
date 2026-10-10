@@ -446,6 +446,7 @@ mod tests {
         publisher.upsert(Object::Prefs(Prefs {
             dnd: true,
             wallpaper: None,
+            launcher_size: None,
         }));
         let taken = publisher.lock().take(Instant::now()).0;
         assert_eq!(
@@ -454,7 +455,7 @@ mod tests {
                 "status Wallpapers Ready",
                 "status Apps Starting",
                 "image-gone",
-                "Upsert(Prefs(Prefs { dnd: true, wallpaper: None }))"
+                "Upsert(Prefs(Prefs { dnd: true, wallpaper: None, launcher_size: None }))"
             ]
         );
         assert_eq!(kinds(&taken)[4..], ["upsert 1@1", "done 1", "reply 7"]);

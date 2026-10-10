@@ -2,6 +2,7 @@
 "Super_L" = { panel-toggle = "launcher" }
 "Super+W" = { panel-toggle = "wallpaper" }
 "Super+C" = { panel-toggle = "clipboard" }
+"Super+L" = "lock"
 "XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
 "XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
 "XF86AudioMute" = { toggle-mute = "output", when-locked = true }

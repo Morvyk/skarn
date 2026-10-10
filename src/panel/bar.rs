@@ -392,6 +392,8 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(super::wallpaper::picker::WallpaperPicker::default()),
         // No item on the bar either: the clipboard manager (CMP.12).
         Box::new(super::clipboard::ClipboardManager::default()),
+        // Nor the window menu of a titlebar's right click.
+        Box::new(super::window_menu::WindowMenu),
     ]
 }
 

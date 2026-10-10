@@ -263,8 +263,10 @@ it was showing. `docs/WORKSPACES.md` has every rule, the reference syntax (`"+1"
 
 ## Key bindings
 
-Skarn's default set is small on purpose: leaving, the workspaces and the screenshot. Everything else
-(a terminal, closing and maximizing by key, moving windows between outputs...) is yours to add;
+Skarn's default set is small on purpose: leaving, closing and fullscreening a window, the workspaces,
+the screenshot, moving and resizing with `Super`, and a way back from an application that holds the
+keyboard. Everything else (a terminal, maximizing by key, moving windows between outputs...) is yours
+to add;
 `config.example.toml` lists the common ones commented out under its `[binds]`. With the native panel
 on (the default), a second set adds the launcher, the clipboard manager, the wallpaper picker, the
 media keys and the brightness keys: see below.
@@ -272,9 +274,13 @@ media keys and the brightness keys: see below.
 | Chord | Action |
 |-------|--------|
 | `Super+Shift+E` | exit |
+| `Alt+F4` | close the focused window |
+| `Super+F11` | toggle fullscreen |
 | `Super+1` … `Super+9` | show workspace 1 … 9 |
 | `Super+Shift+1` … `Super+Shift+9` | move the focused window to workspace 1 … 9, and follow it |
 | `Print` | the screenshot editor (frozen screen; saved to `$XDG_PICTURES_DIR/Screenshots` and copied) |
+| `Super+Escape` | take the keyboard back from an application that inhibits shortcuts (a virtual machine), or give it back |
+| `Super` + left / right drag | move / resize the window under the pointer |
 
 `Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
 
@@ -316,19 +322,18 @@ Skarn Settings, tap the key on its own while a hotkey is being recorded.
 
 **With `[general] panel = true`** these are added after the set above and before `[binds]`
 (`--check-config` notes a `[binds]` entry over one): a tap of `Super` (`Super_L`) the launcher, `Super+C` the
-clipboard manager, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,
+clipboard manager, `Super+L` lock, `Super+W` the wallpaper picker, and `XF86AudioRaiseVolume`,
 `XF86AudioLowerVolume`, `XF86MonBrightnessUp`, `XF86MonBrightnessDown` (repeating), `XF86AudioMute`,
 `XF86AudioMicMute`, `XF86AudioPlay`, `XF86AudioPause`, `XF86AudioStop`, `XF86AudioNext` and
 `XF86AudioPrev`, which work while locked. The brightness keys change a laptop screen's backlight
-through logind (nothing on a machine without one). There is no default for the lock, the control
-centre or the power grid: `"Super+L" = "lock"` and `"Super+A" = { panel-toggle = "control-centre" }`
-are yours to add. `docs/PANEL.md` has the table.
+through logind (nothing on a machine without one). There is no default for the control centre or
+the power grid: `"Super+A" = { panel-toggle = "control-centre" }` is yours to add. `docs/PANEL.md` has the table.
 
 The actions are the IPC's: `config.example.toml` lists the common ones, `docs/IPC.md` every one with
 its arguments, and `docs/WORKSPACES.md` the order a key goes through (VT switch, the lock, Skarn's
 dialogs, shortcuts inhibit, the bindings, applications' global shortcuts, the focused client). Global
 shortcuts that applications request through the portal come after the bindings, so a chord a
-default uses (`Super+1`, `Print`) is not available to them until `"none"` frees it.
+default uses (`Super+1`, `Print`, `Alt+F4`) is not available to them until `"none"` frees it.
 
 Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
 compositor once they exit, so they never become zombies; a program that cannot be started (a typo

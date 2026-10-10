@@ -1828,6 +1828,30 @@ impl XdgShellHandler for Skarn {
         self.begin_client_move(&window, start_data, serial);
     }
 
+    /// A client's header bar asks for the window menu (a right click on it): Skarn's
+    /// ([`crate::panel::window_menu`]), at the pointer, which made the click.
+    fn show_window_menu(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        _location: Point<i32, Logical>,
+    ) {
+        let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
+            return;
+        };
+        if check_grab(&seat, surface.wl_surface(), serial).is_none() {
+            return;
+        }
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
+            return;
+        };
+        let at = self.pointer.current_location();
+        if !self.panel_window_menu(&window, at) {
+            debug!("no window menu without the panel");
+        }
+    }
+
     fn resize_request(
         &mut self,
         surface: ToplevelSurface,

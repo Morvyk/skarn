@@ -1572,6 +1572,7 @@ mod tests {
         let dnd = ToSkarn::Upsert(Object::Prefs(Prefs {
             dnd: true,
             wallpaper: None,
+            launcher_size: None,
         }));
         assert!(helper.seen.contains(&dnd));
         helper.finish();

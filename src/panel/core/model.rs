@@ -656,6 +656,7 @@ mod tests {
                     7 => Staged::Upsert(Object::Prefs(Prefs {
                         dnd: step % 2 == 0,
                         wallpaper: None,
+                        launcher_size: None,
                     })),
                     8 => Staged::Remove(ObjectRef::ClipEntry(ClipId(id))),
                     9 => Staged::Remove(ObjectRef::Notification(NotifId(id as u32))),

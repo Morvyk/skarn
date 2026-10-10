@@ -306,9 +306,13 @@ pub fn drag_start(frame: &Frame, point: Point<f64, Logical>) -> Option<(&DragAre
 }
 
 /// Where `point` (card-local, anywhere) is on drag area `area`: area-local, clamped to it, so a
-/// slider dragged past its end stays at its end.
+/// slider dragged past its end stays at its end (unless the area is
+/// [`unclamped`](DragArea::unclamped)).
 pub fn drag_point(area: &DragArea, point: Point<f64, Logical>) -> Point<f64, Logical> {
     let local = point - area.rect.loc.to_f64();
+    if area.unclamped {
+        return local;
+    }
     let (w, h) = (f64::from(area.rect.size.w), f64::from(area.rect.size.h));
     (local.x.clamp(0.0, w), local.y.clamp(0.0, h)).into()
 }

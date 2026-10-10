@@ -944,7 +944,12 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
     let mut expected: BTreeMap<String, BindValue> = BTreeMap::from(
         [
             ("Super+Shift+E", BindValue::action(Action::EXIT)),
+            ("Alt+F4", BindValue::action(Action::CloseWindow { id: None })),
+            ("Super+F11", BindValue::action(Action::ToggleFullscreen {})),
             ("Print", BindValue::action(Action::Screenshot(ScreenshotAction::default()))),
+            ("Super+Escape", BindValue::action(Action::ToggleShortcutsInhibit {})),
+            ("Super+MouseLeft", BindValue::action(Action::MoveWindowInteractive {})),
+            ("Super+MouseRight", BindValue::action(Action::ResizeWindowInteractive {})),
         ]
         .map(|(chord, value)| (chord.to_owned(), value)),
     );

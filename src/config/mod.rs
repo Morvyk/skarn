@@ -2913,9 +2913,30 @@ button_hover = "#ffffff40"
         // No config at all is exactly the defaults.
         assert_eq!(compile_binds(&Config::without_panel()), defaults);
 
-        // There are no default pointer binds, and the example binds none.
-        assert!(crate::pointer_binds::compile_pointer_binds(&Config::default()).is_empty());
-        assert!(crate::pointer_binds::compile_pointer_binds(&merged_example).is_empty());
+        // The pointer binds too (contract A34): the example lists Skarn's two.
+        let pointer = |binds: Vec<crate::pointer_binds::PointerBind>| -> Vec<(String, &'static str)> {
+            let mut spelt: Vec<_> = binds
+                .into_iter()
+                .map(|bind| (bind.chord.describe(), bind.action.name()))
+                .collect();
+            spelt.sort();
+            spelt
+        };
+        let pointer_defaults = crate::pointer_binds::compile_pointer_binds(&Config::default());
+        let expected = vec![
+            ("Super+MouseLeft".to_owned(), "move-window-interactive"),
+            ("Super+MouseRight".to_owned(), "resize-window-interactive"),
+        ];
+        assert_eq!(pointer(pointer_defaults.clone()), expected);
+        assert!(pointer_defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
+        assert_eq!(
+            pointer(crate::pointer_binds::compile_pointer_binds(&example)),
+            expected,
+            "the example's table alone"
+        );
+        let merged = crate::pointer_binds::compile_pointer_binds(&merged_example);
+        assert_eq!(pointer(merged.clone()), expected);
+        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
     }
 
     #[test]
@@ -2943,7 +2964,14 @@ button_hover = "#ffffff40"
         }
         assert!(bound(&binds, "Super+0").is_none(), "the user's to add");
         assert_eq!(action("Print").name(), "screenshot");
-        assert_eq!(binds.len(), 20, "exit, nine workspaces, nine moves and the screenshot");
+        assert_eq!(action("Alt+F4"), Action::CloseWindow { id: None });
+        assert_eq!(action("Super+F11"), Action::ToggleFullscreen {});
+        assert_eq!(action("Super+Escape").name(), "toggle-shortcuts-inhibit");
+        assert_eq!(
+            binds.len(),
+            23,
+            "exit, close, fullscreen, nine workspaces, nine moves, the screenshot and the inhibitor's way out"
+        );
         // No default needs a program of its own, nor is a pointer or IPC-only action.
         assert!(binds.iter().all(|bind| bind.action.name() != "spawn"));
         assert!(binds
@@ -3008,6 +3036,7 @@ button_hover = "#ffffff40"
             ("Super_L", toggle(PanelPopupName::Launcher), false, false),
             ("Super+W", toggle(PanelPopupName::Wallpaper), false, false),
             ("Super+C", toggle(PanelPopupName::Clipboard), false, false),
+            ("Super+L", Action::Lock {}, false, false),
             ("XF86AudioRaiseVolume", volume(VolumeChange::Raise(5)), true, true),
             ("XF86AudioLowerVolume", volume(VolumeChange::Lower(5)), true, true),
             (

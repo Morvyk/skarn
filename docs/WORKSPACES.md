@@ -225,8 +225,9 @@ but moves nothing: workspaces go home when their output is next plugged in.
 
 ### The default set
 
-Skarn binds a small set: leaving, the workspaces and the screenshot. Everything else (a terminal,
-window keys, outputs, HDR, the pointer binds) is the user's to add; `config.example.toml` lists the
+Skarn binds a small set: leaving, closing and fullscreening a window, the workspaces, the
+screenshot, the shortcuts inhibitor's way out and the two pointer binds. Everything else (a
+terminal, the other window keys, outputs, HDR) is the user's to add; `config.example.toml` lists the
 common ones commented out. With the native panel on (`[general] panel = true`, the default,
 [docs/PANEL.md](PANEL.md)) a second set adds the launcher, the clipboard manager, the wallpaper
 picker, the media keys and the brightness keys, below.
@@ -234,9 +235,14 @@ picker, the media keys and the brightness keys, below.
 | Chord | Action | |
 |-------|--------|-|
 | `Super+Shift+E` | `"exit"` | leave Skarn |
+| `Alt+F4` | `"close-window"` | ask the focused window to close |
+| `Super+F11` | `"toggle-fullscreen"` | fullscreen on the window's output |
 | `Super+1` … `Super+9` | `{ focus-workspace = 1 }` … `9` | |
 | `Super+Shift+1` … `Super+Shift+9` | `{ move-window-to-workspace = 1 }` … `9` | the window goes there and the focus follows it |
 | `Print` | `"screenshot"` | the screenshot editor |
+| `Super+Escape` | `"toggle-shortcuts-inhibit"` | take the keyboard back from a virtual machine or remote desktop |
+| `Super+MouseLeft` | `"move-window-interactive"` | drag a window from anywhere in it |
+| `Super+MouseRight` | `"resize-window-interactive"` | resize it from the nearest corner |
 
 `Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
 
@@ -251,6 +257,7 @@ that overrides one. With the panel off none exists, and the actions answer `unsu
 |-------|--------|-------|-|
 | `Super_L` (a tap of Super) | `{ panel-toggle = "launcher" }` | | the launcher, above its button |
 | `Super+C` | `{ panel-toggle = "clipboard" }` | | the clipboard manager, at the pointer |
+| `Super+L` | `"lock"` | | the panel's lock screen |
 | `Super+W` | `{ panel-toggle = "wallpaper" }` | | the wallpaper picker |
 | `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` | `{ volume = "+5" }` / `{ volume = "-5" }` | `repeat`, `when-locked` | the default output's volume |
 | `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` | mute the default output |
@@ -265,7 +272,7 @@ There is no default for the control centre or the power grid (`"Super+A" = { pan
 `[binds]` keeps that chord until it is deleted.
 
 Global shortcuts that applications request through the portal come after Skarn's bindings, so a
-chord the defaults use (`Super+1`, `Print`) is not available to them; `"none"` frees it.
+chord the defaults use (`Super+1`, `Print`, `Alt+F4`) is not available to them; `"none"` frees it.
 
 ### How `[binds]` is merged over it
 
@@ -356,8 +363,7 @@ two actions, without flags:
 | `move-window-interactive` | starts the titlebar's move: the window follows the pointer once it has moved past the drag threshold (a click alone moves nothing); a maximized window is restored under the pointer |
 | `resize-window-interactive` | starts a resize from the corner of the quarter of the window the pointer is in (top-left quarter: the top and left edges, …) |
 
-There are none by default; `"Super+MouseLeft" = "move-window-interactive"` and
-`"Super+MouseRight" = "resize-window-interactive"` are the usual pair. The window is focused
+The defaults are `Super+MouseLeft` (move) and `Super+MouseRight` (resize). The window is focused
 and raised, and the application sees neither the press nor the release; the drag ends when that
 button comes up. Anything else on a pointer chord (another action, a flag, no modifier, a key
 action such as `"Super+MouseLeft" = "close-window"`) is a config error with its line and column, as

@@ -270,12 +270,14 @@ vrr = "auto"
 
 # ---------------------------------------------------------------------------
 # [binds]: key bindings. Skarn has a small default set, listed below as the table it
-# is: exit, the workspaces and the screenshot, and nothing that needs a particular
-# program (more you may want are commented out after it). This table is merged over it chord by chord:
-# an entry replaces the default of the same chord (however it is spelt:
-# "super+shift+e" is "Super+Shift+E"), "none" removes one ("Alt+F4" = "none"), and
-# every other entry is added. So list only what you add or change; the lines below
-# can all be deleted without changing anything. [general] default_binds = false
+# is: exit, closing and fullscreening a window, the workspaces, the screenshot, taking
+# the keyboard back from a virtual machine and Super+drag, and nothing that needs a
+# particular program (more you may want are commented out after it). This table is
+# merged over it chord by chord: an entry replaces the default of the same chord
+# (however it is spelt: "super+shift+e" is "Super+Shift+E"), "none" removes one
+# ("Alt+F4" = "none"), and every other entry is added. So list only what you add or
+# change; the lines below can all be deleted without changing anything.
+# [general] default_binds = false
 # starts from no defaults instead: only this table binds keys. Something must stay
 # bound to "exit": when nothing is (after the merge, or because the exit binding
 # does not parse), "Super+Shift+E" = "exit" is put back, replacing that chord's
@@ -374,6 +376,7 @@ vrr = "auto"
 #   "Super_L" = { panel-toggle = "launcher" }
 #   "Super+W" = { panel-toggle = "wallpaper" }
 #   "Super+C" = { panel-toggle = "clipboard" }
+#   "Super+L" = "lock"
 #   "XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
 #   "XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
 #   "XF86AudioMute" = { toggle-mute = "output", when-locked = true }
@@ -387,7 +390,6 @@ vrr = "auto"
 #   "XF86MonBrightnessDown" = { brightness = "-5", repeat = true, when-locked = true }
 # Other panel bindings to add yourself, for example:
 #   "Super+Space" = { panel-toggle = "launcher" }
-#   "Super+L" = "lock"
 #   "Super+A" = { panel-toggle = "control-centre" }
 #   "Super+Shift+P" = { panel-toggle = "power" }
 #
@@ -403,6 +405,8 @@ vrr = "auto"
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
+"Alt+F4" = "close-window"
+"Super+F11" = "toggle-fullscreen"
 "Super+1" = { focus-workspace = 1 }
 "Super+2" = { focus-workspace = 2 }
 "Super+3" = { focus-workspace = 3 }
@@ -422,12 +426,14 @@ vrr = "auto"
 "Super+Shift+8" = { move-window-to-workspace = 8 }
 "Super+Shift+9" = { move-window-to-workspace = 9 }
 "Print" = "screenshot"
+"Super+Escape" = "toggle-shortcuts-inhibit"
+"Super+MouseLeft" = "move-window-interactive"
+"Super+MouseRight" = "resize-window-interactive"
 # More you may want (none is bound by default):
 # "Super+Return" = { spawn = "${TERMINAL:-kitty}" }
 # "Super+Q" = "close-window"
-# "Alt+F4" = "close-window"
-# "Super+M" = "toggle-maximize"
 # "Super+F" = "toggle-fullscreen"
+# "Super+M" = "toggle-maximize"
 # "Super+N" = "minimize-window"
 # "Super+Shift+N" = "restore-window"
 # "Super+Tab" = "cycle-window"
@@ -438,11 +444,8 @@ vrr = "auto"
 # "Shift+Print" = { screenshot = "focused-output" }
 # "Alt+Print" = { screenshot = "focused-window" }
 # "Super+H" = { toggle-hdr = "*" }
-# "Super+Escape" = "toggle-shortcuts-inhibit"
 # "Super+Shift+Escape" = "stop-sharing"
 # "Super+Shift+R" = "reload-config"
-# "Super+MouseLeft" = "move-window-interactive"
-# "Super+MouseRight" = "resize-window-interactive"
 # Examples of your own:
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
@@ -461,8 +464,8 @@ vrr = "auto"
 # of getting a second titlebar on top. With a border_width above 0 they get the border
 # below too (rounded with the same corner_radius, so it follows the window's own
 # outline). Either way they can be resized by dragging an edge.
-# The titlebar is dragged to move the window (double click maximizes), the edges to
-# resize it. Maximized windows keep the titlebar and lose the border; fullscreen
+# The titlebar is dragged to move the window (double click maximizes, a right click
+# opens the window menu with the panel on), the edges to resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
 # screen sharing picker, the shortcuts dialog, the screenshot editor, the colour and
 # window pickers), the sharing indicator and the portal's file dialog take their

@@ -124,6 +124,8 @@ pub struct PointerLocked;
 
 /// The Linux input code of the left mouse button.
 const BTN_LEFT: u32 = 0x110;
+/// The right mouse button (`BTN_RIGHT`): a titlebar's window menu.
+const BTN_RIGHT: u32 = 0x111;
 
 /// Two titlebar clicks closer than this toggle maximize.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -1218,6 +1220,22 @@ impl Skarn {
         true
     }
 
+    /// A right press on a titlebar: focuses its window and opens the window menu at the pointer
+    /// ([`crate::panel::window_menu`]). Borders and buttons keep their right click to themselves.
+    fn pointer_decoration_menu(&mut self, location: Point<f64, Logical>, serial: Serial) {
+        if self.pointer.is_grabbed() {
+            return;
+        }
+        let Some((window, DecorationHit::Titlebar)) = self.decoration_under(location) else {
+            return;
+        };
+        self.last_titlebar_click = None;
+        self.focus_window(&window, serial);
+        if !self.panel_window_menu(&window, location) {
+            debug!("no window menu without the panel");
+        }
+    }
+
     /// A left release: activates the pressed titlebar button if the pointer is still on it.
     fn pointer_decoration_release(&mut self, location: Point<f64, Logical>) {
         let pressed: Vec<(Window, Button)> = self
@@ -1322,6 +1340,9 @@ impl Skarn {
             if button == BTN_LEFT && self.pointer_decoration_press(location, serial) {
                 // The decoration consumed the press; the pointer has no focus there, so the
                 // event below reaches no client but keeps Smithay's button state consistent.
+            }
+            if button == BTN_RIGHT {
+                self.pointer_decoration_menu(location, serial);
             }
         }
         let pointer = self.pointer.clone();

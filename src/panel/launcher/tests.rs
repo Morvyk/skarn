@@ -502,9 +502,11 @@ fn the_launcher_opens_above_its_button_and_launches_what_is_typed() {
     h.click("launcher");
     h.turn();
     let id = card(&h);
-    // Kickoff: at the output's left margin, 5 px above the floating bar and its 8 px gap (U4, PN-9).
+    // Kickoff: its left edge on its button's (so it keeps its corner as it is resized), 5 px
+    // above the floating bar and its 8 px gap (U4, PN-9).
     let rect = h.state.panel.host.rect(id).unwrap();
-    assert_eq!((rect.loc.x, rect.loc.y + rect.size.h), (8, 720 - 8 - 46 - 5));
+    let button = h.anchor("launcher").1.rect;
+    assert_eq!((rect.loc.x, rect.loc.y + rect.size.h), (button.loc.x, 720 - 8 - 46 - 5));
     assert_eq!((rect.size.w, rect.size.h), CARD);
     assert!(h.anchor("launcher").1.state.open, "its button shows it open");
     // The field has the keyboard; the favourite shows.
@@ -693,4 +695,69 @@ fn the_menu_toggles_a_favourite_and_a_click_in_the_card_closes_it() {
     );
     h.click("launcher:pane:favourites");
     h.anchor("launcher:app:org.example.files.desktop");
+}
+
+#[test]
+fn the_card_is_resized_from_its_corner_within_its_bounds_and_kept() {
+    let Some(mut h) = PanelHarness::new() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the launcher's resize");
+    catalogue(&mut h);
+    h.click("launcher");
+    h.turn();
+    let id = card(&h);
+    let before = h.state.panel.host.rect(id).unwrap();
+    assert_eq!((before.size.w, before.size.h), CARD);
+    let corner = |rect: crate::ui::kit::Rect| (rect.loc.x, rect.loc.y + rect.size.h);
+
+    // The top-right corner, 100 px right and 10 px up: the card grows, its bottom-left corner
+    // stays where it was.
+    let grab = (f64::from(before.loc.x + before.size.w - 8), f64::from(before.loc.y + 8));
+    h.move_to(grab);
+    h.button(MouseButton::Left, true);
+    h.move_to((grab.0 + 100.0, grab.1 - 10.0));
+    // The move is heard this turn; the anchors lay the card out again.
+    h.turn();
+    h.anchors();
+    let grown = h.state.panel.host.rect(id).unwrap();
+    assert_eq!((grown.size.w, grown.size.h), (CARD.0 + 100, CARD.1 + 10));
+    assert_eq!(corner(grown), corner(before));
+    // On release the size is kept, by the helper.
+    h.state.panel.ui.applied.clear();
+    h.button(MouseButton::Left, false);
+    assert!(
+        h.state.panel.ui.applied.iter().any(|intent| matches!(
+            intent,
+            Intent::Helper {
+                body: Req::SetLauncherSize { width, height },
+                ..
+            } if (*width, *height) == ((CARD.0 + 100) as u32, (CARD.1 + 10) as u32)
+        )),
+        "{:?}",
+        h.state.panel.ui.applied
+    );
+
+    // Dragged far down and left, it stops at the size everything fits in.
+    let grab = (f64::from(grown.loc.x + grown.size.w - 8), f64::from(grown.loc.y + 8));
+    h.move_to(grab);
+    h.button(MouseButton::Left, true);
+    h.move_to((grab.0 - 2000.0, grab.1 + 2000.0));
+    h.turn();
+    h.button(MouseButton::Left, false);
+    h.anchors();
+    let small = h.state.panel.host.rect(id).unwrap();
+    assert_eq!((small.size.w, small.size.h), MIN_CARD);
+    assert_eq!(corner(small), corner(before));
+    // Every row of the pane still shows whole at that size (an anchor is cut to its card).
+    let panes: Vec<_> = h
+        .anchors()
+        .into_iter()
+        .map(|(_, anchor)| anchor)
+        .filter(|anchor| anchor.key.starts_with("launcher:pane:"))
+        .collect();
+    assert!(panes.len() > 2, "{panes:?}");
+    for anchor in &panes {
+        assert_eq!(anchor.rect.size.h, PANE_ROW, "{} shows {:?} of {small:?}", anchor.key, anchor.rect);
+    }
 }

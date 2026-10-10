@@ -1207,7 +1207,7 @@ mod tests {
         for notification in notifications {
             stage(Staged::Upsert(Object::Notification(notification.clone())));
         }
-        stage(Staged::Upsert(Object::Prefs(Prefs { dnd, wallpaper: None })));
+        stage(Staged::Upsert(Object::Prefs(Prefs { dnd, wallpaper: None, launcher_size: None })));
         model.apply_done().expect("the batch applies");
         model
     }
@@ -1638,6 +1638,7 @@ mod tests {
             [Object::Prefs(Prefs {
                 dnd: true,
                 wallpaper: None,
+                launcher_size: None,
             })],
         );
         let mut critical = note(2, "Power", "Battery low", fixtures::UNIX_MS);

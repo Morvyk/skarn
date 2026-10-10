@@ -93,6 +93,18 @@ use crate::{
 
 /// The card (03 §6.2), before the host cuts it to the room above the bar.
 pub const CARD: (i32, i32) = (880, 620);
+/// The smallest card everything fits in: the pane with every category, and three columns of
+/// apps beside it.
+pub const MIN_CARD: (i32, i32) = (
+    PADDING + PANE_WIDTH + PANE_GAP + 3 * CELL.0 + SCROLLBAR + PADDING,
+    PADDING + ENTRY_HEIGHT + PADDING + (2 + search::Category::ALL.len() as i32) * PANE_ROW + PANE_DIVIDER + PADDING,
+);
+/// How far the card stays from its output's sides and top.
+const OUTPUT_MARGIN: i32 = 16;
+/// The gap between the card and the bar's card under it.
+const BAR_GAP: i32 = 5;
+/// The resize handles' thickness along the card's edges away from its button.
+const HANDLE: i32 = 6;
 /// The room around the card's content.
 const PADDING: i32 = 12;
 /// The left pane's width and its rows' height.
@@ -132,6 +144,9 @@ const WEB_ROW: WidgetId = widget_id("launcher/web");
 const EMPTY: WidgetId = widget_id("launcher/empty");
 const DIVIDERS: WidgetId = widget_id("launcher/dividers");
 const SCROLL_THUMB: WidgetId = widget_id("launcher/scrollbar");
+const RESIZE_TOP: WidgetId = widget_id("launcher/resize/top");
+const RESIZE_RIGHT: WidgetId = widget_id("launcher/resize/right");
+const RESIZE_CORNER: WidgetId = widget_id("launcher/resize/corner");
 
 /// The menu's rows: the favourite toggle, a separator, then the desktop actions from
 /// [`MENU_ACTIONS`] on.
@@ -301,6 +316,12 @@ pub struct State {
     /// What the popup wants done that came of no click or key (a paste's question, an answer
     /// taken, a question asked after an answer): [`PanelPopup::take_intents`].
     outbox: Vec<Intent>,
+
+    /// The card's size as the user last resized it (the helper keeps it in `Prefs`), before the
+    /// output's room cuts it.
+    size: Size<i32, Logical>,
+    /// The handle being dragged, and where on it the drag took it (handle-local).
+    resize: Option<(WidgetId, (f64, f64))>,
 }
 
 impl Default for State {
@@ -324,6 +345,8 @@ impl Default for State {
             accept: false,
             menu: None,
             outbox: Vec::new(),
+            size: CARD.into(),
+            resize: None,
         }
     }
 }
@@ -844,6 +867,16 @@ impl Component for Launcher {
         if world.changed.intersects(DomainSet::APPS | DomainSet::FAVOURITES) {
             self.state.borrow_mut().catalogue(model);
         }
+        if world.changed.intersects(DomainSet::PREFS) {
+            let mut state = self.state.borrow_mut();
+            // A drag under way is the newer word; the helper's echo of it comes after.
+            if state.resize.is_none() {
+                state.size = model
+                    .prefs()
+                    .and_then(|prefs| prefs.launcher_size)
+                    .map_or(CARD.into(), |(w, h)| (w as i32, h as i32).into());
+            }
+        }
         false
     }
 
@@ -913,7 +946,71 @@ struct LauncherPopup {
     shown: Cell<std::ops::Range<usize>>,
 }
 
+/// The room for the card on `cx`'s output: the output less its margins and the bar under the
+/// card (the floating bar's gap included), `None` for an output the panel does not know.
+fn room(cx: &Cx<'_>) -> Option<Size<i32, Logical>> {
+    let output = cx.desk.output(cx.output)?.logical.size;
+    let config = cx.config;
+    let bar = config.height as i32 + if config.floating { 2 * config.margin as i32 } else { 0 };
+    Some((output.w - 2 * OUTPUT_MARGIN, output.h - bar - BAR_GAP - OUTPUT_MARGIN).into())
+}
+
+/// The card for a wanted `size` in `room`: no smaller than [`MIN_CARD`], no larger than the room
+/// (unless that is smaller than the minimum).
+fn card_size(size: Size<i32, Logical>, room: Option<Size<i32, Logical>>) -> Size<i32, Logical> {
+    let max = room.map_or((i32::MAX, i32::MAX), |room| (room.w, room.h));
+    (
+        size.w.clamp(MIN_CARD.0, max.0.max(MIN_CARD.0)),
+        size.h.clamp(MIN_CARD.1, max.1.max(MIN_CARD.1)),
+    )
+        .into()
+}
+
 impl LauncherPopup {
+    /// A drag of resize handle `handle`. The card keeps its bottom-left corner (it is placed by
+    /// its button's left edge, above it), so a handle's point, handle-local as the last layout
+    /// placed it, says how far its edge moved since the drag took it.
+    fn resize(&self, cx: &Cx<'_>, handle: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        let mut state = self.state.borrow_mut();
+        match how {
+            PanelActivation::DragStart { x, y } => {
+                state.resize = Some((handle, (x, y)));
+                state.size = self.size.get();
+                Vec::new()
+            }
+            PanelActivation::DragMove { x, y } => {
+                let Some((handle, (grab_x, grab_y))) = state.resize else {
+                    return Vec::new();
+                };
+                let now = self.size.get();
+                let mut size = now;
+                if matches!(handle, RESIZE_RIGHT | RESIZE_CORNER) {
+                    size.w = now.w + (x - grab_x).round() as i32;
+                }
+                if matches!(handle, RESIZE_TOP | RESIZE_CORNER) {
+                    size.h = now.h - (y - grab_y).round() as i32;
+                }
+                state.size = card_size(size, room(cx));
+                Vec::new()
+            }
+            PanelActivation::DragEnd => {
+                if state.resize.take().is_none() {
+                    return Vec::new();
+                }
+                let size = card_size(state.size, room(cx));
+                state.size = size;
+                vec![Intent::Helper {
+                    body: Req::SetLauncherSize {
+                        width: size.w as u32,
+                        height: size.h as u32,
+                    },
+                    target: ReplyTarget::None,
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The geometry of its last layout.
     fn geometry(&self, state: &State) -> Geometry {
         Geometry::of(self.size.get(), state.strip().len())
@@ -1139,8 +1236,8 @@ impl PanelPopup for LauncherPopup {
         PopupId::Launcher
     }
 
-    fn size(&self, _cx: &Cx<'_>, _lcx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
-        CARD.into()
+    fn size(&self, cx: &Cx<'_>, _lcx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
+        card_size(self.state.borrow().size, room(cx))
     }
 
     fn layout(&self, cx: &Cx<'_>, size: Size<i32, Logical>, lcx: &mut LayoutCx<'_, '_>) -> Frame {
@@ -1228,10 +1325,22 @@ impl PanelPopup for LauncherPopup {
                 Align::Centre,
             );
         }
+        // The resize handles, on the edges away from the button (the card grows up and right),
+        // over everything else.
+        frame.drag_free(RESIZE_TOP, rect(0, 0, size.w, HANDLE), CursorIcon::NResize);
+        frame.drag_free(RESIZE_RIGHT, rect(size.w - HANDLE, 0, HANDLE, size.h), CursorIcon::EResize);
+        frame.drag_free(
+            RESIZE_CORNER,
+            rect(size.w - 2 * HANDLE, 0, 2 * HANDLE, 2 * HANDLE),
+            CursorIcon::NeResize,
+        );
         frame
     }
 
     fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        if matches!(widget, RESIZE_TOP | RESIZE_RIGHT | RESIZE_CORNER) {
+            return self.resize(cx, widget, how);
+        }
         let mut state = self.state.borrow_mut();
         // A click in the card while its menu is open only closes the menu (Kickoff).
         if state.menu.is_some() && matches!(how, PanelActivation::Click { .. }) {

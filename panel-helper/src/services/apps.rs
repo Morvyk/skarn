@@ -741,6 +741,25 @@ fn handle(
                 Err(failure) => reply.send(Err(failure)),
             }
         }
+        // Written at once, read-modify-write as the wallpaper's choice is, so the fields the
+        // other services keep in `prefs.json` stay as they are on disk; then `Prefs` goes out
+        // whole.
+        Req::SetLauncherSize { width, height } => {
+            let path = cx.dirs.state.join(super::prefs::FILE);
+            let publish = cx.publish.clone();
+            tokio::task::spawn_blocking(move || {
+                match super::wallpapers::update_prefs(&path, |prefs| prefs.launcher_size = Some([width, height])) {
+                    Ok(prefs) => {
+                        publish.snapshot(Domain::Prefs, [prefs.object()]);
+                        reply.send(Ok(Answer::Ok));
+                    }
+                    Err(err) => {
+                        tracing::warn!("cannot keep the launcher's size in {}: {err}", path.display());
+                        reply.send(Err(Failure::Failed(err.to_string())));
+                    }
+                }
+            });
+        }
         Req::Launched { app } => {
             // Reserved for ranking (01 §6.3.1): nothing is recorded in S2 but the count.
             *launched += 1;

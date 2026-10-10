@@ -610,12 +610,18 @@ impl Skarn {
         let anchor = button
             .and_then(|(surface, widget)| host.widget_rect(surface, widget))
             .or_else(|| bar.and_then(|bar| host.rect(bar)));
+        // The launcher is resized from its top and right edges: it keeps its left edge on its
+        // button's, so its bottom-left corner holds still while it grows.
+        let align = match id {
+            PopupId::Launcher => CrossAlign::Start,
+            _ => CrossAlign::Centre,
+        };
         let place = match anchor {
             Some(anchor) => Place::Anchored {
                 anchor,
                 edge: Edge::Above,
                 gap: 5,
-                align: CrossAlign::Centre,
+                align,
             },
             None => Place::Centred,
         };
@@ -726,6 +732,18 @@ impl Skarn {
             gap: 5,
             align: CrossAlign::Centre,
         };
+        self.panel_open_menu_at(component, owner, model, output, place);
+    }
+
+    /// Opens `model` as the menu of component `component` (owner `owner`) on `output` at `place`.
+    pub(super) fn panel_open_menu_at(
+        &mut self,
+        component: usize,
+        owner: &PopupId,
+        model: crate::ui::kit::widgets::menu::MenuModel,
+        output: &str,
+        place: Place,
+    ) {
         let now: Duration = self.clock.now().into();
         let parent = self.panel.ui.popup.as_ref().map(|open| open.id);
         let stack = MenuStack::open(&mut self.panel.host, model, place, output, parent, now);

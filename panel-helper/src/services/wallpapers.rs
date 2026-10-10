@@ -240,6 +240,9 @@ pub struct PrefsFile {
     /// The chosen wallpaper's absolute path.
     #[serde(default)]
     pub wallpaper: Option<String>,
+    /// The launcher's size as the user last resized it, `[width, height]` (the apps service's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_size: Option<[u32; 2]>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -254,6 +257,7 @@ impl PrefsFile {
         Object::Prefs(Prefs {
             dnd: self.dnd,
             wallpaper,
+            launcher_size: self.launcher_size.map(|[w, h]| (w, h)),
         })
     }
 }
@@ -1134,7 +1138,8 @@ mod tests {
             prefs.object(),
             Object::Prefs(Prefs {
                 dnd: true,
-                wallpaper: Some("/w/new.png".into())
+                wallpaper: Some("/w/new.png".into()),
+                launcher_size: None,
             })
         );
         let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1368,7 +1373,8 @@ mod tests {
             prefs_of(&seen),
             Some(Prefs {
                 dnd: false,
-                wallpaper: Some(red.path.clone())
+                wallpaper: Some(red.path.clone()),
+                launcher_size: None,
             })
         );
         let (result, _) = helper.request(Req::WallpaperSet { id: WallpaperId(1) });

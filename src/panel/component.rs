@@ -90,6 +90,8 @@ pub enum PopupId {
     PowerGrid,
     /// The clipboard manager, at the pointer (CMP.12, 03 §6.10.2).
     Clipboard,
+    /// The window menu of a titlebar, by the window's id ([`super::window_menu`]).
+    WindowMenu(String),
 }
 
 impl PopupId {
@@ -112,6 +114,8 @@ impl PopupId {
             PopupId::WallpaperPicker => PanelKind::WallpaperPicker,
             PopupId::PowerGrid => PanelKind::PowerGrid,
             PopupId::Clipboard => PanelKind::Clipboard,
+            // A context menu like a task's, and drawn as one.
+            PopupId::WindowMenu(_) => PanelKind::TaskMenu,
         }
     }
 

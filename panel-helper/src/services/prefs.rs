@@ -1,6 +1,6 @@
 //! The helper's preferences (01 §6.3.3, §7.4, contract A17): `prefs.json` and the `Prefs`
-//! singleton Skarn replicates. Two services own a field each, the notification service `dnd` and
-//! the wallpaper service `wallpaper`, and the port import's marker (`imported`, DEL.3) rides along
+//! singleton Skarn replicates. Three services own a field each, the notification service `dnd`,
+//! the wallpaper service `wallpaper` and the apps service `launcher_size`, and the port import's marker (`imported`, DEL.3) rides along
 //! untouched; a publish replaces the singleton whole, so each field's owner must publish the
 //! other's current value too. Both therefore go through one [`PrefsStore`] per file: the first
 //! service to ask loads it, every change is published whole and written (debounced) whole.
@@ -29,6 +29,9 @@ pub struct PrefsFile {
     /// The chosen wallpaper's absolute path.
     #[serde(default)]
     pub wallpaper: Option<String>,
+    /// The launcher's size as the user last resized it, `[width, height]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_size: Option<[u32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported: Option<serde_json::Value>,
 }
@@ -85,6 +88,7 @@ impl PrefsStore {
         Prefs {
             dnd: state.dnd,
             wallpaper: state.wallpaper.clone(),
+            launcher_size: state.launcher_size.map(|[w, h]| (w, h)),
         }
     }
 
@@ -96,9 +100,15 @@ impl PrefsStore {
     }
 
     /// Changes the preferences with `change`; when that changed anything, the file is written
-    /// (debounced) and the new `Prefs` published.
+    /// (debounced) and the new `Prefs` published. The fields other services write to the file
+    /// themselves (the wallpaper's choice, the launcher's size) are read back from it first, so
+    /// neither a stale copy is written back nor published.
     pub fn update(&self, publish: &Publisher, change: impl FnOnce(&mut PrefsFile)) {
         let mut state = self.lock();
+        if let Some(disk) = persist::load_json::<PrefsFile>(self.file.path()).ok() {
+            state.wallpaper = disk.wallpaper;
+            state.launcher_size = disk.launcher_size;
+        }
         let before = state.clone();
         change(&mut state);
         if *state != before {
@@ -161,6 +171,7 @@ mod tests {
                 dnd: false,
                 wallpaper: Some("/w.png".into()),
                 imported: Some(marker.clone()),
+                launcher_size: None,
             },
         )
         .unwrap();
@@ -175,7 +186,8 @@ mod tests {
             b.get(),
             Prefs {
                 dnd: true,
-                wallpaper: Some("/w.png".into())
+                wallpaper: Some("/w.png".into()),
+                launcher_size: None,
             }
         );
         drop((a, b));
@@ -183,5 +195,47 @@ mod tests {
         let saved: PrefsFile = persist::load_json(&dirs.state.join(FILE)).ok().unwrap();
         assert!(saved.dnd);
         assert_eq!(saved.imported, Some(marker));
+    }
+
+    /// The wallpaper service and the apps service write their fields to the file themselves: a
+    /// change of DND afterwards keeps what they wrote, rather than the copy loaded at start.
+    #[tokio::test]
+    async fn a_change_keeps_what_the_other_services_wrote_since() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = dirs(root.path());
+        let path = dirs.state.join(FILE);
+        persist::save_json(
+            &path,
+            &PrefsFile {
+                wallpaper: Some("/old.png".into()),
+                ..PrefsFile::default()
+            },
+        )
+        .unwrap();
+        let (persist, control) = Persist::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let publish = Publisher::start(tx);
+        let store = PrefsStore::shared(&dirs, &persist);
+        super::super::wallpapers::update_prefs(&path, |prefs| {
+            prefs.wallpaper = Some("/new.png".into());
+            prefs.launcher_size = Some([1000, 700]);
+        })
+        .unwrap();
+        store.update(&publish, |prefs| prefs.dnd = true);
+        assert_eq!(
+            store.get(),
+            Prefs {
+                dnd: true,
+                wallpaper: Some("/new.png".into()),
+                launcher_size: Some((1000, 700)),
+            }
+        );
+        drop(store);
+        control.shutdown(persist::SHUTDOWN_PATIENCE).await;
+        let saved: PrefsFile = persist::load_json(&path).ok().unwrap();
+        assert_eq!(
+            (saved.dnd, saved.wallpaper.as_deref(), saved.launcher_size),
+            (true, Some("/new.png"), Some([1000, 700]))
+        );
     }
 }

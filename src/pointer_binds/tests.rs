@@ -160,15 +160,21 @@ fn super_drag() -> Config {
 }
 
 #[test]
-fn pointer_binds_come_from_the_table_alone() {
+fn binds_merge_over_the_two_defaults_chord_by_chord() {
     let describe = |binds: Vec<PointerBind>| -> Vec<(String, &'static str, BindOrigin)> {
         binds
             .into_iter()
             .map(|bind| (bind.chord.describe(), bind.action.name(), bind.origin))
             .collect()
     };
-    // There are none by default.
-    assert!(compile_pointer_binds(&Config::default()).is_empty());
+    // Skarn's two by default; the same table written out is the config's.
+    assert_eq!(
+        describe(compile_pointer_binds(&Config::default())),
+        [
+            ("Super+MouseLeft".to_owned(), "move-window-interactive", BindOrigin::Default),
+            ("Super+MouseRight".to_owned(), "resize-window-interactive", BindOrigin::Default),
+        ]
+    );
     assert_eq!(
         describe(compile_pointer_binds(&super_drag())),
         [
@@ -252,7 +258,6 @@ fn one_window() -> Option<(Harness, App, Window)> {
 /// [`one_window`] and the client's side of the window.
 fn one_window_and_toplevel() -> Option<(Harness, App, Window, Toplevel)> {
     let mut harness = Harness::new()?;
-    harness.state.pointer_binds = compile_pointer_binds(&super_drag());
     harness.add_output("A", (1920, 1080), (0, 0));
     let mut app = harness.connect();
     let toplevel = app.window(&mut harness, 300, 200);
