@@ -379,6 +379,8 @@ impl ShellHost {
         let at = nav::drag_point(&drag.area, local);
         self.events
             .push((drag.id, drag.area.id, ShellActivation::DragMove { x: at.x, y: at.y }));
+        // Heard this turn, whether a frame follows or not.
+        self.ping();
     }
 
     /// Ends a drag early (the session locked, a dialog opened): the area hears `DragEnd`.

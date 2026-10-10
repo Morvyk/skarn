@@ -703,3 +703,54 @@ fn a_pinned_app_has_a_cell_that_starts_it_and_its_menu_unpins_it() {
     h.turn();
     assert!(h.anchors().iter().all(|(_, anchor)| anchor.key != key), "the cell is gone");
 }
+
+#[test]
+fn a_pinned_cell_is_dragged_to_another_place() {
+    use skarn_panel_proto::panel::{Domain, Object, Prefs, Req};
+    let Some(mut h) = PanelHarness::new() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("dragging a pinned app");
+    let app = |id: &str, name: &str| Object::App(crate::panel::core::model::tests_support::app(id, name));
+    h.helper.snapshot(Domain::Apps, [app("org.example.kate", "Kate"), app("org.example.files", "Files")]);
+    h.helper.snapshot(
+        Domain::Prefs,
+        [Object::Prefs(Prefs {
+            pinned: vec![AppId("org.example.kate".into()), AppId("org.example.files".into())],
+            ..Prefs::default()
+        })],
+    );
+    h.helper.done();
+    h.turn_until("the pinned apps", |state| {
+        state.panel.core.model.prefs().is_some_and(|prefs| prefs.pinned.len() == 2)
+    });
+    h.turn();
+    let (kate, files) = ("task:pin:org.example.kate", "task:pin:org.example.files");
+    let x_of = |h: &mut PanelHarness, key: &str| h.anchor_point(key).x;
+    assert!(x_of(&mut h, kate) < x_of(&mut h, files));
+
+    // Kate's cell, dragged past Files': the bar reorders, and the order is kept on release.
+    let from = h.anchor_point(kate);
+    let to = h.anchor_point(files);
+    h.move_to(from);
+    h.button(MouseButton::Left, true);
+    h.move_to((from.x + 3.0, from.y));
+    h.move_to((to.x + 4.0, to.y));
+    h.turn();
+    assert!(x_of(&mut h, files) < x_of(&mut h, kate), "the cells swapped while dragging");
+    h.state.panel.ui.applied.clear();
+    h.button(MouseButton::Left, false);
+    assert!(
+        h.state.panel.ui.applied.iter().any(|intent| matches!(
+            intent,
+            Intent::Helper { body: Req::SetPinned { apps }, .. }
+                if *apps == [AppId("org.example.files".into()), AppId("org.example.kate".into())]
+        )),
+        "{:?}",
+        h.state.panel.ui.applied
+    );
+    assert!(
+        !h.state.panel.ui.applied.iter().any(|intent| matches!(intent, Intent::Launch { .. })),
+        "a drag is no click"
+    );
+}

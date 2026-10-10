@@ -761,3 +761,38 @@ fn the_card_is_resized_from_its_corner_within_its_bounds_and_kept() {
         assert_eq!(anchor.rect.size.h, PANE_ROW, "{} shows {:?} of {small:?}", anchor.key, anchor.rect);
     }
 }
+
+#[test]
+fn the_card_follows_the_pointer_step_by_step() {
+    let Some(mut h) = PanelHarness::new() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the launcher's resize, step by step");
+    catalogue(&mut h);
+    h.click("launcher");
+    h.turn();
+    let id = card(&h);
+    let before = h.state.panel.host.rect(id).unwrap();
+    let grab = (f64::from(before.loc.x + before.size.w - 8), f64::from(before.loc.y + 8));
+    h.move_to(grab);
+    h.button(MouseButton::Left, true);
+    // Ten steps of 10 px right and 1 px up, laid out after each, as frames come.
+    for step in 1..=10 {
+        h.move_to((grab.0 + f64::from(step * 10), grab.1 - f64::from(step)));
+        h.anchors();
+        let now = h.state.panel.host.rect(id).unwrap();
+        assert_eq!(
+            (now.size.w, now.size.h),
+            (before.size.w + step * 10, before.size.h + step),
+            "after step {step}"
+        );
+        assert_eq!(now.loc.x, before.loc.x, "the left edge stays");
+        assert_eq!(now.loc.y + now.size.h, before.loc.y + before.size.h, "the bottom edge stays");
+    }
+    // And back to where it started.
+    h.move_to(grab);
+    h.anchors();
+    let back = h.state.panel.host.rect(id).unwrap();
+    assert_eq!(back.size, before.size);
+    h.button(MouseButton::Left, false);
+}

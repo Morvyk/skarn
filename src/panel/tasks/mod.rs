@@ -22,6 +22,13 @@
 //! minimised shows its icon at 60 %: the kit draws icons opaque, so a veil of the bar's colour at
 //! 40 % lies over it, lifted while the cell is highlighted.
 //!
+//! # Pinned apps
+//!
+//! The pinned apps' cells come first ([`with_pinned`]). A left press on one starts a drag: moved
+//! more than [`PIN_DRAG_THRESHOLD`] along the bar it follows the pointer through the other pinned
+//! cells (the bar reorders as it goes) and the order is kept when the button comes up
+//! (`Req::SetPinned`); a press that did not move is the cell's click.
+//!
 //! # Overflow
 //!
 //! The bar gives the cells the room it has (03 §6.1); when they do not all fit, the last slot is
@@ -81,6 +88,18 @@ use crate::{
 
 /// A task's icon.
 pub const TASK_ICON: i32 = 24;
+/// How far (logical pixels) a pinned cell is dragged before it moves rather than clicks.
+pub const PIN_DRAG_THRESHOLD: f64 = 6.0;
+
+/// A pinned app's cell dragged along the bar: its app, where the drag started and where its cell
+/// was then (bar-local x), and whether it went past the threshold.
+#[derive(Clone, Debug)]
+struct PinDrag {
+    app: skarn_panel_proto::panel::AppId,
+    origin: f64,
+    cell_x: i32,
+    moved: bool,
+}
 /// The indicator: its height, its distance from the screen's edge, the focused app's bar, the
 /// others' dot, a further window's dot and the gap between them; at most this many further
 /// windows are shown.
@@ -477,6 +496,8 @@ pub struct Tasks {
     menu_open: Option<String>,
     /// The apps pinned to the bar, in their order (the helper's `Prefs`).
     pinned: Vec<skarn_panel_proto::panel::AppId>,
+    /// A pinned cell being dragged to another place.
+    pin_drag: Option<PinDrag>,
 }
 
 impl Tasks {
@@ -568,6 +589,90 @@ impl Tasks {
     }
 }
 
+impl Tasks {
+    /// A drag of pinned cell `widget` (see the module documentation).
+    fn pin_dragged(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        let groups = self.groups(cx.desk);
+        let placed = self.placed.borrow().get(cx.output).cloned().unwrap_or_default();
+        let cell_of = |key: &str| placed.cells.iter().find(|(placed, _)| placed == key).map(|(_, r)| *r);
+        match how {
+            PanelActivation::DragStart { x, .. } => {
+                let Some(group) = groups.iter().find(|group| group.widget() == widget) else {
+                    return Vec::new();
+                };
+                let (Some(app), Some(cell)) = (group.pinned.as_ref(), cell_of(&group.key)) else {
+                    return Vec::new();
+                };
+                self.pin_drag = Some(PinDrag {
+                    app: app.id.clone(),
+                    origin: f64::from(cell.loc.x) + x,
+                    cell_x: cell.loc.x,
+                    moved: false,
+                });
+                Vec::new()
+            }
+            PanelActivation::DragMove { x, .. } => {
+                let Some(drag) = self.pin_drag.as_mut() else {
+                    return Vec::new();
+                };
+                let at = f64::from(drag.cell_x) + x;
+                if !drag.moved && (at - drag.origin).abs() < PIN_DRAG_THRESHOLD {
+                    return Vec::new();
+                }
+                drag.moved = true;
+                let app = drag.app.clone();
+                // The pinned cell under the pointer (or the nearest one) takes the dragged app.
+                let slots: Vec<(usize, Rect)> = groups
+                    .iter()
+                    .filter(|group| group.pinned.is_some())
+                    .enumerate()
+                    .filter_map(|(n, group)| Some((n, cell_of(&group.key)?)))
+                    .collect();
+                let target = slots
+                    .iter()
+                    .min_by(|(_, a), (_, b)| {
+                        let distance = |r: &Rect| (f64::from(r.loc.x) + f64::from(r.size.w) / 2.0 - at).abs();
+                        distance(a).total_cmp(&distance(b))
+                    })
+                    .map(|(n, _)| *n);
+                let pinned_now: Vec<_> = groups.iter().filter_map(|group| group.pinned.as_ref()).map(|app| app.id.clone()).collect();
+                let (Some(target), Some(from)) = (target, pinned_now.iter().position(|id| *id == app)) else {
+                    return Vec::new();
+                };
+                if target != from {
+                    let mut order = pinned_now;
+                    let moving = order.remove(from);
+                    order.insert(target, moving);
+                    // The pinned apps the catalogue does not have keep their places at the end.
+                    let rest: Vec<_> = self.pinned.iter().filter(|id| !order.contains(id)).cloned().collect();
+                    order.extend(rest);
+                    self.pinned = order;
+                }
+                Vec::new()
+            }
+            PanelActivation::DragEnd => {
+                let Some(drag) = self.pin_drag.take() else {
+                    return Vec::new();
+                };
+                if drag.moved {
+                    return vec![Intent::Helper {
+                        body: skarn_panel_proto::panel::Req::SetPinned {
+                            apps: self.pinned.clone(),
+                        },
+                        target: super::core::ReplyTarget::None,
+                    }];
+                }
+                // Pressed and let go without moving: the cell's click.
+                match groups.into_iter().find(|group| group.widget() == widget) {
+                    Some(group) => group.click(cx.desk, MouseButton::Left),
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Component for Tasks {
     fn slot(&self) -> Slot {
         Slot::Tasks
@@ -608,6 +713,10 @@ impl Component for Tasks {
                 open,
                 opts,
             );
+            if group.pinned.is_some() {
+                // A pinned cell is dragged to another place among them.
+                paint.frame.drag_only(group.widget(), *r);
+            }
             placed.cells.push((group.key.clone(), *r));
         }
         if let Some(r) = place.overflow {
@@ -660,6 +769,12 @@ impl Component for Tasks {
     fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
         if matches!(how, PanelActivation::HoverEnter | PanelActivation::HoverLeave) {
             return self.cell_hovered(cx, widget, &how);
+        }
+        if matches!(
+            how,
+            PanelActivation::DragStart { .. } | PanelActivation::DragMove { .. } | PanelActivation::DragEnd
+        ) {
+            return self.pin_dragged(cx, widget, how);
         }
         let PanelActivation::Click { button, .. } = how else {
             return Vec::new();

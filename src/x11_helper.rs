@@ -612,16 +612,9 @@ impl Skarn {
     /// configured size times the scale X clients run at, which maps back to the configured size.
     pub(crate) fn update_x11_resources(&mut self) {
         let scale = self.xwayland_scale();
-        let size = self.config.general.cursor_size.filter(|size| *size > 0).unwrap_or(24);
-        let theme = self
-            .config
-            .general
-            .cursor_theme
-            .clone()
-            .filter(|theme| !theme.is_empty())
-            .or_else(|| std::env::var("XCURSOR_THEME").ok());
+        let (theme, size) = self.xwayland_cursor();
         let mut entries = vec![
-            ("Xcursor.size".to_owned(), ((f64::from(size) * scale).round() as u32).to_string()),
+            ("Xcursor.size".to_owned(), crate::xwayland::x_cursor_size(size, scale).to_string()),
             ("Xft.dpi".to_owned(), (crate::xwayland::dpi_for_scale(scale).round() as u32).to_string()),
         ];
         if let Some(theme) = theme {

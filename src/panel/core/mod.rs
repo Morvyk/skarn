@@ -1101,18 +1101,28 @@ impl Skarn {
     // The per-turn step (01 §2.4)
     // -----------------------------------------------------------------------------------------
 
+    /// What drawing evicted and what the outputs became need a look every turn (CORE.3), and the
+    /// wallpaper bands follow the pictures and their uploads (CMP.13). What that changed is
+    /// repainted now: the host's repaints are otherwise only taken after a frame, and an idle
+    /// desktop draws none.
+    fn panel_bands_poll(&mut self) {
+        if !self.panel.enabled {
+            return;
+        }
+        self.panel_images_poll();
+        self.panel_wallpaper_poll();
+        if self.panel.host.repaints_pending() {
+            self.panel_host_flush();
+        }
+    }
+
     /// Once per main-loop turn, after everything that changes windows, focus, the lock and idle
     /// (after `idle_refresh`, before `ipc_refresh`): the helper's batches that completed this
     /// turn are applied, requests past their deadline fail, the UI is told once, and the watch
     /// set, the controls' values and everything queued go out. Returns at once when the panel
     /// is off or nothing happened: it never blocks, and does work in proportion to what changed.
     pub fn panel_refresh(&mut self) {
-        // What drawing evicted and what the outputs became need a look every turn (CORE.3).
-        if self.panel.enabled {
-            self.panel_images_poll();
-            // The wallpaper bands follow the pictures and their uploads (CMP.13).
-            self.panel_wallpaper_poll();
-        }
+        self.panel_bands_poll();
         if !self.panel.core.dirty {
             return;
         }
@@ -1163,6 +1173,9 @@ impl Skarn {
         }
         // The wallpapers' decodes, answers and fades (CORE.3).
         self.panel_wallpaper_refresh();
+        // A picture the helper sent this turn is looked at this turn: on an idle desktop there
+        // may be no other (the wallpaper at startup waited for the pointer to move).
+        self.panel_bands_poll();
         self.panel_auth_deadlines(now);
         let core = &mut self.panel.core;
         for key in core.controls.settle(now) {

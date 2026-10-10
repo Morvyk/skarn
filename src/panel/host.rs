@@ -1060,6 +1060,11 @@ impl ShellHost {
         self.frames.get(output).and_then(|frames| frames.wish)
     }
 
+    /// Whether an output is marked for a repaint that has not been taken yet.
+    pub(crate) fn repaints_pending(&self) -> bool {
+        !self.repaint.is_empty()
+    }
+
     /// The outputs to repaint since the last call.
     pub(crate) fn take_repaints(&mut self) -> BTreeSet<String> {
         std::mem::take(&mut self.repaint)

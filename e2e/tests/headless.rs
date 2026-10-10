@@ -706,6 +706,53 @@ scenario! {
         assert!(resources.contains("Xcursor.size:\t48\n"), "{resources:?}");
         assert!(resources.contains("Xcursor.theme:\tAdwaita\n"), "{resources:?}");
         assert!(resources.contains("Xft.dpi:\t144\n"), "{resources:?}");
+        // XSETTINGS, which Chromium (Steam's web pages) and GTK read, says the same size.
+        let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+        let (selection, settings) = (atom(&format!("_XSETTINGS_S{screen}")), atom("_XSETTINGS_SETTINGS"));
+        let owner = conn.get_selection_owner(selection).unwrap().reply().unwrap().owner;
+        let data = conn
+            .get_property(false, owner, settings, settings, 0, 4096)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value;
+        assert_eq!(xsettings_int(&data, "Gtk/CursorThemeSize"), Some(48));
         Ok(())
     }
+}
+
+/// The integer setting `name` of an `_XSETTINGS_SETTINGS` property (the XSETTINGS format: a byte
+/// order, a serial, a count, then each setting's type, name, serial and value).
+fn xsettings_int(data: &[u8], name: &str) -> Option<i32> {
+    let little = *data.first()? == 0;
+    let u16_at = |at: usize| -> Option<u16> {
+        let b = [*data.get(at)?, *data.get(at + 1)?];
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b = [*data.get(at)?, *data.get(at + 1)?, *data.get(at + 2)?, *data.get(at + 3)?];
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    let count = u32_at(8)?;
+    let mut at = 12;
+    let pad = |n: usize| n.div_ceil(4) * 4;
+    for _ in 0..count {
+        let kind = *data.get(at)?;
+        let length = usize::from(u16_at(at + 2)?);
+        let key = data.get(at + 4..at + 4 + length)?;
+        at += 4 + pad(length) + 4;
+        match kind {
+            0 => {
+                let value = u32_at(at)? as i32;
+                if key == name.as_bytes() {
+                    return Some(value);
+                }
+                at += 4;
+            }
+            1 => at += 4 + pad(u32_at(at)? as usize),
+            2 => at += 8,
+            _ => return None,
+        }
+    }
+    None
 }

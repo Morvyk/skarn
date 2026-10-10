@@ -320,8 +320,9 @@ pub struct State {
     /// The card's size as the user last resized it (the helper keeps it in `Prefs`), before the
     /// output's room cuts it.
     size: Size<i32, Logical>,
-    /// The handle being dragged, and where on it the drag took it (handle-local).
-    resize: Option<(WidgetId, (f64, f64))>,
+    /// The handle being dragged, where on it the drag took it (handle-local) and the card's width
+    /// then.
+    resize: Option<(WidgetId, (f64, f64), i32)>,
 }
 
 impl Default for State {
@@ -968,24 +969,29 @@ fn card_size(size: Size<i32, Logical>, room: Option<Size<i32, Logical>>) -> Size
 
 impl LauncherPopup {
     /// A drag of resize handle `handle`. The card keeps its bottom-left corner (it is placed by
-    /// its button's left edge, above it), so a handle's point, handle-local as the last layout
-    /// placed it, says how far its edge moved since the drag took it.
+    /// its button's left edge, above it). The host gives a drag's points relative to the surface
+    /// as it is now, less where the handle was when the drag started: across, the surface stays
+    /// put, so the new width is the width at the start plus how far the point moved; up, the
+    /// surface's top moves with the height, so the new height is the height now less how far the
+    /// point is from where the drag took the handle. (Adding the whole distance to the width now
+    /// counted the drag again at every move, and the card ran away.)
     fn resize(&self, cx: &Cx<'_>, handle: WidgetId, how: PanelActivation) -> Vec<Intent> {
         let mut state = self.state.borrow_mut();
         match how {
             PanelActivation::DragStart { x, y } => {
-                state.resize = Some((handle, (x, y)));
-                state.size = self.size.get();
+                let now = self.size.get();
+                state.resize = Some((handle, (x, y), now.w));
+                state.size = now;
                 Vec::new()
             }
             PanelActivation::DragMove { x, y } => {
-                let Some((handle, (grab_x, grab_y))) = state.resize else {
+                let Some((handle, (grab_x, grab_y), start_w)) = state.resize else {
                     return Vec::new();
                 };
                 let now = self.size.get();
                 let mut size = now;
                 if matches!(handle, RESIZE_RIGHT | RESIZE_CORNER) {
-                    size.w = now.w + (x - grab_x).round() as i32;
+                    size.w = start_w + (x - grab_x).round() as i32;
                 }
                 if matches!(handle, RESIZE_TOP | RESIZE_CORNER) {
                     size.h = now.h - (y - grab_y).round() as i32;

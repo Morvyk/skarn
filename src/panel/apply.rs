@@ -306,6 +306,10 @@ impl Skarn {
                 let open = ui.open_button(id);
                 let cx = ui.world.cx(&output, open);
                 let intents = ui.components[owner].activate(&cx, widget, how);
+                // A drag on the bar (a pinned cell's) changes what it shows as it goes.
+                if matches!(how, PanelActivation::DragMove { .. } | PanelActivation::DragEnd) {
+                    ui.bump(&mut self.panel.host, id);
+                }
                 self.panel_apply_intents(intents, Some((id, widget)));
             }
             Some(UiSurface::Popup) => {

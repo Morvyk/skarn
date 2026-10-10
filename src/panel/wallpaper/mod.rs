@@ -362,6 +362,47 @@ mod tests {
         assert_eq!((band.shown, band.previous, band.fade_from), (Some(B), None, None));
     }
 
+    /// The turn that brings the decoded picture moves the band on and has it repainted: on an
+    /// idle desktop (Skarn just started, nothing moving) there is no later turn to do it, and the
+    /// wallpaper waited for the pointer to move.
+    #[test]
+    fn the_turn_that_brings_the_picture_moves_the_band_on() {
+        use skarn_panel_proto::panel::{Answer, Domain, ImageId, ImageUse, Object, Prefs, Req};
+
+        use crate::{
+            input::seat_tests::Watchdog,
+            panel::testkit::{PanelHarness, OUT},
+        };
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the wallpaper's first turn");
+        h.helper.snapshot(
+            Domain::Prefs,
+            [Object::Prefs(Prefs {
+                wallpaper: Some("/w/a.png".into()),
+                ..Prefs::default()
+            })],
+        );
+        h.helper.done();
+        let req = loop {
+            if let (req, Req::WallpaperDecode { blurred: false, .. }) = h.helper_request() {
+                break req;
+            }
+        };
+        let id = ImageId([9; 16]);
+        h.helper.image(id, ImageUse::Wallpaper, 4, 4, &[0x80; 64]);
+        h.helper.reply(req, Ok(Answer::Image(id)));
+        h.turn();
+        let band = h.state.panel.ui.wallpapers.band(OUT).cloned().unwrap_or_default();
+        let key = images::key(id);
+        assert!(
+            band.waiting.map(|(waited, _)| waited) == Some(key) || band.shown == Some(key),
+            "the band heard of the picture in the turn it came: {band:?}"
+        );
+        assert!(!h.state.panel.host.repaints_pending(), "and its repaint was asked for");
+    }
+
     #[test]
     fn the_band_draws_the_helpers_picture_over_the_desktop() {
         use skarn_panel_proto::panel::{Answer, Domain, ImageId, ImageUse, Object, Prefs, Req};

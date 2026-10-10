@@ -219,7 +219,9 @@ More cells than fit end in a `…` cell whose popup holds the rest.
 
 **Pinned apps** come first, in the order they were pinned, whether they run or not. A running pinned
 app is its usual cell; one that does not run shows its desktop entry's icon, starts on a left or
-middle click, and its menu offers its actions, "New window" and "Unpin from panel". Pinning needs a
+middle click, and its menu offers its actions, "New window" and "Unpin from panel". Drag a pinned
+cell along the bar to put it elsewhere among the pinned ones (a press that does not move is a
+click). Pinning needs a
 desktop entry (an app without one has no "Pin to panel"); the list is kept in the helper's
 `prefs.json` (`pinned`).
 

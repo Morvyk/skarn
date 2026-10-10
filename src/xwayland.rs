@@ -82,6 +82,11 @@ pub const BASE_DPI: f64 = 96.0;
 /// `SKARN_XWAYLAND_DPI` overrides it, for an application that draws itself at the DPI but
 /// places its click targets as if it were 96: telling it 96 leaves its interface small but
 /// consistent. The pointer mapping does not change with it, only what X clients are told.
+/// The cursor size X clients are told, in X pixels: `size` (logical) at the scale they run at.
+pub fn x_cursor_size(size: u32, scale: f64) -> u32 {
+    (f64::from(size) * scale).round().max(1.0) as u32
+}
+
 pub fn dpi_for_scale(scale: f64) -> f64 {
     if let Some(dpi) = std::env::var("SKARN_XWAYLAND_DPI")
         .ok()
@@ -112,7 +117,7 @@ pub struct XWaylandState {
 impl XWaylandState {
     /// Applies `scale` to the client (so its pixels map to logical coordinates) and publishes
     /// the matching DPI to X clients.
-    fn apply_scale(&mut self, scale: f64, cursor: Option<(String, u32)>) {
+    fn apply_scale(&mut self, scale: f64, cursor: (Option<String>, u32)) {
         self.scale = scale;
         if let Some(data) = self.client.get_data::<smithay::xwayland::XWaylandClientData>() {
             data.compositor_state.set_client_scale(scale);
@@ -128,10 +133,15 @@ impl XWaylandState {
             ("Gdk/UnscaledDPI".to_string(), Value::Integer((dpi * 1024.0).round() as i32)),
             ("Gdk/WindowScalingFactor".to_string(), Value::Integer(1)),
         ];
-        if let Some((theme, size)) = cursor {
+        // The cursor size in X pixels, as every size an X client is told: the configured size
+        // times the scale, which the client scale maps back to the configured size. Unscaled, the
+        // clients that read it (Chromium and CEF, Steam's web pages; GTK on X11) drew a cursor two
+        // thirds the size of the one libXcursor clients draw from `Xcursor.size`.
+        let (theme, size) = cursor;
+        if let Some(theme) = theme {
             settings.push(("Gtk/CursorThemeName".to_string(), Value::String(theme)));
-            settings.push(("Gtk/CursorThemeSize".to_string(), Value::Integer(size as i32)));
         }
+        settings.push(("Gtk/CursorThemeSize".to_string(), Value::Integer(x_cursor_size(size, scale) as i32)));
         match wm.set_xsettings(settings.into_iter()) {
             Ok(()) => info!(scale, dpi, "xwayland scale applied"),
             Err(err) => warn!("cannot publish the X11 settings: {err}"),
@@ -149,15 +159,16 @@ impl Skarn {
             .unwrap_or(1.0)
     }
 
-    /// The cursor theme and size passed to X clients through XSETTINGS.
-    fn xwayland_cursor(&self) -> Option<(String, u32)> {
+    /// The cursor theme and the configured size (logical) passed to X clients through
+    /// XSETTINGS and the X resources ([`x_cursor_size`] makes it X pixels).
+    pub(crate) fn xwayland_cursor(&self) -> (Option<String>, u32) {
         let general = &self.config.general;
         let theme = general
             .cursor_theme
             .clone()
             .filter(|theme| !theme.is_empty())
-            .or_else(|| std::env::var("XCURSOR_THEME").ok())?;
-        Some((theme, general.cursor_size.unwrap_or(24)))
+            .or_else(|| std::env::var("XCURSOR_THEME").ok());
+        (theme, general.cursor_size.filter(|size| *size > 0).unwrap_or(24))
     }
 
     /// Starts XWayland. Failures are logged and leave the compositor running without X11

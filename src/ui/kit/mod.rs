@@ -925,6 +925,19 @@ impl Frame {
         }
     }
 
+    /// An unclamped drag area ([`Frame::drag_free`]) over `rect` for widget `id`, which has its
+    /// own hit already (a cell keeps its hover timing): what a press on it starts is a drag.
+    pub fn drag_only(&mut self, id: WidgetId, rect: Rect) {
+        if let Some(rect) = self.cut(rect) {
+            self.drags.push(DragArea {
+                id,
+                rect,
+                axis: Axis::Horizontal,
+                unclamped: true,
+            });
+        }
+    }
+
     /// [`Frame::drag`] whose points are not clamped to `rect` (they are still `rect`-local): a
     /// resize handle, dragged far past its own few pixels.
     pub fn drag_free(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon) {
