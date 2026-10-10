@@ -231,7 +231,7 @@ impl<E: RenderElement<VulkanRenderer>> ColorManaged<E> {
             rect: Rectangle::new(clip.rect.loc - offset, clip.rect.size),
             radii: clip.radii,
         }));
-        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions, None);
         // Leave the frame in the default state for anything drawn without a wrapper.
         if self.source != ImageDescription::SDR_SRGB {
             frame.set_source_color(ImageDescription::SDR_SRGB);
@@ -249,10 +249,11 @@ impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorMa
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         frame.set_source_color(self.source);
         frame.set_corner_clip(self.corner);
-        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions, cache);
         // Leave the frame in the default state for anything drawn without a wrapper.
         if self.source != ImageDescription::SDR_SRGB {
             frame.set_source_color(ImageDescription::SDR_SRGB);
@@ -429,6 +430,7 @@ impl RenderElement<VulkanRenderer> for PhysicalTexture {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         if frame.context_id() != self.context_id {
             warn!("cannot draw a physical texture of another renderer");
@@ -513,6 +515,7 @@ impl RenderElement<VulkanRenderer> for ShadowElement {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         // `dst` is where the tracker placed the geometry this frame: the box goes with it.
         frame.draw_shadow(dst, damage, &self.shadow.moved(dst.loc));
@@ -1576,7 +1579,7 @@ mod tests {
         let id = Id::new();
         let state = |presentation_state| {
             let mut states = RenderElementStates { states: HashMap::new() };
-            states.states.insert(id.clone(), RenderElementState { visible_area: 1, presentation_state });
+            states.states.insert(id.clone(), RenderElementState { visible_area: 1, presentation_state, needs_capture: false });
             states
         };
         let rendering = |reason| RenderElementPresentationState::Rendering { reason };

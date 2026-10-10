@@ -52,6 +52,7 @@ fn outputs() -> Vec<Output> {
                 subpixel: Subpixel::Unknown,
                 make: String::new(),
                 model: String::new(),
+                serial_number: String::new(),
             };
             let output = Output::new(info.name.clone(), properties);
             let mode = Mode {

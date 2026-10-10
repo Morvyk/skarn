@@ -1381,6 +1381,7 @@ mod tests {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "Test".into(),
+            serial_number: String::new(),
         };
         Output::new(name.into(), properties)
     }

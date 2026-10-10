@@ -40,7 +40,6 @@ use std::{
 
 use skarn_ipc::{action::Toggle, ActionReply, ErrorBody};
 use smithay::{
-    delegate_idle_inhibit, delegate_idle_notify,
     desktop::{find_popup_root_surface, layer_map_for_output, Window, WindowSurfaceType},
     output::Output,
     reexports::{
@@ -416,8 +415,8 @@ impl IdleInhibitHandler for Skarn {
     }
 }
 
-delegate_idle_notify!(Skarn);
-delegate_idle_inhibit!(Skarn);
+crate::dispatch::delegate_idle_notify!(Skarn);
+crate::dispatch::delegate_idle_inhibit!(Skarn);
 
 #[cfg(test)]
 mod tests;

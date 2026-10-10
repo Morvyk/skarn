@@ -58,7 +58,6 @@ use skarn_protocols::portal::v1::server::{
 };
 use smithay::{
     backend::input::ButtonState,
-    delegate_compositor, delegate_xdg_shell,
     desktop::Window,
     input::{
         keyboard::{Keycode, Keysym, ModifiersState},
@@ -355,7 +354,7 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &ServerSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
 
 impl XdgShellHandler for TestState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -386,9 +385,11 @@ impl XdgShellHandler for TestState {
         }
     }
 }
-delegate_xdg_shell!(TestState);
+crate::dispatch::delegate_xdg_shell!(TestState);
 
 /// xdg-shell's popups need a seat handler; no seat is created.
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
+
 impl SeatHandler for TestState {
     type KeyboardFocus = ServerSurface;
     type PointerFocus = ServerSurface;
@@ -460,6 +461,7 @@ impl Harness {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "Test".into(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.into(), physical);
         let mode = OutputMode {

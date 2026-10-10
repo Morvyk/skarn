@@ -27,7 +27,6 @@ use rustix::{
     pipe::{pipe_with, PipeFlags},
 };
 use smithay::{
-    delegate_compositor, delegate_seat,
     input::{keyboard::XkbConfig, Seat, SeatHandler, SeatState},
     reexports::{
         calloop::{EventLoop, LoopHandle},
@@ -38,7 +37,7 @@ use smithay::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         security_context::SecurityContext,
         selection::{
-            data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
+            data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
             SelectionSource,
         },
     },
@@ -347,7 +346,9 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &ServerSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
+
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
 
 impl SeatHandler for TestState {
     type KeyboardFocus = ServerSurface;
@@ -364,7 +365,7 @@ impl SeatHandler for TestState {
         set_selection_focus(&self.dh, seat, client);
     }
 }
-delegate_seat!(TestState);
+crate::dispatch::delegate_seat!(TestState);
 
 impl SelectionHandler for TestState {
     type SelectionUserData = SkarnSelection;
@@ -461,28 +462,28 @@ impl persist::PersistHost for TestState {
 }
 
 impl DataDeviceHandler for TestState {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device
     }
 }
-impl ClientDndGrabHandler for TestState {}
-impl ServerDndGrabHandler for TestState {}
+impl WaylandDndGrabHandler for TestState {}
+impl smithay::input::dnd::DndGrabHandler for TestState {}
 
 impl PrimarySelectionHandler for TestState {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        self.selection.primary()
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        self.selection.primary_mut()
     }
 }
 
 impl ExtDataControlHandler for TestState {
-    fn data_control_state(&self) -> &ExtDataControlState {
-        &self.selection.ext_control
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.selection.ext_control
     }
 }
 
 impl WlrDataControlHandler for TestState {
-    fn data_control_state(&self) -> &WlrDataControlState {
-        &self.selection.wlr_control
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.selection.wlr_control
     }
 }
 delegate_selections!(TestState);
@@ -1972,21 +1973,3 @@ fn types_still_read_and_empty_ones_are_left_out() {
     assert!(empty.selection().is_none());
 }
 
-#[test]
-fn the_size_of_an_incr_announcement_is_taken_off_a_big_x_transfer() {
-    let big = vec![b'x'; 100 << 10];
-    let mut with_header = (big.len() as u32).to_ne_bytes().to_vec();
-    with_header.extend_from_slice(&big);
-    assert!(strip_incr_header(with_header) == big);
-    // Without the header, or with a number that is not the length, nothing is cut.
-    assert!(strip_incr_header(big.clone()) == big);
-    let mut other = 7u32.to_ne_bytes().to_vec();
-    other.extend_from_slice(&big);
-    assert!(strip_incr_header(other.clone()) == other);
-    // A small transfer never had one.
-    let mut small = 10u32.to_ne_bytes().to_vec();
-    small.extend_from_slice(b"0123456789");
-    assert_eq!(strip_incr_header(small.clone()), small);
-    assert_eq!(strip_incr_header(vec![1, 2]), [1, 2]);
-    assert!(strip_incr_header(Vec::new()).is_empty());
-}

@@ -16,7 +16,6 @@
 use std::{collections::HashMap, os::unix::net::UnixStream};
 
 use smithay::{
-    delegate_compositor, delegate_output,
     output::{Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::{
         backend::{ClientData, GlobalId},
@@ -197,14 +196,14 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &WlSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
 
 impl OutputHandler for TestState {
     fn output_bound(&mut self, output: Output, wl_output: ServerOutput) {
         self.ext.output_bound(&output.name(), &wl_output);
     }
 }
-delegate_output!(TestState);
+crate::dispatch::delegate_output!(TestState);
 
 /// The display serving [`TestState`].
 struct Harness {
@@ -240,6 +239,7 @@ impl Harness {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "Test".into(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.into(), physical);
         let global = output.create_global::<TestState>(&self.display.handle());

@@ -14,7 +14,6 @@
 use std::os::unix::net::UnixStream;
 
 use smithay::{
-    delegate_compositor, delegate_output, delegate_seat,
     input::{SeatHandler, SeatState},
     output::{Mode, PhysicalProperties, Subpixel},
     reexports::wayland_server::{
@@ -91,7 +90,9 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &ServerSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
+
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
 
 impl SeatHandler for TestState {
     type KeyboardFocus = ServerSurface;
@@ -102,14 +103,14 @@ impl SeatHandler for TestState {
         &mut self.seat_state
     }
 }
-delegate_seat!(TestState);
+crate::dispatch::delegate_seat!(TestState);
 
 impl OutputHandler for TestState {
     fn output_bound(&mut self, output: Output, wl_output: ServerOutput) {
         self.ftm.output_bound(&output.name(), &wl_output);
     }
 }
-delegate_output!(TestState);
+crate::dispatch::delegate_output!(TestState);
 
 /// The display serving [`TestState`], and its outputs "A" and "B" (globals in that order).
 struct Harness {
@@ -134,6 +135,7 @@ impl Harness {
                         subpixel: Subpixel::Unknown,
                         make: "Skarn".into(),
                         model: "Test".into(),
+                        serial_number: String::new(),
                     },
                 );
                 let mode = Mode {

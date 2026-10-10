@@ -725,6 +725,7 @@ impl Skarn {
                 subpixel: Subpixel::Unknown,
                 make: "SKN".into(),
                 model: "Headless".into(),
+                serial_number: String::new(),
             },
         );
         let global = output.create_global::<Skarn>(&self.display_handle);

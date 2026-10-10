@@ -53,7 +53,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use smithay::{
     backend::renderer::{utils::with_renderer_surface_state, Color32F},
-    delegate_session_lock,
     desktop::{find_popup_root_surface, utils::under_from_surface_tree, PopupManager, WindowSurfaceType},
     output::Output,
     reexports::{
@@ -709,7 +708,7 @@ impl Skarn {
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis();
         let pointer = self.pointer.clone();
-        pointer.unset_grab(self, serial, time);
+        pointer.unset_grab(self, serial, smithay::backend::input::InputTime::from_millis(time));
         self.interactive = None;
         self.dnd_icon = None;
         self.portal.grabs.release_all(self.clock.now().into());
@@ -1249,7 +1248,7 @@ impl SessionLockHandler for Skarn {
         self.lock.surfaces.insert(output.name(), surface);
     }
 }
-delegate_session_lock!(Skarn);
+crate::dispatch::delegate_session_lock!(Skarn);
 
 /// A lock phase set directly, for the tests of what the rest of Skarn does while the session is
 /// locked (the panel's auth glue, S2 CORE.5): no locker and no frames are needed.

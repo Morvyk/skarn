@@ -26,7 +26,6 @@
 use std::time::{Duration, Instant};
 
 use smithay::{
-    delegate_xdg_activation,
     desktop::Window,
     input::Seat,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource},
@@ -257,7 +256,7 @@ impl XdgActivationHandler for Skarn {
     }
 }
 
-delegate_xdg_activation!(Skarn);
+crate::dispatch::delegate_xdg_activation!(Skarn);
 
 #[cfg(test)]
 mod tests {

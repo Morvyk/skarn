@@ -77,7 +77,7 @@ use smithay::{
     wayland::selection::{
         data_device::{
             clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
-            set_data_device_focus, set_data_device_selection, DataDeviceHandler, DataDeviceState, DataDeviceUserData,
+            set_data_device_focus, set_data_device_selection, DataDeviceHandler, DataDeviceUserData,
             DataSourceUserData, SelectionRequestError,
         },
         ext_data_control::{
@@ -272,8 +272,8 @@ impl SelectionState {
     }
 
     /// The primary selection's state, for [`PrimarySelectionHandler`].
-    pub fn primary(&self) -> &PrimarySelectionState {
-        &self.primary
+    pub fn primary_mut(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary
     }
 
     /// The reads being served.
@@ -551,24 +551,6 @@ impl Writer {
     }
 }
 
-/// `bytes` read from an X selection without the size of an INCR announcement Smithay's XWM leaves at
-/// the head of a transfer that used INCR: four bytes (the owner's size, in the host's byte order)
-/// that equal the number of bytes after them, in a transfer too large to have gone in one piece.
-/// Anything else is returned as it is.
-pub fn strip_incr_header(mut bytes: Vec<u8>) -> Vec<u8> {
-    let Some(head) = bytes.first_chunk::<4>() else {
-        return bytes;
-    };
-    let announced = u32::from_ne_bytes(*head) as usize;
-    if bytes.len() - 4 > INCR_MIN && announced == bytes.len() - 4 {
-        bytes.drain(..4);
-    }
-    bytes
-}
-
-/// The smallest transfer from an X client that is taken to have used INCR.
-const INCR_MIN: usize = 64 << 10;
-
 /// The text of `bytes` read from a selection: UTF-8, with a sequence the read cut off at the
 /// limit dropped and anything else invalid replaced.
 fn paste_text(mut bytes: Vec<u8>) -> String {
@@ -661,11 +643,11 @@ impl Skarn {
         serve_owned(&self.selection.writers, &self.handle, selection, mime_type, fd);
     }
 
-    /// Reads an X selection from `read` (the XWM writes the other end) in the event loop, up to
-    /// [`MAX_OWNED_BYTES`] and [`WRITE_TIMEOUT`], then writes it to `dest` as a selection of Skarn's
-    /// own is written, without the INCR size ([`strip_incr_header`]). A transfer that fails or goes
-    /// over a limit ends `dest`, which its reader sees as the end of the data.
-    pub fn relay_read(&mut self, read: OwnedFd, dest: OwnedFd, from_x11: bool) {
+    /// Reads a selection from `read` in the event loop, up to [`MAX_OWNED_BYTES`] and
+    /// [`WRITE_TIMEOUT`], then writes it to `dest` as a selection of Skarn's own is written. A
+    /// transfer that fails or goes over a limit ends `dest`, which its reader sees as the end of
+    /// the data.
+    pub fn relay_read(&mut self, read: OwnedFd, dest: OwnedFd) {
         if let Err(err) = set_nonblocking(read.as_fd()) {
             debug!("cannot relay an X selection: {err}");
             return;
@@ -704,7 +686,7 @@ impl Skarn {
                 }
                 if let Some(dest) = dest.take() {
                     let bytes = std::mem::take(&mut bytes);
-                    let data: Arc<[u8]> = Arc::from(if from_x11 { strip_incr_header(bytes) } else { bytes });
+                    let data: Arc<[u8]> = Arc::from(bytes);
                     serve_owned_bytes(&state.selection.writers, &state.handle, data, dest);
                 }
                 Ok(PostAction::Remove)
@@ -942,46 +924,39 @@ impl SelectionHandler for Skarn {
 }
 
 impl PrimarySelectionHandler for Skarn {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        self.selection.primary()
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        self.selection.primary_mut()
     }
 }
 
 impl ExtDataControlHandler for Skarn {
-    fn data_control_state(&self) -> &ExtDataControlState {
-        &self.selection.ext_control
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.selection.ext_control
     }
 }
 
 impl WlrDataControlHandler for Skarn {
-    fn data_control_state(&self) -> &WlrDataControlState {
-        &self.selection.wlr_control
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.selection.wlr_control
     }
 }
 
-/// Smithay's `delegate_data_device!`, `delegate_primary_selection!`, `delegate_ext_data_control!`
-/// and `delegate_data_control!` for `$state`, except for the devices and the sources, which go
-/// through [`SelectionHooks`] (the source a selection is, and its destruction: [`persist`]).
+/// The four selection protocols for `$state`: Smithay's managers
+/// ([`crate::dispatch::delegate_selection_managers!`]), and the devices and the sources through
+/// [`SelectionHooks`] (the source a selection is, and its destruction: [`persist`]).
 macro_rules! delegate_selections {
     ($state:ty) => {
         const _: () = {
         use $crate::selection::persist::SelectionHooks;
         use ::smithay::reexports::{wayland_protocols as wp, wayland_protocols_wlr as wlr, wayland_server as ws};
         use ::smithay::wayland::selection as sel;
-        ws::delegate_global_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
-        ws::delegate_dispatch!($state: [ws::protocol::wl_data_device_manager::WlDataDeviceManager: ()] => sel::data_device::DataDeviceState);
+        $crate::dispatch::delegate_selection_managers!($state);
         ws::delegate_dispatch!($state: [ws::protocol::wl_data_device::WlDataDevice: sel::data_device::DataDeviceUserData] => SelectionHooks);
         ws::delegate_dispatch!($state: [ws::protocol::wl_data_source::WlDataSource: sel::data_device::DataSourceUserData] => SelectionHooks);
-        ws::delegate_global_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: sel::primary_selection::PrimaryDeviceManagerGlobalData] => sel::primary_selection::PrimarySelectionState);
-        ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1: ()] => sel::primary_selection::PrimarySelectionState);
         ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1: sel::primary_selection::PrimaryDeviceUserData] => SelectionHooks);
         ws::delegate_dispatch!($state: [wp::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1: sel::primary_selection::PrimarySourceUserData] => SelectionHooks);
-        ws::delegate_global_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerGlobalData] => sel::ext_data_control::DataControlState);
-        ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1: sel::ext_data_control::ExtDataControlManagerUserData] => sel::ext_data_control::DataControlState);
         ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1: sel::ext_data_control::ExtDataControlDeviceUserData] => SelectionHooks);
         ws::delegate_dispatch!($state: [wp::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1: sel::ext_data_control::ExtDataControlSourceUserData] => SelectionHooks);
-        ws::delegate_global_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerGlobalData] => sel::wlr_data_control::DataControlState);
-        ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1: sel::wlr_data_control::DataControlManagerUserData] => sel::wlr_data_control::DataControlState);
         ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1: sel::wlr_data_control::DataControlDeviceUserData] => SelectionHooks);
         ws::delegate_dispatch!($state: [wlr::data_control::v1::server::zwlr_data_control_source_v1::ZwlrDataControlSourceV1: sel::wlr_data_control::DataControlSourceUserData] => SelectionHooks);
         };
@@ -992,7 +967,7 @@ pub(crate) use delegate_selections;
 
 delegate_selections!(Skarn);
 
-persist::device_hooks!(WlDataDevice, DataDeviceUserData, DataDeviceState, |request| match request {
+persist::device_hooks!(WlDataDevice, DataDeviceUserData, |request| match request {
     wl_data_device::Request::SetSelection { source, .. } => {
         Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
     }
@@ -1001,7 +976,6 @@ persist::device_hooks!(WlDataDevice, DataDeviceUserData, DataDeviceState, |reque
 persist::device_hooks!(
     ZwpPrimarySelectionDeviceV1,
     PrimaryDeviceUserData,
-    PrimarySelectionState,
     |request| match request {
         zwp_primary_selection_device_v1::Request::SetSelection { source, .. } => {
             Some((SelectionTarget::Primary, source.as_ref().map(Resource::id)))
@@ -1012,7 +986,6 @@ persist::device_hooks!(
 persist::device_hooks!(
     ExtDataControlDeviceV1,
     ExtDataControlDeviceUserData,
-    ExtDataControlState,
     |request| match request {
         ext_data_control_device_v1::Request::SetSelection { source } => {
             Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
@@ -1026,7 +999,6 @@ persist::device_hooks!(
 persist::device_hooks!(
     ZwlrDataControlDeviceV1,
     DataControlDeviceUserData,
-    WlrDataControlState,
     |request| match request {
         zwlr_data_control_device_v1::Request::SetSelection { source } => {
             Some((SelectionTarget::Clipboard, source.as_ref().map(Resource::id)))
@@ -1037,10 +1009,10 @@ persist::device_hooks!(
         _ => None,
     }
 );
-persist::source_hooks!(WlDataSource, DataSourceUserData, DataDeviceState);
-persist::source_hooks!(ZwpPrimarySelectionSourceV1, PrimarySourceUserData, PrimarySelectionState);
-persist::source_hooks!(ExtDataControlSourceV1, ExtDataControlSourceUserData, ExtDataControlState);
-persist::source_hooks!(ZwlrDataControlSourceV1, DataControlSourceUserData, WlrDataControlState);
+persist::source_hooks!(WlDataSource, DataSourceUserData);
+persist::source_hooks!(ZwpPrimarySelectionSourceV1, PrimarySourceUserData);
+persist::source_hooks!(ExtDataControlSourceV1, ExtDataControlSourceUserData);
+persist::source_hooks!(ZwlrDataControlSourceV1, DataControlSourceUserData);
 
 impl persist::PersistHost for Skarn {
     fn persist(&mut self) -> &mut persist::Persist {

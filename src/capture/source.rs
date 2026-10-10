@@ -380,10 +380,10 @@ mod tests {
             &mut self.toplevels
         }
     }
-    smithay::delegate_foreign_toplevel_list!(TestState);
+    crate::dispatch::delegate_foreign_toplevel_list!(TestState);
 
     impl OutputHandler for TestState {}
-    smithay::delegate_output!(TestState);
+    crate::dispatch::delegate_output!(TestState);
 
     /// Binding a `wl_output` reads the client's scale from its compositor state; nothing else of
     /// the compositor is used.
@@ -626,6 +626,7 @@ mod tests {
                 subpixel: Subpixel::Unknown,
                 make: "Skarn".into(),
                 model: "Test".into(),
+                serial_number: String::new(),
             };
             let output = Output::new(name.into(), physical);
             let mode = Mode {

@@ -1087,9 +1087,9 @@ mod tests {
     /// A dma-buf over a memfd: enough for everything but the GPU.
     fn dmabuf(size: (i32, i32), fourcc: Fourcc, modifier: Modifier, planes: u32, flags: DmabufFlags) -> Dmabuf {
         let mut builder = Dmabuf::builder(size, fourcc, modifier, flags);
-        for plane in 0..planes {
+        for _ in 0..planes {
             let fd = rustix::fs::memfd_create("skarn-test-dmabuf", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-            builder.add_plane(fd, plane, 0, size.0 as u32 * 4);
+            builder.add_plane(fd, 0, size.0 as u32 * 4);
         }
         builder.build().unwrap()
     }

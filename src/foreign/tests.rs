@@ -19,7 +19,6 @@ use std::{
 };
 
 use smithay::{
-    delegate_compositor, delegate_xdg_shell,
     input::{SeatHandler, SeatState},
     reexports::wayland_server::{
         backend::{protocol::ProtocolError as ServerProtocolError, ClientData},
@@ -233,7 +232,7 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &ServerSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
 
 impl XdgShellHandler for TestState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -252,9 +251,11 @@ impl XdgShellHandler for TestState {
         self.parent_changes.push(surface.wl_surface().clone());
     }
 }
-delegate_xdg_shell!(TestState);
+crate::dispatch::delegate_xdg_shell!(TestState);
 
 /// xdg-shell's popups need a seat handler; no seat is created.
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
+
 impl SeatHandler for TestState {
     type KeyboardFocus = ServerSurface;
     type PointerFocus = ServerSurface;

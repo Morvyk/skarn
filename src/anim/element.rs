@@ -101,9 +101,10 @@ impl RenderElement<VulkanRenderer> for AnimatedElement {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         frame.set_xf(Some(self.xf));
-        let result = self.inner.draw(frame, src, dst, damage, &[]);
+        let result = self.inner.draw(frame, src, dst, damage, &[], cache);
         frame.set_xf(None);
         result
     }

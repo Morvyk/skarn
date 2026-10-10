@@ -412,7 +412,7 @@ impl Skarn {
                 button,
                 state,
                 serial,
-                time,
+                time: smithay::backend::input::InputTime::from_millis(time),
             },
         );
         pointer.frame(self);

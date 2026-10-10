@@ -34,10 +34,6 @@ use smithay::{
             ImportDma,
         },
     },
-    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_fifo, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter,
     desktop::{
         utils::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -48,7 +44,8 @@ use smithay::{
     xwayland::{X11Surface, XWaylandClientData},
     input::{
         keyboard::{KeyboardTarget, Keycode, KeysymHandle, LedState, ModifiersState, XkbConfig},
-        pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData, PointerHandle},
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
+        pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData, Focus, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::Output,
@@ -58,7 +55,7 @@ use smithay::{
         wayland_server::{
             backend::ClientId,
             protocol::{
-                wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_output::WlOutput, wl_surface::WlSurface,
+                wl_buffer::WlBuffer, wl_output::WlOutput, wl_surface::WlSurface,
             },
             Client, Display, DisplayHandle, Resource,
         },
@@ -83,7 +80,7 @@ use smithay::{
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         security_context::SecurityContextState,
-        selection::data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
+        selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
         shell::xdg::{decoration::XdgDecorationState, XdgShellState},
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::SinglePixelBufferState,
@@ -239,7 +236,7 @@ impl KeyboardTarget<Skarn> for KeyboardFocusTarget {
         key: KeysymHandle<'_>,
         state: KeyState,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) {
         match (self.x11_surface(), self.surface()) {
             (Some(x11), _) => KeyboardTarget::key(x11, seat, data, key, state, serial, time),
@@ -953,7 +950,7 @@ impl Skarn {
         let motion = smithay::input::pointer::MotionEvent {
             location,
             serial: smithay::utils::SERIAL_COUNTER.next_serial(),
-            time: self.clock.now().as_millis(),
+            time: smithay::backend::input::InputTime::from_millis(self.clock.now().as_millis()),
         };
         pointer.motion(self, under, &motion);
         pointer.frame(self);
@@ -1154,6 +1151,7 @@ pub fn update_primary_scanout_output(
             surface,
             output,
             surface_states,
+            None,
             states,
             default_primary_scanout_output_compare,
         );
@@ -1186,13 +1184,13 @@ pub fn take_presentation_feedback(
     for window in space.elements() {
         if space.outputs_for_element(window).contains(output) {
             window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
-                surface_presentation_feedback_flags_from_states(surface, states)
+                surface_presentation_feedback_flags_from_states(surface, None, states)
             });
         }
     }
     for layer in smithay::desktop::layer_map_for_output(output).layers() {
         layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
-            surface_presentation_feedback_flags_from_states(surface, states)
+            surface_presentation_feedback_flags_from_states(surface, None, states)
         });
     }
     if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
@@ -1200,7 +1198,7 @@ pub fn take_presentation_feedback(
             &surface,
             &mut feedback,
             surface_primary_scanout_output,
-            |surface, _| surface_presentation_feedback_flags_from_states(surface, states),
+            |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
         );
     }
     if let CursorImageStatus::Surface(surface) = cursor_status {
@@ -1208,7 +1206,7 @@ pub fn take_presentation_feedback(
             surface,
             &mut feedback,
             surface_primary_scanout_output,
-            |surface, _| surface_presentation_feedback_flags_from_states(surface, states),
+            |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
         );
     }
     feedback
@@ -1449,9 +1447,9 @@ impl ShmHandler for Skarn {
     }
 }
 
-delegate_compositor!(Skarn);
-delegate_shm!(Skarn);
-delegate_single_pixel_buffer!(Skarn);
+crate::dispatch::delegate_compositor!(Skarn);
+crate::dispatch::delegate_shm!(Skarn);
+crate::dispatch::delegate_single_pixel_buffer!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // dma-buf / explicit sync
@@ -1486,14 +1484,14 @@ impl DmabufHandler for Skarn {
         }
     }
 }
-delegate_dmabuf!(Skarn);
+crate::dispatch::delegate_dmabuf!(Skarn);
 
 impl DrmSyncobjHandler for Skarn {
     fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
         self.drm_syncobj_state.as_mut()
     }
 }
-delegate_drm_syncobj!(Skarn);
+crate::dispatch::delegate_drm_syncobj!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // seat / selection
@@ -1537,16 +1535,49 @@ impl SeatHandler for Skarn {
         self.backend.update_led_state(led_state);
     }
 }
-delegate_seat!(Skarn);
+crate::dispatch::delegate_seat!(Skarn);
 
 impl DataDeviceHandler for Skarn {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
     }
 }
 
-impl ClientDndGrabHandler for Skarn {
-    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+impl WaylandDndGrabHandler for Skarn {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        self.show_dnd_icon(icon);
+        let dh = self.display_handle.clone();
+        match type_ {
+            GrabType::Pointer => {
+                let Some((pointer, start_data)) = seat.get_pointer().and_then(|p| Some((p.clone(), p.grab_start_data()?)))
+                else {
+                    source.cancel();
+                    return;
+                };
+                pointer.set_grab(self, DnDGrab::new_pointer(&dh, start_data, source, seat), serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                let Some((touch, start_data)) = seat.get_touch().and_then(|t| Some((t.clone(), t.grab_start_data()?)))
+                else {
+                    source.cancel();
+                    return;
+                };
+                touch.set_grab(self, DnDGrab::new_touch(&dh, start_data, source, seat), serial);
+            }
+        }
+    }
+}
+
+impl Skarn {
+    /// Draws a drag's icon at the pointer, offset by the cursor's hotspot.
+    fn show_dnd_icon(&mut self, icon: Option<WlSurface>) {
         // No client surface is drawn over Skarn's dialogs, and the dialogs cancel the drag as
         // soon as they take the pointer back (`Skarn::ui_apply`).
         if self.ui.is_modal() {
@@ -1572,19 +1603,29 @@ impl ClientDndGrabHandler for Skarn {
         self.schedule_repaint_all();
     }
 
-    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+    fn hide_dnd_icon(&mut self) {
         self.dnd_icon = None;
         self.schedule_repaint_all();
     }
 }
 
-impl ServerDndGrabHandler for Skarn {}
+impl DndGrabHandler for Skarn {
+    fn dropped(&mut self, _target: Option<DndTarget<'_, Self>>, _validated: bool, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.hide_dnd_icon();
+    }
 
-delegate_relative_pointer!(Skarn);
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.hide_dnd_icon();
+    }
+}
+
+crate::dispatch::delegate_relative_pointer!(Skarn);
 // `wp_cursor_shape_v1` also serves tablet tools; Skarn has no tablet support, so the
 // tablet side of the handler is the default (ignored).
-impl smithay::wayland::tablet_manager::TabletSeatHandler for Skarn {}
-delegate_cursor_shape!(Skarn);
+impl smithay::input::tablet::TabletSeatHandler for Skarn {
+    type ToolFocus = WlSurface;
+}
+crate::dispatch::delegate_cursor_shape!(Skarn);
 
 impl PointerConstraintsHandler for Skarn {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
@@ -1632,7 +1673,7 @@ impl PointerConstraintsHandler for Skarn {
         }
     }
 }
-delegate_pointer_constraints!(Skarn);
+crate::dispatch::delegate_pointer_constraints!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // outputs / presentation / scaling / viewporter / fifo / commit timing
@@ -1643,11 +1684,11 @@ impl OutputHandler for Skarn {
         self.on_output_bound(&output, &wl_output);
     }
 }
-delegate_output!(Skarn);
-delegate_presentation!(Skarn);
-delegate_viewporter!(Skarn);
-delegate_fifo!(Skarn);
-delegate_commit_timing!(Skarn);
+crate::dispatch::delegate_output!(Skarn);
+crate::dispatch::delegate_presentation!(Skarn);
+crate::dispatch::delegate_viewporter!(Skarn);
+crate::dispatch::delegate_fifo!(Skarn);
+crate::dispatch::delegate_commit_timing!(Skarn);
 
 impl FractionalScaleHandler for Skarn {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
@@ -1676,7 +1717,7 @@ impl FractionalScaleHandler for Skarn {
         });
     }
 }
-delegate_fractional_scale!(Skarn);
+crate::dispatch::delegate_fractional_scale!(Skarn);
 
 impl ColorManagementHandler for Skarn {
     fn color_management_state(&mut self) -> &mut ColorManagementState {

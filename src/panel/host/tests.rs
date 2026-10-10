@@ -1848,7 +1848,7 @@ fn the_wheel_over_a_panel_surface_scrolls_it_and_reaches_no_client() {
     let (mut app, _toplevel, _window, centre, away) = client_window(&mut harness);
     let controls = open_popup(&mut harness, &source, TestSurface::Controls, away, KeyboardMode::None);
     let notch = || {
-        smithay::input::pointer::AxisFrame::new(0)
+        smithay::input::pointer::AxisFrame::new(smithay::backend::input::InputTime::from_millis(0))
             .source(AxisSource::Wheel)
             .value(Axis::Vertical, 15.0)
             .v120(Axis::Vertical, 120)

@@ -90,6 +90,7 @@ impl RenderElement<VulkanRenderer> for Beneath<'_> {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         // A rounded clip is in the list's coordinates, like the element: it moves with it.
         let offset = self.offset;
@@ -101,7 +102,7 @@ impl RenderElement<VulkanRenderer> for Beneath<'_> {
             SkarnRenderElement::Physical(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
             SkarnRenderElement::Shadow(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
             SkarnRenderElement::Backdrop(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
-            other => other.draw(frame, src, dst, damage, opaque_regions),
+            other => other.draw(frame, src, dst, damage, opaque_regions, cache),
         }
     }
 

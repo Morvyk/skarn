@@ -58,7 +58,6 @@ use smithay::{
             XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
         },
     },
-    delegate_xdg_decoration, delegate_xdg_shell,
 };
 use tracing::{debug, warn};
 
@@ -278,7 +277,7 @@ pub(crate) fn end_grab_for_hidden_window<D: SeatHandler + 'static>(
     time: u32,
 ) {
     if pointer.is_grabbed() && !modal {
-        pointer.unset_grab(data, serial, time);
+        pointer.unset_grab(data, serial, smithay::backend::input::InputTime::from_millis(time));
     }
 }
 
@@ -1994,9 +1993,7 @@ impl XdgShellHandler for Skarn {
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         if surface
-            .current_state()
-            .capabilities
-            .contains(xdg_toplevel::WmCapabilities::Maximize)
+            .with_pending_state(|state| state.capabilities.contains(xdg_toplevel::WmCapabilities::Maximize))
         {
             if let Some(window) = self.window_for_surface(surface.wl_surface()) {
                 self.maximize_window(&window);
@@ -2019,9 +2016,7 @@ impl XdgShellHandler for Skarn {
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, wl_output: Option<wl_output::WlOutput>) {
         if surface
-            .current_state()
-            .capabilities
-            .contains(xdg_toplevel::WmCapabilities::Fullscreen)
+            .with_pending_state(|state| state.capabilities.contains(xdg_toplevel::WmCapabilities::Fullscreen))
         {
             if let Some(window) = self.window_for_surface(surface.wl_surface()) {
                 self.fullscreen_window_request(&window, wl_output);
@@ -2149,7 +2144,7 @@ impl XdgShellHandler for Skarn {
         self.schedule_repaint_all();
     }
 }
-delegate_xdg_shell!(Skarn);
+crate::dispatch::delegate_xdg_shell!(Skarn);
 
 /// Skarn honours what a client asks for: a client that wants to draw its own decorations
 /// keeps them (no second titlebar on a GTK header bar), and everything else is decorated by
@@ -2193,7 +2188,7 @@ impl Skarn {
         }
     }
 }
-delegate_xdg_decoration!(Skarn);
+crate::dispatch::delegate_xdg_decoration!(Skarn);
 
 /// Shell work to do on every `wl_surface.commit`: initial configures, first placement and
 /// focus of new windows, and finishing interactive resizes.

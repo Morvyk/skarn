@@ -245,8 +245,8 @@ scenario! {
         std::fs::write(&file, &big).expect("the big text");
         let file = file.to_str().expect("a UTF-8 path");
 
-        // X to Wayland. (Smithay 0.7's XWM leaves the 4-byte size of the INCR announcement at the
-        // head of what it hands over; Skarn takes it off.)
+        // X to Wayland. (Smithay's XWM ends an INCR transfer at the first full pipe buffer of a
+        // reader that is slow to drain it; Skarn reads it whole first.)
         let mut x_owner = s.spawn(&["e2e-x11-clip", "set", "--mime", "UTF8_STRING", "--file", file]);
         x_owner.wait_json(|line| line["event"] == "set");
         let out = s.dirs().logs.join("from-x.txt");

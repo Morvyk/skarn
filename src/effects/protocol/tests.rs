@@ -15,7 +15,6 @@
 use std::os::unix::net::UnixStream;
 
 use smithay::{
-    delegate_compositor,
     reexports::wayland_server::{
         backend::ClientData, protocol::wl_surface::WlSurface as ServerSurface, Client, Display, Resource as _,
     },
@@ -77,7 +76,7 @@ impl CompositorHandler for TestState {
         self.commits.push(changed);
     }
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
 
 impl BackgroundEffectHandler for TestState {
     fn background_effect_state(&mut self) -> &mut BackgroundEffectState {

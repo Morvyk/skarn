@@ -905,7 +905,7 @@ fn keys_reach_the_focused_surface_and_are_dropped_while_the_gate_is_closed() {
 }
 
 #[test]
-fn a_gate_closing_on_held_keys_bounces_the_focus() {
+fn a_gate_closing_on_held_keys_releases_them() {
     let Some(mut harness) = compositor() else {
         return;
     };
@@ -916,11 +916,8 @@ fn a_gate_closing_on_held_keys_bounces_the_focus() {
     assert_eq!(app.peer.events_of(&mut harness, "keyboard.key"), [key(KEY_A, true)]);
 
     harness.state.on_lock_changed(true);
-    assert_eq!(
-        app.peer.events_of(&mut harness, "keyboard.")[..2],
-        ["keyboard.leave", "keyboard.enter 0"],
-        "the client treats the key as released"
-    );
+    let events = app.peer.events_of(&mut harness, "keyboard.");
+    assert!(events.contains(&key(KEY_A, false)), "the client is told the key is up: {events:?}");
     // Its release, later, is of a key it no longer holds.
     tool.key(KEY_A, false);
     tool.sync(&mut harness);
@@ -928,13 +925,13 @@ fn a_gate_closing_on_held_keys_bounces_the_focus() {
 }
 
 #[test]
-fn a_keyboard_destroyed_with_a_key_held_bounces_the_focus() {
+fn a_keyboard_destroyed_with_a_key_held_releases_it() {
     let Some(mut harness) = compositor() else {
         return;
     };
     let (mut app, _) = App::new(&mut harness);
-    // Skarn owns the clipboard, which the focused client is offered; the bounce must not take it
-    // away (02 K15).
+    // Skarn owns the clipboard, which the focused client is offered; the release must not take
+    // it away (02 K15).
     harness
         .state
         .set_compositor_clipboard(CompositorSelection::Text("kept".into()));
@@ -948,28 +945,16 @@ fn a_keyboard_destroyed_with_a_key_held_bounces_the_focus() {
     let events = app.peer.events_of(&mut harness, "");
     assert!(events.contains(&key(KEY_A, true)), "{events:?}");
 
-    // A key and its release, without a key held: no bounce.
-    tool.key(KEY_B, true);
-    tool.key(KEY_B, false);
-    tool.sync(&mut harness);
-    harness.state.synthetic_refresh();
-    assert!(!app
-        .peer
-        .events_of(&mut harness, "keyboard.")
-        .contains(&"keyboard.leave".to_string()));
-
     tool.keyboard.destroy();
     tool.sync(&mut harness);
     // The loop turn's refresh.
     harness.state.synthetic_refresh();
     let events = app.peer.events_of(&mut harness, "");
-    let focus: Vec<&String> = events
-        .iter()
-        .filter(|event| event.starts_with("keyboard.leave") || event.starts_with("keyboard.enter"))
-        .collect();
-    assert_eq!(focus, ["keyboard.leave", "keyboard.enter 0"], "{events:?}");
-    // Smithay 0.7 does not report a cleared keyboard focus to the seat handler, so the
-    // selection focus never left the client: it keeps its clipboard, unannounced.
+    assert!(events.contains(&key(KEY_A, false)), "{events:?}");
+    assert!(
+        !events.iter().any(|event| event.starts_with("keyboard.leave")),
+        "the focus stays: {events:?}"
+    );
     assert!(
         !events.contains(&"data_device.selection none".to_string()),
         "the client kept its clipboard: {events:?}"

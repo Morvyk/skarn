@@ -246,7 +246,7 @@ impl SecurityContextHandler for Skarn {
         }
     }
 }
-smithay::delegate_security_context!(Skarn);
+crate::dispatch::delegate_security_context!(Skarn);
 
 /// A security-context listener whose failures stay its own.
 ///

@@ -194,6 +194,7 @@ impl RenderElement<VulkanRenderer> for DamageInjector {
         _dst: Rectangle<i32, Physical>,
         _damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         Ok(())
     }
@@ -313,15 +314,16 @@ impl RenderElement<VulkanRenderer> for PaintElement<'_> {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         match self {
-            PaintElement::Injector(e) => e.draw(frame, src, dst, damage, opaque_regions),
-            PaintElement::Scene(e) => e.draw(frame, src, dst, damage, opaque_regions),
+            PaintElement::Injector(e) => e.draw(frame, src, dst, damage, opaque_regions, cache),
+            PaintElement::Scene(e) => e.draw(frame, src, dst, damage, opaque_regions, cache),
             // Untagged: the frame's source is sRGB SDR, which a view drawn in SDR holds.
             PaintElement::Texture(e) => {
-                RenderElement::<VulkanRenderer>::draw(*e, frame, src, dst, damage, opaque_regions)
+                RenderElement::<VulkanRenderer>::draw(*e, frame, src, dst, damage, opaque_regions, cache)
             }
-            PaintElement::Beneath(e) => e.draw(frame, src, dst, damage, opaque_regions),
+            PaintElement::Beneath(e) => e.draw(frame, src, dst, damage, opaque_regions, cache),
         }
     }
 

@@ -801,7 +801,7 @@ impl Skarn {
             .map(|(_, name)| name.to_owned())
             .collect();
             devices.push(InputDevice {
-                name: device.name().to_owned(),
+                name: device.name().into_owned(),
                 sysname,
                 vendor: device.id_vendor(),
                 product: device.id_product(),
@@ -973,6 +973,10 @@ fn x11_info(window: &Window) -> Option<X11Info> {
         instance: surface.instance(),
         window_type: surface.window_type().map(|kind| {
             match kind {
+                WmWindowType::Combo => "combo",
+                WmWindowType::Desktop => "desktop",
+                WmWindowType::Dnd => "dnd",
+                WmWindowType::Dock => "dock",
                 WmWindowType::DropdownMenu => "dropdown-menu",
                 WmWindowType::Dialog => "dialog",
                 WmWindowType::Menu => "menu",

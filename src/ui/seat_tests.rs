@@ -20,29 +20,26 @@ use std::os::unix::net::UnixStream;
 use skarn_protocols::portal::v1::server::skarn_shortcut_v1::SkarnShortcutV1;
 use smithay::{
     backend::input::{ButtonState, KeyState},
-    delegate_compositor, delegate_data_device, delegate_seat,
     input::{
         keyboard::{
             FilterResult, GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardHandle, KeyboardInnerHandle,
             Keycode, ModifiersState, XkbConfig,
         },
         pointer::{
-            AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
             GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab, PointerHandle,
             PointerInnerHandle, RelativeMotionEvent,
         },
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         Seat, SeatHandler, SeatState,
     },
-    reexports::wayland_server::{
-        protocol::{wl_data_source::WlDataSource as ServerSource, wl_surface::WlSurface as ServerSurface},
-        Client, Display,
-    },
+    reexports::wayland_server::{protocol::wl_surface::WlSurface as ServerSurface, Client, Display, DisplayHandle},
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         selection::{
-            data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
+            data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
             SelectionHandler,
         },
     },
@@ -92,13 +89,16 @@ const CONTROL_MASK: u32 = 4;
 
 /// A compositor with surfaces, a seat and data devices.
 struct TestState {
+    dh: DisplayHandle,
     compositor: CompositorState,
     seat_state: SeatState<TestState>,
     data_device: DataDeviceState,
     /// How many drags clients started.
     drags: usize,
-    /// How every drag ended: whether its data went to the window under it.
+    /// How every drop ended: whether its data went to the window under it.
     drops: Vec<bool>,
+    /// How many drags were cancelled without a drop.
+    cancels: usize,
 }
 
 impl CompositorHandler for TestState {
@@ -115,7 +115,9 @@ impl CompositorHandler for TestState {
 
     fn commit(&mut self, _surface: &ServerSurface) {}
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
+
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
 
 impl SeatHandler for TestState {
     type KeyboardFocus = ServerSurface;
@@ -126,30 +128,45 @@ impl SeatHandler for TestState {
         &mut self.seat_state
     }
 }
-delegate_seat!(TestState);
+crate::dispatch::delegate_seat!(TestState);
 
 impl SelectionHandler for TestState {
     type SelectionUserData = ();
 }
 
 impl DataDeviceHandler for TestState {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device
     }
 }
 
-impl ClientDndGrabHandler for TestState {
-    fn started(&mut self, _source: Option<ServerSource>, _icon: Option<ServerSurface>, _seat: Seat<Self>) {
+impl WaylandDndGrabHandler for TestState {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _icon: Option<ServerSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        _type: GrabType,
+    ) {
         self.drags += 1;
+        let pointer = seat.get_pointer().unwrap();
+        let start_data = pointer.grab_start_data().unwrap();
+        let grab = DnDGrab::new_pointer(&self.dh, start_data, source, seat);
+        pointer.set_grab(self, grab, serial, Focus::Keep);
     }
+}
 
-    fn dropped(&mut self, _target: Option<ServerSurface>, validated: bool, _seat: Seat<Self>) {
+impl DndGrabHandler for TestState {
+    fn dropped(&mut self, _target: Option<DndTarget<'_, Self>>, validated: bool, _seat: Seat<Self>, _location: Point<f64, Logical>) {
         self.drops.push(validated);
     }
-}
 
-impl ServerDndGrabHandler for TestState {}
-delegate_data_device!(TestState);
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.cancels += 1;
+    }
+}
+crate::dispatch::delegate_data_device!(TestState);
 
 /// Stands in for the dialogs' pointer grab (`UiPointerGrab`): the pointer moves and its buttons
 /// are counted, and no client has it.
@@ -285,7 +302,7 @@ impl KeyboardGrab<TestState> for HeldKeys {
         _state: KeyState,
         _modifiers: Option<ModifiersState>,
         _serial: Serial,
-        _time: u32,
+        _time: smithay::backend::input::InputTime,
     ) {
     }
 
@@ -330,11 +347,13 @@ impl Harness {
             .add_keyboard(XkbConfig::default(), 600, 25)
             .expect("the default keymap");
         let state = TestState {
+            dh: dh.clone(),
             compositor: CompositorState::new::<TestState>(&dh),
             seat_state,
             data_device: DataDeviceState::new::<TestState>(&dh),
             drags: 0,
             drops: Vec::new(),
+            cancels: 0,
         };
         Harness {
             display,
@@ -376,7 +395,7 @@ impl Harness {
         let event = MotionEvent {
             location: location.into(),
             serial: SERIAL_COUNTER.next_serial(),
-            time: 0,
+            time: smithay::backend::input::InputTime::from_millis(0),
         };
         let pointer = self.pointer.clone();
         pointer.motion(&mut self.state, Some((surface.clone(), origin.into())), &event);
@@ -388,7 +407,7 @@ impl Harness {
         let serial = SERIAL_COUNTER.next_serial();
         let event = ButtonEvent {
             serial,
-            time: 0,
+            time: smithay::backend::input::InputTime::from_millis(0),
             button: BTN_LEFT,
             state: ButtonState::Pressed,
         };
@@ -441,7 +460,7 @@ impl Harness {
         let suppressed = &mut self.suppressed;
         let serial = SERIAL_COUNTER.next_serial();
         let keycode = Keycode::new(keycode);
-        keyboard.input(&mut self.state, keycode, state, serial, 0, |_, mods, handle| {
+        keyboard.input(&mut self.state, keycode, state, serial, smithay::backend::input::InputTime::from_millis(0), |_, mods, handle| {
             let filter = KeyFilter {
                 binds,
                 switcher: &[],
@@ -810,7 +829,8 @@ fn a_drag_under_way_is_cancelled_not_dropped() {
     assert!(events.contains(&"source.cancelled".to_owned()), "{events:?}");
     assert!(!events.contains(&"device.drop".to_owned()), "{events:?}");
     assert!(!events.contains(&"source.dnd_drop_performed".to_owned()), "{events:?}");
-    assert_eq!(harness.state.drops, [false]);
+    assert!(harness.state.drops.is_empty());
+    assert_eq!(harness.state.cancels, 1);
     assert!(harness.pointer_held());
 }
 

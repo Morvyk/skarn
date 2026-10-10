@@ -546,7 +546,7 @@ pub fn axis_frame(time: u32, vertical: f64, horizontal: f64, v120: Option<i32>) 
     } else {
         AxisSource::Continuous
     };
-    let mut frame = AxisFrame::new(time).source(source);
+    let mut frame = AxisFrame::new(smithay::backend::input::InputTime::from_millis(time)).source(source);
     for (axis, amount) in [(Axis::Horizontal, horizontal), (Axis::Vertical, vertical)] {
         if amount == 0.0 {
             continue;

@@ -163,7 +163,7 @@ impl Skarn {
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis();
         let pointer = self.pointer.clone();
-        pointer.unset_grab(self, serial, time);
+        pointer.unset_grab(self, serial, smithay::backend::input::InputTime::from_millis(time));
         self.interactive = None;
         focus
     }

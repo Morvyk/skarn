@@ -8,7 +8,8 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 # No `backend_vulkan`: the renderer has its own ash instance and device (src/render/device.rs).
-smithay = { version = "0.7.0", default-features = false, features = [
+# Git main (after 0.7.0): `use_vrr` tests the new value, and the fixes listed in its CHANGELOG.
+smithay = { git = "https://github.com/Smithay/smithay", rev = "cf43a02acd6b5863909665c67f289f6f3478823a", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_libinput",

@@ -455,7 +455,7 @@ fn init_udev(
         .insert_source(libinput_backend, |mut event, _, state| {
             match &mut event {
                 InputEvent::DeviceAdded { device } => {
-                    info!(name = device.name(), "input device added");
+                    info!(name = %device.name(), "input device added");
                     if device.has_capability(DeviceCapability::Keyboard.into()) {
                         if let Some(led_state) = state.seat.get_keyboard().map(|keyboard| keyboard.led_state()) {
                             device.led_update(led_state.into());
@@ -471,7 +471,7 @@ fn init_udev(
                 InputEvent::DeviceRemoved { device } => {
                     state.release_binds.clear();
                     state.cancel_chord_capture("input device removed");
-                    info!(name = device.name(), "input device removed");
+                    info!(name = %device.name(), "input device removed");
                     state.backend.keyboards.retain(|keyboard| keyboard != device);
                     state.backend.pointers.retain(|pointer| pointer != device);
                     state.ipc.touch(skarn_ipc::Topic::Input);
@@ -512,7 +512,7 @@ fn init_udev(
                     if let Some(kms) = state.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
                         // Keep the connector state (avoids a modeset flicker); test failures
                         // caused by a foreign master are handled by resetting on demand.
-                        if let Err(err) = kms.drm_output_manager.activate(false) {
+                        if let Err(err) = kms.drm_output_manager.lock().activate(false) {
                             error!(%node, "failed to activate the drm device: {err}");
                             continue;
                         }

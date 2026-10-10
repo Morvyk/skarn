@@ -207,6 +207,7 @@ impl Harness {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "Test".into(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.into(), properties);
         let mode = Mode {

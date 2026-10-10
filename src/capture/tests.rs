@@ -59,7 +59,6 @@ use smithay::{
             Color32F,
         },
     },
-    delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
     input::{Seat, SeatHandler, SeatState},
     output::{Mode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
@@ -267,7 +266,7 @@ impl ShmHandler for TestState {
         &self.shm
     }
 }
-delegate_shm!(TestState);
+crate::dispatch::delegate_shm!(TestState);
 
 impl BufferHandler for TestState {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
@@ -283,7 +282,9 @@ impl DmabufHandler for TestState {
         let _ = notifier.successful::<TestState>();
     }
 }
-delegate_dmabuf!(TestState);
+crate::dispatch::delegate_dmabuf!(TestState);
+
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for TestState {}
 
 impl SeatHandler for TestState {
     type KeyboardFocus = WlSurface;
@@ -294,10 +295,10 @@ impl SeatHandler for TestState {
         &mut self.seat_state
     }
 }
-delegate_seat!(TestState);
+crate::dispatch::delegate_seat!(TestState);
 
 impl OutputHandler for TestState {}
-delegate_output!(TestState);
+crate::dispatch::delegate_output!(TestState);
 
 /// Binding a `wl_output` reads the client's scale from its compositor state; nothing else of
 /// the compositor is used.
@@ -318,7 +319,7 @@ impl ForeignToplevelListHandler for TestState {
         self.toplevels.list_state()
     }
 }
-smithay::delegate_foreign_toplevel_list!(TestState);
+crate::dispatch::delegate_foreign_toplevel_list!(TestState);
 
 /// The portal manager, for the one request that makes a capture source: the all-outputs source's.
 impl GlobalDispatch<ServerPortalManager, ()> for TestState {
@@ -434,6 +435,7 @@ impl Harness {
                 subpixel: Subpixel::Unknown,
                 make: "Skarn".into(),
                 model: "Test".into(),
+                serial_number: String::new(),
             },
         );
         let mode = Mode {
@@ -528,6 +530,7 @@ impl Harness {
                 subpixel: Subpixel::Unknown,
                 make: "Skarn".into(),
                 model: "Test".into(),
+                serial_number: String::new(),
             },
         );
         let mode = Mode {

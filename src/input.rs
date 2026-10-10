@@ -66,7 +66,7 @@ use skarn_protocols::portal::v1::server::skarn_shortcut_v1::SkarnShortcutV1;
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, InputTime, KeyState,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         renderer::utils::with_renderer_surface_state,
@@ -659,11 +659,11 @@ impl Skarn {
     fn on_keyboard_key<B: InputBackend>(&mut self, event: B::KeyboardKeyEvent) {
         // CLOCK_MONOTONIC as libinput gives it (when the key actually moved, which a
         // push-to-talk wants), if it does.
-        let time = match Event::time(&event) {
+        let time = match Event::time(&event).micros() {
             0 => None,
             usec => Some(Duration::from_micros(usec)),
         };
-        let time_msec = Event::time_msec(&event);
+        let time_msec = Event::time(&event).millis();
         self.keyboard_key(
             event.key_code(),
             event.state(),
@@ -688,6 +688,8 @@ impl Skarn {
         source: InputSource,
         binds: bool,
     ) {
+        // A virtual keyboard's keymap may be on the seat: these keys are the configured one's.
+        self.synthetic_restore_keymap();
         if source == InputSource::Physical {
             self.on_user_activity(ActivityKind::Key);
         } else if key_state == KeyState::Pressed && self.ui.is_modal() {
@@ -748,7 +750,7 @@ impl Skarn {
         // A runtime bind on a modifier key, whose key the client gets as well.
         let mut captured = None;
         let mut observed = None;
-        let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
+        let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, InputTime::from_millis(time), |state, mods, handle| {
             let key = UiKey::new(keycode, mods, &handle);
             if source == InputSource::Physical && state.ipc.chord_capture.is_some() && !state.is_locked() {
                 let vt = (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&key.modified.raw());
@@ -956,7 +958,7 @@ impl Skarn {
         self.pointer_motion_relative(
             event.delta(),
             event.delta_unaccel(),
-            event.time(),
+            event.time().micros(),
             InputSource::Physical,
         );
     }
@@ -993,7 +995,7 @@ impl Skarn {
             &RelativeMotionEvent {
                 delta,
                 delta_unaccel,
-                utime,
+                time: InputTime::from_micros(utime),
             },
         );
 
@@ -1037,7 +1039,7 @@ impl Skarn {
             &MotionEvent {
                 location,
                 serial,
-                time: (utime / 1000) as u32,
+                time: InputTime::from_micros(utime),
             },
         );
         pointer.frame(self);
@@ -1071,7 +1073,7 @@ impl Skarn {
         }
         let location = (event.x_transformed(max_x), event.y_transformed(max_y)).into();
         // A locked pointer stays where it is; libinput has nothing to be told.
-        let _ = self.pointer_motion_absolute(location, event.time_msec(), InputSource::Physical);
+        let _ = self.pointer_motion_absolute(location, event.time().millis(), InputSource::Physical);
     }
 
     /// An absolute device put the pointer at `location` (global logical coordinates, as the
@@ -1124,7 +1126,7 @@ impl Skarn {
         let under = self.pointer_focus_under(location);
         let over_surface = under.is_some();
         let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
-        pointer.motion(self, under, &MotionEvent { location, serial, time });
+        pointer.motion(self, under, &MotionEvent { location, serial, time: InputTime::from_millis(time) });
         pointer.frame(self);
         if let Some(surface) = focus_surface {
             self.activate_pointer_constraint(&surface, location);
@@ -1273,7 +1275,7 @@ impl Skarn {
         self.pointer_button(
             event.button_code(),
             event.state(),
-            event.time_msec(),
+            event.time().millis(),
             InputSource::Physical,
         );
     }
@@ -1352,7 +1354,7 @@ impl Skarn {
                 button,
                 state,
                 serial,
-                time,
+                time: InputTime::from_millis(time),
             },
         );
         pointer.frame(self);
@@ -1442,7 +1444,7 @@ impl Skarn {
         let horizontal_v120 = event.amount_v120(Axis::Horizontal);
         let vertical_v120 = event.amount_v120(Axis::Vertical);
 
-        let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+        let mut frame = AxisFrame::new(event.time()).source(event.source());
         if horizontal_amount != 0.0 {
             frame = frame.relative_direction(Axis::Horizontal, event.relative_direction(Axis::Horizontal));
             frame = frame.value(Axis::Horizontal, horizontal_amount);
