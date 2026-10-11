@@ -1438,8 +1438,8 @@ impl<N: Coordinate, Kind> Rectangle<N, Kind> {
         others: impl IntoIterator<Item = Self>,
     ) -> Vec<Self> {
         for other in others {
-            let items = rects.len();
-            let mut checked = 0usize;
+            // SKARN PATCH: `items` shrinks as rects are checked; there is no `checked` count.
+            let mut items = rects.len();
             let mut index = 0usize;
 
             // If there is nothing left we can stop,
@@ -1448,9 +1448,12 @@ impl<N: Coordinate, Kind> Rectangle<N, Kind> {
                 return rects;
             }
 
-            while checked != items {
-                checked += 1;
-
+            // SKARN PATCH: the rects not checked yet are `rects[index..items]`, the pieces pushed
+            // below come after them. Upstream (049a272a, "use swap_remove instead of remove")
+            // `swap_remove`d the overlapping rect in place, which moved a piece into its hole: the
+            // piece took one of the `items` checks and the last unchecked rect was never
+            // subtracted from, which over-damaged outputs in `OutputDamageTracker`.
+            while index < items {
                 // If there is no overlap there is nothing to subtract
                 let Some(intersection) = rects[index].intersection(other) else {
                     index += 1;
@@ -1458,7 +1461,11 @@ impl<N: Coordinate, Kind> Rectangle<N, Kind> {
                 };
 
                 // We now know that we have to subtract the other rect
-                let item = rects.swap_remove(index);
+                // SKARN PATCH: the last unchecked rect takes its place and is checked next; the
+                // last of all (a piece, if any) fills the slot that ends the unchecked rects.
+                items -= 1;
+                rects.swap(index, items);
+                let item = rects.swap_remove(items);
 
                 // If we are completely contained then nothing is left
                 if other.contains_rect(item) {
@@ -2281,5 +2288,23 @@ mod tests {
         assert_eq!(smaller - bigger, Size::from((0, 0)));
         smaller -= bigger;
         assert_eq!(smaller, Size::from((0, 0)));
+    }
+
+    // SKARN PATCH: the regression test of the fix in `subtract_rects_many_in_place`.
+    #[test]
+    fn subtract_rects_many_checks_every_rect() {
+        // `other` overlaps the first and the last rect: the pieces of the first must not take
+        // the place of a rect not checked yet.
+        let rects: Vec<Rectangle<i32, Logical>> = vec![
+            Rectangle::new((0, 0).into(), (10, 10).into()),
+            Rectangle::new((20, 0).into(), (10, 10).into()),
+            Rectangle::new((40, 0).into(), (10, 10).into()),
+        ];
+        let other = Rectangle::new((5, 0).into(), (40, 5).into());
+        let left = Rectangle::subtract_rects_many(rects.clone(), [other]);
+        let area: i32 = left.iter().map(|r| r.size.w * r.size.h).sum();
+        assert_eq!(area, 300 - 25 - 50 - 25, "{left:?}");
+        // A set subtracted from itself leaves nothing.
+        assert!(Rectangle::subtract_rects_many(rects.clone(), rects).is_empty());
     }
 }

@@ -1,0 +1,40 @@
+# Vendored Smithay
+
+Skarn builds against this copy of [Smithay](https://github.com/Smithay/smithay) (MIT, see
+`LICENSE.txt`), taken from git main at `cf43a02acd6b5863909665c67f289f6f3478823a` (2026-10-08, after
+0.7.0). Only the crate itself is here: `src/`, `build.rs` and the two `test_gbm_*.c` probes it
+compiles, the manifest, the licence, the README and the changelog. Anvil, smallvil, the examples,
+the benches and the test clients are left out.
+
+Every change Skarn made is marked in place: `// SKARN PATCH:` in Rust, `# SKARN PATCH:` in the
+manifest. `grep -rn "SKARN PATCH" vendor/smithay` lists them all; nothing else differs from
+upstream.
+
+## The patches
+
+| Where | What | Why |
+|---|---|---|
+| `Cargo.toml` | No `[workspace]`, `[dev-dependencies]`, `[[example]]`, `[[bench]]` or profile | The crate is a path dependency excluded from Skarn's workspace; the parts they name are not vendored. |
+| `src/utils/geometry.rs`, `Rectangle::subtract_rects_many_in_place` | A rect that overlaps swaps places with the last unchecked one before it is removed, so the unchecked rects stay together ahead of the pieces | Upstream 049a272a (`swap_remove` instead of `remove`) let a piece take an unchecked rect's turn, so that rect was never subtracted from: `OutputDamageTracker` over-damaged outputs (an idle repaint redrew part of the screen). Regression test `subtract_rects_many_checks_every_rect`. Not reported upstream yet. |
+| `src/xwayland/xwm/mod.rs`, `X11Wm::new_selection` | The connection is flushed after the selection owner changes | Left in the buffer, the ownership waited for some later flush, and meanwhile the X server sent requests for the selection to the X client that owned it before (e2e CL-4 listed that client's targets). |
+| `src/xwayland/xwm/mod.rs` (`PropertyNotify`), `src/xwayland/xwm/selection.rs` (`write_selection_callback`) | An incoming INCR piece is read without deleting it and deleted once written (flushed); the empty last piece is deleted by the XWM | Deleting on reading and again after writing asked the owner for two pieces per piece: one could be deleted unread, and the event of a piece already read then found the property empty and ended the transfer (e2e CL-5 got 64 KiB of 600). |
+
+None of the patches is reported upstream yet.
+
+## Running Smithay's own geometry tests
+
+The crate is not a workspace member, so `cargo test --workspace` does not cover it:
+
+```
+cargo test --manifest-path vendor/smithay/Cargo.toml --target-dir target/smithay \
+    --lib --no-default-features --features wayland_frontend utils::geometry
+```
+
+## Updating
+
+1. Export the new revision over this directory (`git archive <rev> src build.rs Cargo.toml
+   LICENSE.txt README.md CHANGELOG.md test_gbm_*.c`), after noting the patches above.
+2. Re-apply each `SKARN PATCH` that upstream has not fixed, with its comment, and drop the rest
+   from the table.
+3. Update the revision here and in Skarn's `Cargo.toml`, then run the full verification (workspace
+   tests, clippy, the GPU tests with `--ignored`, `make e2e`).

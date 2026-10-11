@@ -355,6 +355,9 @@ pub fn write_selection_callback(
         Ok(true) => {
             if transfer.incr {
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                // SKARN PATCH: flushed, so that the owner hears it is time for the next piece now
+                // rather than with the next request that happens to flush.
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");

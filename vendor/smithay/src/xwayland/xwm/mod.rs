@@ -1307,6 +1307,11 @@ impl X11Wm {
             self.conn
                 .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp)?;
         }
+        // SKARN PATCH: flushed at once, as `send_selection` is. Left in the connection's buffer,
+        // the ownership waited for the next request that flushed, and meanwhile the X server
+        // handed requests for the selection to the X client that owned it before (Skarn's e2e
+        // CL-4: an X client listed that client's targets instead of the Wayland selection's).
+        self.conn.flush()?;
 
         Ok(())
     }
@@ -2308,9 +2313,15 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
+                        // SKARN PATCH: the piece is read without deleting it; it is deleted once
+                        // written (`write_selection_callback`), which asks the owner for the next.
+                        // Deleting it here too asked for two pieces per piece: the second could
+                        // be deleted unread by the write's delete, and the event of a piece read
+                        // already then found the property empty and took it for the end, which
+                        // cut the transfer short (Skarn's e2e CL-5: 64 KiB of 600).
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
@@ -2321,6 +2332,11 @@ where
                         {
                             if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
+                                // SKARN PATCH: the empty piece that ends the transfer is the
+                                // requestor's to delete (ICCCM 2.7.2), now that it is not deleted
+                                // on reading.
+                                conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION)?;
+                                conn.flush()?;
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
                                 } else {

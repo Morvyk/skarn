@@ -851,9 +851,7 @@ pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, mime_ty
     }
 }
 
-/// Hands a selection owned by an X client to a Wayland client. The XWM writes into a pipe of
-/// Skarn's, which [`Skarn::relay_read`] reads whole and passes on: written straight to the
-/// client's fd, an INCR transfer ends at the first pipe buffer the client has not drained yet.
+/// Hands a selection owned by an X client to a Wayland client: the XWM writes it to `fd`.
 pub fn wayland_selection_requested(
     state: &mut Skarn,
     ty: SelectionTarget,
@@ -861,22 +859,11 @@ pub fn wayland_selection_requested(
     fd: OwnedFd,
     _seat: Seat<Skarn>,
 ) {
-    if state.xwayland.as_ref().and_then(|x| x.wm.as_ref()).is_none() {
-        return;
-    }
-    let (read, write) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
-        Ok(pipe) => pipe,
-        Err(err) => {
-            debug!("cannot make a pipe to read the X selection: {err}");
-            return;
-        }
-    };
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
         return;
     };
-    match wm.send_selection(ty, mime_type, write) {
-        Ok(()) => state.relay_read(read, fd),
-        Err(err) => debug!(?ty, "cannot read the X selection: {err}"),
+    if let Err(err) = wm.send_selection(ty, mime_type, fd) {
+        debug!(?ty, "cannot read the X selection: {err}");
     }
 }
 

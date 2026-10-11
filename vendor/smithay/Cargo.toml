@@ -16,15 +16,9 @@ rust-version = "1.87"
 features = ["test_all_features", "libseat/docs_rs"]
 rustdoc-args = ["--cfg", "docsrs"]
 
-[workspace]
-resolver = "3"
-members = [
-    "smithay-drm-extras",
-    "smallvil",
-    "anvil",
-    "wlcs_anvil",
-    "test_clients",
-]
+# SKARN PATCH: no [workspace] of its own (Smithay's lists anvil, smallvil, wlcs_anvil and the
+# test clients, which are not vendored): the crate is a path dependency of Skarn's, excluded from
+# Skarn's workspace.
 
 [dependencies]
 appendlist = "1.4"
@@ -77,11 +71,7 @@ tracy-client = { version = "0.18.4", default-features = false, optional = true }
 reis = { version = "0.7.0", features = ["calloop"] }
 glam = { version = "0.33.2", default-features = false, features = ["std"] }
 
-[dev-dependencies]
-clap = { version = "4", features = ["derive"] }
-criterion = { version = "0.5" }
-image = "0.25"
-tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
+# SKARN PATCH: no [dev-dependencies]: Smithay's tests, examples and benches are not built here.
 
 [build-dependencies]
 gl_generator = { version = "0.14", optional = true }
@@ -117,34 +107,5 @@ x11rb_event_source = ["x11rb"]
 xwayland = ["encoding_rs", "wayland_frontend", "x11rb/composite", "x11rb/xfixes", "x11rb/randr", "x11rb_event_source", "scopeguard"]
 test_all_features = ["default", "use_system_lib", "renderer_glow", "renderer_test"]
 
-[[example]]
-name = "minimal"
-required-features = ["backend_winit", "renderer_gl", "wayland_frontend"]
-
-[[example]]
-name = "seat"
-required-features = ["wayland_frontend"]
-
-[[example]]
-name = "compositor"
-required-features = ["wayland_frontend"]
-
-[[example]]
-name = "vulkan"
-required-features = ["backend_vulkan"]
-
-[[example]]
-name = "buffer_test"
-required-features = ["backend_drm", "backend_gbm", "backend_egl", "backend_vulkan", "renderer_gl"]
-
-[[bench]]
-name = "benchmark"
-harness = false
-
-[[bench]]
-name = "geometry"
-harness = false
-
-[profile.release-with-debug]
-inherits = "release"
-debug = true
+# SKARN PATCH: no [[example]], [[bench]] or [profile.release-with-debug]: the examples and
+# benches are not vendored, and a dependency's profiles are ignored anyway.
