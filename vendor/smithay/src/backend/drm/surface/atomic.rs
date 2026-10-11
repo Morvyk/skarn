@@ -634,6 +634,32 @@ impl AtomicDrmSurface {
             });
         }
 
+        // SKARN PATCH: where `vrr_supported` says no connector needs a modeset to switch, the new
+        // value goes into the next frame's commit untested, with the frame's own planes, as
+        // KWin does (`DrmPipeline::prepareAtomicPresentation` sets `VRR_ENABLED` in every
+        // commit). The test below commits a full-size XRGB8888 dumb buffer on the primary plane;
+        // on NVIDIA (RTX 5090, 4K@240 over DisplayPort with DSC, an FP16 HDR swapchain) the flip
+        // after it now and then never completed (5 s in flight) and the GPU was lost, while
+        // KWin's switches never failed on the same machine.
+        if *current == *pending {
+            drop(prop_mapping);
+            let untested = pending.connectors.iter().all(|conn| {
+                matches!(self.vrr_supported(*conn), Ok(VrrSupport::Supported))
+            });
+            if untested {
+                pending.vrr = value;
+                current.vrr = value;
+                return Ok(());
+            }
+            return self.use_vrr_tested(value, &mut current, &mut pending);
+        }
+        drop(prop_mapping);
+        self.use_vrr_tested(value, &mut current, &mut pending)
+    }
+
+    // SKARN PATCH: upstream's `use_vrr` from here on, for a switch that may need a modeset.
+    fn use_vrr_tested(&self, value: bool, current: &mut State, pending: &mut State) -> Result<(), Error> {
+        let prop_mapping = self.prop_mapping.read().unwrap();
         let test_buffer = self.create_test_buffer(pending.mode.size(), self.plane)?;
         let plane_config = PlaneState {
             handle: self.plane,

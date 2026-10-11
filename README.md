@@ -801,7 +801,8 @@ what only a real session on the real machine can check.
 | `XDG_RUNTIME_DIR` | Where the Wayland and IPC sockets go; it must be the user's own and mode 0700, or the IPC stays off |
 | `SKARN_DRM_DEVICE` | Path of the DRM device to use instead of udev's primary GPU |
 | `SKARN_DISABLE_DIRECT_SCANOUT=1` | Always composite; never put client buffers on planes |
-| `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes (anvil and cosmic-comp do this on NVIDIA by default; Skarn keeps them on) |
+| `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes on every GPU (on NVIDIA they are ignored by default) |
+| `SKARN_NVIDIA_OVERLAY_PLANES=1` | Use overlay planes on NVIDIA too (off by default there, as in KWin, anvil and cosmic-comp: a flip with an overlay plane can time out) |
 | `SKARN_PRIMARY_SCANOUT_ANY=1` | Allow primary-plane scanout of client buffers whose format differs from the swapchain format |
 | `SKARN_DISABLE_10BIT=1` | Do not try 10-bit swapchain formats |
 | `SKARN_HDR_10BIT=1` | The HDR swapchain is 10-bit PQ (`AB30`, the format of a game's PQ buffers) instead of FP16: an experiment for a fullscreen HDR game the primary plane refuses (`plane-test-failed` in the `skarn::frames` line; docs/PERFORMANCE.md) |

@@ -400,6 +400,12 @@ impl Skarn {
         };
         if self.backend.options.no_overlay_planes {
             planes.overlay.clear();
+        } else if !planes.overlay.is_empty() && !self.backend.options.nvidia_overlay_planes && is_nvidia(kms.drm_output_manager.device()) {
+            // A flip with a client buffer on an overlay plane now and then never completes on
+            // NVIDIA, and a pageflip that times out can take the GPU down with it; KWin keeps
+            // overlays off there for the same reason (c8465e96be).
+            debug!(output = output_name, "overlay planes are not used on NVIDIA (SKARN_NVIDIA_OVERLAY_PLANES=1 offers them)");
+            planes.overlay.clear();
         }
         debug!(
             output = output_name,
@@ -760,6 +766,14 @@ fn describe_plane_formats(formats: &smithay::backend::allocator::format::FormatS
     } else {
         out.join("; ")
     }
+}
+
+/// Whether `device` is driven by NVIDIA's kernel driver (`nvidia-drm`).
+fn is_nvidia(device: &impl smithay::reexports::drm::Device) -> bool {
+    device
+        .get_driver()
+        .map(|driver| driver.name().to_string_lossy().starts_with("nvidia"))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

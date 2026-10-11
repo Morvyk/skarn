@@ -414,8 +414,10 @@ type:
   elements: each element keeps a Smithay `Buffer` clone alive, and dropping that
   clone is what signals the client's release point, so the elements are dropped
   in the vblank handler, after KMS has waited on the render fence.
-* Overlay planes stay enabled (anvil and cosmic-comp clear them on NVIDIA);
-  `SKARN_NO_OVERLAY_PLANES=1` is the kill switch and
+* Overlay planes are offered to the DRM compositor except on NVIDIA (`nvidia-drm`), where a
+  flip with a client buffer on an overlay plane can time out and take the GPU down; KWin, anvil
+  and cosmic-comp keep them off there too. `SKARN_NVIDIA_OVERLAY_PLANES=1` offers them anyway,
+  `SKARN_NO_OVERLAY_PLANES=1` hides them on every GPU and
   `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition, `SKARN_DISABLE_PADDING=1` turns off the
   element list's padding ([Damage and frame accounting](#damage-and-frame-accounting-srcbackenddamagers-paddingrs)).
 * Render: `elements = cursor element(s) ++ space_render_elements(...)`, then
@@ -624,10 +626,14 @@ and not retried until the desired value changes again.
 Switching `auto` off is delayed by `VRR_OFF_DELAY` (2 s): `apply` returns the wait the first
 time, and `render_surface` arms a one-shot timer that repaints the output then, since an idle
 output renders nothing. A covering window again before that cancels it. A config change or a
-session activation (`VrrState::reset`) switches at once. The reason: `use_vrr` is not a plain
-property change. Smithay tests the switch with an atomic commit on a full-size dumb buffer, and
-done while a game that just quit tears its GPU context down, that test crashed the NVIDIA GSP
-firmware now and then (`NVRM: Xid 120`, then `VK_ERROR_DEVICE_LOST` on every call).
+session activation (`VrrState::reset`) switches at once. The delay keeps the switch away from a
+game's teardown; it did not stop the GPU losses on NVIDIA (RTX 5090, 4K@240 DisplayPort, HDR),
+where the flip after the switch now and then stayed in flight for 5 s and the device was lost.
+What Skarn did unlike KWin, which switches on the same machine without trouble: Smithay tested
+every switch with an atomic commit of a full-size XRGB8888 dumb buffer, and overlay planes were
+in use. The vendored Smithay now puts a switch that needs no modeset into the next frame's
+commit untested, as KWin does (`SKARN PATCH` in `AtomicDrmSurface::use_vrr`), and overlay planes
+are off on NVIDIA.
 
 A lost device (`VK_ERROR_DEVICE_LOST` from a render, `RenderFailure::DeviceLost`) ends Skarn
 with exit status 1 on KMS as on headless: nothing comes back on that device, and retrying left

@@ -19,12 +19,10 @@
 //! why the state is only changed when the desired value really differs and never per frame.
 //!
 //! In `auto`, VRR goes off [`VRR_OFF_DELAY`] after the fullscreen window stopped covering the
-//! output, not at once. The window usually goes away because the game quit, and then the
-//! game's GPU context is torn down at the moment the switch would happen. A switch is not a
-//! plain property change: Smithay tests it with an atomic commit on a full-size dumb buffer.
-//! On NVIDIA (GSP firmware, driver 615) that commit, made during the game's teardown, now and
-//! then crashes the GPU firmware (Xid 120), which loses the device. Waiting keeps the two
-//! apart. Fullscreen again before the delay is over cancels the switch.
+//! output, not at once. The window usually goes away because the game quit, and the switch is
+//! kept away from the game's GPU teardown. Fullscreen again before the delay is over cancels
+//! the switch. (On NVIDIA the switch still lost the GPU now and then: docs/ARCHITECTURE.md,
+//! "Variable refresh rate", says what changed since.)
 
 use std::{
     fmt,

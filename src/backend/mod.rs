@@ -82,6 +82,9 @@ pub struct Options {
     pub disable_direct_scanout: bool,
     /// `SKARN_NO_OVERLAY_PLANES`: hide overlay planes from the compositor (cursor plane stays).
     pub no_overlay_planes: bool,
+    /// `SKARN_NVIDIA_OVERLAY_PLANES`: offer overlay planes on NVIDIA too, where they are hidden
+    /// by default (KWin hides them there as well: they cause pageflip timeouts).
+    pub nvidia_overlay_planes: bool,
     /// `SKARN_DISABLE_10BIT`: only try 8-bit swapchain formats.
     pub disable_10bit: bool,
     /// `SKARN_PRIMARY_SCANOUT_ANY`: allow primary-plane scanout of buffers whose format differs
@@ -102,6 +105,7 @@ impl Options {
         Options {
             disable_direct_scanout: env_flag("SKARN_DISABLE_DIRECT_SCANOUT"),
             no_overlay_planes: env_flag("SKARN_NO_OVERLAY_PLANES"),
+            nvidia_overlay_planes: env_flag("SKARN_NVIDIA_OVERLAY_PLANES"),
             disable_10bit: env_flag("SKARN_DISABLE_10BIT"),
             primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
             disable_hdr: env_flag("SKARN_DISABLE_HDR"),
