@@ -71,7 +71,8 @@ pub mod virtual_pointer;
 mod virtual_tests;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -82,12 +83,15 @@ use skarn_ipc::{
 };
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    input::{keyboard::Keycode, pointer::AxisFrame},
+    input::{
+        keyboard::{KeyboardSource, Keycode, SerializedMods},
+        pointer::AxisFrame,
+    },
     reexports::wayland_server::{
         backend::{ClientId, DisconnectReason, GlobalId, ObjectId},
         Client,
     },
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point},
     wayland::virtual_keyboard::VirtualKeyboardManagerState,
 };
 use tracing::{debug, info, trace, warn};
@@ -254,8 +258,7 @@ struct Source {
     keys: Vec<Keycode>,
     /// Pointer buttons likewise.
     buttons: Vec<u32>,
-    /// A virtual keyboard's keys that are down (its own key codes, which Smithay delivers
-    /// straight to the focused client, not through the seat).
+    /// A virtual keyboard's keys that are down (its own key codes).
     vk_keys: Vec<u32>,
     /// A virtual keyboard's modifier mask is not empty (depressed or latched modifiers).
     vk_mods: bool,
@@ -280,10 +283,10 @@ pub struct SyntheticInput {
     locked: bool,
     /// The gate as [`Skarn::synthetic_refresh`] last saw it: a change to closed releases.
     gate: Result<(), GateReason>,
-    /// A keyboard-focus bounce is due for virtual keyboards that held keys (02 §13.7): set when
-    /// the gate closes on one or one is destroyed holding keys; performed and cleared by
-    /// [`Skarn::synthetic_refresh`].
-    bounce_pending: bool,
+    /// The seat's keyboard sources of the virtual keyboards, by device id: the keys each holds.
+    keyboard_sources: HashMap<String, KeyboardSource>,
+    /// The virtual keyboard keymap the seat's keyboard has instead of the configured one.
+    active_keymap: Option<ActiveKeymap>,
     /// The virtual-device managers, while `[input] virtual_devices` is on.
     virtual_globals: Option<VirtualGlobals>,
     /// The typist's thread, client and jobs.
@@ -297,8 +300,17 @@ struct VirtualGlobals {
     pointer: GlobalId,
 }
 
+/// A virtual keyboard's keymap on the seat's keyboard ([`virtual_keyboard`]).
+#[derive(Debug)]
+struct ActiveKeymap {
+    keymap: Arc<str>,
+    /// The configured keymap's modifiers when it was replaced: its lock modifiers and layout
+    /// group come back with it.
+    seat_mods: SerializedMods,
+}
+
 impl Source {
-    /// A virtual keyboard holds keys or modifiers that Smithay delivered, not the seat.
+    /// A virtual keyboard holds keys or modifiers.
     fn vk_held(&self) -> bool {
         !self.vk_keys.is_empty() || self.vk_mods
     }
@@ -319,7 +331,8 @@ impl Default for SyntheticInput {
             next_id: 1,
             locked: false,
             gate: Ok(()),
-            bounce_pending: false,
+            keyboard_sources: HashMap::new(),
+            active_keymap: None,
             virtual_globals: None,
             typist: typist::Typist::default(),
         }
@@ -338,6 +351,16 @@ impl SyntheticInput {
             .iter()
             .find(|(_, source)| source.kind == *kind)
             .map(|(id, _)| *id)
+    }
+
+    /// Forgets the virtual keyboard keymap on the seat: the configured one was just installed.
+    pub(crate) fn forget_virtual_keymap(&mut self) {
+        self.active_keymap = None;
+    }
+
+    /// The seat's keyboard source of virtual keyboard `device` (its device id).
+    fn keyboard_source(&mut self, device: String) -> KeyboardSource {
+        *self.keyboard_sources.entry(device).or_insert_with(KeyboardSource::new_auxiliary)
     }
 
     /// Whether the virtual-device managers are offered now.
@@ -568,9 +591,8 @@ impl Skarn {
 
     /// Once per loop turn (from [`Skarn::ipc_refresh`]) and from the hooks of the lock and the
     /// dialogs: when the gate went from open to closed, every source's keys and buttons are
-    /// released, and the keys virtual keyboards held by a focus bounce. A bounce a destroyed
-    /// virtual keyboard left due is performed here too. Nothing else happens while the gate
-    /// stays as it was.
+    /// released, and the keys and modifiers of the virtual keyboards. Nothing else happens while
+    /// the gate stays as it was.
     pub fn synthetic_refresh(&mut self) {
         let gate = self.synthetic_gate();
         let was = std::mem::replace(&mut self.synthetic.gate, gate);
@@ -579,46 +601,36 @@ impl Skarn {
                 ?reason,
                 "the synthetic-input gate closed: releasing what the sources hold"
             );
+            let mut virtual_held = false;
             let ids: Vec<SyntheticId> = self.synthetic.sources.keys().copied().collect();
             for id in ids {
                 if let Some(source) = self.synthetic.sources.get_mut(&id) {
-                    if source.vk_held() {
-                        // The bounce below lifts them in the client; the virtual keyboard's own
-                        // releases, when they come, are of keys it no longer holds.
-                        self.synthetic.bounce_pending = true;
-                        source.vk_keys.clear();
-                        source.vk_mods = false;
-                    }
+                    // The virtual keyboard's own releases, when they come, are of keys it no
+                    // longer holds.
+                    virtual_held |= source.vk_held();
+                    source.vk_keys.clear();
+                    source.vk_mods = false;
                 }
                 self.synthetic_release_all(id);
             }
+            if virtual_held {
+                self.synthetic_release_virtual_keyboards();
+            }
             self.typist_gate_closed(reason);
-        }
-        if std::mem::take(&mut self.synthetic.bounce_pending) {
-            self.synthetic_bounce_focus();
         }
     }
 
-    /// Sends the surface with the keyboard focus `leave`, then `enter` again (02 §13.7): a client
-    /// treats every key as released on `leave`, and the `enter` carries only the keys and
-    /// modifiers the seat's own keyboard holds. This is how keys a virtual keyboard delivered
-    /// straight to the client (Smithay does not track them) are lifted. Both happen at once, so
-    /// the focus the IPC reports never changes. A keyboard grab (a dialog, a popup) is left
-    /// alone: it decides where keys go, and the client had its `leave` when it began.
-    fn synthetic_bounce_focus(&mut self) {
+    /// Releases the keys the virtual keyboards hold on the seat, and drops the modifiers they set
+    /// with the configured keymap's return.
+    fn synthetic_release_virtual_keyboards(&mut self) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        if keyboard.is_grabbed() {
-            debug!("a virtual keyboard's keys are held under a keyboard grab: no focus bounce");
-            return;
+        let sources: Vec<KeyboardSource> = self.synthetic.keyboard_sources.values().copied().collect();
+        for source in sources {
+            keyboard.release_source(self, source);
         }
-        let Some(focus) = keyboard.current_focus() else {
-            return;
-        };
-        debug!("lifting a virtual keyboard's keys: bouncing the keyboard focus");
-        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-        keyboard.set_focus(self, Some(focus), SERIAL_COUNTER.next_serial());
+        self.synthetic_restore_keymap();
     }
 
     /// Offers or withdraws the virtual keyboard and pointer managers (`[input] virtual_devices`).
@@ -943,7 +955,7 @@ fn scroll_frame(time: u32, dx: f64, dy: f64, discrete: bool, source: ScrollSourc
         ScrollSource::Finger => AxisSource::Finger,
         ScrollSource::Continuous => AxisSource::Continuous,
     };
-    let mut frame = AxisFrame::new(time).source(source);
+    let mut frame = AxisFrame::new(smithay::backend::input::InputTime::from_millis(time)).source(source);
     for (axis, amount) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
         if amount == 0.0 {
             continue;

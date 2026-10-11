@@ -33,13 +33,14 @@ use smithay::{
             GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab, PointerHandle,
             PointerInnerHandle, RelativeMotionEvent,
         },
+        dnd::{DnDGrab, DndFocus, DndGrabHandler},
         SeatHandler,
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    reexports::wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     utils::{Logical, Point, Serial},
     wayland::{
         seat::WaylandFocus,
-        selection::data_device::{DataDeviceHandler, DnDGrab},
+        selection::data_device::DataDeviceHandler,
     },
 };
 
@@ -80,11 +81,16 @@ pub(crate) fn take_pointer<D, G>(
     serial: Serial,
     time: u32,
 ) where
-    D: DataDeviceHandler + 'static,
-    <D as SeatHandler>::PointerFocus: WaylandFocus,
+    D: DataDeviceHandler + DndGrabHandler + 'static,
+    <D as SeatHandler>::PointerFocus: WaylandFocus + DndFocus<D>,
     G: PointerGrab<D> + 'static,
 {
-    if pointer.with_grab(|_, grab| grab.is::<DnDGrab<D>>()).unwrap_or(false) {
+    // A client's drag: its source is the client's data source, or its surface for a drag
+    // within the client.
+    let dragging = |grab: &dyn PointerGrab<D>| {
+        grab.is::<DnDGrab<D, WlDataSource, D::PointerFocus>>() || grab.is::<DnDGrab<D, WlSurface, D::PointerFocus>>()
+    };
+    if pointer.with_grab(|_, grab| dragging(grab)).unwrap_or(false) {
         let location = pointer.current_location();
         pointer.motion(
             data,
@@ -92,7 +98,7 @@ pub(crate) fn take_pointer<D, G>(
             &MotionEvent {
                 location,
                 serial: leave,
-                time,
+                time: smithay::backend::input::InputTime::from_millis(time),
             },
         );
     }
@@ -136,7 +142,7 @@ impl KeyboardGrab<Skarn> for UiKeyboardGrab {
         state: KeyState,
         _modifiers: Option<ModifiersState>,
         _serial: Serial,
-        _time: u32,
+        _time: smithay::backend::input::InputTime,
     ) {
         // The keyboard filter hands the dialogs the keys pressed while they are up itself
         // (crate::input); what comes here is a modifier going down, which the filter leaves to

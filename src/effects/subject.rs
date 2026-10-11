@@ -41,6 +41,10 @@ pub fn layer_name(layer: Layer) -> LayerName {
 /// unlike the IPC's hyphens).
 fn x11_type_word(kind: WmWindowType) -> &'static str {
     match kind {
+        WmWindowType::Combo => "combo",
+        WmWindowType::Desktop => "desktop",
+        WmWindowType::Dnd => "dnd",
+        WmWindowType::Dock => "dock",
         WmWindowType::DropdownMenu => "dropdown_menu",
         WmWindowType::Dialog => "dialog",
         WmWindowType::Menu => "menu",

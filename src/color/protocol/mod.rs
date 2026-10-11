@@ -718,6 +718,7 @@ mod tests {
                 subpixel: Subpixel::Unknown,
                 make: "test".into(),
                 model: name.into(),
+                serial_number: String::new(),
             },
         )
     }

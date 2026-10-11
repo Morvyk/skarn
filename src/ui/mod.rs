@@ -2432,7 +2432,7 @@ impl Skarn {
             }
         }
         let pointer = self.pointer.clone();
-        pointer.unset_grab(self, serial, time);
+        pointer.unset_grab(self, serial, smithay::backend::input::InputTime::from_millis(time));
         // Not necessarily what was under it when the dialogs appeared.
         let location = pointer.current_location();
         let under = self.surface_under(location);
@@ -2441,7 +2441,7 @@ impl Skarn {
         let motion = MotionEvent {
             location,
             serial: SERIAL_COUNTER.next_serial(),
-            time,
+            time: smithay::backend::input::InputTime::from_millis(time),
         };
         pointer.motion(self, under, &motion);
         pointer.frame(self);
@@ -2476,7 +2476,7 @@ impl Skarn {
                 keyboard.unset_grab(self);
             }
             let pointer = self.pointer.clone();
-            pointer.unset_grab(self, serial, time);
+            pointer.unset_grab(self, serial, smithay::backend::input::InputTime::from_millis(time));
             self.ui_cursor = None;
             self.refresh_cursor_status();
             debug!("dialogs suspended: the session is locked");

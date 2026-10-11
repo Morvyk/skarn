@@ -8,7 +8,9 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 # No `backend_vulkan`: the renderer has its own ash instance and device (src/render/device.rs).
-smithay = { version = "0.7.0", default-features = false, features = [
+# Vendored from Smithay git main cf43a02a (after 0.7.0), with Skarn's fixes marked `SKARN PATCH:`
+# (vendor/smithay/SKARN.md).
+smithay = { path = "vendor/smithay", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_libinput",
@@ -104,6 +106,8 @@ test = true
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
 [workspace]
 members = ["protocols", "portal", "file-chooser", "ipc", "e2e", "panel-proto", "testkit", "panel-helper", "auth", "settings"]
+# Vendored Smithay is a dependency, not a member: `--workspace` builds, tests and lints never cover it.
+exclude = ["vendor/smithay"]
 resolver = "2"
 
 # Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no

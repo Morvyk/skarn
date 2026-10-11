@@ -413,6 +413,7 @@ mod accessor_tests {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "Test".into(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.into(), physical);
         let mode = smithay::output::Mode {

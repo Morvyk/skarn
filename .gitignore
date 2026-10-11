@@ -2,3 +2,5 @@
 **/*.rs.bk
 /.claude/
 /ui-preview/
+# Left by running the vendored Smithay's own tests (vendor/smithay/SKARN.md).
+/vendor/smithay/Cargo.lock

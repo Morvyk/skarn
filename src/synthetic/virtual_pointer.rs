@@ -273,9 +273,9 @@ fn checked_axis(pointer: &ZwlrVirtualPointerV1, axis: WEnum<wl_pointer::Axis>) -
 fn gather(data: &VirtualPointerData, time: impl Into<Option<u32>>, add: impl FnOnce(AxisFrame) -> AxisFrame) {
     let mut gathered = data.axis.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let time = time.into();
-    let mut frame = gathered.unwrap_or_else(|| AxisFrame::new(time.unwrap_or_default()));
+    let mut frame = gathered.unwrap_or_else(|| AxisFrame::new(smithay::backend::input::InputTime::from_millis(time.unwrap_or_default())));
     if let Some(time) = time {
-        frame.time = time;
+        frame.time = smithay::backend::input::InputTime::from_millis(time);
     }
     *gathered = Some(add(frame));
 }

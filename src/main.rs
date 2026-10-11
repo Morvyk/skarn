@@ -28,6 +28,7 @@ mod covering_tests;
 mod cursor;
 mod dead_roles;
 mod decor;
+mod dispatch;
 mod effects;
 mod foreign;
 mod helpers;

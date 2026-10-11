@@ -167,9 +167,7 @@ pub fn app_id(window: &Window) -> String {
 pub fn is_activated(window: &Window) -> bool {
     match window.underlying_surface() {
         WindowSurface::Wayland(toplevel) => toplevel
-            .current_state()
-            .states
-            .contains(xdg_toplevel::State::Activated),
+            .with_committed_state(|state| state.is_some_and(|state| state.states.contains(xdg_toplevel::State::Activated))),
         WindowSurface::X11(surface) => surface.is_activated(),
     }
 }
@@ -183,7 +181,7 @@ pub fn is_activated(window: &Window) -> bool {
 pub fn x11_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
     match window.underlying_surface() {
         WindowSurface::Wayland(_) => None,
-        WindowSurface::X11(surface) => Some(surface.geometry()),
+        WindowSurface::X11(surface) => Some(surface.last_configure()),
     }
 }
 
@@ -210,9 +208,7 @@ pub fn x11_transient_for(window: &Window) -> Option<u32> {
 pub fn is_maximized(window: &Window) -> bool {
     match window.underlying_surface() {
         WindowSurface::Wayland(toplevel) => toplevel
-            .current_state()
-            .states
-            .contains(xdg_toplevel::State::Maximized),
+            .with_committed_state(|state| state.is_some_and(|state| state.states.contains(xdg_toplevel::State::Maximized))),
         WindowSurface::X11(surface) => surface.is_maximized(),
     }
 }
@@ -233,9 +229,7 @@ pub fn is_maximized_pending(window: &Window) -> bool {
 pub fn is_fullscreen(window: &Window) -> bool {
     match window.underlying_surface() {
         WindowSurface::Wayland(toplevel) => toplevel
-            .current_state()
-            .states
-            .contains(xdg_toplevel::State::Fullscreen),
+            .with_committed_state(|state| state.is_some_and(|state| state.states.contains(xdg_toplevel::State::Fullscreen))),
         WindowSurface::X11(surface) => surface.is_fullscreen(),
     }
 }
@@ -338,7 +332,7 @@ pub fn set_suspended(window: &Window, suspended: bool) {
             }
         }),
         WindowSurface::X11(surface) => {
-            if let Err(err) = surface.set_suspended(suspended) {
+            if let Err(err) = surface.set_hidden(suspended) {
                 warn!("cannot suspend the X11 window: {err}");
             }
         }

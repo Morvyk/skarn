@@ -352,6 +352,7 @@ impl PreviewOutput {
             subpixel: Subpixel::Unknown,
             make: "Skarn".into(),
             model: "UI preview".into(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.to_owned(), properties);
         let mode = Mode {

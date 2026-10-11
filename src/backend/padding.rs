@@ -78,6 +78,7 @@ impl RenderElement<VulkanRenderer> for PadElement {
         _dst: Rectangle<i32, Physical>,
         _damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         Ok(())
     }

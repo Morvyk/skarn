@@ -1314,6 +1314,7 @@ mod tests {
             subpixel: Subpixel::Unknown,
             make: "LG".into(),
             model: "LG ULTRAGEAR".into(),
+            serial_number: String::new(),
         };
         let output = Output::new("DP-2".into(), properties);
         assert_eq!(OutputEntry::of(&output).detail, "DP-2", "no mode yet");

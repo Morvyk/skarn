@@ -296,6 +296,7 @@ impl RenderElement<VulkanRenderer> for BackdropElement {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), VulkanError> {
         let state = self.state.borrow();
         let Some(texture) = state.texture.as_ref() else {

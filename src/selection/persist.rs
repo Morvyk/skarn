@@ -729,14 +729,14 @@ fn finish<D: PersistHost>(state: &mut D, target: SelectionTarget) {
 /// new selection, and hearing of a source's destruction.
 pub struct SelectionHooks;
 
-/// `SelectionHooks`' `Dispatch` of the device `$device` (user data `$data`), which Smithay's
-/// `$state` handles; `$note` says which selection a request sets and with which source.
+/// `SelectionHooks`' `Dispatch` of the device `$device`, which Smithay's user data `$data`
+/// handles; `$note` says which selection a request sets and with which source.
 macro_rules! device_hooks {
-    ($device:ty, $data:ty, $state:ty, $note:expr) => {
+    ($device:ty, $data:ty, $note:expr) => {
         impl<D> ::smithay::reexports::wayland_server::Dispatch<$device, $data, D> for $crate::selection::persist::SelectionHooks
         where
             D: $crate::selection::persist::PersistHost + ::smithay::reexports::wayland_server::Dispatch<$device, $data> + 'static,
-            $state: ::smithay::reexports::wayland_server::Dispatch<$device, $data, D>,
+            $data: ::smithay::wayland::Dispatch2<$device, D>,
         {
             fn request(
                 state: &mut D,
@@ -752,7 +752,7 @@ macro_rules! device_hooks {
                 let persist = $crate::selection::persist::PersistHost::persist(state);
                 let (outer_setter, outer_pending) = (persist.setter.replace(client.clone()), persist.pending.take());
                 persist.pending = noted;
-                <$state as ::smithay::reexports::wayland_server::Dispatch<$device, $data, D>>::request(state, client, resource, request, data, dh, init);
+                <$data as ::smithay::wayland::Dispatch2<$device, D>>::request(data, state, client, resource, request, dh, init);
                 let persist = $crate::selection::persist::PersistHost::persist(state);
                 persist.setter = outer_setter;
                 persist.pending = outer_pending;
@@ -761,19 +761,19 @@ macro_rules! device_hooks {
             }
 
             fn destroyed(state: &mut D, client: ::smithay::reexports::wayland_server::backend::ClientId, resource: &$device, data: &$data) {
-                <$state as ::smithay::reexports::wayland_server::Dispatch<$device, $data, D>>::destroyed(state, client, resource, data);
+                <$data as ::smithay::wayland::Dispatch2<$device, D>>::destroyed(data, state, client, resource);
             }
         }
     };
 }
 
-/// `SelectionHooks`' `Dispatch` of the source `$source`, which Smithay's `$state` handles.
+/// `SelectionHooks`' `Dispatch` of the source `$source`, which Smithay's user data `$data` handles.
 macro_rules! source_hooks {
-    ($source:ty, $data:ty, $state:ty) => {
+    ($source:ty, $data:ty) => {
         impl<D> ::smithay::reexports::wayland_server::Dispatch<$source, $data, D> for $crate::selection::persist::SelectionHooks
         where
             D: $crate::selection::persist::PersistHost + ::smithay::reexports::wayland_server::Dispatch<$source, $data> + 'static,
-            $state: ::smithay::reexports::wayland_server::Dispatch<$source, $data, D>,
+            $data: ::smithay::wayland::Dispatch2<$source, D>,
         {
             fn request(
                 state: &mut D,
@@ -784,11 +784,11 @@ macro_rules! source_hooks {
                 dh: &::smithay::reexports::wayland_server::DisplayHandle,
                 init: &mut ::smithay::reexports::wayland_server::DataInit<'_, D>,
             ) {
-                <$state as ::smithay::reexports::wayland_server::Dispatch<$source, $data, D>>::request(state, client, resource, request, data, dh, init);
+                <$data as ::smithay::wayland::Dispatch2<$source, D>>::request(data, state, client, resource, request, dh, init);
             }
 
             fn destroyed(state: &mut D, client: ::smithay::reexports::wayland_server::backend::ClientId, resource: &$source, data: &$data) {
-                <$state as ::smithay::reexports::wayland_server::Dispatch<$source, $data, D>>::destroyed(state, client, resource, data);
+                <$data as ::smithay::wayland::Dispatch2<$source, D>>::destroyed(data, state, client, resource);
                 $crate::selection::persist::source_destroyed(state, ::smithay::reexports::wayland_server::Resource::id(resource));
             }
         }

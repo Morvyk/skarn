@@ -333,6 +333,7 @@ mod tests {
             subpixel: Subpixel::Unknown,
             make: String::new(),
             model: String::new(),
+            serial_number: String::new(),
         };
         let output = Output::new(name.to_owned(), properties);
         let mode = Mode {

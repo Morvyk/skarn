@@ -185,6 +185,7 @@ impl Skarn {
             &self.display_handle,
             None,
             env,
+            std::iter::empty::<&str>(),
             true,
             Stdio::null(),
             Stdio::null(),
@@ -242,7 +243,7 @@ impl Skarn {
             return;
         };
         let client = state.client.clone();
-        let wm = match X11Wm::start_wm(self.handle.clone(), x11_socket, client) {
+        let wm = match X11Wm::start_wm(self.handle.clone(), &self.display_handle, x11_socket, client) {
             Ok(wm) => wm,
             Err(err) => {
                 error!("cannot start the X11 window manager: {err}");
@@ -447,7 +448,7 @@ impl XwmHandler for Skarn {
             warn!("cannot map the X11 window: {err}");
             return;
         }
-        let requested = surface.geometry();
+        let requested = surface.last_configure();
         let window = Window::new_x11_window(surface);
         // Its workspace (01 §3.6): its `WM_TRANSIENT_FOR` window's, else the focused output's.
         // On a hidden workspace it is parked where it is placed below, stays mapped on the X
@@ -471,7 +472,9 @@ impl XwmHandler for Skarn {
             self.x11_helper_watch(surface.window_id());
         }
         self.refresh_window_icon(&window);
-        if !self.is_parked(&window) {
+        // `WM_HINTS` in IconicState: the window asked to start minimized.
+        let iconic = window.x11_surface().is_some_and(X11Surface::is_hidden);
+        if !iconic && !self.is_parked(&window) {
             self.focus_window(&window, SERIAL_COUNTER.next_serial());
         }
         // A window mapped with its urgency hint already set (none comes with `property_notify`).
@@ -479,6 +482,9 @@ impl XwmHandler for Skarn {
         // Managed and mapped: the toplevel list shows it from now on.
         self.capture.toplevels_changed();
         self.on_window_opened(&window);
+        if iconic {
+            self.minimize_window(&window);
+        }
         debug!(
             title = window::title(&window),
             class = window::app_id(&window),
@@ -498,7 +504,7 @@ impl XwmHandler for Skarn {
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         // Menus, tooltips and drag icons: they place themselves and are never managed.
-        let location = surface.geometry().loc;
+        let location = surface.last_configure().loc;
         let window = Window::new_x11_window(surface);
         self.space.map_element(window, location, false);
         // Its surface may have committed before it was in the space, where no capture saw it.
@@ -533,7 +539,7 @@ impl XwmHandler for Skarn {
         // A managed window keeps the position the compositor gave it; an unmapped one (or one
         // that is not in the space yet) may place itself.
         let mapped = window.as_ref().and_then(|window| self.space.element_bbox(window));
-        let mut geometry = mapped.unwrap_or_else(|| surface.geometry());
+        let mut geometry = mapped.unwrap_or_else(|| surface.last_configure());
         if mapped.is_none() {
             if let Some(x) = x {
                 geometry.loc.x = x;
@@ -725,7 +731,7 @@ impl XwmHandler for Skarn {
             }
         };
         match requested {
-            Ok(()) => self.relay_read(read, fd, false),
+            Ok(()) => self.relay_read(read, fd),
             Err(err) => debug!(?selection, "cannot hand the selection to the X client: {err}"),
         }
     }
@@ -818,7 +824,7 @@ impl XWaylandShellHandler for Skarn {
         }
     }
 }
-smithay::delegate_xwayland_shell!(Skarn);
+crate::dispatch::delegate_xwayland_shell!(Skarn);
 
 /// The mime types of an X11 selection that can be offered to Wayland clients: those no longer
 /// than [`MAX_MIME_TYPE`]. A longer one is dropped rather than cut, which would offer a type
@@ -845,9 +851,7 @@ pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, mime_ty
     }
 }
 
-/// Hands a selection owned by an X client to a Wayland client. The XWM writes into a pipe of
-/// Skarn's, which [`Skarn::relay_read`] reads whole and passes on: Smithay's XWM leaves the
-/// 4-byte size of an INCR announcement at the head of what it hands over.
+/// Hands a selection owned by an X client to a Wayland client: the XWM writes it to `fd`.
 pub fn wayland_selection_requested(
     state: &mut Skarn,
     ty: SelectionTarget,
@@ -855,23 +859,11 @@ pub fn wayland_selection_requested(
     fd: OwnedFd,
     _seat: Seat<Skarn>,
 ) {
-    let handle = state.handle.clone();
-    if state.xwayland.as_ref().and_then(|x| x.wm.as_ref()).is_none() {
-        return;
-    }
-    let (read, write) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
-        Ok(pipe) => pipe,
-        Err(err) => {
-            debug!("cannot make a pipe to read the X selection: {err}");
-            return;
-        }
-    };
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
         return;
     };
-    match wm.send_selection(ty, mime_type, write, handle) {
-        Ok(()) => state.relay_read(read, fd, true),
-        Err(err) => debug!(?ty, "cannot read the X selection: {err}"),
+    if let Err(err) = wm.send_selection(ty, mime_type, fd) {
+        debug!(?ty, "cannot read the X selection: {err}");
     }
 }
 

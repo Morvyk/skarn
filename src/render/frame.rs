@@ -1237,6 +1237,10 @@ impl Frame for VulkanFrame<'_, '_> {
         self.transform
     }
 
+    fn output_size(&self) -> Size<i32, Physical> {
+        self.output_size
+    }
+
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), VulkanError> {
         self.renderer.wait_sync(sync)
     }

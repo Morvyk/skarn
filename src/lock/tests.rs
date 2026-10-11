@@ -401,6 +401,7 @@ fn an_output_that_was_never_locked_has_no_view() {
         subpixel: smithay::output::Subpixel::Unknown,
         make: "Skarn".into(),
         model: "Test".into(),
+        serial_number: String::new(),
     };
     let output = Output::new("DP-1".into(), physical);
     assert!(lock_view(&output).is_none());

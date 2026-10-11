@@ -20,7 +20,6 @@
 use std::collections::HashSet;
 
 use smithay::{
-    delegate_keyboard_shortcuts_inhibit,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource},
     wayland::keyboard_shortcuts_inhibit::{
         KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
@@ -171,7 +170,7 @@ impl KeyboardShortcutsInhibitHandler for Skarn {
         self.shortcuts_inhibit.suspended.retain(|surface| surface.is_alive());
     }
 }
-delegate_keyboard_shortcuts_inhibit!(Skarn);
+crate::dispatch::delegate_keyboard_shortcuts_inhibit!(Skarn);
 
 #[cfg(test)]
 mod tests;

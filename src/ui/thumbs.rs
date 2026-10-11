@@ -429,6 +429,7 @@ mod tests {
                 subpixel: Subpixel::Unknown,
                 make: String::new(),
                 model: String::new(),
+                serial_number: String::new(),
             },
         );
         let mut sources = vec![(key(1), CaptureSource::Output(output.downgrade())), (key(2), window(2))];

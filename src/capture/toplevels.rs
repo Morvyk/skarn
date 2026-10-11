@@ -48,9 +48,16 @@ use std::{fmt, marker::PhantomData, sync::Arc};
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::Window,
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle},
+    reexports::{
+        wayland_protocols::ext::foreign_toplevel_list::v1::server::{
+            ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+        },
+        wayland_server::{protocol::wl_surface::WlSurface, Dispatch, DisplayHandle, GlobalDispatch},
+    },
     utils::IsAlive,
-    wayland::foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState},
+    wayland::foreign_toplevel_list::{
+        ForeignToplevelHandle, ForeignToplevelListGlobalData, ForeignToplevelListHandler, ForeignToplevelListState,
+    },
 };
 use tracing::{debug, trace};
 
@@ -228,7 +235,13 @@ impl<W: fmt::Debug, D> fmt::Debug for ToplevelTracker<W, D> {
     }
 }
 
-impl<W: ToplevelWindow, D: ForeignToplevelListHandler> ToplevelTracker<W, D> {
+impl<W, D> ToplevelTracker<W, D>
+where
+    W: ToplevelWindow,
+    D: ForeignToplevelListHandler
+        + GlobalDispatch<ExtForeignToplevelListV1, ForeignToplevelListGlobalData>
+        + Dispatch<ExtForeignToplevelHandleV1, ForeignToplevelHandle>,
+{
     /// Creates the global, visible to the clients [`may_list_toplevels`] allows: regular
     /// clients, the portal and its dialogs, but neither sandboxed clients nor XWayland.
     pub fn new(dh: &DisplayHandle) -> Self {
@@ -330,7 +343,7 @@ impl ForeignToplevelListHandler for Skarn {
         self.capture.toplevels.list_state()
     }
 }
-smithay::delegate_foreign_toplevel_list!(Skarn);
+crate::dispatch::delegate_foreign_toplevel_list!(Skarn);
 
 #[cfg(test)]
 mod tests {

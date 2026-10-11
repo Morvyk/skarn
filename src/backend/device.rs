@@ -179,7 +179,7 @@ fn surface_dmabuf_feedback(
         }
     };
     let scanout_feedback = match builder
-        .add_preference_tranche(scanout_device, Some(TrancheFlags::Scanout), plane_formats)
+        .add_preference_tranche(scanout_device, TrancheFlags::Scanout, plane_formats, 4u32..=u32::MAX)
         .build()
     {
         Ok(feedback) => feedback,
@@ -233,7 +233,7 @@ impl Skarn {
             .map_err(|err| DeviceAddError::EventLoop(err.error))?;
 
         let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(render_node));
+        let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
 
         let color_formats = if self.backend.options.disable_10bit {
             SUPPORTED_FORMATS_8BIT_ONLY
@@ -437,6 +437,7 @@ impl Skarn {
                 subpixel: connector.subpixel().into(),
                 make,
                 model,
+                serial_number: identity.serial.clone(),
             },
         );
         let global = output.create_global::<Skarn>(&self.display_handle);
@@ -509,8 +510,10 @@ impl Skarn {
             }
         }
 
-        let drm_output = match kms
+        // Bound first: the manager's lock must be gone before the error arm touches `self`.
+        let initialized = kms
             .drm_output_manager
+            .lock()
             .initialize_output::<VulkanRenderer, SkarnRenderElement>(
                 crtc,
                 drm_mode,
@@ -519,7 +522,8 @@ impl Skarn {
                 Some(planes),
                 &mut device.renderer,
                 &DrmOutputRenderElements::default(),
-            ) {
+            );
+        let drm_output = match initialized {
             Ok(drm_output) => drm_output,
             Err(err) => {
                 warn!(output = output_name, "failed to initialise the drm output: {err}");
@@ -700,6 +704,7 @@ impl Skarn {
             if let Some(kms) = device.kms.as_mut() {
                 if let Err(err) = kms
                     .drm_output_manager
+                    .lock()
                     .try_to_restore_modifiers::<VulkanRenderer, SkarnRenderElement>(
                         &mut device.renderer,
                         &DrmOutputRenderElements::default(),

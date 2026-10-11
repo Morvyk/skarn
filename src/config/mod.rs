@@ -217,17 +217,17 @@ pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
     let profile = config.accel_profile.profile();
     if device.config_accel_profiles().contains(&profile) {
         if let Err(err) = device.config_accel_set_profile(profile) {
-            warn!(device = device.name(), "cannot set the pointer acceleration profile: {err:?}");
+            warn!(device = %device.name(), "cannot set the pointer acceleration profile: {err:?}");
         }
     } else {
         debug!(
-            device = device.name(),
+            device = %device.name(),
             profile = config.accel_profile.as_str(),
             "the device has no such acceleration profile"
         );
     }
     if let Err(err) = device.config_accel_set_speed(config.speed()) {
-        warn!(device = device.name(), "cannot set the pointer speed: {err:?}");
+        warn!(device = %device.name(), "cannot set the pointer speed: {err:?}");
     }
 }
 
@@ -1673,6 +1673,7 @@ impl Skarn {
         }
         info!("keyboard layout: {}", settings.describe());
         self.keyboard_settings = settings;
+        self.synthetic.forget_virtual_keymap();
     }
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one

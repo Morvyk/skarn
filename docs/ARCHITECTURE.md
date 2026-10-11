@@ -1,15 +1,16 @@
 # Skarn architecture
 
-Skarn is a KMS/DRM-only Wayland compositor written in Rust on top of Smithay 0.7,
+Skarn is a KMS/DRM-only Wayland compositor written in Rust on top of Smithay (git main
+after 0.7, vendored in `vendor/smithay` with Skarn's fixes listed in its `SKARN.md`),
 with a custom Vulkan renderer (ash 0.38). There is no winit/X11 backend and no
 EGL/GL anywhere. Direct scanout and zero-copy are first-class: every buffer the
 compositor touches is a dma-buf, client buffers go straight onto KMS planes when
 the hardware allows it, and the CPU only touches pixels when a client hands us a
 `wl_shm` buffer (which must be uploaded to the GPU once).
 
-This document is the contract between the modules. Exact Smithay 0.7 signatures
-live in the API maps produced during design (`docs/apimaps/`), which are the
-ground truth for trait shapes. What the user sees is described elsewhere:
+This document is the contract between the modules. Smithay's signatures are those of
+`vendor/smithay`; the API maps produced during design (`docs/apimaps/`) describe 0.7,
+and `src/dispatch.rs` says how its protocols are dispatched since its `Dispatch2` rework. What the user sees is described elsewhere:
 `docs/WORKSPACES.md` (workspaces, bindings, the shell protocols, lock, idle,
 DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md`,
 `docs/HDR.md`, `docs/PANEL.md` (the native panel) and `docs/UI-KIT.md` (the widget kit and the

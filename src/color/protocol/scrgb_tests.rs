@@ -16,7 +16,6 @@
 use std::os::unix::net::UnixStream;
 
 use smithay::{
-    delegate_compositor,
     output::{Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::{
         protocol::wl_surface::WlSurface as ServerSurface, Client, Display,
@@ -76,7 +75,7 @@ impl CompositorHandler for TestState {
         self.commits.push(ColorManagementState::commit_surface(surface));
     }
 }
-delegate_compositor!(TestState);
+crate::dispatch::delegate_compositor!(TestState);
 
 impl ColorManagementHandler for TestState {
     fn color_management_state(&mut self) -> &mut ColorManagementState {
@@ -116,6 +115,7 @@ impl Harness {
                 subpixel: Subpixel::Unknown,
                 make: "test".into(),
                 model: "test".into(),
+                serial_number: String::new(),
             },
         );
         let state = TestState {

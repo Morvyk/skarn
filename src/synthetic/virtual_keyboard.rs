@@ -1,8 +1,11 @@
 //! `zwp_virtual_keyboard_v1` behind the synthetic-input gate (02 §13.7).
 //!
-//! Smithay implements the protocol: a client uploads a keymap of its own and its keys go
-//! straight to the `wl_keyboard`s of the focused client, with Smithay switching that client
-//! between the virtual keymap and the seat's as keys from either arrive. Skarn owns the
+//! Smithay implements the protocol and turns a virtual keyboard into an input device: its keys
+//! come to [`VirtualKeyboardHandler`] as events, in the keycodes of a keymap the client uploaded.
+//! Skarn activates that keymap on the seat's keyboard and hands the keys to the seat under a
+//! [`KeyboardSource`](smithay::input::keyboard::KeyboardSource) of the device's own, so the seat knows which keys it holds; the next key
+//! from anywhere else puts the configured keymap back ([`Skarn::synthetic_restore_keymap`]),
+//! with the lock modifiers (Caps Lock, Num Lock) and the layout group it had. Skarn owns the
 //! `Dispatch` of the keyboard objects so that the core sees every request first: each object is
 //! a [`SourceKind::VirtualKeyboard`] source, registered at its first request, and
 //!
@@ -20,11 +23,11 @@
 //! the typist paces itself, and at `delay_ms = 0` a few queued jobs could pass the limit, which
 //! would disconnect Skarn's own client.
 //!
-//! These keys never pass the key filter, so they never fire binds (02 §13.2 rule 6). Smithay
-//! does nothing when a virtual keyboard goes away with keys down, which would leave them down in
-//! the focused application: a keyboard destroyed holding keys (its client died, say) makes the
-//! core bounce the keyboard focus at its next refresh ([`Skarn::synthetic_refresh`]), which
-//! tells the client its keys are up.
+//! These keys never pass the key filter, so they never fire binds (02 §13.2 rule 6). A keyboard
+//! destroyed with keys down (its client died, say) has Smithay release them; a gate that closes
+//! on one releases them too ([`Skarn::synthetic_refresh`]).
+
+use std::sync::Arc;
 
 use smithay::{
     reexports::{
@@ -32,37 +35,41 @@ use smithay::{
             zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
             zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
         },
-        wayland_server::{
-            backend::ClientId, delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle,
-            Resource,
-        },
+        wayland_server::{backend::ClientId, Client, DataInit, Dispatch, DisplayHandle, Resource},
     },
-    wayland::virtual_keyboard::{
-        VirtualKeyboardManagerGlobalData, VirtualKeyboardManagerState, VirtualKeyboardUserData,
+    backend::input::{Device, Event, InputEvent, KeyboardKeyEvent},
+    input::keyboard::{FilterResult, KeyboardHandle},
+    utils::SERIAL_COUNTER,
+    wayland::{
+        virtual_keyboard::{
+            VirtualKeyboardBackend, VirtualKeyboardHandler, VirtualKeyboardManagerGlobalData, VirtualKeyboardSpecialEvent,
+            VirtualKeyboardUserData,
+        },
+        Dispatch2, GlobalData,
     },
 };
-use tracing::trace;
+use tracing::{trace, warn};
 
-use super::{SourceKind, SynthError, SyntheticId};
+use super::{ActiveKeymap, SourceKind, SynthError, SyntheticId};
 use crate::{
     client::{client_role, ClientRole},
     hooks::ActivityKind,
     state::Skarn,
 };
 
-delegate_global_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: VirtualKeyboardManagerGlobalData] => VirtualKeyboardManagerState);
-delegate_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: ()] => VirtualKeyboardManagerState);
+crate::dispatch::forward_global_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: VirtualKeyboardManagerGlobalData]);
+crate::dispatch::forward_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: GlobalData]);
 
 /// `zwp_virtual_keyboard_v1.key`'s state of a press (the protocol types it as a plain uint).
 const PRESSED: u32 = 1;
 
-impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
+impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for Skarn {
     fn request(
         state: &mut Skarn,
         client: &Client,
         vk: &ZwpVirtualKeyboardV1,
         request: zwp_virtual_keyboard_v1::Request,
-        data: &VirtualKeyboardUserData<Skarn>,
+        data: &VirtualKeyboardUserData,
         dh: &DisplayHandle,
         init: &mut DataInit<'_, Skarn>,
     ) {
@@ -73,17 +80,14 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
         if !state.virtual_keyboard_admit(id, &request) {
             return;
         }
-        <VirtualKeyboardManagerState as Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>, Skarn>>::request(
-            state, client, vk, request, data, dh, init,
+        <VirtualKeyboardUserData as Dispatch2<ZwpVirtualKeyboardV1, Skarn>>::request(
+            data, state, client, vk, request, dh, init,
         );
     }
 
-    fn destroyed(
-        state: &mut Skarn,
-        _client: ClientId,
-        vk: &ZwpVirtualKeyboardV1,
-        _data: &VirtualKeyboardUserData<Skarn>,
-    ) {
+    fn destroyed(state: &mut Skarn, client: ClientId, vk: &ZwpVirtualKeyboardV1, data: &VirtualKeyboardUserData) {
+        // Smithay releases the keys it holds first, while its source is still known.
+        <VirtualKeyboardUserData as Dispatch2<ZwpVirtualKeyboardV1, Skarn>>::destroyed(data, state, client, vk);
         let typist = state.synthetic.typist.keyboard.as_ref() == Some(&vk.id());
         let kind = if typist {
             state.synthetic.typist.keyboard = None;
@@ -91,17 +95,99 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
         } else {
             SourceKind::VirtualKeyboard(vk.id())
         };
-        let Some(id) = state.synthetic.source_of(&kind) else {
+        if let Some(id) = state.synthetic.source_of(&kind) {
+            state.synthetic_unregister(id);
+        }
+    }
+}
+
+impl VirtualKeyboardHandler for Skarn {
+    fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        if state.synthetic.sources.get(&id).is_some_and(|source| source.vk_held()) {
-            state.synthetic.bounce_pending = true;
+        match event {
+            InputEvent::Keyboard { event } => {
+                let device = Event::device(&event);
+                self.synthetic_activate_keymap(&keyboard, device.keymap());
+                let source = self.synthetic.keyboard_source(device.id());
+                keyboard.input_from_source::<(), _>(
+                    source,
+                    self,
+                    event.key_code(),
+                    event.state(),
+                    SERIAL_COUNTER.next_serial(),
+                    Event::time(&event),
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
+                device,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            }) => {
+                self.synthetic_activate_keymap(&keyboard, device.keymap());
+                keyboard.with_xkb_state(self, |mut context| {
+                    context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
+                });
+            }
+            InputEvent::DeviceRemoved { device } => {
+                if let Some(source) = self.synthetic.keyboard_sources.remove(&device.id()) {
+                    keyboard.release_source(self, source);
+                }
+            }
+            // A keymap is activated with the first key typed with it.
+            _ => {}
         }
-        state.synthetic_unregister(id);
     }
 }
 
 impl Skarn {
+    /// Puts `keymap` (a virtual keyboard's, `None`: the seat's own) on the seat's keyboard, unless
+    /// it is there already. The configured keymap's lock modifiers and layout group are kept for
+    /// [`Skarn::synthetic_restore_keymap`].
+    fn synthetic_activate_keymap(&mut self, keyboard: &KeyboardHandle<Skarn>, keymap: Option<Arc<str>>) {
+        let Some(keymap) = keymap else {
+            self.synthetic_restore_keymap();
+            return;
+        };
+        let saved = match self.synthetic.active_keymap.take() {
+            Some(active) if Arc::ptr_eq(&active.keymap, &keymap) => {
+                self.synthetic.active_keymap = Some(active);
+                return;
+            }
+            Some(active) => active.seat_mods,
+            None => keyboard.modifier_state().serialized,
+        };
+        if let Err(err) = keyboard.set_keymap_from_string(self, keymap.to_string()) {
+            warn!("cannot use a virtual keyboard's keymap: {err:?}");
+        }
+        self.synthetic.active_keymap = Some(ActiveKeymap { keymap, seat_mods: saved });
+    }
+
+    /// Puts the configured keymap back on the seat's keyboard after a virtual keyboard's, with
+    /// the lock modifiers and the layout group it had then (the keys held now are kept).
+    pub(crate) fn synthetic_restore_keymap(&mut self) {
+        let Some(active) = self.synthetic.active_keymap.take() else {
+            return;
+        };
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let settings = self.keyboard_settings.clone();
+        if let Err(err) = keyboard.set_xkb_config(self, settings.xkb_config()) {
+            warn!("cannot put the keyboard layout back after a virtual keyboard: {err:?}");
+            return;
+        }
+        let now = keyboard.modifier_state().serialized;
+        let seat = active.seat_mods;
+        keyboard.with_xkb_state(self, |mut context| {
+            context.set_modifier_mask(now.depressed, now.latched, seat.locked, seat.layout_effective)
+        });
+    }
+
     /// The source of virtual keyboard `vk` of `client`, registered at its first request, and
     /// whether it is the typist's.
     fn virtual_keyboard_source(&mut self, client: &Client, vk: &ZwpVirtualKeyboardV1) -> (SyntheticId, bool) {

@@ -35,7 +35,6 @@ use std::cell::Cell;
 
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
-    delegate_layer_shell,
     desktop::{find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKind, WindowSurfaceType},
     output::Output,
     reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
@@ -459,7 +458,7 @@ impl WlrLayerShellHandler for Skarn {
         self.schedule_repaint_output(&output);
     }
 }
-delegate_layer_shell!(Skarn);
+crate::dispatch::delegate_layer_shell!(Skarn);
 
 /// Handles a commit on a layer surface: sends the initial configure, re-runs the layout and
 /// hands over the keyboard when the surface asks for it. The keyboard focus is looked at again
