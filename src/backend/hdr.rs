@@ -7,8 +7,8 @@
 //!    in flight the request is parked in [`OutputColor::pending`] and applied by the vblank
 //!    handler right after `frame_submitted`; otherwise it is applied at once.
 //! 2. [`Skarn::apply_color_state`] changes the swapchain format through
-//!    `DrmCompositor::set_format` (`ABGR16161616F` for HDR, falling back to `XBGR16161616F`
-//!    and then `ABGR2101010`; the format chosen at initialisation for SDR), commits the
+//!    `DrmCompositor::set_format` (HDR prefers `ABGR2101010` on NVIDIA outputs with VRR support,
+//!    otherwise `ABGR16161616F`, with fallbacks; the format chosen at initialisation for SDR), commits the
 //!    connector properties `Colorspace` and `HDR_OUTPUT_METADATA` with a blocking atomic commit
 //!    that allows a modeset, resets the compositor's buffers and state so the next frame is a
 //!    full one, and tells the colour-management protocol about the change. A failure of the
@@ -874,11 +874,13 @@ pub fn describe_state(state: &OutputColorState) -> String {
 /// Swapchain formats tried for HDR, best first.
 const HDR_FORMATS: &[Fourcc] = &[Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010];
 
-/// The swapchain formats to try for HDR, best first: FP16 first, or with `prefer_10bit` the 10-bit
-/// format PQ clients' buffers have.
-fn hdr_formats(prefer_10bit: bool) -> Vec<Fourcc> {
+/// The swapchain formats to try for HDR, best first. NVIDIA VRR outputs default to 10-bit PQ:
+/// the RTX 5090 lost its device when VRR went off with FP16, while the same HDR session with
+/// AB30 survived the switches. This is a workaround, not a diagnosed driver fault. The explicit
+/// override permits either preference. See the VRR investigation in docs/ARCHITECTURE.md.
+fn hdr_formats(prefer_10bit: Option<bool>, nvidia_vrr: bool) -> Vec<Fourcc> {
     let mut formats = HDR_FORMATS.to_vec();
-    if prefer_10bit {
+    if prefer_10bit.unwrap_or(nvidia_vrr) {
         formats.sort_by_key(|code| *code != Fourcc::Abgr2101010);
     }
     formats
@@ -1024,7 +1026,13 @@ impl Skarn {
         let mut new_format: Option<(Fourcc, Vec<Modifier>)> = None;
         if format_change {
             let candidates: Vec<Fourcc> = if want_hdr {
-                hdr_formats(self.backend.options.hdr_10bit)
+                // Use capability rather than the current VRR mode: a later config change can
+                // enable VRR without changing the HDR swapchain.
+                let nvidia_vrr = super::device::is_nvidia(kms.drm_output_manager.device()) && surface.vrr.supported();
+                if nvidia_vrr && self.backend.options.hdr_10bit.is_none() {
+                    info!(output = output_name, "preferring 10-bit HDR for the NVIDIA VRR workaround");
+                }
+                hdr_formats(self.backend.options.hdr_10bit, nvidia_vrr)
             } else {
                 vec![surface.color.sdr_format]
             };
@@ -2009,16 +2017,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hdr_swapchain_is_fp16_unless_ten_bit_is_asked_for() {
-        assert_eq!(
-            hdr_formats(false),
-            vec![Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010]
-        );
-        // 10-bit first, the others behind it in their order.
-        assert_eq!(
-            hdr_formats(true),
-            vec![Fourcc::Abgr2101010, Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f]
-        );
+    fn nvidia_vrr_defaults_to_ten_bit_hdr_and_explicit_preferences_win() {
+        let fp16 = vec![Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010];
+        let ten_bit = vec![Fourcc::Abgr2101010, Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f];
+        assert_eq!(hdr_formats(None, true), ten_bit);
+        assert_eq!(hdr_formats(None, false), fp16);
+        for nvidia_vrr in [false, true] {
+            assert_eq!(hdr_formats(Some(true), nvidia_vrr), ten_bit);
+            assert_eq!(hdr_formats(Some(false), nvidia_vrr), fp16);
+        }
     }
 
     #[test]

@@ -769,7 +769,7 @@ fn describe_plane_formats(formats: &smithay::backend::allocator::format::FormatS
 }
 
 /// Whether `device` is driven by NVIDIA's kernel driver (`nvidia-drm`).
-fn is_nvidia(device: &impl smithay::reexports::drm::Device) -> bool {
+pub(super) fn is_nvidia(device: &impl smithay::reexports::drm::Device) -> bool {
     device
         .get_driver()
         .map(|driver| driver.name().to_string_lossy().starts_with("nvidia"))

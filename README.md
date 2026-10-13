@@ -22,7 +22,7 @@ Current state:
 * **The compositor**: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard
   and pointer through Smithay, xdg-shell and XWayland windows with server-side decorations (titlebar
   with icon, title and minimize/maximize/close buttons, resize borders, rounded corners,
-  `xdg_toplevel_icon_v1`), HDR output modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`,
+  `xdg_toplevel_icon_v1`), HDR output modes (FP16/10-bit PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`,
   `hdr = "auto"`), `wp_color_management_v1`, variable refresh rate, fractional scaling and a
   live-reloaded config file.
 * **Window management**: numbered and special (scratchpad) workspaces, each on one output; a
@@ -805,7 +805,7 @@ what only a real session on the real machine can check.
 | `SKARN_NVIDIA_OVERLAY_PLANES=1` | Use overlay planes on NVIDIA too (off by default there, as in KWin, anvil and cosmic-comp: a flip with an overlay plane can time out) |
 | `SKARN_PRIMARY_SCANOUT_ANY=1` | Allow primary-plane scanout of client buffers whose format differs from the swapchain format |
 | `SKARN_DISABLE_10BIT=1` | Do not try 10-bit swapchain formats |
-| `SKARN_HDR_10BIT=1` | The HDR swapchain is 10-bit PQ (`AB30`, the format of a game's PQ buffers) instead of FP16: an experiment for a fullscreen HDR game the primary plane refuses (`plane-test-failed` in the `skarn::frames` line; docs/PERFORMANCE.md) |
+| `SKARN_HDR_10BIT=1` / `0` | Prefer 10-bit PQ (`AB30`) / FP16 for the HDR swapchain. Unset prefers 10-bit on NVIDIA outputs with VRR support to work around device loss when VRR turns off; FP16 elsewhere. HDR stays enabled with either format. See docs/HDR.md. |
 | `SKARN_GPU_PRIORITY=high` | The renderer's global Vulkan queue priority: `default`, `low`, `medium`, `high` (the default; the driver may need `CAP_SYS_NICE` and is asked for the default when it refuses) or `realtime` |
 | `SKARN_DISABLE_HDR=1` | Report every output as HDR-incapable and stay in SDR regardless of the config |
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |

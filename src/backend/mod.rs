@@ -92,10 +92,9 @@ pub struct Options {
     pub primary_scanout_any: bool,
     /// `SKARN_DISABLE_HDR`: report every output as HDR-incapable and stay in SDR.
     pub disable_hdr: bool,
-    /// `SKARN_HDR_10BIT`: the HDR swapchain is 10-bit PQ (`AB30`) instead of FP16, which is the
-    /// format a game's PQ buffers have: an experiment for a primary plane that refuses them
-    /// while it shows FP16 (the log says `plane-test-failed`).
-    pub hdr_10bit: bool,
+    /// `SKARN_HDR_10BIT`: prefer 10-bit PQ (`AB30`) when true, FP16 when false. Unset follows
+    /// the output policy: 10-bit on NVIDIA outputs with VRR support, FP16 elsewhere.
+    pub hdr_10bit: Option<bool>,
 }
 
 impl Options {
@@ -109,15 +108,17 @@ impl Options {
             disable_10bit: env_flag("SKARN_DISABLE_10BIT"),
             primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
             disable_hdr: env_flag("SKARN_DISABLE_HDR"),
-            hdr_10bit: env_flag("SKARN_HDR_10BIT"),
+            hdr_10bit: parse_env_flag(std::env::var("SKARN_HDR_10BIT").ok().as_deref()),
         }
     }
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| !matches!(value.trim(), "" | "0" | "false" | "no"))
-        .unwrap_or(false)
+    parse_env_flag(std::env::var(name).ok().as_deref()).unwrap_or(false)
+}
+
+fn parse_env_flag(value: Option<&str>) -> Option<bool> {
+    value.map(|value| !matches!(value.trim(), "" | "0" | "false" | "no"))
 }
 
 /// The backend state owned by [`Skarn`]: KMS, or offscreen outputs when headless.
@@ -697,6 +698,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn an_unset_flag_keeps_the_default_but_false_overrides_it() {
+        assert_eq!(parse_env_flag(None), None);
+        for value in ["", "0", "false", "no", " 0 "] {
+            assert_eq!(parse_env_flag(Some(value)), Some(false));
+        }
+        assert_eq!(parse_env_flag(Some("1")), Some(true));
+    }
 
     /// The disposition of `signal`.
     fn disposition(signal: libc::c_int) -> libc::sigaction {

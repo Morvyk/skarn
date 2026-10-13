@@ -42,7 +42,8 @@ SDR white level and the transfer curve used to decode SDR content.
   mapper; documented limitation). The output's `sdr_white` is an HDR-mode setting and
   plays no part here. Only the native screenshot rolls HDR content off instead (see
   "HDR content on SDR targets" below).
-* **HDR mode**: framebuffer `ABGR16161616F`, description PQ (ST 2084) with BT.2020
+* **HDR mode**: framebuffer `ABGR2101010` on NVIDIA outputs with VRR support,
+  `ABGR16161616F` elsewhere, description PQ (ST 2084) with BT.2020
   primaries, connector `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob
   (EOTF PQ, mastering primaries/luminance and CLL from the EDID unless overridden by
   config or by fullscreen HDR content). The fragment shaders convert each source:
@@ -57,7 +58,13 @@ SDR white level and the transfer curve used to decode SDR content.
   bounded curves (sRGB, gamma, BT.1886, power) clamp their input to `[0, 1]` before
   decoding, so an untagged FP16 buffer with values above 1.0 looks the same in HDR
   mode as on an 8-bit SDR framebuffer. FP16 storage gives about 11 bits of precision
-  in PQ space, better than 10-bit PQ.
+  in PQ space, better than 10-bit PQ. The NVIDIA default is a workaround for device
+  loss when VRR turns off with Skarn's FP16 HDR path: the tested 10-bit path retained
+  HDR and survived the transitions (see the VRR investigation in `ARCHITECTURE.md`).
+  This changes output-buffer precision, not the PQ transfer, BT.2020 primaries or
+  HDR metadata. `SKARN_HDR_10BIT=0` prefers FP16 for further investigation;
+  `SKARN_HDR_10BIT=1` prefers 10-bit on any driver. These are preferences with format
+  fallbacks; the selected format is logged. Headless HDR keeps its FP16 preference.
 * **Blending**: blending happens in the framebuffer's encoded space, like the SDR
   path. On an HDR output that space is PQ, so translucent (alpha < 1) SDR elements,
   window shadows, fades and anti-aliased edges are blended in PQ rather than in the

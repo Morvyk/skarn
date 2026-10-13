@@ -678,7 +678,7 @@ caused it. The persisted kernel journal ends before the failure, so this reprodu
 be assigned the earlier Xid 120 without another kernel capture. The idle-commit bug is fixed;
 waiting for the transition's buffers did not resolve device loss.
 
-All reported reproductions so far used HDR. Read-only inspection of the running Plasma
+All reported failures so far used FP16 HDR. Read-only inspection of the running Plasma
 session on 2026-10-13 found the same 3840x2160@240.02 mode and primary framebuffer format
 `AB4H` and modifier `0x0300000000606014` as Skarn's HDR buffers. KWin's output
 configuration had HDR enabled and preferred color accuracy. FP16 itself is therefore not
@@ -696,12 +696,25 @@ commits, whereas KWin can submit a cursor layer separately. Skarn also uses Vulk
 rendering and external-buffer synchronization; these KWin and Hyprland paths use EGL/OpenGL.
 These are investigation leads, not established causes of the fault.
 
-Next controlled reproduction: use the same binary, mode, refresh rate and fullscreen
-enter/leave sequence with `SKARN_DISABLE_HDR=1`. Confirm SDR in the colour-state log and
-both VRR request/submission lines. If SDR works, repeat with HDR and `SKARN_HDR_10BIT=1`
-to separate the HDR signal from FP16 rendering/scanout. Keep these as separate runs. Capture
-the kernel log through the failure as well as Skarn's log. A passing run alone does not prove
-a workaround for an intermittent failure. Unit tests cover idle frame elision, all transition
+Two controlled runs on 2026-10-13 narrowed the issue. With `SKARN_DISABLE_HDR=1`, the log
+confirmed SDR and an `AB30` swapchain; three VRR-off submissions completed without device
+loss (14:11:48.729312, 14:12:24.678648, 14:12:52.851304 UTC). With only
+`SKARN_HDR_10BIT=1` (`disable_hdr=false`), the log confirmed PQ/BT.2020 HDR, the same HDR
+metadata as the failing run, and `AB30` scanout at 3840x2160@240.02. Two VRR-off submissions
+completed without device loss (14:16:44.817213 and 14:17:05.603063), followed by a user-requested
+exit. This points toward Skarn's FP16 rendering/scanout path or the transition into it; it
+does not identify the fault inside that path or prove FP16 is broken in the driver generally.
+
+HDR now prefers `AB30` on NVIDIA outputs whose connector supports VRR. The selection uses
+support, even with `vrr = "off"`, because VRR can be enabled later without recreating the HDR
+swapchain. Other outputs retain the FP16 preference. An unset `SKARN_HDR_10BIT` follows that
+policy; `1` prefers 10-bit everywhere and `0` prefers FP16 everywhere. Format fallbacks remain
+available and are logged. The workaround retains HDR signalling, colour conversion and
+metadata, with lower output-buffer precision. It needs longer physical testing; two successful
+switches are not proof against an intermittent failure. The FP16 root cause remains open.
+Capture the kernel log through any further failure as well as Skarn's log.
+
+Unit tests cover the format preference and its overrides, idle frame elision, all transition
 fences, interrupted waits, retry state, and keeping normal frames asynchronous; they cannot
 validate NVIDIA firmware or the physical VRR transition.
 
