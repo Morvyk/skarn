@@ -633,7 +633,8 @@ What Skarn did unlike KWin, which switches on the same machine without trouble: 
 every switch with an atomic commit of a full-size XRGB8888 dumb buffer, and overlay planes were
 in use. The vendored Smithay now puts a switch that needs no modeset into the next frame's
 commit untested, as KWin does (`SKARN PATCH` in `AtomicDrmSurface::use_vrr`), and overlay planes
-are off on NVIDIA.
+are off on NVIDIA. This removes the separate dumb-buffer test in `use_vrr`; it does not
+remove the compositor's normal plane-assignment tests. KWin also tests presentations.
 
 That change did **not** resolve the failure. In the 2026-10-11 session with commit `7850991`,
 the log recorded VRR off at 10:58:55.099925 UTC, followed by an empty frame. No KMS commit
@@ -668,10 +669,39 @@ for a frame commit. Aquamarine passes that frame's in-fence to KMS. Neither uses
 separate XRGB8888 dumb-buffer VRR test. Hyprland does not establish that every VRR transition
 waits for rendering, so the readiness workaround specifically follows KWin.
 
-Physical validation still needed: repeat `auto` fullscreen enter/leave (including closing a
-game and leaving an idle desktop), and explicit `on`/`off`, at 4K@240 with HDR. Check that each
-request is followed by a submission even while idle, normal flips resume immediately, and
-the kernel has no new Xid or flip timeout. Unit tests cover idle frame elision, all transition
+The 2026-10-13 reproduction with `e53ddf0` and driver 615.78.08 still lost the device. The
+session log records VRR-off requested at 13:59:18.883714 UTC and submitted at
+13:59:18.896212. The transition reused the primary buffer (no new Vulkan drawing); queueing
+took 12.43 ms. At 13:59:19.100812, importing a newly selected cursor image first reported
+device loss. That is the first API call reporting the loss, not proof that the cursor upload
+caused it. The persisted kernel journal ends before the failure, so this reproduction cannot
+be assigned the earlier Xid 120 without another kernel capture. The idle-commit bug is fixed;
+waiting for the transition's buffers did not resolve device loss.
+
+All reported reproductions so far used HDR. Read-only inspection of the running Plasma
+session on 2026-10-13 found the same 3840x2160@240.02 mode and primary framebuffer format
+`AB4H` and modifier `0x0300000000606014` as Skarn's HDR buffers. KWin's output
+configuration had HDR enabled and preferred color accuracy. FP16 itself is therefore not
+a demonstrated difference from the working compositor. These were queried with `modetest`
+and `drmModeGetFB2`; no display state was changed.
+
+There are still differences beyond the VRR boolean. Smithay's `test_state_internal` includes
+`MODE_ID` and connector routing even for a non-modesetting test, with `TEST_ONLY`; KWin's
+normal presentation test uses `TEST_ONLY | NONBLOCK` and adds modeset properties only when
+needed. Forcing a full frame for VRR also forces Smithay's complete plane test, even when the
+plane configuration is compatible. KWin's `renderTestBuffer` reuses the current framebuffer
+when its surface still fits; Smithay acquires a swapchain buffer for plane tests before deciding
+whether to reuse the displayed buffer. Smithay includes the primary plane in cursor-only
+commits, whereas KWin can submit a cursor layer separately. Skarn also uses Vulkan for
+rendering and external-buffer synchronization; these KWin and Hyprland paths use EGL/OpenGL.
+These are investigation leads, not established causes of the fault.
+
+Next controlled reproduction: use the same binary, mode, refresh rate and fullscreen
+enter/leave sequence with `SKARN_DISABLE_HDR=1`. Confirm SDR in the colour-state log and
+both VRR request/submission lines. If SDR works, repeat with HDR and `SKARN_HDR_10BIT=1`
+to separate the HDR signal from FP16 rendering/scanout. Keep these as separate runs. Capture
+the kernel log through the failure as well as Skarn's log. A passing run alone does not prove
+a workaround for an intermittent failure. Unit tests cover idle frame elision, all transition
 fences, interrupted waits, retry state, and keeping normal frames asynchronous; they cannot
 validate NVIDIA firmware or the physical VRR transition.
 
