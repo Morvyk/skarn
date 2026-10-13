@@ -676,7 +676,7 @@ pub(super) fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
     match err {
         FrameError::DrmError(DrmError::DeviceInactive) => RenderFailure::DeviceInactive,
         FrameError::DrmError(DrmError::Access(DrmAccessError { source, .. }))
-            if source.kind() == io::ErrorKind::PermissionDenied =>
+            if matches!(source.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Interrupted) =>
         {
             RenderFailure::Retry
         }

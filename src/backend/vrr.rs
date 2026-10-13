@@ -268,7 +268,7 @@ pub fn apply(
                 output = output_name,
                 vrr = wanted,
                 mode = %state.mode,
-                "variable refresh rate changed"
+                "variable refresh rate requested"
             );
         }
         Err(err) => {

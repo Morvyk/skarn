@@ -183,6 +183,8 @@ use super::{
 
 mod elements;
 mod frame_result;
+// SKARN PATCH: track VRR separately from the surface's requested state.
+mod vrr;
 
 use elements::*;
 pub use frame_result::*;
@@ -989,6 +991,17 @@ enum PreparedFrameKind {
     Partial,
 }
 
+// SKARN PATCH: a pending VRR property must survive damage-based frame elision.
+impl PreparedFrameKind {
+    fn for_update(reset: bool, modeset: bool, vrr: bool) -> Self {
+        if reset || modeset || vrr {
+            Self::Full
+        } else {
+            Self::Partial
+        }
+    }
+}
+
 struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
     frame: CompositorFrameState<A, F>,
     kind: PreparedFrameKind,
@@ -1062,6 +1075,8 @@ where
     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
     supports_fencing: bool,
     reset_pending: bool,
+    // SKARN PATCH: a property-only change still needs a frame, and NVIDIA needs ready buffers.
+    vrr_commit: vrr::VrrCommitState,
     signaled_fence: Option<Arc<OwnedFd>>,
 
     framebuffer_exporter: F,
@@ -1248,6 +1263,8 @@ where
                         primary_plane_damage_bag: DamageBag::new(4),
                         primary_is_opaque: is_opaque,
                         reset_pending: true,
+                        // SKARN PATCH: both constructors track the last submitted VRR value.
+                        vrr_commit: vrr::VrrCommitState::new(surface.vrr_enabled(), is_nvidia),
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
@@ -1430,6 +1447,8 @@ where
             primary_plane_damage_bag: DamageBag::new(4),
             primary_is_opaque: is_opaque,
             reset_pending: true,
+            // SKARN PATCH: both constructors track the last submitted VRR value.
+            vrr_commit: vrr::VrrCommitState::new(surface.vrr_enabled(), is_nvidia),
             signaled_fence,
             current_frame,
             pending_frame: None,
@@ -1710,7 +1729,15 @@ where
         // If a commit is pending we may still be able to just use a previous
         // state, but we want to queue a frame so we just fake the damage to
         // make sure queue_frame won't be skipped because of no damage
-        let allow_partial_update = !self.reset_pending && !self.surface.commit_pending();
+        // SKARN PATCH: use_vrr can update the surface's current and pending values together
+        // to avoid a modeset. Track the last real commit too, or an idle output swallows the
+        // change as an empty frame (and applies it much later on an unrelated repaint).
+        let frame_kind = PreparedFrameKind::for_update(
+            self.reset_pending,
+            self.surface.commit_pending(),
+            self.vrr_commit.pending(self.surface.vrr_enabled()),
+        );
+        let allow_partial_update = frame_kind == PreparedFrameKind::Partial;
 
         let (current_size, output_scale, output_transform) = (&self.output_mode_source)
             .try_into()
@@ -2394,11 +2421,8 @@ where
         }
 
         let next_frame = PreparedFrame {
-            kind: if allow_partial_update {
-                PreparedFrameKind::Partial
-            } else {
-                PreparedFrameKind::Full
-            },
+            // SKARN PATCH: includes a VRR-only update, even with no plane damage.
+            kind: frame_kind,
             frame: next_frame_state,
         };
         let frame_reference: RenderFrameResult<'a, A::Buffer, F::Framebuffer, E> = RenderFrameResult {
@@ -2507,6 +2531,8 @@ where
             }
         }
 
+        // SKARN PATCH: the no-event commit path needs the same transition synchronization.
+        self.prepare_vrr_commit(&mut prepared_frame)?;
         let flip = prepared_frame
             .frame
             .commit(&self.surface, self.supports_fencing, false, false);
@@ -2544,6 +2570,9 @@ where
             user_data,
         } = self.queued_frame.take().unwrap();
 
+        // SKARN PATCH: KWin waits for buffer readability before submitting to KMS. Limit
+        // the CPU wait here to NVIDIA's VRR transitions; ordinary frames remain asynchronous.
+        self.prepare_vrr_commit(&mut prepared_frame)?;
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
         let flip = if self.surface.commit_pending() {
             prepared_frame
@@ -2567,6 +2596,36 @@ where
         res
     }
 
+    // SKARN PATCH: include every configured plane, even reused buffers, because build_planes
+    // can include those too. A wait interrupted by a signal must not submit an unready frame.
+    fn prepare_vrr_commit(&self, frame: &mut PreparedFrame<A, F>) -> FrameResult<(), A, F> {
+        let without_fences = self
+            .vrr_commit
+            .prepare(
+                self.surface.vrr_enabled(),
+                frame.frame.planes.iter().filter_map(|(_, plane)| {
+                    plane.config.as_ref()?.sync.as_ref().map(|(sync, _)| sync)
+                }),
+            )
+            .map_err(|_| {
+                FrameError::DrmError(DrmError::Access(AccessError {
+                    errmsg: "Interrupted waiting for VRR transition buffers",
+                    dev: self.surface.dev_path(),
+                    source: std::io::Error::from(ErrorKind::Interrupted),
+                }))
+            })?;
+        if without_fences {
+            // KWin 6.7.5 also omits IN_FENCE_FD on NVIDIA. Only discard the sync points
+            // after every wait succeeds; build_planes then supplies -1 for the in-fences.
+            for (_, plane) in &mut frame.frame.planes {
+                if let Some(config) = &mut plane.config {
+                    config.sync = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn handle_flip(
         &mut self,
         prepared_frame: &PreparedFrame<A, F>,
@@ -2574,6 +2633,12 @@ where
     ) -> FrameResult<(), A, F> {
         match flip {
             Ok(_) => {
+                // SKARN PATCH: only a successful ioctl acknowledges the requested VRR value.
+                let vrr = self.surface.vrr_enabled();
+                if self.vrr_commit.pending(vrr) {
+                    info!(vrr, "variable refresh rate submitted");
+                }
+                self.vrr_commit.committed(vrr);
                 if prepared_frame.kind == PreparedFrameKind::Full {
                     self.reset_pending = false;
                 }
@@ -4428,6 +4493,31 @@ fn nvidia_drm_version() -> Option<(u32, u32, u32)> {
     let minor = u32::from_str(components.next()?).ok()?;
     let patch = u32::from_str(components.next()?).ok()?;
     Some((major, minor, patch))
+}
+
+// SKARN PATCH: regression for an idle display swallowing the VRR-off commit.
+#[test]
+fn vrr_change_on_idle_output_is_not_an_empty_frame() {
+    use crate::backend::drm::DrmDeviceFd;
+
+    type TestFrame = PreparedFrame<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>>;
+    let mut vrr = vrr::VrrCommitState::new(true, true);
+    let idle_frame = |pending_vrr| TestFrame {
+        kind: PreparedFrameKind::for_update(false, false, pending_vrr),
+        frame: FrameState {
+            planes: [(plane::Handle::from(std::num::NonZeroU32::new(1).unwrap()), PlaneState::default())]
+                .into_iter()
+                .collect(),
+        },
+    };
+    assert!(idle_frame(vrr.pending(true)).is_empty());
+    assert!(!idle_frame(vrr.pending(false)).is_empty());
+    // Preparing is not a successful ioctl: even a failed/abandoned frame must be retried.
+    vrr.prepare(false, []).unwrap();
+    assert!(!idle_frame(vrr.pending(false)).is_empty());
+    vrr.committed(false);
+    assert!(idle_frame(vrr.pending(false)).is_empty());
+    assert!(!idle_frame(vrr.pending(true)).is_empty());
 }
 
 #[test]

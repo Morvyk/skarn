@@ -635,6 +635,46 @@ in use. The vendored Smithay now puts a switch that needs no modeset into the ne
 commit untested, as KWin does (`SKARN PATCH` in `AtomicDrmSurface::use_vrr`), and overlay planes
 are off on NVIDIA.
 
+That change did **not** resolve the failure. In the 2026-10-11 session with commit `7850991`,
+the log recorded VRR off at 10:58:55.099925 UTC, followed by an empty frame. No KMS commit
+carried the change until the panel clock repainted at 10:59:00. At that commit the kernel
+reported NVIDIA GSP Xid 120 (load access page fault, task 3), followed by Xid 154 and a
+5.145 s page-flip flight. Vulkan reported device loss on the next repaint. The driver in that
+boot was 615.71.09; the machine has since moved to 615.78.08.
+
+The surface's non-modesetting VRR path updates both its `current` and `pending` values, so
+`commit_pending()` cannot tell the compositor a VRR change still needs submitting. The DRM
+compositor now separately tracks the last successfully submitted value (`compositor/vrr.rs`).
+A differing value forces a full plane update even without damage, without requesting a
+modeset. Both commit paths acknowledge it only after the ioctl succeeds; an interrupted wait
+or rejected commit leaves it pending. Skarn logs the **request**, and Smithay logs the successful
+**submission**, so neither is mistaken for a completed page flip.
+
+There is also a synchronization difference from the installed KWin 6.7.5: its
+[`DrmCommitThread`](https://github.com/KDE/kwin/blob/ab7df7ccb7c6af20f4b279cd6220f7cd3d2267d7/src/backends/drm/drm_commit_thread.cpp)
+waits for `isReadyFor()` / `areBuffersReadable()` before submitting an atomic commit, and
+[`addBuffer`](https://github.com/KDE/kwin/blob/ab7df7ccb7c6af20f4b279cd6220f7cd3d2267d7/src/backends/drm/drm_commit.cpp)
+explicitly excludes `IN_FENCE_FD` on NVIDIA. Development main (`b6943fe8`) retains the readiness
+check but has removed that exclusion. Skarn normally hands unsignalled Vulkan sync files to
+KMS. On NVIDIA, a VRR transition now waits for all configured plane sync points, then clears
+the frame's sync points and cached in-fences before submitting. Steady-state frames remain
+asynchronous. This follows the installed KWin version and is a **candidate workaround**,
+not a verified fix for the GSP fault.
+Unlike KWin's commit thread, this is a CPU wait in the compositor, limited to transitions.
+The installed Hyprland 0.56.2's
+[`ensureVRR`](https://github.com/hyprwm/Hyprland/blob/v0.56.2/src/config/shared/monitor/MonitorRuleManager.cpp)
+clears explicit fences for an immediate policy change; its fullscreen-auto path stages VRR
+for a frame commit. Aquamarine passes that frame's in-fence to KMS. Neither uses Smithay's
+separate XRGB8888 dumb-buffer VRR test. Hyprland does not establish that every VRR transition
+waits for rendering, so the readiness workaround specifically follows KWin.
+
+Physical validation still needed: repeat `auto` fullscreen enter/leave (including closing a
+game and leaving an idle desktop), and explicit `on`/`off`, at 4K@240 with HDR. Check that each
+request is followed by a submission even while idle, normal flips resume immediately, and
+the kernel has no new Xid or flip timeout. Unit tests cover idle frame elision, all transition
+fences, interrupted waits, retry state, and keeping normal frames asynchronous; they cannot
+validate NVIDIA firmware or the physical VRR transition.
+
 A lost device (`VK_ERROR_DEVICE_LOST` from a render, `RenderFailure::DeviceLost`) ends Skarn
 with exit status 1 on KMS as on headless: nothing comes back on that device, and retrying left
 a frozen screen. The log file is `fsync`ed after an ERROR line (at most once a second) and on
