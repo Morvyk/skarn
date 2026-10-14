@@ -441,7 +441,7 @@ name = "xdg-desktop-portal-skarn"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.87"
-license = "MIT"
+license = "GPL-3.0-or-later"
 description = "xdg-desktop-portal backend for the Skarn compositor"
 
 [[bin]]

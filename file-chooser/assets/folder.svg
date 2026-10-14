@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <!-- skarn-file-chooser built-in icon: a folder. Own work, MIT. -->
+  <!-- skarn-file-chooser built-in icon: a folder. Own work, GPL-3.0-or-later. -->
   <path fill="#8c8c94" d="M2.5 2.5H6L7.5 4h6a1 1 0 0 1 1 1H1.5V3.5a1 1 0 0 1 1-1z"/>
   <path fill="#8c8c94" d="M1.5 6h13v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/>
 </svg>

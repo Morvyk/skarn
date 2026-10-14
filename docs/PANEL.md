@@ -4,7 +4,7 @@ Skarn can draw its own desktop panel: a bar along the bottom of each output with
 workspaces, open applications, system tray, notifications, volume, control centre and clock, and
 around it the popups, the notification server, the lock screen, the polkit password dialog, the
 clipboard history, the wallpaper and the wallpaper picker. It is the S2 milestone; the Quickshell
-port ([README](../README.md#a-desktop-shell-the-quickshell-port)) is what it replaces, and still
+port ([README](GUIDE.md#a-desktop-shell-the-quickshell-port)) is what it replaces, and still
 works beside it or instead of it.
 
 It is **on by default**. `[general] panel = false` is exactly S1: no helper is started, no D-Bus

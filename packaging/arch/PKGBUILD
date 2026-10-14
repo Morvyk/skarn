@@ -1,4 +1,4 @@
-# Skarn, built from this repository's committed history (`makepkg -si` in this directory).
+# Skarn, built from the latest commit on GitHub (`makepkg -si` in this directory).
 #
 # The dependencies come from the binaries, not from guesses: the shared libraries in each
 # program's DT_NEEDED (readelf -d) and the ones it dlopens (Vulkan through ash, libwayland-client
@@ -7,10 +7,11 @@
 # when present is an optdepend, with what it brings.
 
 pkgname=skarn-git
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.0.r892.gc7b51c5
 pkgrel=1
 pkgdesc='KMS/DRM-only Wayland compositor with its own Vulkan renderer, panel, portal and settings'
 arch=('x86_64')
+url='https://github.com/Morvyk/skarn'
 license=('GPL-3.0-or-later')
 provides=('skarn')
 conflicts=('skarn')
@@ -64,7 +65,7 @@ makedepends=(
   'git'
 )
 
-source=("skarn::git+file://$(realpath "${startdir:-$PWD}/../..")")
+source=("skarn::git+${url}.git")
 sha256sums=('SKIP')
 
 pkgver() {

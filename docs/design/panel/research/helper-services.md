@@ -521,7 +521,7 @@ helper involvement; the port uses `IdleMonitor` 300/600 s (`modules/Lock.qml:59-
 * Skarn's `src/decor/icons.rs` index reads only `Icon`, `Name`, `StartupWMClass` on the
   `skarn-icons` thread (`icons.rs:14-19`) [V] — not enough for the launcher.
 * freedesktop-desktop-entry 0.8.3 (pop-os, 2026-09-12, **MPL-2.0** — file-level copyleft, fine as a
-  dependency of an MIT project; deps bstr, memchr, unicase, xdg 3) [V]. Provides locale-aware
+  dependency of a GPL-3.0-or-later project; deps bstr, memchr, unicase, xdg 3) [V]. Provides locale-aware
   getters, actions, exec parsing [U on exact API]. Alternative: extend Skarn's parser into a
   workspace crate `skarn-desktop` used by both Skarn (titlebars/IPC icons) and the helper, so
   window→entry matching is **one** implementation (app_id → `<id>.desktop`, then

@@ -661,7 +661,7 @@ name = "skarn-file-chooser"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"            # iced 0.14
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 description = "File chooser dialog for xdg-desktop-portal-skarn (iced)."
 
@@ -724,7 +724,7 @@ tempfile = "3"
 file-chooser/
   Cargo.toml
   data/skarn-file-chooser.desktop      NoDisplay=true, Icon=system-file-manager (Skarn's titlebar icon)
-  assets/folder.svg, file.svg, broken-link.svg, (≈1 KB each, own work, MIT) built-in fallbacks
+  assets/folder.svg, file.svg, broken-link.svg, (≈1 KB each, own work, GPL-3.0-or-later) built-in fallbacks
   examples/requests/*.json             sample requests for manual testing
   src/
     lib.rs              pub mod ipc;

@@ -2,7 +2,7 @@
 
 Status: research notes behind `docs/design/panel/05-network-bluetooth.md`.
 Everything below is a paraphrase of observed behaviour and D-Bus protocol in our
-own words. KDE code is GPL/LGPL and Skarn is MIT, so **nothing here is copied
+own words. KDE code is GPL/LGPL and Skarn is GPL-3.0-or-later, so **nothing here is copied
 code or copied UI strings**; short D-Bus interface and property names are used
 as identifiers only. Sources were shallow clones (depth 1, default branch,
 October 2026) kept in the scratchpad and deleted afterwards. Paths are relative

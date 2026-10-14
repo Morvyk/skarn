@@ -421,7 +421,7 @@ log. `hello` is never required; the CLI sends it.
 | Item | Value |
 |------|-------|
 | Path | `ipc/` (new workspace member; root `Cargo.toml` `members = ["protocols", "portal", "file-chooser", "ipc"]`) |
-| Package | `skarn-ipc`, lib `skarn_ipc`, edition 2024, rust-version 1.85 (Contract §1.8; the workspace toolchain is ≥ 1.88), licence MIT |
+| Package | `skarn-ipc`, lib `skarn_ipc`, edition 2024, rust-version 1.85 (Contract §1.8; the workspace toolchain is ≥ 1.88), licence GPL-3.0-or-later |
 | Users | Skarn (server types, `features = ["cli"]` for `skarn msg`), the S2 helper (`client`), third-party Rust clients, tests |
 | Rule | depends on nothing of Skarn; no Smithay, no calloop; the `client` module is blocking `std` only |
 
@@ -432,7 +432,7 @@ name = "skarn-ipc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "GPL-3.0-or-later"
 description = "Types, client and CLI of Skarn's IPC (JSON lines over a Unix socket)"
 
 [features]

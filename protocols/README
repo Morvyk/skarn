@@ -1,7 +1,7 @@
 Wayland protocol XML files of skarn-protocols.
 
 skarn-portal-v1.xml
-    Skarn's own protocol between the compositor and xdg-desktop-portal-skarn (MIT, as the
+    Skarn's own protocol between the compositor and xdg-desktop-portal-skarn (GPL-3.0-or-later, as the
     rest of Skarn).
 
 hyprland-toplevel-export-v1.xml

@@ -6,7 +6,7 @@
 > so and names the change as a package task (§6). The raw reading notes with the full D-Bus call
 > tables are in [`research/netbt-kde-notes.md`](research/netbt-kde-notes.md) (cited as **[N§…]**).
 >
-> **Licence note.** KDE's code is GPL/LGPL and Skarn is MIT. This design records behaviour and
+> **Licence note.** KDE's code is GPL/LGPL and Skarn is GPL-3.0-or-later. This design records behaviour and
 > D-Bus protocol, in our own words; implementers re-implement independently, copy no KDE source or
 > string verbatim, and may use only D-Bus interface and property names as identifiers.
 >
