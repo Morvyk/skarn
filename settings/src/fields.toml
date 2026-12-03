@@ -140,6 +140,19 @@ default = "\"icon:minimize,maximize,close\""
 section = "Session"
 
 [[field]]
+path = ["general", "priority"]
+kind = "enum"
+page = "General"
+label = "Compositor priority"
+help = "How Skarn's main thread ranks with the kernel's scheduler. That thread handles input and draws every frame, and when it has to wait for a CPU every window on the screen is a frame late. \"realtime\" gives it real-time scheduling (SCHED_RR at the lowest real-time priority, as KWin, sway and Hyprland take): it runs before every ordinary program whatever the load, while sound (PipeWire) still ranks above it. \"high\" gives it niceness -10 with ordinary scheduling. \"inherit\" leaves what Skarn was started with, which under a display manager can be a low priority (CachyOS's ananicy rules start greetd, and with it the session, at niceness 16). Only that one thread is raised: the programs Skarn starts begin with the default priority (niceness 0), neither raised nor held back. Skarn takes what the system grants and says in its log what was refused: real time needs RLIMIT_RTPRIO, niceness -10 needs RLIMIT_NICE 30. On Arch and CachyOS, install realtime-privileges and add yourself to the group realtime, then log in again. A change applies to the main thread at once and to everything else the next time Skarn starts."
+sample = "\"realtime\""
+source = "src/priority.rs"
+default = "\"realtime\""
+choices = ["realtime", "high", "inherit"]
+section = "Session"
+advanced = true
+
+[[field]]
 path = ["general", "keyboard_layout"]
 kind = "string"
 page = "Input"

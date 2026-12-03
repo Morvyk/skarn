@@ -159,6 +159,26 @@ startup = []
 # [binds]). false: only the bindings [binds] lists.
 default_binds = true
 
+# How Skarn's main thread ranks with the kernel's scheduler. That thread handles input
+# and draws every frame; when it has to wait for a CPU, every window is a frame late.
+#   "realtime" real-time scheduling (SCHED_RR at the lowest real-time priority, as KWin,
+#              sway and Hyprland take): it runs before every ordinary program, at any
+#              load. Sound (PipeWire) still ranks above it. Default.
+#   "high"     niceness -10, ordinary scheduling.
+#   "inherit"  what Skarn was started with. Under a display manager that can be a low
+#              priority: CachyOS's ananicy rules start greetd, and the session with it,
+#              at niceness 16.
+# Only that one thread is raised. The programs Skarn starts begin with the default
+# priority (niceness 0): neither raised with Skarn nor held back by what it was
+# started with.
+#
+# Skarn takes what the system grants and says in its log what was refused (`journalctl
+# --user -t skarn | grep -i scheduling`). Real time needs RLIMIT_RTPRIO (1 or more),
+# niceness -10 needs RLIMIT_NICE (30 or more); CAP_SYS_NICE on the binary gives both. On
+# Arch and CachyOS: install realtime-privileges, `sudo gpasswd -a $USER realtime`, log
+# in again. A reload moves the main thread at once; the rest follows at the next start.
+priority = "realtime"
+
 # What happens to a fullscreen window when another window of its output takes the
 # focus (Alt+Tab, a click, a bind, the task list, a window opening). Wayland has no
 # exclusive or borderless fullscreen, so this is one choice for all windows:

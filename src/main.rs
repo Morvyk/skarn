@@ -42,6 +42,7 @@ mod lock;
 mod panel;
 mod pointer_binds;
 mod portal;
+mod priority;
 mod power;
 mod render;
 mod screenshot;

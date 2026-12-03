@@ -383,6 +383,27 @@ what the compositor's frames cost when the GPU is a game's (RTX 5090, driver 615
   priority`. Whether the NVIDIA scheduler then lets the compositor's work in ahead of the game's slice has to be
   measured with the hog beside the benchmark on a machine that grants it.
 
+## The main thread and the CPU's scheduler
+
+Found on 2026-12-03, on the reference machine (CachyOS, greetd, ananicy-cpp), after frames were dropped at random
+while a `cargo build` ran:
+
+* The session's every thread was at **niceness 16**. ananicy's rules put `greetd` in their `Launcher` class (niceness
+  16, idle I/O), Skarn is started by greetd's session worker and inherits it, and there is no rule for `skarn` to set
+  it back (there is one for `kwin_wayland`, `Hyprland`, `sway` and `niri`: niceness -12).
+* The build's 32 jobs were at niceness -4 (inherited from the program that started them). Against niceness 16 the
+  scheduler gives such a job about 85 times the weight, so a main thread that woke for a frame waited.
+* Every program started from Skarn without an ananicy rule of its own was at niceness 16 as well.
+
+Nothing in the render path was at fault (the stage figures below were as before). Since then the session sets its
+main thread's standing itself, `[general] priority` (`src/priority.rs`, "The compositor's priority" in
+`docs/GUIDE.md`): `SCHED_RR` at the lowest real-time priority by default, niceness -10 beneath it, and
+`SCHED_RESET_ON_FORK`, so that its other threads and the programs it starts begin at niceness 0. KWin, sway and
+Hyprland take the same policy; Mutter takes it for its KMS thread through RTKit.
+
+What this does not change is the GPU's own queue (the section above): a real-time thread is on the CPU at once, and
+its frame still waits for the GPU's time slice.
+
 ## Where a render's time goes (`skarn::frames`)
 
 The once-a-second line ends with `stages avg ms:` (per queued frame) and `max ms:`:

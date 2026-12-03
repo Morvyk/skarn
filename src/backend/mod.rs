@@ -286,6 +286,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             crate::config::Config::default()
         }
     };
+    // Before the renderer exists: its threads, like every thread and program started from here
+    // on, then begin with the defaults instead of what Skarn was started with.
+    crate::priority::start(config.general.priority);
     // The cursor theme comes straight from the config (the environment is never modified).
     let cursor_selection = crate::config::cursor_selection(&config.general);
     let backend = Backend {

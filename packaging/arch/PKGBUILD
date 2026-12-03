@@ -58,6 +58,7 @@ optdepends=(
   'networkmanager: the panel'"'"'s Wi-Fi and Ethernet'
   'bluez: the panel'"'"'s Bluetooth'
   'nvidia-utils: NVML, for the GPU dials of the system monitor'
+  'realtime-privileges: real-time scheduling for the compositor'"'"'s main thread (be in the group realtime)'
 )
 makedepends=(
   'cargo'              # the build

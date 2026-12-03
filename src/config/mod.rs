@@ -314,6 +314,9 @@ pub struct GeneralConfig {
     /// setting when it starts and when this changes ([`crate::gtk`]). Empty: GTK's setting is
     /// left alone.
     pub gtk_button_layout: GtkButtonLayout,
+    /// The standing Skarn's main thread takes with the scheduler when the session starts:
+    /// real-time, a high priority, or what it was started with ([`crate::priority`]).
+    pub priority: crate::priority::Priority,
 }
 
 /// `[general] gtk_button_layout`: a titlebar's buttons in the syntax of GTK's
@@ -410,6 +413,7 @@ impl Default for GeneralConfig {
             default_binds: true,
             fullscreen_unfocus: FullscreenUnfocus::Lower,
             gtk_button_layout: GtkButtonLayout::default(),
+            priority: crate::priority::Priority::default(),
         }
     }
 }

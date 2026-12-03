@@ -712,6 +712,54 @@ browser the same way. Install qt6-wayland then, or set `chromium_prefer_qt6 = fa
   the systemd user environment until the user manager stops;
   `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it.
 
+## The compositor's priority
+
+Skarn's main thread handles input and draws every frame. When it has to wait for a CPU, every window
+on the screen is a frame late, however idle the GPU is. Two things made that likely: Skarn ran at
+whatever priority the program that started it had, and a display manager is often pushed down
+(CachyOS's ananicy rules start greetd, and the session with it, at niceness 16: below every ordinary
+program, so a compiler on all cores was enough to drop frames); and everything Skarn started
+inherited the same.
+
+`[general] priority` is what that thread takes when the session starts:
+
+| value | the main thread |
+|---|---|
+| `"realtime"` (default) | `SCHED_RR` at the lowest real-time priority, as KWin, sway and Hyprland take: it runs before every ordinary program, at any load. Niceness -10 beneath it, for when real time is refused |
+| `"high"` | niceness -10, ordinary scheduling |
+| `"inherit"` | what Skarn was started with |
+
+* **Only that one thread is raised** (`SCHED_RESET_ON_FORK`). Skarn's other threads and every program
+  Skarn starts begin with the default (ordinary scheduling, niceness 0): neither raised with Skarn nor
+  held back by what Skarn was started with. A daemon that sets priorities by rule (ananicy-cpp) still
+  gives each program its own.
+* **Sound ranks above it.** PipeWire's real-time threads and the kernel's are above the lowest
+  real-time priority. A main thread that hangs keeps one CPU busy and no more.
+* **Skarn takes what the system grants** and never fails over it. Real time needs `RLIMIT_RTPRIO` of
+  1 or more, niceness -10 needs `RLIMIT_NICE` of 30 or more. On Arch and CachyOS the package
+  `realtime-privileges` grants both to the group `realtime`:
+
+  ```sh
+  sudo pacman -S realtime-privileges
+  sudo gpasswd -a "$USER" realtime    # then log out and in: PAM sets the limits at login
+  ulimit -r                           # 98 once it is in place
+  ```
+
+  Elsewhere, two lines in a file under `/etc/security/limits.d/` do the same (`@yourgroup - rtprio 98`
+  and `@yourgroup - nice -11`). `CAP_SYS_NICE` on the binary (`sudo setcap cap_sys_nice+ep
+  /usr/bin/skarn`) also grants both, and lets NVIDIA's driver give the renderer its high queue
+  priority (`docs/PERFORMANCE.md`), but the package does not set it: it must be set again after every
+  update, and a program with a file capability runs in the loader's secure mode, where
+  `LD_LIBRARY_PATH`, `LD_PRELOAD` and the Vulkan loader's and xkbcommon's path variables are ignored.
+* **The log says what happened**: `journalctl --user -t skarn | grep -i scheduling` has one line with
+  what the main thread got and, when something was refused, one with what and which limit. Live:
+  `ps -Lo tid,cls,rtprio,ni,comm -p "$(pidof skarn)"` shows the first thread as `RR 1` and the others
+  as `TS` at niceness 0 or above.
+* A reload moves the main thread at once. Threads and programs that exist keep what they started
+  with, so a change from or to `"inherit"` is whole at the next start.
+* Headless Skarn and the command-line modes (`--check-config`, `--ui-preview`, `skarn msg`, …) never
+  change their priority.
+
 ## Configuration
 
 Open **Skarn Settings** from the application launcher or run `skarn-settings` for the graphical
@@ -737,7 +785,7 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `gtk_button_layout` (`"icon:minimize,maximize,close"`, see [GTK applications and their title-bar buttons](#gtk-applications-and-their-title-bar-buttons)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
+| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `gtk_button_layout` (`"icon:minimize,maximize,close"`, see [GTK applications and their title-bar buttons](#gtk-applications-and-their-title-bar-buttons)), `priority` (`"realtime"`, see [The compositor's priority](#the-compositors-priority)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `brightness` (0.05–1.0), `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"flat"`/`"adaptive"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
