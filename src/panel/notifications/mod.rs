@@ -1,5 +1,5 @@
 //! Notifications (03 §6.6, UX §6, contract A15, A18): the bell on the bar, the history popup
-//! above it, and the toasts at the bottom right ([`toasts`]).
+//! above it, and the toasts in the corner at the bar's end ([`toasts`]).
 //!
 //! The helper owns `org.freedesktop.Notifications`, keeps the history and parses the markup
 //! (A9); Skarn only shows what its replica holds and decides what toasts ([`rules`]). A

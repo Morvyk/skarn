@@ -340,17 +340,26 @@ fn slide(start: i32, len: i32, min: i32, max: i32) -> i32 {
     start.min(max - len).max(min)
 }
 
-/// The toasts' stack (02 §7.6, UX §6.3): bottom-right in what the bar's strip leaves of the
-/// output, 10 px from the right edge (or a bar along it) and 5 px above the bottom edge (or a
-/// bar along it), the newest lowest, 8 px apart, and no taller than three quarters of the
-/// output: the oldest that would reach higher are left out. Pure: the owner (CMP) opens each
-/// toast [`Place::Fixed`] at the origin it gets here and animates moves itself.
+/// The toasts' stack (02 §7.6, UX §6.3): in what the bar's strip leaves of the output, in the
+/// corner at the bar's end (where its clock and bell are), on the bar's side of the output:
+///
+/// | the bar is along | the corner | the stack grows |
+/// |---|---|---|
+/// | the bottom | bottom right, above the bar | up |
+/// | the top | top right, under the bar | down |
+/// | the right | bottom right, left of the bar | up |
+/// | the left | bottom left, right of the bar | up |
+///
+/// 10 px from the output's side edge (or a bar along it) and 5 px from its bottom or top edge
+/// (or a bar along it), the newest nearest that edge, 8 px apart, and no taller than three
+/// quarters of the output: the oldest that would reach further are left out. Pure: the owner
+/// (CMP) opens each toast [`Place::Fixed`] at the origin it gets here and animates moves itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToastStack {
-    /// From the output's right edge (or a bar along it).
-    pub right: i32,
-    /// Above the bar (or the output's bottom edge when the bar is not along it).
-    pub above_bar: i32,
+    /// From the output's left or right edge (or a bar along it).
+    pub side: i32,
+    /// From the output's bottom or top edge (or a bar along it), where the stack starts.
+    pub from_bar: i32,
     /// Between two toasts.
     pub spacing: i32,
 }
@@ -358,34 +367,66 @@ pub struct ToastStack {
 impl Default for ToastStack {
     fn default() -> ToastStack {
         ToastStack {
-            right: 10,
-            above_bar: 5,
+            side: 10,
+            from_bar: 5,
             spacing: 8,
         }
     }
 }
 
 impl ToastStack {
+    /// Whether the stack is at the output's left for a bar along `edge` (else at its right).
+    pub fn at_left(edge: PanelPosition) -> bool {
+        edge == PanelPosition::Left
+    }
+
     /// The origins of toasts of `sizes`, newest first, on an output of `bounds` with the bar's
-    /// strip `bar`: one per toast that fits, in the same order (the rest, the oldest, are left
-    /// out).
-    pub fn layout(&self, sizes: &[Size<i32, Logical>], bounds: Rect, bar: Option<Rect>) -> Vec<Point<i32, Logical>> {
+    /// strip `bar` along `edge`: one per toast that fits, in the same order (the rest, the
+    /// oldest, are left out). `edge` picks the corner whether or not the output has a bar.
+    pub fn layout(
+        &self,
+        sizes: &[Size<i32, Logical>],
+        bounds: Rect,
+        bar: Option<Rect>,
+        edge: PanelPosition,
+    ) -> Vec<Point<i32, Logical>> {
         let beside = beside_bar(bounds, bar);
-        let floor = beside.loc.y + beside.size.h - self.above_bar;
-        // Three quarters of the output's height, from its bottom edge; never over a bar along
-        // the top.
-        let ceiling = (bounds.loc.y + bounds.size.h - bounds.size.h * 3 / 4).max(beside.loc.y);
-        let edge = beside.loc.x + beside.size.w - self.right;
-        let mut bottom = floor;
-        let mut origins = Vec::with_capacity(sizes.len());
-        for size in sizes {
-            let y = bottom - size.h;
-            // The newest always shows, whatever its height.
-            if y < ceiling && !origins.is_empty() {
-                break;
+        let (left, right) = (beside.loc.x, beside.loc.x + beside.size.w);
+        let (top, bottom) = (beside.loc.y, beside.loc.y + beside.size.h);
+        // A toast wider than the room starts at its left edge, at either side.
+        let x = |w: i32| {
+            if Self::at_left(edge) {
+                (left + self.side).min(right - w).max(left)
+            } else {
+                (right - self.side - w).max(left)
             }
-            origins.push(Point::from(((edge - size.w).max(beside.loc.x), y)));
-            bottom = y - self.spacing;
+        };
+        // Three quarters of the output's height from the edge the stack starts at, and never
+        // over a bar along the far edge.
+        let reach = bounds.size.h * 3 / 4;
+        let mut origins = Vec::with_capacity(sizes.len());
+        if edge == PanelPosition::Top {
+            let limit = (bounds.loc.y + reach).min(bottom);
+            let mut y = top + self.from_bar;
+            for size in sizes {
+                // The newest always shows, whatever its height.
+                if y + size.h > limit && !origins.is_empty() {
+                    break;
+                }
+                origins.push(Point::from((x(size.w), y)));
+                y += size.h + self.spacing;
+            }
+        } else {
+            let limit = (bounds.loc.y + bounds.size.h - reach).max(top);
+            let mut end = bottom - self.from_bar;
+            for size in sizes {
+                let y = end - size.h;
+                if y < limit && !origins.is_empty() {
+                    break;
+                }
+                origins.push(Point::from((x(size.w), y)));
+                end = y - self.spacing;
+            }
         }
         origins
     }
@@ -730,7 +771,7 @@ mod tests {
     fn toasts_stack_up_from_the_bar_newest_first() {
         let stack = ToastStack::default();
         let sizes = [size(380, 90), size(380, 120), size(380, 90)];
-        let origins = stack.layout(&sizes, output(), Some(bar()));
+        let origins = stack.layout(&sizes, output(), Some(bar()), PanelPosition::Bottom);
         let edge = 2560 - 10 - 380;
         assert_eq!(
             origins,
@@ -748,13 +789,20 @@ mod tests {
         let small = rect(0, 0, 1280, 720);
         let bar = docked(PanelPosition::Bottom).strip(small);
         let sizes = vec![size(380, 150); 6];
-        let origins = stack.layout(&sizes, small, Some(bar));
+        let origins = stack.layout(&sizes, small, Some(bar), PanelPosition::Bottom);
         // 720 / 4 = 180: toasts end below y = 180.
         assert!(origins.len() < 6);
         assert!(origins.iter().all(|origin| origin.y >= 180));
         // One that is taller than all of it still shows, alone.
-        let origins = stack.layout(&[size(380, 700), size(380, 90)], small, Some(bar));
+        let origins = stack.layout(&[size(380, 700), size(380, 90)], small, Some(bar), PanelPosition::Bottom);
         assert_eq!(origins.len(), 1);
+        // Under a bar along the top the same holds from the top: they end above y = 540.
+        let bar = docked(PanelPosition::Top).strip(small);
+        let origins = stack.layout(&sizes, small, Some(bar), PanelPosition::Top);
+        assert!(origins.len() < 6 && origins.len() > 1);
+        assert!(origins.iter().all(|origin| origin.y + 150 <= 540));
+        let origins = stack.layout(&[size(380, 700), size(380, 90)], small, Some(bar), PanelPosition::Top);
+        assert_eq!(origins, vec![Point::from((1280 - 10 - 380, 46 + 5))]);
     }
 
     /// A floating bar of 46 px with the default 8 px gap and 14 px corners.
@@ -829,20 +877,63 @@ mod tests {
     }
 
     #[test]
-    fn toasts_keep_off_a_bar_on_any_edge() {
+    fn toasts_are_in_the_corner_at_the_bar_s_end_on_any_edge() {
         let stack = ToastStack::default();
-        let sizes = [size(380, 90)];
-        let origin = |edge| stack.layout(&sizes, output(), Some(docked(edge).strip(output())))[0];
-        assert_eq!(origin(PanelPosition::Bottom), Point::from((2560 - 10 - 380, 1394 - 5 - 90)));
-        // Along the top or the left the toasts are at the output's own bottom-right corner.
-        assert_eq!(origin(PanelPosition::Top), Point::from((2560 - 10 - 380, 1440 - 5 - 90)));
-        assert_eq!(origin(PanelPosition::Left), Point::from((2560 - 10 - 380, 1440 - 5 - 90)));
-        // Along the right they stand left of the bar.
-        assert_eq!(origin(PanelPosition::Right), Point::from((2514 - 10 - 380, 1440 - 5 - 90)));
-        // A bar along the top is never covered, however many toasts there are.
+        let sizes = [size(380, 90), size(380, 120)];
+        let origins = |edge| stack.layout(&sizes, output(), Some(docked(edge).strip(output())), edge);
+        // Above a bar along the bottom, at the right: the newest lowest.
+        assert_eq!(
+            origins(PanelPosition::Bottom),
+            vec![
+                Point::from((2560 - 10 - 380, 1394 - 5 - 90)),
+                Point::from((2560 - 10 - 380, 1394 - 5 - 90 - 8 - 120)),
+            ]
+        );
+        // Under a bar along the top, at the right: the newest highest, the older ones below it.
+        assert_eq!(
+            origins(PanelPosition::Top),
+            vec![
+                Point::from((2560 - 10 - 380, 46 + 5)),
+                Point::from((2560 - 10 - 380, 46 + 5 + 90 + 8)),
+            ]
+        );
+        // Beside a bar along the left or the right, at the bottom, growing up.
+        assert_eq!(
+            origins(PanelPosition::Left),
+            vec![
+                Point::from((46 + 10, 1440 - 5 - 90)),
+                Point::from((46 + 10, 1440 - 5 - 90 - 8 - 120)),
+            ]
+        );
+        assert_eq!(
+            origins(PanelPosition::Right),
+            vec![
+                Point::from((2514 - 10 - 380, 1440 - 5 - 90)),
+                Point::from((2514 - 10 - 380, 1440 - 5 - 90 - 8 - 120)),
+            ]
+        );
+        // No bar is covered, however many toasts there are and wherever the stack starts.
         let many = vec![size(380, 300); 8];
-        let top = docked(PanelPosition::Top).strip(output());
-        assert!(stack.layout(&many, output(), Some(top)).iter().all(|origin| origin.y >= 46));
+        for edge in [PanelPosition::Bottom, PanelPosition::Top, PanelPosition::Left, PanelPosition::Right] {
+            let strip = docked(edge).strip(output());
+            let origins = stack.layout(&many, output(), Some(strip), edge);
+            assert!(origins.len() > 1, "{edge:?}");
+            for origin in origins {
+                let toast = rect(origin.x, origin.y, 380, 300);
+                assert!(!toast.overlaps(strip), "{edge:?}: {toast:?} is over the bar");
+                assert!(output().contains_rect(toast), "{edge:?}: {toast:?} leaves the output");
+            }
+        }
+        // An output without a bar (a fullscreen window's, a second one) has them in the same
+        // corner, at its own edges.
+        let bare = |edge| stack.layout(&sizes[..1], output(), None, edge)[0];
+        assert_eq!(bare(PanelPosition::Top), Point::from((2560 - 10 - 380, 5)));
+        assert_eq!(bare(PanelPosition::Left), Point::from((10, 1440 - 5 - 90)));
+        // A toast wider than the room starts at its left edge, at either side.
+        let narrow = rect(0, 0, 300, 720);
+        for edge in [PanelPosition::Left, PanelPosition::Right] {
+            assert_eq!(stack.layout(&sizes[..1], narrow, None, edge)[0].x, 0, "{edge:?}");
+        }
     }
 
     #[test]
@@ -871,7 +962,7 @@ mod tests {
         let centred = place(&Place::Centred, size(300, 4000), output(), Some(strip));
         assert_eq!(centred.loc.y + centred.size.h, 1386 - MARGIN);
         // The toasts sit 5 px above the card's top.
-        let origins = ToastStack::default().layout(&[size(380, 90)], output(), Some(strip));
+        let origins = ToastStack::default().layout(&[size(380, 90)], output(), Some(strip), PanelPosition::Bottom);
         assert_eq!(origins, vec![Point::from((2560 - 10 - 380, 1386 - 5 - 90))]);
     }
 

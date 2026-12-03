@@ -1,6 +1,7 @@
 //! Toasts (03 §6.6.4, contract A18): a notification that arrives while nothing stands in the way
-//! shows as its card at the bottom right of the focused output, above the bar, for its reading
-//! time, with a line along its bottom edge shrinking as the time runs out.
+//! shows as its card on the focused output, in the corner at the bar's end and beside the bar
+//! (bottom right above a bar along the bottom; [`ToastStack`] has the other edges), for its
+//! reading time, with a line along its bottom edge shrinking as the time runs out.
 //!
 //! # Timers
 //!
@@ -33,6 +34,7 @@ use super::{
 use crate::{
     panel::{
         component::{Intent, PanelActivation, PopupId, UiSurface, World},
+        config::PanelPosition,
         core::model::PanelModel,
         host::{AnchorSpec, Band, Dismiss, Place, ShadowStyle, ShellHost, ShellId, SurfaceSpec, ToastStack, WallWants},
     },
@@ -53,7 +55,8 @@ pub const TOAST_WIDTH: i32 = 380;
 /// The time line's height, and how far in from the card's rounded corners it runs.
 const LINE_HEIGHT: i32 = 2;
 const LINE_INSET: i32 = 4;
-/// How far a toast slides in from the right as it fades in (150 ms).
+/// How far a toast slides in as it fades in (150 ms): from the output's side edge it is at, the
+/// right one except beside a bar along the left.
 const SLIDE: i32 = 24;
 
 /// The time line's primitive.
@@ -174,7 +177,7 @@ pub struct Toasts {
 
 /// The toasts' width on an output `output_w` wide.
 fn toast_width(output_w: i32) -> i32 {
-    TOAST_WIDTH.min(output_w - 2 * ToastStack::default().right).max(1)
+    TOAST_WIDTH.min(output_w - 2 * ToastStack::default().side).max(1)
 }
 
 impl Toasts {
@@ -360,14 +363,16 @@ impl Toasts {
             .unwrap_or_default()
     }
 
-    /// Where the toasts go on an output of `bounds` with the bar's strip `bar` (output-local):
-    /// newest nearest the bar ([`ToastStack`]); the oldest that do not fit are left out.
+    /// Where the toasts go on an output of `bounds` with the bar's strip `bar` (output-local),
+    /// for a bar along `edge`: in the corner at the bar's end, newest nearest the bar
+    /// ([`ToastStack`]); the oldest that do not fit are left out.
     fn stack(
         &mut self,
         deco: &mut crate::decor::Decorations,
         world: &World,
         bounds: crate::ui::kit::Rect,
         bar: Option<crate::ui::kit::Rect>,
+        edge: PanelPosition,
     ) -> Vec<(NotifId, Point<i32, Logical>)> {
         let kit = world.theme.kit();
         let width = toast_width(bounds.size.w);
@@ -378,7 +383,7 @@ impl Toasts {
             .rev()
             .map(|toast| CardLayout::new(&toast.card, width, TOAST_BODY_LINES, &mut measure, &world.theme, &kit).size)
             .collect();
-        let origins = ToastStack::default().layout(&sizes, bounds, bar);
+        let origins = ToastStack::default().layout(&sizes, bounds, bar, edge);
         self.list.iter().rev().map(|toast| toast.card.id).zip(origins).collect()
     }
 
@@ -412,7 +417,9 @@ impl Toasts {
         let flat = if facts.bar_flat { 1.0 } else { 0.0 };
         let shape = world.theme.bar_shape().flattened(flat);
         let bar = host.bar(output).map(|_| shape.strip(bounds));
-        let placed = self.stack(deco, world, bounds, bar);
+        let placed = self.stack(deco, world, bounds, bar, shape.edge);
+        // In from the side of the output the stack is at.
+        let slide = if ToastStack::at_left(shape.edge) { -SLIDE } else { SLIDE };
         // The oldest that do not fit hide (03 §6.6.4's cap).
         self.list.retain_mut(|toast| {
             let keep = placed.iter().any(|(id, _)| *id == toast.card.id);
@@ -432,7 +439,7 @@ impl Toasts {
                     let spec = SurfaceSpec {
                         dismiss: Dismiss::Explicit,
                         shadow: Some(ShadowStyle::TOAST),
-                        animation: Some(Transition::toast(SLIDE)),
+                        animation: Some(Transition::toast(slide)),
                         ..SurfaceSpec::new(Band::Toast, output, Place::Fixed(origin))
                     };
                     let id = host.open(spec, now);
@@ -749,5 +756,74 @@ mod tests {
         assert_eq!(toasts.iter().count(), 1);
         assert_eq!(toasts.hide(NotifId(1)), None);
         assert!(toasts.is_empty());
+    }
+
+    /// The toasts are where the bar is: in the corner at its end, beside it, and a change of
+    /// `[panel] position` moves the ones that show.
+    #[test]
+    fn toasts_follow_the_bar_to_its_edge() {
+        let (w, h) = (1280, 720);
+        let mut world = World::new(PanelTheme::default(), PanelConfig::default());
+        world.desk = fixtures::desk();
+        let mut deco = Decorations::new(&DecorationsConfig::default());
+        let mut host = ShellHost::new();
+        host.set_output(fixtures::OUTPUT, (w, h).into(), 1.0, OutputView::default());
+        host.open(SurfaceSpec::bar(fixtures::OUTPUT), Duration::ZERO);
+        let mut toasts = Toasts::default();
+        toasts.arrive(card(0, 1), Some(4 * S), Duration::ZERO);
+        toasts.arrive(card(0, 2), Some(4 * S), Duration::ZERO);
+        let bar = world.theme.bar_shape().reserved();
+
+        // Oldest first: where each is, and how far it slid in from the right.
+        let mut placed = |world: &World, host: &mut ShellHost, toasts: &mut Toasts| -> Vec<(Point<i32, Logical>, i32)> {
+            toasts.place(host, &mut deco, world, Some(fixtures::OUTPUT), Duration::ZERO);
+            toasts
+                .iter()
+                .map(|toast| {
+                    let spec = host.spec(toast.surface.unwrap()).unwrap();
+                    match spec.place.clone() {
+                        Place::Fixed(at) => (at, spec.animation.unwrap().slide.0),
+                        other => panic!("{other:?}"),
+                    }
+                })
+                .collect()
+        };
+        let at = |x: i32, y: i32| Point::<i32, Logical>::from((x, y));
+
+        // Along the bottom (the default): bottom right, above the bar, the newest lowest. The
+        // cards are one notification's, so of one height.
+        let [older, newer] = placed(&world, &mut host, &mut toasts)[..] else {
+            panic!("two toasts");
+        };
+        let height = h - bar - 5 - newer.0.y;
+        assert!(height > 0, "{newer:?}");
+        assert_eq!(newer.0.x, w - 10 - TOAST_WIDTH);
+        assert_eq!(older.0, at(newer.0.x, newer.0.y - 8 - height));
+        assert_eq!((older.1, newer.1), (SLIDE, SLIDE));
+
+        // Along the top: the same toasts move under the bar, the newest highest.
+        world.theme.bar_edge = PanelPosition::Top;
+        let [older, newer] = placed(&world, &mut host, &mut toasts)[..] else {
+            panic!("two toasts");
+        };
+        assert_eq!(newer.0, at(w - 10 - TOAST_WIDTH, bar + 5));
+        assert_eq!(older.0, at(w - 10 - TOAST_WIDTH, bar + 5 + height + 8));
+
+        // Along the left: bottom left, right of the bar; one that arrives now slides in from
+        // the left.
+        world.theme.bar_edge = PanelPosition::Left;
+        toasts.arrive(card(0, 3), Some(4 * S), Duration::ZERO);
+        let [oldest, older, newest] = placed(&world, &mut host, &mut toasts)[..] else {
+            panic!("three toasts");
+        };
+        assert_eq!(newest.0, at(bar + 10, h - 5 - height));
+        assert_eq!(older.0, at(bar + 10, h - 5 - height - 8 - height));
+        assert_eq!(oldest.0.x, bar + 10);
+        assert_eq!(newest.1, -SLIDE);
+
+        // Along the right: bottom right, left of the bar.
+        world.theme.bar_edge = PanelPosition::Right;
+        let newest = placed(&world, &mut host, &mut toasts)[2];
+        assert_eq!(newest.0, at(w - bar - 10 - TOAST_WIDTH, h - 5 - height));
     }
 }

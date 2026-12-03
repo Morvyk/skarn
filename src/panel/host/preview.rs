@@ -1018,7 +1018,7 @@ fn preview_toasts(
     let stack = ToastStack::default();
     let bar_rect = scene.panel.host.rect(scene.bar);
     let sizes = [Size::from(TOAST_SIZE); 3];
-    let origins = stack.layout(&sizes, Rectangle::from_size(scene.size), bar_rect);
+    let origins = stack.layout(&sizes, Rectangle::from_size(scene.size), bar_rect, crate::panel::config::PanelPosition::Bottom);
     let mut toasts = Vec::new();
     for (n, at) in origins.iter().enumerate() {
         let spec = SurfaceSpec {

@@ -422,10 +422,13 @@ source lays it out at the size it was given and its content scrolls.
 | `Fixed(point)` | where the owner computed, never moved (toasts) |
 | `Cover` | the whole output whatever size was asked (wallpaper, lock screen, the wallpaper picker) |
 
-`ToastStack::layout(sizes, bounds, bar)` is the toasts' stack: bottom-right, 10 px from the right
-edge and 5 px above the bar, newest nearest the bar, 8 px apart, and no taller than three quarters
-of the output; the oldest that would reach higher are left out (the newest always shows). The owner
-opens each toast `Place::Fixed` at the origin it gets and animates moves itself.
+`ToastStack::layout(sizes, bounds, bar, edge)` is the toasts' stack, in the corner at the bar's end
+and beside the bar: bottom-right above a bar along the bottom, top-right under one along the top
+(growing down), bottom-left or bottom-right beside one along the left or the right. 10 px from the
+output's side edge and 5 px from the bar (or the output's edge), newest nearest that edge, 8 px
+apart, and no taller than three quarters of the output; the oldest that would reach further are
+left out (the newest always shows). The owner opens each toast `Place::Fixed` at the origin it gets
+and animates moves itself.
 
 ### 9.4 The `ShellSource`
 

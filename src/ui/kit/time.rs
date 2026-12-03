@@ -247,7 +247,8 @@ impl Transition {
         ease: Ease::OutCubic,
     };
 
-    /// A toast slides in from the right by `from_right` logical pixels and fades in over 150 ms.
+    /// A toast slides in from the right by `from_right` logical pixels (negative: from the left)
+    /// and fades in over 150 ms.
     pub const fn toast(from_right: i32) -> Transition {
         Transition {
             fade_ms: 150,

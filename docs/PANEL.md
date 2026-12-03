@@ -130,9 +130,12 @@ the bottom bar holds turned to the other edge:
   along the top, to the right of one along the left, to the left of one along the right, and they
   slide in from the bar. The launcher keeps the corner at its button (it grows down and to the right
   from a bar along the top or the left, down and to the left from one along the right) and its resize
-  handles are on the two edges away from that corner. Toasts stay at the bottom right of what the
-  strip leaves: left of a bar along the right, at the output's own bottom edge when the bar is
-  elsewhere.
+  handles are on the two edges away from that corner.
+* **Toasts** are in the corner at the bar's end (where the clock and the bell are), beside the bar:
+  bottom right above a bar along the bottom, top right under one along the top (the newest nearest
+  the bar, the older ones below it), bottom left right of one along the left (they slide in from the
+  left there), bottom right left of one along the right. Toasts that show move when `position`
+  changes.
 * **`autohide` and `dodge`** are revealed at the edge the bar is along (its `autohide_hot_zone_px`
   rows or columns), and the bar slides out over that edge.
 
@@ -286,7 +289,8 @@ is restarting the icons dim and do nothing.
 
 Skarn's helper is the session's `org.freedesktop.Notifications` server; Skarn draws what it receives.
 
-* **Toasts** appear on the focused output, bottom right above the bar, newest nearest the bar. A toast
+* **Toasts** appear on the focused output, bottom right above the bar (in the corner at the bar's end
+  when it is along another edge, see `position`), newest nearest the bar. A toast
   stays for a reading time from its words (clamped to `toast_min_seconds` .. `toast_max_seconds`, 4 to
   20 s), shown as a shrinking line, and pauses while hovered. A sender's own timeout is ignored unless
   `honour_app_timeout`, and then only lengthens it. **Critical** notifications never time out and

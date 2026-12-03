@@ -969,6 +969,9 @@ lock_on_logind_request = true
 # Along the left or the right the bar is a column: its items stack (the launcher at the
 # top, the clock at the bottom, its time as hours over minutes when it is too wide), a
 # volume or an unread count goes under its icon, and popups open beside the bar.
+# Notification toasts are in the corner at the bar's end, beside the bar: bottom right
+# above a bar along the bottom, top right under one along the top, bottom left or bottom
+# right beside one along the left or the right.
 # Windows, popups and toasts keep off the bar wherever it is.
 position = "bottom"
 
