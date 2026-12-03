@@ -129,6 +129,17 @@ section = "Session"
 advanced = true
 
 [[field]]
+path = ["general", "gtk_button_layout"]
+kind = "string"
+page = "General"
+label = "GTK title-bar buttons"
+help = "The buttons GTK applications draw in their own title bars (GNOME's applications, Firefox with its own title bar, anything on libadwaita). GTK takes them from one GNOME setting, org.gnome.desktop.wm.preferences button-layout, whose default is a close button alone. KDE writes its own layout there, and so does Skarn: when it starts, and when this key changes, it sets that setting to this value, and running applications follow at once. The default is what Skarn's own title bars have: the window's icon at the start, minimize, maximize and close at the end. The syntax is GTK's: the names before the \":\" are at the start of the title bar, those after it at the end, comma separated: icon, menu, appmenu, minimize, maximize, close. \"close,minimize,maximize:\" puts the buttons on the left; \"appmenu:close\" is GNOME's default. Empty makes Skarn leave the setting alone. The setting is yours and stays when Skarn exits (another desktop that manages it writes its own); `gsettings reset org.gnome.desktop.wm.preferences button-layout` restores GNOME's default. It needs `gsettings` (glib2) and the GNOME schemas (gsettings-desktop-schemas); without them nothing happens. X11 applications are not affected: they show every button already."
+sample = "\"icon:minimize,maximize,close\""
+source = "src/config/mod.rs"
+default = "\"icon:minimize,maximize,close\""
+section = "Session"
+
+[[field]]
 path = ["general", "keyboard_layout"]
 kind = "string"
 page = "Input"

@@ -629,6 +629,32 @@ launcher, the clipboard picker, the lock, …) merged over Skarn's defaults, whi
 Quickshell. `docs/IPC.md` ("Using it from Quickshell") shows how such a shell talks to Skarn. Any
 other shell that speaks these protocols works the same way (Waybar, swaylock, swayidle, fuzzel).
 
+## GTK applications and their title-bar buttons
+
+A GTK application that draws its own title bar (GNOME's applications, Firefox with its own title
+bar, anything on libadwaita) takes the buttons from one GNOME setting,
+`org.gnome.desktop.wm.preferences button-layout`. Its default is GNOME's, a close button alone, and
+outside GNOME and KDE nothing changes it, so such a window can be closed and nothing else. Skarn
+tells every client that it can minimize and maximize; GTK shows the buttons the setting names all the
+same.
+
+KDE writes its own layout into that setting, and so does Skarn: when it starts, and when the key
+changes, it sets it to `[general] gtk_button_layout`, by default `"icon:minimize,maximize,close"`,
+what Skarn's own title bars have. Running applications follow at once (GTK 3 reads the setting, GTK 4
+asks the settings portal). The syntax is GTK's: the names before the `:` are at the start of the title
+bar, those after it at the end, comma separated: `icon`, `menu`, `appmenu`, `minimize`, `maximize`,
+`close`. `"close,minimize,maximize:"` puts the buttons on the left.
+
+* The setting is yours, in dconf, and stays when Skarn exits; a desktop that manages it (KDE) writes
+  its own the next time it runs. `gtk_button_layout = ""` makes Skarn leave it alone, and
+  `gsettings reset org.gnome.desktop.wm.preferences button-layout` restores GNOME's default.
+* It is written only when it differs, with `gsettings` (glib2); without it, or without
+  gsettings-desktop-schemas, nothing happens and GTK shows its built-in layout, which has every
+  button.
+* X11 applications take the layout from XSETTINGS, which Skarn does not serve, and show every button
+  already. Windows Skarn decorates itself are not concerned.
+* Headless Skarn never touches the setting.
+
 ## Chromium-based browsers and Qt
 
 A Chromium-based browser that uses Qt (the Qt appearance in its settings, or `--ui-toolkit=qt`)
@@ -691,7 +717,7 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
+| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `gtk_button_layout` (`"icon:minimize,maximize,close"`, see [GTK applications and their title-bar buttons](#gtk-applications-and-their-title-bar-buttons)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `brightness` (0.05–1.0), `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"flat"`/`"adaptive"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |

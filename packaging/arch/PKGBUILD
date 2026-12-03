@@ -53,7 +53,7 @@ optdepends=(
   'xdg-terminal-exec: applications that ask for a terminal (Terminal=true)'
   'tesseract: text recognition in the screenshot editor'
   'tesseract-data-eng: English for tesseract'
-  'glib2: gsettings, for the icon theme GNOME settings name'
+  'glib2: gsettings, for the icon theme GNOME settings name and the buttons of GTK title bars'
   'fontconfig: fc-list, for the font choices in skarn-settings'
   'networkmanager: the panel'"'"'s Wi-Fi and Ethernet'
   'bluez: the panel'"'"'s Bluetooth'

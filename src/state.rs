@@ -389,6 +389,9 @@ pub struct Skarn {
     /// xdg-desktop-portal-skarn: its process, the session environment, the startup gate (see
     /// [`crate::portal`]).
     pub portal: PortalState,
+    /// The `[general] gtk_button_layout` last applied (see [`crate::gtk`]); `None` before the
+    /// first.
+    pub gtk_button_layout: Option<String>,
     /// Skarn's own panel (see [`crate::panel`]); nothing of it runs while `[general] panel` is
     /// false.
     pub panel: crate::panel::Panel,
@@ -667,6 +670,7 @@ impl Skarn {
             decorations,
             capture,
             portal,
+            gtk_button_layout: None,
             panel: crate::panel::Panel::default(),
             ui: Ui::default(),
             foreign,

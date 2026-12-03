@@ -308,6 +308,82 @@ pub struct GeneralConfig {
     pub default_binds: bool,
     /// What a fullscreen window does when another window of its output takes the focus.
     pub fullscreen_unfocus: FullscreenUnfocus,
+    /// The buttons GTK applications draw in their own titlebars, which Skarn sets as GTK's
+    /// setting when it starts and when this changes ([`crate::gtk`]). Empty: GTK's setting is
+    /// left alone.
+    pub gtk_button_layout: GtkButtonLayout,
+}
+
+/// `[general] gtk_button_layout`: a titlebar's buttons in the syntax of GTK's
+/// `gtk-decoration-layout`: the names before the `:` are at the titlebar's start, those after it
+/// at its end, comma separated, each one of [`GtkButtonLayout::NAMES`]. `""` asks for nothing.
+/// Checked when the config is read, so what reaches `gsettings` is only ever these names.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GtkButtonLayout(String);
+
+impl GtkButtonLayout {
+    /// What matches Skarn's own titlebars: the window's icon at the start; minimize, maximize
+    /// and close at the end.
+    pub const SKARN: &'static str = "icon:minimize,maximize,close";
+
+    /// The names GTK knows.
+    pub const NAMES: [&'static str; 6] = ["icon", "menu", "appmenu", "minimize", "maximize", "close"];
+
+    /// Validates `text`: empty, or two comma-separated lists of [`GtkButtonLayout::NAMES`]
+    /// (either may be empty) with one `:` between them.
+    pub fn new(text: &str) -> Result<GtkButtonLayout, String> {
+        if text.is_empty() {
+            return Ok(GtkButtonLayout(String::new()));
+        }
+        let Some((start, end)) = text.split_once(':') else {
+            return Err(format!(
+                "gtk_button_layout {text:?} needs a ':' between the buttons at the titlebar's start and those at its end (like {:?})",
+                GtkButtonLayout::SKARN
+            ));
+        };
+        if end.contains(':') {
+            return Err(format!("gtk_button_layout {text:?} has more than one ':'"));
+        }
+        for name in [start, end]
+            .into_iter()
+            .filter(|side| !side.is_empty())
+            .flat_map(|side| side.split(','))
+        {
+            if !GtkButtonLayout::NAMES.contains(&name) {
+                return Err(format!(
+                    "unknown titlebar button {name:?} in gtk_button_layout ({})",
+                    GtkButtonLayout::NAMES.join(", ")
+                ));
+            }
+        }
+        Ok(GtkButtonLayout(text.to_owned()))
+    }
+
+    /// The layout as GTK reads it; empty when Skarn is to leave GTK's setting alone.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for GtkButtonLayout {
+    fn default() -> Self {
+        GtkButtonLayout(GtkButtonLayout::SKARN.to_owned())
+    }
+}
+
+impl TryFrom<String> for GtkButtonLayout {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        GtkButtonLayout::new(&text)
+    }
+}
+
+impl From<GtkButtonLayout> for String {
+    fn from(layout: GtkButtonLayout) -> String {
+        layout.0
+    }
 }
 
 impl Default for GeneralConfig {
@@ -331,6 +407,7 @@ impl Default for GeneralConfig {
             env: BTreeMap::new(),
             default_binds: true,
             fullscreen_unfocus: FullscreenUnfocus::Lower,
+            gtk_button_layout: GtkButtonLayout::default(),
         }
     }
 }

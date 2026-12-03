@@ -501,6 +501,7 @@ impl Skarn {
         self.capture.set_policy(config.capture.clients);
         self.screenshot.apply_config(&config.screenshot);
         self.apply_env_config(&config.general);
+        self.apply_gtk_config(&config.general);
         self.set_portal_enabled(config.general.portal);
         // `[workspaces]` before the outputs change, so that an output enabled below already
         // knows the rules.
