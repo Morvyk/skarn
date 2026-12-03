@@ -264,6 +264,28 @@ fn software_brightness_rejects_nonfinite_and_out_of_range_files() {
 }
 
 #[test]
+fn sdr_saturation_is_a_number_from_zero_to_two() {
+    let of = |config: &Config, name: &str| {
+        crate::backend::apply::OutputOverrides::default().effective(config, name).sdr_saturation
+    };
+    assert_eq!(of(&parse("").unwrap(), "TEST"), 1.0);
+    for value in ["nan", "inf", "-inf", "-0.01", "2.001"] {
+        assert!(
+            parse(&format!("[outputs.TEST]\nsdr_saturation = {value}\n")).is_err(),
+            "{value}"
+        );
+    }
+    for (value, expected) in [("0", 0.0), ("0.0", 0.0), ("1.25", 1.25), ("2", 2.0)] {
+        let config = parse(&format!("[outputs.TEST]\nsdr_saturation = {value}\n")).unwrap();
+        assert_eq!(of(&config, "TEST"), expected, "{value}");
+    }
+    // Inherited from the defaults for all outputs, one key at a time.
+    let config = parse("[outputs.\"*\"]\nsdr_saturation = 1.5\n[outputs.TEST]\nsdr_white = 250\n").unwrap();
+    assert_eq!(of(&config, "TEST"), 1.5);
+    assert_eq!(of(&config, "OTHER"), 1.5);
+}
+
+#[test]
 fn connector_fields_inherit_individually_and_explicit_defaults_override_wildcards() {
     let config = parse(r#"
 [outputs."*"]

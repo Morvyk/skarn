@@ -347,11 +347,65 @@ pub fn hlg_system_gamma(peak: f32) -> f32 {
     gamma.max(1.0)
 }
 
+/// A usable `sdr_saturation`: within 0 ..= [`OutputColorState::MAX_SDR_SATURATION`], and 1.0
+/// (exact) when the value is nonsensical.
+fn sane_saturation(saturation: f32) -> f32 {
+    if saturation.is_finite() {
+        saturation.clamp(0.0, OutputColorState::MAX_SDR_SATURATION)
+    } else {
+        1.0
+    }
+}
+
+/// The matrix (row-major, linear light in `primaries`) that scales a colour's saturation by
+/// `saturation` around its own luminance: `rgb' = Y + saturation * (rgb - Y)`, with `Y` the
+/// luminance of `rgb` in `primaries`. `None` for 1.0 (and a nonsensical value): nothing is to
+/// be done then, and nothing is, so the conversion stays bit for bit what it was.
+///
+/// Every row sums to exactly what the luminance weights sum to, 1: white, black and every grey
+/// are fixed points, and the luminance of every colour is kept. 0.0 leaves the luminance alone
+/// (a grey picture). Above 1.0 a saturated colour leaves its gamut (a component goes below
+/// zero); the primaries matrix then runs on those values, which is what lets sRGB content
+/// reach into BT.2020, and only what is outside the output's gamut after it is clipped, by the
+/// encode.
+pub fn saturation_matrix(primaries: &Primaries, saturation: f32) -> Option<[f32; 9]> {
+    let s = sane_saturation(saturation);
+    if s == 1.0 {
+        return None;
+    }
+    // The luminance of a colour is the Y row of its RGB-to-XYZ matrix, which sums to 1 (white
+    // has Y = 1); divided by its sum so that a rounding error cannot tint a grey. Degenerate
+    // primaries (the identity matrix: weights 0, 1, 0) fall back to BT.709's.
+    let xyz = rgb_to_xyz(primaries);
+    let sum = xyz[3] + xyz[4] + xyz[5];
+    let usable = xyz[3..6].iter().all(|w| w.is_finite() && *w > 0.0) && sum.is_finite();
+    let luma = if usable { [xyz[3] / sum, xyz[4] / sum, xyz[5] / sum] } else { [0.2126, 0.7152, 0.0722] };
+    let rest = 1.0 - s;
+    Some([
+        s + rest * luma[0],
+        rest * luma[1],
+        rest * luma[2],
+        rest * luma[0],
+        s + rest * luma[1],
+        rest * luma[2],
+        rest * luma[0],
+        rest * luma[1],
+        s + rest * luma[2],
+    ])
+}
+
 /// The curve, power exponent, input clamp and scale (cd/m² per unit) a description decodes
-/// to.
-fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfId, f32, bool, f32) {
+/// to. `hdr_display`: the target is a display in HDR mode ([`OutputColorState::hdr_display`]).
+fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32, hdr_display: bool) -> (TfId, f32, bool, f32) {
     let sdr_scale = sdr_white * sdr_range_scale(&source.luminance);
     match source.transfer {
+        // Windows scRGB and its like on a display in HDR mode: absolute, as PQ and HLG are.
+        // Its 1.0 is `luminance.max` cd/m² (80) and nothing of the SDR mapping moves it. On an
+        // SDR display it has to be anchored somewhere, and its reference white lands on white
+        // (the arm below: `sdr_white` cancels against the output's scale).
+        TransferFunction::ExtLinear if hdr_display && source.is_absolute_linear() => {
+            (TfId::Linear, 1.0, false, source.luminance.max)
+        }
         // sRGB-tagged content is decoded the way the display would in SDR mode.
         TransferFunction::Srgb => (sdr_tf, 1.0, true, sdr_scale),
         // Extended sRGB is defined by the piecewise curve, continued outside [0, 1].
@@ -378,14 +432,34 @@ fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfI
 /// `sdr_white` is an HDR-mode knob and does not move HDR content around in SDR mode. With
 /// [`HdrToSdr::Rolloff`] an HDR-tagged source on an SDR output rolls off towards that white
 /// instead of clipping at it ([`Conversion::tone`]); nothing else changes.
+///
+/// **What the SDR mapping may touch.** On a display in HDR mode (`output.hdr_display`) the
+/// output's `sdr_white`, `sdr_transfer` and `sdr_saturation` shape SDR sources and nothing
+/// else. Real HDR sources are converted from their own description alone:
+///
+/// * PQ: absolute by its curve (and the identity when the primaries are the framebuffer's);
+/// * HLG: absolute through its own peak luminance;
+/// * Windows scRGB ([`ImageDescription::is_absolute_linear`]): absolute, 1.0 = `luminance.max`.
+///
+/// `sdr_saturation` goes further and leaves every source that *could* carry HDR alone
+/// ([`ImageDescription::is_hdr`]: extended sRGB, an SDR curve tagged with a wider range), though
+/// the white of those follows `sdr_white` by their own definition.
 pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conversion {
     if output.is_passthrough(source) {
         return Conversion::IDENTITY;
     }
     let sdr_white = sane_sdr_white(output.sdr_white);
     let sdr_tf = TfId::from_sdr_transfer(output.sdr_transfer);
-    let (src_tf, src_power, src_clamp, src_scale) = source_curve(source, sdr_tf, sdr_white);
-    let matrix = primaries_matrix(&source.primaries, &output.description.primaries);
+    let (src_tf, src_power, src_clamp, src_scale) = source_curve(source, sdr_tf, sdr_white, output.hdr_display);
+    let mut matrix = primaries_matrix(&source.primaries, &output.description.primaries);
+    // The saturation of SDR content in HDR mode: in the source's linear light, before its
+    // primaries become the output's. It is part of the one matrix every draw already applies,
+    // so the shader is the same and a source it does not concern has the very same matrix.
+    if output.hdr_display && !source.is_hdr() {
+        if let Some(saturation) = saturation_matrix(&source.primaries, output.sdr_saturation) {
+            matrix = mul3(&matrix, &saturation);
+        }
+    }
     // The luminance that becomes 1.0 on an SDR output.
     let sdr_peak = match source.transfer {
         TransferFunction::Pq => sane_reference_white(source.luminance.reference_white, Luminance::PQ.reference_white),
@@ -1371,9 +1445,16 @@ mod tests {
             },
             hdr_output(),
             OutputColorState::hdr(None, None, None, 300.0, SdrTransfer::Srgb),
+            // SDR content is saturated on its way into the working state and not again on the
+            // way out, and Windows scRGB keeps its absolute scale through it.
+            hdr_output().with_sdr_saturation(1.6),
+            OutputColorState::hdr(None, None, None, 120.0, SdrTransfer::Gamma22).with_sdr_saturation(0.3),
         ];
         for output in &outputs {
             let working = working_state(output);
+            // Out of the working state nothing of the SDR mapping but the white level is read.
+            let plain = OutputColorState { sdr_saturation: 1.0, ..*output };
+            assert_eq!(conversion(&working.description, output), conversion(&working_state(&plain).description, &plain));
             for source in &sources {
                 // Not an identity, whatever the source: the working state is never a framebuffer.
                 let into = conversion(source, &working);
@@ -1573,6 +1654,247 @@ mod tests {
             assert_eq!(a, e, "snapshot line {}", i + 1);
         }
         assert_eq!(actual.len(), expected.len());
+    }
+
+    /// Every SDR mapping a display in HDR mode can have: white levels, both curves, saturations.
+    fn sdr_mappings() -> Vec<OutputColorState> {
+        let mut states = Vec::new();
+        for sdr_white in [80.0, 203.0, 300.0, 480.0] {
+            for sdr_transfer in [SdrTransfer::Gamma22, SdrTransfer::Srgb] {
+                for saturation in [0.0, 0.5, 1.0, 1.4, 2.0] {
+                    states.push(
+                        OutputColorState::hdr(None, None, None, sdr_white, sdr_transfer).with_sdr_saturation(saturation),
+                    );
+                }
+            }
+        }
+        states
+    }
+
+    /// The whole of the guarantee: on a display in HDR mode, real HDR content is converted
+    /// from its own description and from nothing of the SDR mapping. Whatever `sdr_white`,
+    /// `sdr_transfer` and `sdr_saturation` are, the conversion of a PQ, an HLG or a Windows
+    /// scRGB source is bit for bit the one of the defaults, directly and into the blur's
+    /// working state (where only the unit, SDR white, differs: the same cd/m² come out).
+    #[test]
+    fn no_sdr_setting_reaches_real_hdr_content() {
+        use crate::render::blur::working_state;
+
+        let pq = ImageDescription::HDR_PQ_BT2020;
+        let mut pq_p3 = pq;
+        pq_p3.primaries = Primaries::DISPLAY_P3;
+        let mut pq_tagged = pq;
+        pq_tagged.luminance.reference_white = 100.0;
+        pq_tagged.max_cll = Some(1000.0);
+        pq_tagged.mastering = Some(MasteringDisplay {
+            primaries: Primaries::DISPLAY_P3,
+            min_luminance: 0.005,
+            max_luminance: 4000.0,
+        });
+        let mut hlg = pq;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance::HLG;
+        let mut hlg_bright = hlg;
+        hlg_bright.luminance.max = 2000.0;
+        let mut scrgb_like = ImageDescription::WINDOWS_SCRGB;
+        scrgb_like.primaries = Primaries::BT2020;
+        scrgb_like.luminance.max = 100.0;
+        let sources = [pq, pq_p3, pq_tagged, hlg, hlg_bright, ImageDescription::WINDOWS_SCRGB, scrgb_like];
+        let reference = hdr_output();
+        let pixels = [[0.0, 0.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0], [0.9, 0.1, 0.4, 1.0], [0.3, 0.2, 0.1, 0.5], [1.0, 1.0, 1.0, 1.0]];
+
+        for source in &sources {
+            assert!(source.is_hdr(), "{source}");
+            let expected = conversion(source, &reference);
+            for state in sdr_mappings() {
+                let name = format!("{source} with sdr_white {} {:?} saturation {}", state.sdr_white, state.sdr_transfer, state.sdr_saturation);
+                // Directly: the very same conversion, every bit of it.
+                let direct = conversion(source, &state);
+                assert_eq!(snapshot_line(&direct), snapshot_line(&expected), "{name}");
+                assert_eq!(direct.tone, None);
+                for px in pixels {
+                    let (a, b) = (convert_pixel(&direct, px), convert_pixel(&expected, px));
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{name}: {px:?}");
+                }
+                // Into the working state: the same decode, the same cd/m² and the same matrix as
+                // with the defaults; only the unit they are written in is that state's SDR white.
+                let into = conversion(source, &working_state(&state));
+                let into_reference = conversion(source, &working_state(&reference));
+                assert_eq!(into.dst_scale, 1.0 / state.sdr_white, "{name}");
+                assert_eq!(
+                    snapshot_line(&Conversion { dst_scale: into_reference.dst_scale, ..into }),
+                    snapshot_line(&into_reference),
+                    "{name}"
+                );
+            }
+        }
+        // PQ in the framebuffer's own primaries is not even converted: the identity, whatever
+        // the mapping, which is also what keeps it on a plane.
+        for state in sdr_mappings() {
+            assert!(conversion(&pq, &state).is_identity());
+            assert!(conversion(&pq_tagged, &state).is_identity());
+            assert!(state.is_passthrough(&pq));
+        }
+    }
+
+    /// Windows scRGB on a display in HDR mode is absolute at every SDR white level: 1.0 is 80
+    /// cd/m² and 125.0 is 10 000, as the protocol defines it. (It used to follow `sdr_white`,
+    /// an SDR setting brightening an HDR game.) On an SDR display nothing changed.
+    #[test]
+    fn windows_scrgb_is_absolute_at_every_sdr_white() {
+        for sdr_white in [80.0, 203.0, 300.0, 480.0] {
+            let state = OutputColorState::hdr(None, None, None, sdr_white, SdrTransfer::Gamma22);
+            let conv = conversion(&ImageDescription::WINDOWS_SCRGB, &state);
+            assert_eq!((conv.src_tf, conv.src_scale, conv.dst_tf), (TfId::Linear, 80.0, TfId::Pq));
+            for (value, expected) in [(1.0, 80.0), (2.5375, 203.0), (12.5, 1000.0), (125.0, 10_000.0)] {
+                let out = convert_pixel(&conv, [value, value, value, 1.0]);
+                let nits = eotf(TransferFunction::Pq, out[0]) * PQ_PEAK;
+                assert!(close(nits, expected, expected * 2e-3), "{value} at sdr_white {sdr_white}: {nits} cd/m²");
+            }
+        }
+        assert!(ImageDescription::WINDOWS_SCRGB.is_absolute_linear());
+        // Extended linear light whose 1.0 is its reference white has no scale but SDR white.
+        let relative = ImageDescription {
+            transfer: TransferFunction::ExtLinear,
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(!relative.is_absolute_linear());
+        let bright = OutputColorState::hdr(None, None, None, 300.0, SdrTransfer::Gamma22);
+        assert_eq!(conversion(&relative, &bright).src_scale, 300.0);
+        // The working description itself (1.0 = SDR white) is not absolute either.
+        assert!(!crate::render::blur::working_state(&bright).description.is_absolute_linear());
+        // Nor is PQ or sRGB "absolute linear": only extended linear light.
+        assert!(!ImageDescription::HDR_PQ_BT2020.is_absolute_linear());
+        assert!(!ImageDescription::SDR_SRGB.is_absolute_linear());
+        // An SDR display: its reference white on white, as before, whatever `sdr_white`.
+        for sdr_white in [203.0, 300.0] {
+            let sdr = OutputColorState { sdr_white, ..OutputColorState::SDR };
+            let conv = conversion(&ImageDescription::WINDOWS_SCRGB, &sdr);
+            assert!(close(conv.src_scale * conv.dst_scale, 80.0 / 203.0, 1e-6));
+        }
+    }
+
+    /// `sdr_saturation` changes the matrix of an SDR source on a display in HDR mode and
+    /// nothing else anywhere: not an HDR-capable source, not an SDR display (whatever the
+    /// state carries), and 1.0 is no change at all.
+    #[test]
+    fn saturation_touches_only_sdr_sources_on_a_display_in_hdr_mode() {
+        use crate::render::blur::working_state;
+
+        let mut sources = snapshot_sources().to_vec();
+        sources.push(ImageDescription::WINDOWS_SCRGB);
+        let mut states = snapshot_states().to_vec();
+        states.push(OutputColorState::hdr(None, None, None, 300.0, SdrTransfer::Srgb));
+        let working: Vec<OutputColorState> = states.iter().map(working_state).collect();
+        states.extend(working);
+        let mut touched = 0;
+        for state in &states {
+            assert_eq!(state.sdr_saturation, 1.0);
+            for source in &sources {
+                let exact = conversion(source, state);
+                for saturation in [0.0, 0.5, 1.0, 1.3, 2.0, f32::NAN, f32::INFINITY, -1.0] {
+                    let conv = conversion(source, &state.with_sdr_saturation(saturation));
+                    let name = format!("{source} on {} (hdr display {}), saturation {saturation}", state.description, state.hdr_display);
+                    // A nonsensical value is 1.0, a negative one 0.0.
+                    let effective = if saturation.is_finite() { saturation.clamp(0.0, 2.0) } else { 1.0 };
+                    if !state.hdr_display || source.is_hdr() || effective == 1.0 {
+                        assert_eq!(snapshot_line(&conv), snapshot_line(&exact), "{name}");
+                        assert_eq!(conv.tone, exact.tone);
+                    } else {
+                        assert_ne!(conv.matrix, exact.matrix, "{name}");
+                        assert_eq!(Conversion { matrix: exact.matrix, ..conv }, exact, "{name}");
+                        touched += 1;
+                    }
+                }
+            }
+        }
+        // Six of the thirteen sources are SDR (the five bounded curves and Display P3), on two
+        // HDR displays and their two working states, at five settings that are not 1.0.
+        assert_eq!(sources.iter().filter(|s| !s.is_hdr()).count(), 6);
+        assert_eq!(touched, 6 * 4 * 5);
+        // An SDR display that carries the setting (it is kept with the SDR mapping) ignores it.
+        let carrying = OutputColorState::SDR.with_sdr_saturation(1.8);
+        assert_eq!(conversion(&sources[1], &carrying), conversion(&sources[1], &OutputColorState::SDR));
+        assert!(carrying.is_passthrough(&ImageDescription::SDR_SRGB));
+    }
+
+    /// What the saturation is: the colour's distance from the grey of its own luminance, times
+    /// the setting, in linear light. White, black and every grey stay put, the luminance of
+    /// every colour is kept, 0.0 is the grey picture, and hue is kept (the three differences
+    /// scale together).
+    #[test]
+    fn saturation_scales_chroma_around_the_luminance_and_keeps_greys() {
+        // The matrix: every row sums to 1, and 1.0 (or nonsense) is no matrix at all.
+        for primaries in [Primaries::SRGB, Primaries::DISPLAY_P3, Primaries::BT2020, Primaries::ADOBE_RGB] {
+            assert_eq!(saturation_matrix(&primaries, 1.0), None);
+            assert_eq!(saturation_matrix(&primaries, f32::NAN), None);
+            for saturation in [0.0, 0.5, 1.5, 2.0] {
+                let m = saturation_matrix(&primaries, saturation).unwrap();
+                for row in m.chunks(3) {
+                    assert!(close(row.iter().sum::<f32>(), 1.0, 1e-6), "{row:?}");
+                }
+                // More than the most is the most.
+                assert_eq!(saturation_matrix(&primaries, 9.0), saturation_matrix(&primaries, 2.0));
+            }
+        }
+        let m = saturation_matrix(&Primaries::SRGB, 0.0).unwrap();
+        for (weight, expected) in m[..3].iter().zip([0.2126, 0.7152, 0.0722]) {
+            assert!(close(*weight, expected, 2e-4), "{m:?}");
+        }
+        // Degenerate primaries: BT.709's weights rather than a division by nothing.
+        let broken = Primaries { white: Chromaticity::new(0.3, 0.0), ..Primaries::SRGB };
+        let m = saturation_matrix(&broken, 0.0).unwrap();
+        assert!(m.iter().all(|v| v.is_finite()) && close(m[0] + m[1] + m[2], 1.0, 1e-6));
+
+        // Through the whole conversion, sRGB on the PQ display, in cd/m² of BT.2020.
+        let nits = |saturation: f32, rgb: [f32; 3]| {
+            let conv = conversion(&ImageDescription::SDR_SRGB, &hdr_output().with_sdr_saturation(saturation));
+            let out = convert_pixel(&conv, [rgb[0], rgb[1], rgb[2], 1.0]);
+            [0, 1, 2].map(|k| eotf(TransferFunction::Pq, out[k]) * PQ_PEAK)
+        };
+        let luma = |n: [f32; 3]| 0.2627 * n[0] + 0.6780 * n[1] + 0.0593 * n[2];
+        for saturation in [0.0, 0.4, 1.0, 1.5, 2.0] {
+            // Greys: the same code as at 1.0, to the last 10-bit step and far beyond.
+            for grey in [0.0, 0.1, 0.5, 0.75, 1.0] {
+                let exact = conversion(&ImageDescription::SDR_SRGB, &hdr_output());
+                let conv = conversion(&ImageDescription::SDR_SRGB, &hdr_output().with_sdr_saturation(saturation));
+                let (a, b) = (convert_pixel(&conv, [grey; 4]), convert_pixel(&exact, [grey; 4]));
+                for k in 0..3 {
+                    assert!((a[k] - b[k]).abs() < 2e-6, "grey {grey} at {saturation}: {a:?} vs {b:?}");
+                }
+            }
+            // Colours that stay inside BT.2020 at every setting: the luminance is the content's,
+            // and the distance from grey is the setting's multiple, channel by channel.
+            for rgb in [[0.6, 0.5, 0.45], [0.4, 0.5, 0.55], [0.55, 0.6, 0.5]] {
+                let (exact, now) = (nits(1.0, rgb), nits(saturation, rgb));
+                let y = luma(exact);
+                assert!(close(luma(now), y, y * 2e-3 + 0.02), "{rgb:?} at {saturation}: {} vs {y}", luma(now));
+                for k in 0..3 {
+                    let expected = y + saturation * (exact[k] - y);
+                    assert!(expected > 0.0, "{rgb:?} leaves the gamut at {saturation}");
+                    assert!(close(now[k], expected, expected * 4e-3 + 0.05), "{rgb:?} at {saturation}: {now:?} vs {expected}");
+                }
+                if saturation == 0.0 {
+                    assert!(close(now[0], now[1], 0.05) && close(now[1], now[2], 0.05), "{now:?}");
+                }
+            }
+        }
+        // A stronger colour at 1.5 is outside sRGB (its blue would be negative there) and inside
+        // BT.2020, where it is exact: this is the room an HDR display has that SDR mode has not.
+        let (exact, vivid) = (nits(1.0, [0.8, 0.4, 0.3]), nits(1.5, [0.8, 0.4, 0.3]));
+        let y = luma(exact);
+        for k in 0..3 {
+            let expected = y + 1.5 * (exact[k] - y);
+            assert!(expected > 0.0 && close(vivid[k], expected, expected * 4e-3 + 0.05), "{vivid:?} vs {expected}");
+        }
+        assert!(close(luma(vivid), y, y * 2e-3));
+        // Pushed past BT.2020 the encode clips what is negative and no more: pure red at 2.0.
+        let red = nits(2.0, [1.0, 0.0, 0.0]);
+        assert!(red[0] > nits(1.0, [1.0, 0.0, 0.0])[0] && red[1] == 0.0 && red[2] == 0.0, "{red:?}");
+        // The cursor image takes the same road (it is converted on the CPU for its plane).
+        let cursor = |saturation: f32| convert_argb8888(&[40, 80, 200, 255], &hdr_output().with_sdr_saturation(saturation));
+        assert_ne!(cursor(1.5), cursor(1.0));
+        assert_eq!(cursor(0.0)[0], cursor(0.0)[2]);
     }
 
     #[test]

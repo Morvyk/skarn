@@ -272,6 +272,11 @@ enabled = true
 #          auto_hdr_timeout seconds after the last HDR surface disappeared.
 hdr = "off"
 
+# The three sdr_* keys say how SDR content is shown while the output is in HDR mode.
+# They are all that may change a pixel there, and they change SDR content only: HDR
+# content (PQ, HLG, Windows scRGB games) is shown at the luminances and colours it
+# asks for, whatever these hold.
+#
 # Luminance of SDR reference white in HDR mode, cd/m² (ITU-R BT.2408 says 203).
 sdr_white = 203
 # Software display dimming in linear light (0.05–1.0). Captures are unchanged.
@@ -281,13 +286,23 @@ brightness = 1.0
 # display shows; "srgb" uses the piecewise sRGB curve.
 sdr_transfer = "gamma22"
 
+# How vivid SDR content is in HDR mode, 0.0 to 2.0. 1.0 shows its colours exactly; less
+# fades them towards grey (0.0 is a grey picture); more spreads them out into the
+# display's wider gamut. The brightness of every colour, and every white and grey, stay
+# as they are. It applies to everything that is SDR (windows, the wallpaper, the panel,
+# the cursor) and to nothing that is HDR, nothing in SDR mode, and no screenshot or
+# recording.
+sdr_saturation = 1.0
+
 # Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset:
 # taken from the EDID.
 # max_luminance = 1000
 # min_luminance = 0.0001
 # max_fall = 400
 
-# Seconds to stay in HDR after the last HDR surface disappeared (hdr = "auto").
+# Seconds to stay in HDR after the last HDR surface disappeared (hdr = "auto"). Also how
+# long the display keeps being told the HDR metadata of a fullscreen game or video
+# after it is no longer what the output shows; then it is told its own values again.
 auto_hdr_timeout = 3.0
 
 # Variable refresh rate (adaptive sync / FreeSync / G-Sync), if the display and the

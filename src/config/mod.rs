@@ -543,6 +543,9 @@ macro_rules! output_config {
                 if !value.brightness.is_finite() || !(0.05..=1.0).contains(&value.brightness) {
                     return Err(serde::de::Error::custom("brightness must be a finite number in 0.05 ..= 1.0"));
                 }
+                if !value.sdr_saturation.is_finite() || !(0.0..=2.0).contains(&value.sdr_saturation) {
+                    return Err(serde::de::Error::custom("sdr_saturation must be a finite number in 0.0 ..= 2.0"));
+                }
                 Ok(value)
             }
         }
@@ -577,6 +580,8 @@ output_config! {
     brightness: f32 = 1.0;
     /// gamma22 or srgb: decoding of SDR content in HDR mode.
     sdr_transfer: SdrTransfer = SdrTransfer::Gamma22;
+    /// Saturation of SDR content in HDR mode, 0.0 ..= 2.0 (1.0: exact). HDR content never.
+    sdr_saturation: f32 = 1.0;
     /// HDR metadata overrides, cd/m²; display values when absent.
     max_luminance: Option<f32> = None;
     min_luminance: Option<f32> = None;

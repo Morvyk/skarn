@@ -389,7 +389,7 @@ pub struct VrrInfo {
 }
 
 /// HDR state of an output.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HdrInfo {
     pub capable: bool,
@@ -401,6 +401,21 @@ pub struct HdrInfo {
     pub sdr_white: f32,
     /// `"gamma22"` or `"srgb"`.
     pub sdr_transfer: String,
+    /// Saturation of SDR content in HDR mode: 1.0 is exact. HDR content is never touched.
+    pub sdr_saturation: f32,
+}
+
+impl Default for HdrInfo {
+    fn default() -> Self {
+        Self {
+            capable: false,
+            mode: String::new(),
+            active: false,
+            sdr_white: 0.0,
+            sdr_transfer: String::new(),
+            sdr_saturation: 1.0,
+        }
+    }
 }
 
 /// Whether an output is lit (DPMS).

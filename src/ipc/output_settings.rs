@@ -543,6 +543,7 @@ impl Skarn {
             ready &= s.color.mode == config.hdr
                 && s.color.sdr_white == config.sdr_white
                 && s.color.sdr_transfer == config.sdr_transfer
+                && s.color.sdr_saturation == config.sdr_saturation
                 && s.color.max_luminance == config.max_luminance
                 && s.color.min_luminance == config.min_luminance
                 && s.color.max_fall == config.max_fall;

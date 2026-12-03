@@ -143,6 +143,60 @@ All constants and matrices live in `src/color/math.rs` with a CPU reference
 implementation that the GLSL mirrors; unit tests pin PQ/sRGB round trips and the
 BT.709 to BT.2020 matrix against published values.
 
+## SDR settings never reach HDR content
+
+Three per-output keys say how **SDR** content is shown while the output is in HDR mode, and
+they are all that may change a pixel there:
+
+| key | what it does to SDR content |
+|---|---|
+| `sdr_white` (203) | the luminance of SDR reference white, cd/m² |
+| `sdr_transfer` (`"gamma22"`) | the curve sRGB-tagged content is decoded with |
+| `sdr_saturation` (1.0) | how vivid it is: 1.0 exact, 0.0 grey, up to 2.0 |
+
+Real HDR content is converted from its own description and from nothing of these:
+
+| source | on an HDR output |
+|---|---|
+| PQ, BT.2020 primaries | not converted at all: the identity, bit-exact, eligible for direct scanout |
+| PQ, other primaries | absolute by the ST 2084 curve; the exact primaries matrix; PQ again |
+| HLG | absolute through the BT.2100 OOTF at its own peak luminance |
+| Windows scRGB | absolute: 1.0 = 80 cd/m², 125.0 = 10 000 cd/m², chromaticity kept |
+
+`no_sdr_setting_reaches_real_hdr_content` (`src/color/math.rs`) holds it: over every
+combination of the three keys (four white levels, both curves, five saturations) the conversion
+of each of those sources is bit for bit the one of the defaults, directly and into the blur's
+working state. Nothing is tone-mapped, rolled off or clipped below the encoding's own limits on
+an HDR output either: what the content asks for is what is sent, and the display is told what
+it is (the metadata, "Output modes" below).
+
+`sdr_saturation` is one 3 x 3 matrix, `rgb' = Y + s * (rgb - Y)` with `Y` the colour's own
+luminance, applied in the source's linear light and folded into the primaries matrix every draw
+already has (`math::saturation_matrix`). So the shaders are the same as without it, the HDR
+paths cannot be reached by it, and at 1.0 the matrix is exactly what it was.
+
+* White, black and every grey are fixed points, and every colour keeps its luminance.
+* Above 1.0 a strong colour leaves sRGB; the primaries matrix runs on the unclamped values,
+  so it lands *inside* BT.2020 where an HDR display has the room, and only what is outside
+  BT.2020 after it is clipped, by the PQ encode.
+* It applies to every SDR source: windows, the wallpaper, the panel, decorations and the
+  cursor (which is converted on the CPU for its plane and takes the same matrix). It is on
+  the conservative side of the line: a source that *could* carry HDR is left alone, which
+  besides the four above means extended sRGB, extended linear light and an SDR curve tagged
+  with a range above its reference white (`ImageDescription::is_hdr`).
+* Through the blur it is applied once: on the way into the working state (which carries the
+  output's mapping), never on the way out (the working state is extended linear).
+* Not in SDR mode, where SDR content is passed through untouched, and not in screenshots or
+  recordings, which are rendered for an SDR target: they keep the content's own colours.
+
+What still follows `sdr_white`, by its own definition: content that describes itself relative
+to SDR white and merely allows more (extended sRGB, extended linear light whose 1.0 is its
+reference white, an SDR curve with a wider range). Its white *is* SDR white.
+
+The one setting that does reach HDR content is `brightness`, the software dimmer of the whole
+output: below 1.0 it multiplies everything shown, HDR included, and takes fullscreen content
+off its plane. It is 1.0 unless set.
+
 ## HDR content on SDR targets
 
 An SDR target has room for reference white and nothing above it. Every output
@@ -229,6 +283,27 @@ full frame is rendered. While an output is in HDR mode every frame is rendered w
 PQ buffers, and the primary plane accepts both), so a fullscreen PQ/BT.2020 window is
 still scanned out directly; `SKARN_PRIMARY_SCANOUT_ANY=1` forces the flag in SDR too.
 The connector state is re-applied after session activation.
+**What the display is told** (`HDR_OUTPUT_METADATA`, CTA-861.3 static metadata type 1: EOTF
+PQ, mastering primaries and luminance, MaxCLL, MaxFALL):
+
+* With nothing else to go by, the display's own values: its EDID's primaries and luminance
+  range (or `max_luminance` / `min_luminance` / `max_fall` from the config), with MaxCLL at its
+  peak. A display that maps tones by what it is told then has nothing to map: content up to
+  its peak is shown as it is.
+* While **fullscreen HDR content that carries metadata** is what the output shows: that
+  content's mastering display and light levels, as it gave them (what it leaves out comes from
+  the display). The picture is its own (bit for bit when it is PQ/BT.2020, which is also what
+  goes on a plane), and the display is told what it is.
+* When that content is no longer what the output shows (it closed, went behind another
+  window, or content without metadata took the output), the metadata is kept for
+  `auto_hdr_timeout` seconds (3), so that looking away from a game for a moment costs nothing,
+  and then the display's own values are sent again. Before 2026-12-03 it stayed until the
+  output left HDR, which with `hdr = "on"` is never: a display went on mapping the desktop and
+  the next game by what the last one had said. `hdr = "auto"` without HDR content left skips
+  the step, since the switch back to SDR forgets it in the same modeset.
+* Metadata is never changed by an SDR setting: a change of `sdr_white`, `sdr_transfer` or
+  `sdr_saturation` is a new mapping (a full frame), not a new blob (a modeset).
+
 While the screenshot editor has frozen an output (`OutputColor::hold`), content-driven
 changes wait: `hdr = "auto"` neither switches nor arms or cancels its timer, and
 fullscreen metadata is not adopted; the first decision after the editor closes sees
@@ -298,15 +373,18 @@ The protocol calls the reference white unknown and says to assume R=G=B=2.5375, 
 cd/m², when the compositor must. It is the same description a client gets by creating
 a parametric one with `ext_linear`, sRGB primaries and those luminances (same identity number),
 so there is one pipeline: `math::conversion` decodes it linearly (no clamp, negatives
-included), scales by `sdr_white * max / reference`, applies the BT.709 to output-primaries
-matrix on the unclamped values and encodes. In practice:
+included), scales it to cd/m², applies the BT.709 to output-primaries matrix on the unclamped
+values and encodes. In practice:
 
-* **HDR output (PQ/BT.2020)**: absolute at the default `sdr_white` of 203: 1.0 is 80
-  cd/m², 2.5375 is 203, 125.0 is PQ 1.0 (10 000 cd/m²); chromaticity is kept. A colour with a
-  negative component reaches the matrix with it (outside BT.709 is valid BT.2020) and only
-  what is still negative afterwards is clipped, by the PQ encode. With another `sdr_white`
-  the content scales with it (203 cd/m² of scRGB lands on the output's SDR white, as every
-  reference white does).
+* **HDR output (PQ/BT.2020)**: absolute, as the protocol defines it ("maintaining the CIE 1931
+  chromaticity and mapping the luminance as above. No adjustment is made"): 1.0 is 80
+  cd/m², 2.5375 is 203, 125.0 is PQ 1.0 (10 000 cd/m²), whatever `sdr_white` is; chromaticity
+  is kept. A colour with a negative component reaches the matrix with it (outside BT.709 is
+  valid BT.2020) and only what is still negative afterwards is clipped, by the PQ encode.
+  The rule is `ImageDescription::is_absolute_linear`: extended linear light whose 1.0 is
+  *not* its reference white says what every value is in cd/m², as PQ and HLG do. (Until
+  2026-12-03 its assumed reference white was put on the output's SDR white, which is the same
+  thing at the default 203 and made a game 1.5 times brighter at 300.)
 * **SDR output**: the assumed reference white, 2.5375, is white; brighter clips (the plain
   clip, also for captures and thumbnails). A game in scRGB on an SDR output is dark rather than
   blown out. The screenshot's roll-off sees a peak at or below reference white and clips too.

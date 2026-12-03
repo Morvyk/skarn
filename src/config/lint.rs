@@ -339,7 +339,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  decorations colours: {}", deco.describe_colours()));
     for (name, output) in &cfg.outputs {
         lines.push(format!(
-            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} vrr={} brightness={}",
+            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} sdr_saturation={} vrr={} brightness={}",
             output.enabled,
             output.mode,
             output.position,
@@ -348,6 +348,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
             output.hdr,
             output.sdr_white,
             output.sdr_transfer,
+            output.sdr_saturation,
             output.vrr,
             output.brightness
         ));

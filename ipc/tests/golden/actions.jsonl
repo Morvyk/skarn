@@ -48,7 +48,7 @@
 {"focus-output":{"output":"DP-1","warp_pointer":true}}
 {"set-output-power":{"state":"toggle","output":"*"}}
 {"configure-output":{"output":"DP-1","reset":true}}
-{"configure-output":{"output":"DP-1","mode":"3840x2160@144","scale":1.25,"transform":"90","position":[0,0],"enabled":true,"vrr":"auto","hdr":"on","sdr_white":203.0,"reset":false}}
+{"configure-output":{"output":"DP-1","mode":"3840x2160@144","scale":1.25,"transform":"90","position":[0,0],"enabled":true,"vrr":"auto","hdr":"on","sdr_white":203.0,"sdr_saturation":1.25,"reset":false}}
 {"toggle-hdr":{"output":"*"}}
 {"inhibit-idle":{"state":"toggle"}}
 {"inhibit-idle":{"state":"on","reason":"video"}}

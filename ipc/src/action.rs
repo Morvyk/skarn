@@ -817,6 +817,10 @@ pub struct ConfigureOutput {
     pub brightness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdr_transfer: Option<String>,
+    /// Saturation of SDR content in HDR mode, 0.0 ..= 2.0 (1.0: exact). HDR content is never
+    /// touched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdr_saturation: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_hdr_timeout: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

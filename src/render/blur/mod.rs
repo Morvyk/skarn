@@ -74,6 +74,11 @@ pub fn working_state(output: &OutputColorState) -> OutputColorState {
         },
         sdr_white: white,
         sdr_transfer: output.sdr_transfer,
+        // The SDR mapping of the display it is for: SDR content is saturated on its way in (and
+        // the working state's own description, extended linear, never on its way out), and
+        // Windows scRGB keeps its absolute scale through it.
+        sdr_saturation: output.sdr_saturation,
+        hdr_display: output.hdr_display,
         hdr_to_sdr: crate::color::HdrToSdr::Clip,
     }
 }

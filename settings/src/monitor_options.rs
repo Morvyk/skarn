@@ -124,6 +124,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         for key in [
             "position",
             "sdr_white",
+            "sdr_saturation",
             "sdr_transfer",
             "auto_hdr_timeout",
             "max_luminance",
@@ -194,6 +195,61 @@ pub fn view(app: &App) -> Element<'_, Message> {
 }
 
 /// A refresh rate in Hz, without a fraction when it has none.
+/// Where the SDR white slider starts, cd/m² (the SDR standard's own white).
+const SDR_WHITE_MIN: f64 = 80.0;
+/// Where it ends when the monitor's peak luminance is not known, cd/m².
+const SDR_WHITE_MAX_UNKNOWN: f64 = 500.0;
+
+/// Where the SDR white slider ends, cd/m²: at the monitor's peak luminance, which is the
+/// `max_luminance` set for it (what Skarn tells the display its peak is) and otherwise what its
+/// EDID reports. [`SDR_WHITE_MAX_UNKNOWN`] when neither says anything usable (no such monitor
+/// connected, an EDID without luminance, a peak at or below the slider's start).
+pub fn sdr_white_max(configured: Option<f64>, edid: Option<f64>) -> f64 {
+    let usable = |peak: &f64| peak.is_finite() && *peak > SDR_WHITE_MIN;
+    configured
+        .filter(usable)
+        .or(edid.filter(usable))
+        .map_or(SDR_WHITE_MAX_UNKNOWN, f64::round)
+}
+
+/// The `max_luminance` in effect for `selected` in the document as it is being edited: its own
+/// or the one it inherits from the defaults for all monitors.
+fn configured_peak(app: &App, selected: &str) -> Option<f64> {
+    let (index, _) = output_editor::fields().find(|(_, f)| f.path[2] == "max_luminance")?;
+    let field = output_editor::field(&app.model.document, index, selected);
+    app.model.field_text(&field).trim().parse().ok()
+}
+
+/// The peak luminance the monitor reports. For the defaults of all monitors: the highest of
+/// the connected ones, so that the default can be set for the brightest of them.
+fn edid_peak(app: &App, selected: &str, live: Option<&skarn_ipc::request::OutputSettings>) -> Option<f64> {
+    if selected != "*" {
+        return live.and_then(|output| output.edid_max_luminance).map(f64::from);
+    }
+    let outputs = &app.live.as_ref()?.outputs.outputs;
+    outputs
+        .iter()
+        .filter_map(|output| output.edid_max_luminance)
+        .map(f64::from)
+        .reduce(f64::max)
+}
+
+/// The words after "Up to N cd/m²" under the SDR white slider: where the limit comes from.
+fn sdr_white_max_source(app: &App, selected: &str, live: Option<&skarn_ipc::request::OutputSettings>) -> &'static str {
+    let usable = |peak: f64| peak.is_finite() && peak > SDR_WHITE_MIN;
+    if configured_peak(app, selected).is_some_and(usable) {
+        "the maximum luminance set below"
+    } else if edid_peak(app, selected, live).is_some_and(usable) {
+        if selected == "*" {
+            "the peak of the brightest connected monitor"
+        } else {
+            "the monitor's peak"
+        }
+    } else {
+        "the monitor's peak is not known"
+    }
+}
+
 fn refresh_label(mhz: u32) -> String {
     if mhz.is_multiple_of(1000) {
         (mhz / 1000).to_string()
@@ -445,21 +501,27 @@ fn setting<'a>(
             .spacing(10)
             .into()
         }
-        "brightness" | "sdr_white" => {
-            let (min, max, default) = if key == "brightness" {
-                (0.05, 1.0, 1.0)
-            } else {
-                (80.0, 500.0, 203.0)
+        "brightness" | "sdr_white" | "sdr_saturation" => {
+            let (min, max, default) = match key {
+                "brightness" => (0.05, 1.0, 1.0),
+                "sdr_saturation" => (0.0, 2.0, 1.0),
+                // Up to what the monitor can show: SDR white above its peak is nothing it has.
+                _ => {
+                    let max = sdr_white_max(configured_peak(app, selected), edid_peak(app, selected, live));
+                    note = Some(format!("Up to {max:.0} cd/m², {}", sdr_white_max_source(app, selected, live)));
+                    (SDR_WHITE_MIN, max, 203.0)
+                }
             };
+            let percent = key != "sdr_white";
             let number = value.parse::<f64>().unwrap_or(default).clamp(min, max);
             let name = selected.to_owned();
             row![
                 slider(min..=max, number, move |value| {
                     Message::OutputEdit(name.clone(), index, format!("{value:.3}"))
                 })
-                .step(if key == "brightness" { 0.01 } else { 1.0 })
+                .step(if percent { 0.01 } else { 1.0 })
                 .width(COMPACT - 60.0),
-                text(if key == "brightness" {
+                text(if percent {
                     format!("{:.0}%", number * 100.0)
                 } else {
                     format!("{number:.0}")
@@ -629,6 +691,29 @@ pub fn ticks() -> impl iced::futures::Stream<Item = Message> {
             }
         },
     )
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::{sdr_white_max, SDR_WHITE_MAX_UNKNOWN};
+
+    #[test]
+    fn the_sdr_white_slider_ends_at_the_monitor_s_peak() {
+        // What the monitor reports, rounded to the slider's step.
+        assert_eq!(sdr_white_max(None, Some(1015.4)), 1015.0);
+        assert_eq!(sdr_white_max(None, Some(400.0)), 400.0);
+        // A maximum luminance set in the config is the peak Skarn tells the display: it wins,
+        // above or below what the EDID says.
+        assert_eq!(sdr_white_max(Some(800.0), Some(1015.0)), 800.0);
+        assert_eq!(sdr_white_max(Some(1500.0), Some(1015.0)), 1500.0);
+        assert_eq!(sdr_white_max(Some(600.0), None), 600.0);
+        // Nothing known or nothing usable: the old fixed end.
+        assert_eq!(sdr_white_max(None, None), SDR_WHITE_MAX_UNKNOWN);
+        assert_eq!(sdr_white_max(Some(f64::NAN), None), SDR_WHITE_MAX_UNKNOWN);
+        assert_eq!(sdr_white_max(Some(0.0), Some(80.0)), SDR_WHITE_MAX_UNKNOWN);
+        // A nonsensical setting falls through to the monitor's own.
+        assert_eq!(sdr_white_max(Some(-5.0), Some(1015.0)), 1015.0);
+    }
 }
 
 #[cfg(test)]

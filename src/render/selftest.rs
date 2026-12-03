@@ -1372,6 +1372,76 @@ fn hdr_checks(
         format!("shown {green_shown:.2}, exact {green_exact:.2}, clamped first {green_clamped:.2} cd/m²"),
     );
 
+    // (f2) `sdr_saturation`: SDR sources take the saturated matrix and agree with the CPU
+    // reference, white stays white, and real HDR content drawn in the same frame is what it is
+    // without the setting: the same bits for PQ/BT.2020, the same conversion for scRGB.
+    let vivid_state = hdr_state.with_sdr_saturation(1.5);
+    let vivid_conv = math::conversion(&ImageDescription::SDR_SRGB, &vivid_state);
+    report.check(
+        "sdr_saturation changes the matrix of an sRGB source and nothing of an HDR one",
+        vivid_conv.matrix != sdr_conv.matrix
+            && math::conversion(&scrgb, &vivid_state) == scrgb_hdr
+            && math::conversion(&ImageDescription::HDR_PQ_BT2020, &vivid_state).is_identity(),
+        format!("{:?}", vivid_conv.matrix),
+    );
+    renderer.set_output_color(vivid_state);
+    let frame_s = {
+        let mut target = renderer.bind(&mut hdr_buf)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.draw_solid(rect(10, 10, 20, 20), &[rect(0, 0, 20, 20)], RED)?;
+            frame.render_texture_from_to(
+                checker_tex,
+                buffer_rect(4.0, 4.0),
+                rect(40, 40, 32, 32),
+                &[rect(0, 0, 32, 32)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.render_texture_from_to(
+                white_tex,
+                buffer_rect(2.0, 2.0),
+                rect(100, 10, 10, 10),
+                &[rect(0, 0, 10, 10)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.set_source_color(ImageDescription::HDR_PQ_BT2020);
+            frame.render_texture_from_to(
+                &pq_tex,
+                buffer_rect(4.0, 4.0),
+                rect(200, 60, 32, 32),
+                &[rect(0, 0, 32, 32)],
+                &[rect(0, 0, 32, 32)],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("HDR frame S sync point wait", sync.wait().is_ok(), "");
+        readback_f16(renderer, &target)?
+    };
+    let vivid = |c: Color32F| math::convert_pixel(&vivid_conv, c.components());
+    let at = |x: i32, y: i32| pixel_f16(&frame_s, x, y);
+    report.pixel_f32("saturated clear colour at (0,0) matches the CPU reference", at(0, 0), vivid(CLEAR), 3e-3);
+    report.pixel_f32("saturated solid red at (15,15)", at(15, 15), vivid(RED), 3e-3);
+    report.pixel_f32("saturated checker green at (49,41)", at(49, 41), vivid(GREEN), 3e-3);
+    report.pixel_f32("saturated checker blue at (71,71)", at(71, 71), vivid(BLUE), 3e-3);
+    report.pixel_f32("saturated: sRGB white is still PQ(203 cd/m²) at (105,15)", at(105, 15), pq_white_px, 2e-3);
+    let moved = (0..3).map(|k| (vivid(RED)[k] - expect(RED)[k]).abs()).fold(0.0f32, f32::max);
+    report.check("the saturation moved the red", moved > 0.01, format!("by {moved} of the PQ signal"));
+    let exact = (0..16i32)
+        .filter(|i| pixel_bits_f16(&frame_s, 200 + (i % 4) * 8 + 4, 60 + (i / 4) * 8 + 4) == pq_bits[*i as usize])
+        .count();
+    report.check(
+        "a PQ/BT.2020 source beside saturated SDR content is bit-exact",
+        exact == 16,
+        format!("{exact}/16 texels"),
+    );
+
     // The same texture on the SDR target: 2.5375 is white, 125.0 clips, 1.0 is 80/203 of white.
     renderer.set_output_color(OutputColorState::SDR);
     let scrgb_sdr = math::conversion(&scrgb, &OutputColorState::SDR);

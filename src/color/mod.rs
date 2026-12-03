@@ -234,6 +234,18 @@ impl ImageDescription {
     pub fn is_sdr_range(&self) -> bool {
         math::sdr_range_scale(&self.luminance) == 1.0
     }
+
+    /// Whether this is extended linear light with an absolute scale of its own: its nominal 1.0
+    /// is `luminance.max` cd/m² and is *not* its reference white. That is Windows scRGB (1.0 is
+    /// 80 cd/m², the reference white assumed at 203) and every parametric description like it.
+    ///
+    /// Such content is real HDR that says what every value is in cd/m², as PQ and HLG do, so a
+    /// display in HDR mode shows it at those luminances whatever the SDR white level is
+    /// ([`math::conversion`]). Extended linear light whose 1.0 *is* its reference white has no
+    /// scale but SDR white and keeps following it.
+    pub fn is_absolute_linear(&self) -> bool {
+        self.transfer == TransferFunction::ExtLinear && !self.is_sdr_range()
+    }
 }
 
 impl fmt::Display for ImageDescription {
@@ -289,6 +301,11 @@ pub enum HdrToSdr {
 }
 
 /// How an output's framebuffer is encoded and how SDR content is mapped into it.
+///
+/// The three `sdr_*` values are the *SDR mapping*: they say how SDR content is shown while the
+/// display is in HDR mode, and they are all that may change a pixel there. Real HDR content
+/// (PQ, HLG, Windows scRGB) is converted from what its own description says and from nothing
+/// here: [`math::conversion`] is the same for it whatever these three hold (tested).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputColorState {
     /// Encoding of the framebuffer (`SDR_SRGB` or `HDR_PQ_BT2020`).
@@ -297,6 +314,16 @@ pub struct OutputColorState {
     pub sdr_white: f32,
     /// Curve used to decode SDR content in HDR mode.
     pub sdr_transfer: SdrTransfer,
+    /// Saturation of SDR content in HDR mode (`sdr_saturation`): 1.0 is exact, 0.0 is grey,
+    /// more is more vivid ([`math::saturation_matrix`]). Only read for a display in HDR mode
+    /// ([`OutputColorState::hdr_display`]) and only for SDR sources (not
+    /// [`ImageDescription::is_hdr`]).
+    pub sdr_saturation: f32,
+    /// Whether the display is in HDR mode: true for its PQ framebuffer and for the blur's
+    /// working state of one (`render::blur::working_state`), which is extended linear and so
+    /// cannot say it itself. It is what the SDR mapping and the absolute scale of Windows
+    /// scRGB ([`ImageDescription::is_absolute_linear`]) go by.
+    pub hdr_display: bool,
     /// How HDR sources are brought into the SDR range. Only read when the target is SDR
     /// (description not PQ or HLG); [`OutputColorState::is_passthrough`] ignores it, so it
     /// never changes which sources pass through. `Clip` everywhere but the native
@@ -313,8 +340,13 @@ impl OutputColorState {
         description: ImageDescription::SDR_SRGB,
         sdr_white: Self::DEFAULT_SDR_WHITE,
         sdr_transfer: SdrTransfer::Gamma22,
+        sdr_saturation: 1.0,
+        hdr_display: false,
         hdr_to_sdr: HdrToSdr::Clip,
     };
+
+    /// The most `sdr_saturation` may be: twice the content's own.
+    pub const MAX_SDR_SATURATION: f32 = 2.0;
 
     /// An HDR (PQ / BT.2020) state with the given mastering metadata and SDR mapping.
     ///
@@ -338,8 +370,16 @@ impl OutputColorState {
             description,
             sdr_white,
             sdr_transfer,
+            sdr_saturation: 1.0,
+            hdr_display: true,
             hdr_to_sdr: HdrToSdr::Clip,
         }
+    }
+
+    /// This state with SDR content at `saturation` (see [`OutputColorState::sdr_saturation`]).
+    pub fn with_sdr_saturation(mut self, saturation: f32) -> Self {
+        self.sdr_saturation = saturation;
+        self
     }
 
     /// Whether the framebuffer is PQ encoded.

@@ -554,6 +554,7 @@ impl Skarn {
                         crate::color::SdrTransfer::Srgb => "srgb",
                     }
                     .to_owned(),
+                    sdr_saturation: color.sdr_saturation,
                 }
             })
             .unwrap_or_else(|| HdrInfo {

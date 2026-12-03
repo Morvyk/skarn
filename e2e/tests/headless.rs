@@ -402,6 +402,166 @@ scenario! {
     }
 }
 
+/// The mean of a 16-bit PQ image, cd/m² per channel (BT.2020 red, green, blue).
+fn mean_nits(image: &Image) -> [f64; 3] {
+    assert_eq!(image.depth, 16, "not 16 bits");
+    let mut sum = [0.0; 3];
+    for y in 0..image.height {
+        for x in 0..image.width {
+            for (total, sample) in sum.iter_mut().zip(image.samples(x, y)) {
+                *total += pq_to_nits(f64::from(sample) / 65535.0);
+            }
+        }
+    }
+    sum.map(|total| total / f64::from(image.width * image.height))
+}
+
+/// Every sample of an image, to compare two readbacks bit for bit.
+fn all_samples(image: &Image) -> Vec<[u16; 3]> {
+    (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))).map(|(x, y)| image.samples(x, y)).collect()
+}
+
+/// The luminance of BT.2020 cd/m² (BT.2100's weights).
+fn luminance([r, g, b]: [f64; 3]) -> f64 {
+    0.2627 * r + 0.6780 * g + 0.0593 * b
+}
+
+/// Changes `HEADLESS-1`'s settings with `configure-output` and waits until `applied` says the
+/// output has them and the frames they caused are out.
+fn configure_hdr(s: &Session, settings: serde_json::Value, applied: impl Fn(&skarn_ipc::model::HdrInfo) -> bool) {
+    let mut arguments = settings;
+    arguments["output"] = json!("HEADLESS-1");
+    s.ipc().action(json!({ "configure-output": arguments })).expect("configure-output failed");
+    wait_until("the output's new SDR mapping", PATIENCE, || applied(&output(&s.ipc().outputs(), "HEADLESS-1").hdr).then_some(()));
+    s.wait_idle();
+}
+
+scenario! {
+    /// The SDR mapping of an output in HDR mode (`sdr_saturation`, `sdr_white`), changed live,
+    /// moves an sRGB window as it says and leaves the PQ window beside it bit for bit as it was:
+    /// the saturation scales the colour's distance from its own luminance and keeps the
+    /// luminance, the white level scales every channel, and 0.0 is grey.
+    fn hl7_sdr_settings_move_sdr_content_and_never_a_pq_client() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .hdr_output("HEADLESS-1", 1920, 1080, 60)
+            .config("[outputs.HEADLESS-1]\nhdr = \"on\"\n")
+            .start()?;
+        let pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
+        let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let pq_window = s.wait_window(|w| w.app_id == "pq" && w.visible);
+        // A colour that stays inside BT.2020 at every setting used here.
+        let _srgb = s.solid_window_with("srgb", [180, 130, 100], &["--size", "300x200"]);
+        let srgb_window = s.wait_window(|w| w.app_id == "srgb" && w.visible && w.focused);
+        let outputs = s.ipc().outputs();
+        let out = output(&outputs, "HEADLESS-1");
+        assert_eq!(out.hdr.sdr_saturation, 1.0);
+        s.park_pointer();
+        s.wait_idle();
+
+        let geometry = pq_window.geometry;
+        let strip = |x: i32| {
+            LogicalRect::new(geometry.x - out.logical.x + x, geometry.y - out.logical.y + 20, 150, geometry.height - 40)
+        };
+        let pq_client = || {
+            let (_, paper) = readback_encoded(&s, "HEADLESS-1", Some(strip(20)));
+            let (_, highlight) = readback_encoded(&s, "HEADLESS-1", Some(strip(geometry.width - 170)));
+            (all_samples(&paper), all_samples(&highlight))
+        };
+        let sdr_client = || mean_nits(&readback_encoded(&s, "HEADLESS-1", Some(inside(&srgb_window, out, 4))).1);
+        let near = |got: f64, want: f64, what: &str| {
+            assert!((got - want).abs() <= want.abs() * 0.02 + 0.15, "{what}: {got:.2} cd/m², not {want:.2}");
+        };
+
+        let pq_exact = pq_client();
+        let exact = sdr_client();
+        let y = luminance(exact);
+        assert!(exact[0] > exact[1] && exact[1] > exact[2], "{exact:?}");
+
+        // More vivid: each channel 1.6 times as far from the colour's luminance, which stays.
+        configure_hdr(&s, json!({ "sdr_saturation": 1.6 }), |hdr| hdr.sdr_saturation == 1.6);
+        let vivid = sdr_client();
+        near(luminance(vivid), y, "the luminance at 1.6");
+        for k in 0..3 {
+            near(vivid[k], y + 1.6 * (exact[k] - y), "a channel at 1.6");
+        }
+        assert_eq!(pq_client(), pq_exact, "the PQ client moved with sdr_saturation");
+
+        // Brighter SDR white: every channel by 300 / 203, the saturation as it was.
+        configure_hdr(&s, json!({ "sdr_white": 300.0 }), |hdr| hdr.sdr_white == 300.0 && hdr.sdr_saturation == 1.6);
+        let bright = sdr_client();
+        for k in 0..3 {
+            near(bright[k], vivid[k] * 300.0 / 203.0, "a channel at sdr_white 300");
+        }
+        assert_eq!(pq_client(), pq_exact, "the PQ client moved with sdr_white");
+
+        // No saturation: the grey of the colour's luminance.
+        configure_hdr(&s, json!({ "sdr_saturation": 0.0 }), |hdr| hdr.sdr_saturation == 0.0);
+        let grey = sdr_client();
+        for channel in grey {
+            near(channel, y * 300.0 / 203.0, "a channel at 0.0");
+        }
+        assert_eq!(pq_client(), pq_exact, "the PQ client moved with sdr_saturation = 0");
+
+        // And back: exactly the picture it started with.
+        configure_hdr(&s, json!({ "sdr_saturation": 1.0, "sdr_white": 203.0 }), |hdr| {
+            hdr.sdr_saturation == 1.0 && hdr.sdr_white == 203.0
+        });
+        let back = sdr_client();
+        for k in 0..3 {
+            near(back[k], exact[k], "a channel back at the defaults");
+        }
+        assert_eq!(pq_client(), pq_exact);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// A Windows scRGB client on an HDR output is absolute: 40 and 80 cd/m² where it painted
+    /// them, and the very same pixels whatever the SDR white level, curve and saturation are.
+    fn hl7_scrgb_client_ignores_every_sdr_setting() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .hdr_output("HEADLESS-1", 1920, 1080, 60)
+            .config("[outputs.HEADLESS-1]\nhdr = \"on\"\n")
+            .start()?;
+        let scrgb = s.spawn(&[
+            "e2e-pq-window", "--scrgb", "--app-id", "scrgb", "--size", "1200x600", "--nits", "40", "--highlight", "80",
+        ]);
+        let ready = scrgb.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let window = s.wait_window(|w| w.app_id == "scrgb" && w.visible);
+        let outputs = s.ipc().outputs();
+        let out = output(&outputs, "HEADLESS-1");
+        s.park_pointer();
+        s.wait_idle();
+        let geometry = window.geometry;
+        let strip = |x: i32| {
+            LogicalRect::new(geometry.x - out.logical.x + x, geometry.y - out.logical.y + 20, 150, geometry.height - 40)
+        };
+        let shown = || {
+            let (_, left) = readback_encoded(&s, "HEADLESS-1", Some(strip(20)));
+            let (_, right) = readback_encoded(&s, "HEADLESS-1", Some(strip(geometry.width - 170)));
+            assert_pq_grey(&left, 40.0, 4.0, "the scRGB client at 40 cd/m²");
+            assert_pq_grey(&right, 80.0, 4.0, "the scRGB client at 80 cd/m²");
+            (all_samples(&left), all_samples(&right))
+        };
+        let exact = shown();
+        configure_hdr(&s, json!({ "sdr_white": 300.0 }), |hdr| hdr.sdr_white == 300.0);
+        assert_eq!(shown(), exact, "the scRGB client moved with sdr_white");
+        configure_hdr(&s, json!({ "sdr_saturation": 1.7, "sdr_transfer": "srgb" }), |hdr| {
+            hdr.sdr_saturation == 1.7 && hdr.sdr_transfer == "srgb"
+        });
+        assert_eq!(shown(), exact, "the scRGB client moved with sdr_saturation or sdr_transfer");
+        configure_hdr(&s, json!({ "sdr_white": 100.0, "sdr_saturation": 0.0 }), |hdr| hdr.sdr_white == 100.0);
+        assert_eq!(shown(), exact, "the scRGB client moved with a low sdr_white");
+        Ok(())
+    }
+}
+
 scenario! {
     /// HL-7 with `hdr = "auto"`: the output is SDR until a PQ client shows, HDR while it does, and
     /// SDR again `auto_hdr_timeout` after it went; an output without `,hdr` stays SDR.

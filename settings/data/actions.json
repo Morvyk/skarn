@@ -945,6 +945,15 @@
         "choices": []
       },
       {
+        "name": "sdr_saturation",
+        "kind": "number",
+        "optional": true,
+        "sample": 1,
+        "choices": [],
+        "min": 0,
+        "max": 2
+      },
+      {
         "name": "auto_hdr_timeout",
         "kind": "number",
         "optional": true,

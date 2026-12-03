@@ -2500,7 +2500,7 @@ path = ["outputs", "{output}", "sdr_white"]
 kind = "number"
 page = "Monitors"
 label = "SDR white level (cd/m²)"
-help = "Luminance of SDR reference white in HDR mode, cd/m² (ITU-R BT.2408 says 203)."
+help = "How bright SDR content is in HDR mode: the luminance of SDR reference white, cd/m² (ITU-R BT.2408 says 203). The slider goes up to the monitor's peak luminance (the maximum luminance set below, else what the monitor reports). Only SDR content follows it: HDR content (PQ, HLG, Windows scRGB games) is shown at the luminances it asks for whatever this is."
 sample = "203.0"
 source = "src/config/mod.rs"
 default = "203.0"
@@ -2519,11 +2519,24 @@ choices = ["gamma22", "srgb"]
 advanced = true
 
 [[field]]
+path = ["outputs", "{output}", "sdr_saturation"]
+kind = "number"
+page = "Monitors"
+label = "SDR saturation in HDR"
+help = "How vivid SDR content is while the monitor is in HDR mode. 100% shows its colours exactly; less fades them towards grey (0% is a grey picture), more spreads them out into the monitor's wider gamut, up to 200%. The brightness of every colour, and every white and grey, stay as they are. Only SDR content: windows, the wallpaper, the panel and the cursor. HDR content (PQ, HLG, Windows scRGB games) is never touched, nor is anything while the monitor is in SDR mode, and screenshots and recordings keep the content's own colours."
+default = "1.0"
+sample = "1.15"
+min = 0.0
+max = 2.0
+source = "src/config/mod.rs"
+advanced = true
+
+[[field]]
 path = ["outputs", "{output}", "auto_hdr_timeout"]
 kind = "number"
 page = "Monitors"
 label = "Automatic HDR timeout (s)"
-help = "Seconds to stay in HDR after the last HDR surface disappeared (hdr = \"auto\")."
+help = "Seconds to stay in HDR after the last HDR surface disappeared (hdr = \"auto\"). Also how long the monitor keeps being told the HDR metadata of a fullscreen game or video after it is no longer what the monitor shows; after that it is told its own values again."
 sample = "3.0"
 source = "src/config/mod.rs"
 default = "3.0"

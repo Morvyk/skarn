@@ -1461,7 +1461,7 @@ impl Skarn {
                 surface.consecutive_errors = 0;
                 surface.cost_of_render(entered, &outcome, wake);
                 surface.color.hdr_content = outcome.content.hdr_content;
-                surface.color.set_fullscreen_content(outcome.content.fullscreen);
+                surface.color.set_fullscreen_content(outcome.content.fullscreen, std::time::Instant::now());
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
                 // The panel's damage and frame count (A30), and what its surfaces want now that
                 // they were drawn: the wall clock's resolution (A15), the repaints they asked for.

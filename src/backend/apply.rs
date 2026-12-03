@@ -245,6 +245,7 @@ pub struct OutputConfigPatch {
     pub sdr_white: Option<f32>,
     pub brightness: Option<f32>,
     pub sdr_transfer: Option<crate::color::SdrTransfer>,
+    pub sdr_saturation: Option<f32>,
     pub auto_hdr_timeout: Option<f32>,
     pub max_luminance: Option<f32>,
     pub min_luminance: Option<f32>,
@@ -285,6 +286,11 @@ impl OutputConfigPatch {
                 return Err(format!("sdr_white {sdr_white} must be a positive number of cd/m²"));
             }
         }
+        if let Some(value) = action.sdr_saturation {
+            if !value.is_finite() || !(0.0..=crate::color::OutputColorState::MAX_SDR_SATURATION).contains(&value) {
+                return Err("sdr_saturation must be a finite number in 0.0 ..= 2.0".into());
+            }
+        }
         if let Some(value) = action.auto_hdr_timeout {
             if !value.is_finite() || !(0.0..=3600.0).contains(&value) { return Err("auto_hdr_timeout must be in 0 ..= 3600 seconds".into()); }
         }
@@ -322,7 +328,7 @@ impl OutputConfigPatch {
             hdr,
             sdr_white: action.sdr_white,
             brightness: action.brightness,
-            sdr_transfer, auto_hdr_timeout: action.auto_hdr_timeout,
+            sdr_transfer, sdr_saturation: action.sdr_saturation, auto_hdr_timeout: action.auto_hdr_timeout,
             max_luminance: action.max_luminance, min_luminance: action.min_luminance, max_fall: action.max_fall,
             clear: action.clear.iter().cloned().collect(),
             vrr,
@@ -354,6 +360,7 @@ impl OutputConfigPatch {
             if set { self.clear.remove(key); }
         }
         take(&mut self.sdr_transfer, newer.sdr_transfer);
+        take(&mut self.sdr_saturation, newer.sdr_saturation);
         take(&mut self.auto_hdr_timeout, newer.auto_hdr_timeout);
         take(&mut self.max_luminance, newer.max_luminance);
         take(&mut self.min_luminance, newer.min_luminance);
@@ -372,6 +379,7 @@ impl OutputConfigPatch {
     /// Writes the keys the patch sets into `config`.
     pub fn apply_to(&self, config: &mut OutputConfig) {
         if let Some(value) = self.sdr_transfer { config.sdr_transfer = value; }
+        if let Some(value) = self.sdr_saturation { config.sdr_saturation = value; }
         if let Some(value) = self.auto_hdr_timeout { config.auto_hdr_timeout = value; }
         if let Some(value) = self.max_luminance { config.max_luminance = Some(value); }
         if let Some(value) = self.min_luminance { config.min_luminance = Some(value); }
@@ -1158,6 +1166,19 @@ mod tests {
         let mut config = OutputConfig::default();
         OutputConfigPatch::from_action(&ConfigureOutput { brightness: Some(0.5), ..configure("DP-1") }).unwrap().apply_to(&mut config);
         assert_eq!(config.brightness, 0.5);
+        // The saturation of SDR content in HDR mode: 0 to 2, the ends included.
+        for saturation in [-0.01, 2.01, f32::NAN, f32::INFINITY] {
+            assert!(refused(ConfigureOutput { sdr_saturation: Some(saturation), ..configure("DP-1") }).contains("sdr_saturation"));
+        }
+        for saturation in [0.0, 1.3, 2.0] {
+            let mut config = OutputConfig::default();
+            OutputConfigPatch::from_action(&ConfigureOutput { sdr_saturation: Some(saturation), ..configure("DP-1") }).unwrap().apply_to(&mut config);
+            assert_eq!(config.sdr_saturation, saturation);
+        }
+        // A later patch takes the saturation over and leaves what it does not name.
+        let mut patch = OutputConfigPatch::from_action(&ConfigureOutput { sdr_saturation: Some(1.4), sdr_white: Some(250.0), ..configure("DP-1") }).unwrap();
+        patch.merge(OutputConfigPatch::from_action(&ConfigureOutput { sdr_saturation: Some(0.8), ..configure("DP-1") }).unwrap());
+        assert_eq!((patch.sdr_saturation, patch.sdr_white), (Some(0.8), Some(250.0)));
         // The file's aliases are accepted.
         let patch = OutputConfigPatch::from_action(&ConfigureOutput {
             mode: Some("max".into()),
