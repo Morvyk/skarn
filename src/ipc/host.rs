@@ -943,10 +943,12 @@ impl Skarn {
 
     /// The session's state (02 §7.9, contract A20, A31).
     pub(crate) fn ipc_session(&self) -> SessionState {
+        let holds = self.panel_idle_holds();
         SessionState {
             locked: self.is_locked(),
             idle_inhibited: self.idle_inhibited(),
-            lock_held_by: self.panel_lock_holds().names(),
+            lock_held_by: holds.lock.names(),
+            screen_off_held_by: holds.screen_off.names(),
             last_activity_ms: self.last_activity_ms(),
         }
     }

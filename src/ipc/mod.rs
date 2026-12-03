@@ -756,8 +756,9 @@ impl Skarn {
         self.ipc.touch_windows();
     }
 
-    /// What holds the idle auto-lock off changed (`SessionState.lock_held_by`).
-    pub(crate) fn ipc_lock_holds_changed(&mut self) {
+    /// What holds the idle timers off changed (`SessionState.lock_held_by`,
+    /// `screen_off_held_by`).
+    pub(crate) fn ipc_idle_holds_changed(&mut self) {
         self.ipc.touch(Topic::Session);
     }
 

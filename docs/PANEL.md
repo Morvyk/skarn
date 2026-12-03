@@ -727,7 +727,7 @@ The Bluetooth button and popup, and BlueZ's client and pairing agent in the help
 
 ### `[idle]`
 
-The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act only with the panel on.
+The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these act only with the panel on.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -735,15 +735,21 @@ The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act onl
 | `screen_off_after` | `600` | seconds before every output is turned off; 0 = never |
 | `lock_inhibit_fullscreen` | `true` | `lock_after` does not lock while a window is fullscreen and covers its output |
 | `lock_inhibit_mpris` | `true` | `lock_after` does not lock while a media player on the session bus has `PlaybackStatus` `Playing` |
+| `screen_off_inhibit_fullscreen` | `true` | `screen_off_after` does not turn the outputs off while a window is fullscreen and covers its output |
+| `screen_off_inhibit_mpris` | `true` | `screen_off_after` does not turn the outputs off while a media player is `Playing` |
 
-The two `lock_inhibit_*` keys hold only the automatic lock off; `screen_off_after` is held off by idle
-inhibitors alone, so a film without an inhibitor still lets the screen go dark. Paused and stopped
-players do not hold anything, and a player that quits stops holding at once. A fullscreen window
-counts only while it covers its output: one that another window's focus left behind, or that
-`[general] fullscreen_unfocus = "minimize"` hid, does not. When the last hold ends (the film is left,
-the song pauses) the `lock_after` count starts again from that moment, so the session never locks the
+The two `lock_inhibit_*` keys hold the automatic lock off and the two `screen_off_inhibit_*` keys the
+screens on; the four are independent, so music may keep the session unlocked while the screens still
+go dark (`screen_off_inhibit_mpris = false`). Idle inhibitors hold both timers off as before. Paused
+and stopped players do not hold anything, and a player that quits stops holding at once. A fullscreen
+window counts only while it covers its output: one that another window's focus left behind, or that
+`[general] fullscreen_unfocus = "minimize"` hid, does not. The screens' holds count only while the
+session is not locked: once the lock screen is up, the outputs go off after `screen_off_after`
+whatever plays behind it. When the last hold of a timer ends (the film is left, the song pauses) its
+count starts again from that moment, so the session never locks and the screens never go dark the
 instant playback stops; input restarts it as usual. Changing these keys, like the timeouts, restarts
-the count. `skarn msg session` lists the holds as `lock_held_by` (`fullscreen`, `mpris`). The
+the count. `skarn msg session` lists the holds as `lock_held_by` and `screen_off_held_by`
+(`fullscreen`, `mpris`). The
 players come from the panel helper's MPRIS service, which follows `NameOwnerChanged` and each player's
 `PropertiesChanged`, so nothing in the compositor waits on D-Bus.
 

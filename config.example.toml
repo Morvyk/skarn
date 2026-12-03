@@ -858,10 +858,20 @@ screen_off_after = 600
 # playing; a paused or stopped player does not hold it off. When that ends the
 # lock_after count starts again from then, so it never locks at once. The lock
 # action (Super+L, skarn msg lock) always locks immediately. These two hold
-# only the lock off; screen_off_after is held off by idle inhibitors alone.
+# only the lock off; the screens have the two keys below.
 # skarn msg session lists what is holding the lock off (lock_held_by).
 lock_inhibit_fullscreen = true
 lock_inhibit_mpris = true
+
+# screen_off_after does not turn the outputs off while a window is fullscreen
+# and covers its output, nor while a media player on the session bus (MPRIS)
+# is playing, as long as the session is not locked (behind the lock screen
+# the outputs go off as usual). When that ends the screen_off_after count
+# starts again from then. Set one to false to let the screens go dark
+# anyway (music playing overnight, say); the lock's keys above are separate.
+# skarn msg session lists what is keeping the screens on (screen_off_held_by).
+screen_off_inhibit_fullscreen = true
+screen_off_inhibit_mpris = true
 
 
 # ---------------------------------------------------------------------------
