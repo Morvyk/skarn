@@ -409,8 +409,8 @@ const SHADOW_MIN_SIGMA: f32 = 0.5;
 /// blurred by `sigma`, at the point `p` of the same space: `shaders/shadow.frag` function by
 /// function, so the self test and the previews can model its pixels.
 /// The shader's `outside_hole`: how much of a shadow shows at `p` outside `hole` (origin and
-/// size), a rounded rectangle of corner radius `radius`.
-#[cfg_attr(not(test), allow(dead_code))]
+/// size), a rounded rectangle of corner radius `radius`. The tests and the previews model a
+/// surface's own shadow with it.
 pub fn outside_hole(p: (f32, f32), hole: [f32; 4], radius: f32) -> f32 {
     if hole[2] <= 0.0 || hole[3] <= 0.0 {
         return 1.0;
