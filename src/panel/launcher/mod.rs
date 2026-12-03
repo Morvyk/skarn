@@ -63,7 +63,7 @@ use self::search::{Category, Entry};
 use super::{
     bar::{self, BarItem, Slot, SlotPlace},
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
-    config::Calculator,
+    config::{Calculator, PanelPosition},
     core::{images, model::PanelModel, PanelEvent, ReplyTarget},
     host::{AnchorSpec, AnchorState, MouseButton},
     strings,
@@ -320,9 +320,8 @@ pub struct State {
     /// The card's size as the user last resized it (the helper keeps it in `Prefs`), before the
     /// output's room cuts it.
     size: Size<i32, Logical>,
-    /// The handle being dragged, where on it the drag took it (handle-local) and the card's width
-    /// then.
-    resize: Option<(WidgetId, (f64, f64), i32)>,
+    /// The resize handle being dragged.
+    resize: Option<ResizeDrag>,
 }
 
 impl Default for State {
@@ -947,13 +946,36 @@ struct LauncherPopup {
     shown: Cell<std::ops::Range<usize>>,
 }
 
-/// The room for the card on `cx`'s output: the output less its margins and the bar under the
-/// card (the floating bar's gap included), `None` for an output the panel does not know.
+/// The room for the card on `cx`'s output: the output less its margins and the bar beside the
+/// card (the floating bar's gap included; under the card for a bar along the bottom, at its side
+/// for one along the left or the right), `None` for an output the panel does not know.
 fn room(cx: &Cx<'_>) -> Option<Size<i32, Logical>> {
     let output = cx.desk.output(cx.output)?.logical.size;
     let config = cx.config;
     let bar = config.height as i32 + if config.floating { 2 * config.margin as i32 } else { 0 };
-    Some((output.w - 2 * OUTPUT_MARGIN, output.h - bar - BAR_GAP - OUTPUT_MARGIN).into())
+    let (beside, between) = (bar + BAR_GAP + OUTPUT_MARGIN, 2 * OUTPUT_MARGIN);
+    Some(if config.position.vertical() {
+        (output.w - beside, output.h - between).into()
+    } else {
+        (output.w - between, output.h - beside).into()
+    })
+}
+
+/// A drag of a resize handle: the handle, where on it the drag took it (handle-local) and the
+/// card's size then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResizeDrag {
+    handle: WidgetId,
+    grab: (f64, f64),
+    start: Size<i32, Logical>,
+}
+
+/// Which way the card grows from the corner at its button, for a bar along `edge`: to the right
+/// (else to the left) and down (else up). Above a bar along the bottom it grows up and right;
+/// under one along the top, or beside one along the left, down and right; beside one along the
+/// right, down and left. Its resize handles are on those sides.
+fn grows(edge: PanelPosition) -> (bool, bool) {
+    (edge != PanelPosition::Right, edge != PanelPosition::Bottom)
 }
 
 /// The card for a wanted `size` in `room`: no smaller than [`MIN_CARD`], no larger than the room
@@ -968,33 +990,47 @@ fn card_size(size: Size<i32, Logical>, room: Option<Size<i32, Logical>>) -> Size
 }
 
 impl LauncherPopup {
-    /// A drag of resize handle `handle`. The card keeps its bottom-left corner (it is placed by
-    /// its button's left edge, above it). The host gives a drag's points relative to the surface
-    /// as it is now, less where the handle was when the drag started: across, the surface stays
-    /// put, so the new width is the width at the start plus how far the point moved; up, the
-    /// surface's top moves with the height, so the new height is the height now less how far the
-    /// point is from where the drag took the handle. (Adding the whole distance to the width now
-    /// counted the drag again at every move, and the card ran away.)
+    /// A drag of resize handle `handle`. The card keeps the corner at its button (it is placed
+    /// by its button's edge: its bottom-left corner above a bar along the bottom, [`grows`]). The
+    /// host gives a drag's points relative to the surface as it is now, less where the handle was
+    /// when the drag started. On a side where the surface's origin stays put (its left edge while
+    /// it grows to the right, its top while it grows down) the new length is the length at the
+    /// start plus how far the point moved; on a side where the origin moves with the length (its
+    /// top while it grows up, its left while it grows to the left) it is the length now less how
+    /// far the point is from where the drag took the handle. (Adding the whole distance to the
+    /// length now, where the origin stays put, counted the drag again at every move, and the card
+    /// ran away.)
     fn resize(&self, cx: &Cx<'_>, handle: WidgetId, how: PanelActivation) -> Vec<Intent> {
         let mut state = self.state.borrow_mut();
         match how {
             PanelActivation::DragStart { x, y } => {
                 let now = self.size.get();
-                state.resize = Some((handle, (x, y), now.w));
+                state.resize = Some(ResizeDrag {
+                    handle,
+                    grab: (x, y),
+                    start: now,
+                });
                 state.size = now;
                 Vec::new()
             }
             PanelActivation::DragMove { x, y } => {
-                let Some((handle, (grab_x, grab_y), start_w)) = state.resize else {
+                let Some(ResizeDrag {
+                    handle,
+                    grab: (grab_x, grab_y),
+                    start,
+                }) = state.resize
+                else {
                     return Vec::new();
                 };
+                let (right, down) = grows(cx.theme.bar_edge);
+                let (dx, dy) = ((x - grab_x).round() as i32, (y - grab_y).round() as i32);
                 let now = self.size.get();
                 let mut size = now;
                 if matches!(handle, RESIZE_RIGHT | RESIZE_CORNER) {
-                    size.w = start_w + (x - grab_x).round() as i32;
+                    size.w = if right { start.w + dx } else { now.w - dx };
                 }
                 if matches!(handle, RESIZE_TOP | RESIZE_CORNER) {
-                    size.h = now.h - (y - grab_y).round() as i32;
+                    size.h = if down { start.h + dy } else { now.h - dy };
                 }
                 state.size = card_size(size, room(cx));
                 Vec::new()
@@ -1253,14 +1289,15 @@ impl PanelPopup for LauncherPopup {
         let geometry = Geometry::of(size, state.strip().len());
         let mut frame = Frame::new(size);
         let bounds = frame.bounds();
-        let radius = [lcx.theme.radius as f32; 4];
-        // A 1 px border under the card's fill.
-        frame.fill((CARD_ID, 0), bounds, theme.border, radius);
-        frame.fill(
-            (CARD_ID, 1),
-            crate::ui::kit::inset(bounds, 1),
+        // The card and its hairline rim.
+        crate::ui::kit::widgets::rimmed_card(
+            &mut frame,
+            CARD_ID,
+            bounds,
             lcx.theme.card,
-            [(lcx.theme.radius - 1) as f32; 4],
+            theme.border,
+            lcx.theme.radius as f32,
+            lcx.scale,
         );
 
         let ctx = Ctx {
@@ -1331,14 +1368,27 @@ impl PanelPopup for LauncherPopup {
                 Align::Centre,
             );
         }
-        // The resize handles, on the edges away from the button (the card grows up and right),
-        // over everything else.
-        frame.drag_free(RESIZE_TOP, rect(0, 0, size.w, HANDLE), CursorIcon::NResize);
-        frame.drag_free(RESIZE_RIGHT, rect(size.w - HANDLE, 0, HANDLE, size.h), CursorIcon::EResize);
+        // The resize handles, on the edges away from the button (above a bar along the bottom
+        // the card grows up and right: `grows`), over everything else. `RESIZE_TOP` is the
+        // handle of the card's height and `RESIZE_RIGHT` that of its width, whichever edges
+        // they are on.
+        let (right, down) = grows(cx.theme.bar_edge);
+        let x = if right { size.w - HANDLE } else { 0 };
+        let y = if down { size.h - HANDLE } else { 0 };
+        let corner_x = if right { size.w - 2 * HANDLE } else { 0 };
+        let corner_y = if down { size.h - 2 * HANDLE } else { 0 };
+        let (across, along, corner) = match (right, down) {
+            (true, false) => (CursorIcon::NResize, CursorIcon::EResize, CursorIcon::NeResize),
+            (true, true) => (CursorIcon::SResize, CursorIcon::EResize, CursorIcon::SeResize),
+            (false, true) => (CursorIcon::SResize, CursorIcon::WResize, CursorIcon::SwResize),
+            (false, false) => (CursorIcon::NResize, CursorIcon::WResize, CursorIcon::NwResize),
+        };
+        frame.drag_free(RESIZE_TOP, rect(0, y, size.w, HANDLE), across);
+        frame.drag_free(RESIZE_RIGHT, rect(x, 0, HANDLE, size.h), along);
         frame.drag_free(
             RESIZE_CORNER,
-            rect(size.w - 2 * HANDLE, 0, 2 * HANDLE, 2 * HANDLE),
-            CursorIcon::NeResize,
+            rect(corner_x, corner_y, 2 * HANDLE, 2 * HANDLE),
+            corner,
         );
         frame
     }

@@ -6,7 +6,7 @@
 //! and the settings that read them ([`Settings`]) go in, the state's targets and the instant it
 //! wants to be asked again come out. The compositor gathers the facts per output
 //! ([`crate::state::Skarn::panel_react_update`]), the host keeps one [`BarReact`] per output and
-//! draws from it ([`super::host`]), the exclusive zone reads its *targets* ([`zone_height`]).
+//! draws from it ([`super::host`]), the exclusive zone reads its *targets* ([`zone_reserved`]).
 //!
 //! # Two numbers, two clocks
 //!
@@ -19,7 +19,7 @@
 //!
 //! # What windows are told
 //!
-//! Windows never follow the animation: the exclusive zone ([`zone_height`]) is a function of the
+//! Windows never follow the animation: the exclusive zone ([`zone_reserved`]) is a function of the
 //! *targets* (the bar is flat or not, hides or not), so a maximized window is configured once, to
 //! the area above the flush bar, while the bar glides to it. The bar is drawn over the windows, so
 //! for the length of the transition the bar's card and the window's last rows may overlap (maximize
@@ -35,7 +35,10 @@
 
 use std::time::Duration;
 
-use super::{config::PanelVisibility, host::BarShape};
+use super::{
+    config::{PanelPosition, PanelVisibility},
+    host::BarShape,
+};
 
 /// A value moving to a target between two monotonic instants with an ease-out cubic, which can be
 /// sent somewhere else while it moves.
@@ -125,7 +128,7 @@ pub struct Facts {
     pub maximized: bool,
     /// A window of the shown workspace overlaps the bar's rectangle (dodge).
     pub overlapped: bool,
-    /// The pointer is in the hot zone along the output's bottom edge and may reveal the bar
+    /// The pointer is in the hot zone along the bar's edge of the output and may reveal the bar
     /// (not locked, not held by a drag, not on a covered output).
     pub at_edge: bool,
     /// The pointer is over the bar's strip.
@@ -295,9 +298,10 @@ impl BarReact {
     }
 }
 
-/// The height the windows lose to the bar of an output: nothing when the bar can hide, else the
-/// strip of the bar's *target* shape. The one rule the exclusive zone follows.
-pub fn zone_height(base: BarShape, visibility: PanelVisibility, flat_target: bool) -> i32 {
+/// How thick a strip the windows lose to the bar of an output, along the bar's edge: nothing
+/// when the bar can hide, else the strip of the bar's *target* shape. The one rule the exclusive
+/// zone follows.
+pub fn zone_reserved(base: BarShape, visibility: PanelVisibility, flat_target: bool) -> i32 {
     if visibility.hides() {
         return 0;
     }
@@ -311,10 +315,16 @@ pub fn overlaps(bar: crate::ui::kit::Rect, windows: impl IntoIterator<Item = cra
         .any(|window| bar.intersection(window).is_some_and(|common| !common.size.is_empty()))
 }
 
-/// Whether the pointer at `y` (output-local) on an output `height` tall is in the hot zone of
-/// `px` rows along the bottom edge.
-pub fn in_hot_zone(y: f64, height: i32, px: u32) -> bool {
-    y >= f64::from(height) - f64::from(px) && y <= f64::from(height)
+/// Whether the pointer at `at` (output-local) on an output of `size` is in the hot zone: the
+/// `px` rows or columns along `edge`, corners included.
+pub fn in_hot_zone(at: (f64, f64), size: (i32, i32), edge: PanelPosition, px: u32) -> bool {
+    let ((x, y), (w, h), px) = (at, (f64::from(size.0), f64::from(size.1)), f64::from(px));
+    match edge {
+        PanelPosition::Bottom => y >= h - px && y <= h,
+        PanelPosition::Top => y >= 0.0 && y < px,
+        PanelPosition::Left => x >= 0.0 && x < px,
+        PanelPosition::Right => x >= w - px && x <= w,
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +340,7 @@ mod tests {
             margin: 8,
             radius: 14,
             floating: true,
+            edge: PanelPosition::Bottom,
         }
     }
 
@@ -435,12 +446,12 @@ mod tests {
     #[test]
     fn the_zone_follows_targets_not_the_animation() {
         let b = base();
-        assert_eq!(zone_height(b, PanelVisibility::Always, false), 54);
-        assert_eq!(zone_height(b, PanelVisibility::Always, true), 46);
+        assert_eq!(zone_reserved(b, PanelVisibility::Always, false), 54);
+        assert_eq!(zone_reserved(b, PanelVisibility::Always, true), 46);
         // A bar that can hide reserves nothing, flat or not.
         for visibility in [PanelVisibility::Autohide, PanelVisibility::Dodge] {
-            assert_eq!(zone_height(b, visibility, false), 0);
-            assert_eq!(zone_height(b, visibility, true), 0);
+            assert_eq!(zone_reserved(b, visibility, false), 0);
+            assert_eq!(zone_reserved(b, visibility, true), 0);
         }
         // A maximized window is fitted to the output less the *target* strip, and at every
         // instant of the transition the zone says the same: no frame asks for another size.
@@ -448,7 +459,7 @@ mod tests {
         let facts = Facts { maximized: true, ..Facts::default() };
         bar.step(&facts, &Settings::default(), MS(0));
         for t in (0..=300).step_by(10) {
-            let zone = zone_height(b, PanelVisibility::Always, bar.flat.target() > 0.5);
+            let zone = zone_reserved(b, PanelVisibility::Always, bar.flat.target() > 0.5);
             assert_eq!(zone, 46, "at {t} ms");
             // The card's top is never lower than the window's bottom plus the margin left.
             let card_top = 1440 - bar.shape(b, MS(t)).reserved();
@@ -466,7 +477,7 @@ mod tests {
         let mut zones = Vec::new();
         for round in 0..4 {
             bar.step(&facts, &s, MS(round * 7));
-            zones.push(zone_height(base(), PanelVisibility::Always, bar.flat.target() > 0.5));
+            zones.push(zone_reserved(base(), PanelVisibility::Always, bar.flat.target() > 0.5));
         }
         assert_eq!(zones, vec![46; 4]);
     }
@@ -585,11 +596,39 @@ mod tests {
 
     #[test]
     fn the_hot_zone_is_the_bottom_rows_of_the_output() {
-        assert!(in_hot_zone(1439.0, 1440, 2));
-        assert!(in_hot_zone(1438.0, 1440, 2));
-        assert!(!in_hot_zone(1437.9, 1440, 2));
-        assert!(in_hot_zone(1440.0, 1440, 1));
-        assert!(!in_hot_zone(0.0, 1440, 2));
-        assert!(in_hot_zone(1424.0, 1440, 16));
+        let zone = |y: f64, px: u32| in_hot_zone((1000.0, y), (2560, 1440), PanelPosition::Bottom, px);
+        assert!(zone(1439.0, 2));
+        assert!(zone(1438.0, 2));
+        assert!(!zone(1437.9, 2));
+        assert!(zone(1440.0, 1));
+        assert!(!zone(0.0, 2));
+        assert!(zone(1424.0, 16));
+    }
+
+    #[test]
+    fn the_hot_zone_is_along_the_bar_s_edge() {
+        let size = (2560, 1440);
+        let zone = |x: f64, y: f64, edge| in_hot_zone((x, y), size, edge, 2);
+        // The top two rows, corners included; the third row and the bottom edge are not it.
+        assert!(zone(1000.0, 0.0, PanelPosition::Top) && zone(2559.0, 1.9, PanelPosition::Top));
+        assert!(!zone(1000.0, 2.0, PanelPosition::Top) && !zone(1000.0, 1439.0, PanelPosition::Top));
+        // The left two columns.
+        assert!(zone(0.0, 700.0, PanelPosition::Left) && zone(1.5, 0.0, PanelPosition::Left));
+        assert!(!zone(2.0, 700.0, PanelPosition::Left) && !zone(2559.0, 700.0, PanelPosition::Left));
+        // The right two columns.
+        assert!(zone(2559.0, 700.0, PanelPosition::Right) && zone(2558.0, 1439.0, PanelPosition::Right));
+        assert!(!zone(2557.9, 700.0, PanelPosition::Right) && !zone(0.0, 700.0, PanelPosition::Right));
+        // The bottom edge is no longer the zone of a bar elsewhere.
+        assert!(!zone(1000.0, 1439.0, PanelPosition::Left));
+    }
+
+    #[test]
+    fn the_zone_is_as_thick_on_every_edge() {
+        for edge in PanelPosition::ALL {
+            let b = BarShape { edge, ..base() };
+            assert_eq!(zone_reserved(b, PanelVisibility::Always, false), 54, "{edge:?}");
+            assert_eq!(zone_reserved(b, PanelVisibility::Always, true), 46, "{edge:?}");
+            assert_eq!(zone_reserved(b, PanelVisibility::Autohide, false), 0, "{edge:?}");
+        }
     }
 }

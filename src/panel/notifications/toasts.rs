@@ -407,11 +407,11 @@ impl Toasts {
         };
         let (w, h) = (facts.logical.size.w, facts.logical.size.h);
         let bounds = rect(0, 0, w, h);
-        // The bar's strip where the output has a bar: the bottom `reserved` rows of it
-        // (`Place::BarStrip`), known before the bar was first laid out.
+        // The bar's strip where the output has a bar: the `reserved` rows or columns along the
+        // bar's edge (`BarShape::strip`), known before the bar was first laid out.
         let flat = if facts.bar_flat { 1.0 } else { 0.0 };
-        let height = world.theme.bar_shape().flattened(flat).reserved().clamp(0, h);
-        let bar = host.bar(output).map(|_| rect(0, h - height, w, height));
+        let shape = world.theme.bar_shape().flattened(flat);
+        let bar = host.bar(output).map(|_| shape.strip(bounds));
         let placed = self.stack(deco, world, bounds, bar);
         // The oldest that do not fit hide (03 §6.6.4's cap).
         self.list.retain_mut(|toast| {

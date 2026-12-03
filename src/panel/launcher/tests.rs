@@ -762,6 +762,78 @@ fn the_card_is_resized_from_its_corner_within_its_bounds_and_kept() {
     }
 }
 
+/// On every edge the card is resized by the two handles away from its button, step by step,
+/// and the corner at its button stays where it was: its bottom-left above a bar along the
+/// bottom, its top-left under one along the top or beside one along the left, its top-right
+/// beside one along the right.
+#[test]
+fn the_card_is_resized_away_from_its_button_on_every_edge() {
+    use crate::panel::{
+        config::PanelPosition,
+        testkit::{Options, TestOutput, OUT},
+    };
+
+    for position in PanelPosition::ALL {
+        let config = crate::config::parse(&format!("[panel]\nposition = \"{}\"\n", position.as_str())).unwrap();
+        let Some(mut h) = PanelHarness::with(Options {
+            outputs: vec![TestOutput::new(OUT, (1920, 1080), 1.0)],
+            config,
+            ..Options::default()
+        }) else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the launcher's resize on every edge");
+        catalogue(&mut h);
+        h.click("launcher");
+        h.turn();
+        let id = card(&h);
+        let before = h.state.panel.host.rect(id).unwrap();
+        // Which way it grows: to the right unless the bar is along the right, down unless it is
+        // along the bottom.
+        let (right, down) = (position != PanelPosition::Right, position != PanelPosition::Bottom);
+        let (sx, sy) = (if right { 1 } else { -1 }, if down { 1 } else { -1 });
+        // The corner at the button, which must not move, and the opposite one, which is dragged.
+        let fixed = |r: crate::ui::kit::Rect| {
+            (
+                if right { r.loc.x } else { r.loc.x + r.size.w },
+                if down { r.loc.y } else { r.loc.y + r.size.h },
+            )
+        };
+        let grab = (
+            f64::from(if right { before.loc.x + before.size.w - 8 } else { before.loc.x + 8 }),
+            f64::from(if down { before.loc.y + before.size.h - 8 } else { before.loc.y + 8 }),
+        );
+        h.move_to(grab);
+        h.button(MouseButton::Left, true);
+        for step in 1..=10 {
+            h.move_to((grab.0 + f64::from(sx * step * 10), grab.1 + f64::from(sy * step)));
+            h.anchors();
+            let now = h.state.panel.host.rect(id).unwrap();
+            assert_eq!(
+                (now.size.w, now.size.h),
+                (before.size.w + step * 10, before.size.h + step),
+                "{position:?}: after step {step}"
+            );
+            assert_eq!(fixed(now), fixed(before), "{position:?}: the corner at the button stays");
+        }
+        // And back to where it started.
+        h.move_to(grab);
+        h.anchors();
+        assert_eq!(h.state.panel.host.rect(id).unwrap(), before, "{position:?}");
+        h.button(MouseButton::Left, false);
+        // Shrunk as far as it goes, it still keeps that corner.
+        h.move_to(grab);
+        h.button(MouseButton::Left, true);
+        h.move_to((grab.0 - f64::from(sx * 3000), grab.1 - f64::from(sy * 3000)));
+        h.turn();
+        h.button(MouseButton::Left, false);
+        h.anchors();
+        let small = h.state.panel.host.rect(id).unwrap();
+        assert_eq!((small.size.w, small.size.h), MIN_CARD, "{position:?}");
+        assert_eq!(fixed(small), fixed(before), "{position:?}");
+    }
+}
+
 #[test]
 fn the_card_follows_the_pointer_step_by_step() {
     let Some(mut h) = PanelHarness::new() else {

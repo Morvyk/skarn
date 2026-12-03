@@ -343,6 +343,7 @@ fn draw_bar(world: &World, width: i32) -> (Frame, PanelUi) {
         state: &state,
         anim: &mut anim,
         now: Duration::ZERO,
+        vertical: false,
     };
     bar::draw(&ui.components, &cx, (width, 46).into(), &mut measure, &mut paint);
     (frame, ui)

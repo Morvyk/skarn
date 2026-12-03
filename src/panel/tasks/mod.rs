@@ -63,6 +63,7 @@ use self::{
 use super::{
     bar::{BarItem, Slot, SlotPlace, TASK_GAP, TASK_WIDTH},
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
+    config::PanelPosition,
     core::model::PanelModel,
     desk::{DeskView, TaskWindow},
     host::{AnchorSpec, AnchorState, MouseButton},
@@ -92,7 +93,8 @@ pub const TASK_ICON: i32 = 24;
 pub const PIN_DRAG_THRESHOLD: f64 = 6.0;
 
 /// A pinned app's cell dragged along the bar: its app, where the drag started and where its cell
-/// was then (bar-local x), and whether it went past the threshold.
+/// was then (bar-local, along the bar: x in a row, y in a column), and whether it went past the
+/// threshold.
 #[derive(Clone, Debug)]
 struct PinDrag {
     app: skarn_panel_proto::panel::AppId,
@@ -370,17 +372,16 @@ struct Placed {
     hidden: Vec<String>,
 }
 
-/// The bar's card on `cx.output`: the strip along its bottom edge (what the host placed) less
+/// The bar's card on `cx.output`: the strip along the bar's edge (what the host placed) less
 /// the floating bar's margins.
 fn bar_card(cx: &Cx<'_>) -> Rect {
     // A flat bar (under a maximized window) has no margin; the card is the whole strip.
     let flat = cx.desk.output(cx.output).is_some_and(|output| output.bar_flat);
     let shape = cx.theme.bar_shape().flattened(if flat { 1.0 } else { 0.0 });
-    let (w, h) = cx.desk.output(cx.output).map_or((0, shape.reserved()), |output| {
+    let (w, h) = cx.desk.output(cx.output).map_or((0, 0), |output| {
         (output.logical.size.w, output.logical.size.h)
     });
-    let reserved = shape.reserved().min(h);
-    shape.card(rect(0, h - reserved, w, reserved))
+    shape.card(shape.strip(rect(0, 0, w, h)))
 }
 
 /// `r` on the bar of `cx.output` (bar-local) in the output's coordinates, `bar` being the bar's
@@ -391,7 +392,9 @@ fn on_output(r: Rect, bar: Rect) -> Rect {
 
 /// Draws the cell of `group` in `r`: its button with the icon, the veil of a minimised app, and
 /// the indicator (see the module documentation). `anim` tweens the highlight and the indicator's
-/// width (the bar's); without it they jump (the overflow popup's).
+/// width (the bar's); without it they jump (the overflow popup's). `edge` is the side of the
+/// cell the indicator is on: the output's edge the bar is along, the bottom in the overflow
+/// popup.
 #[allow(clippy::too_many_arguments)]
 fn draw_cell(
     frame: &mut Frame,
@@ -405,11 +408,13 @@ fn draw_cell(
     r: Rect,
     open: bool,
     opts: HitOpts,
+    edge: PanelPosition,
 ) {
     let id = group.widget();
     let mut button = PanelButton {
         open,
         opts,
+        vertical: edge.vertical(),
         ..PanelButton::default()
     };
     let focused = group.active(desk).is_some();
@@ -460,20 +465,33 @@ fn draw_cell(
     let width = width.round().max(1.0) as i32;
     let extra = group.windows.len().saturating_sub(1).min(MAX_EXTRA_DOTS);
     let total = width + extra as i32 * (EXTRA_GAP + EXTRA_DOT);
-    let y = r.loc.y + r.size.h - INDICATOR_LIFT - INDICATOR_HEIGHT;
-    let mut x = r.loc.x + (r.size.w - total) / 2;
     let round = [INDICATOR_HEIGHT as f32 / 2.0; 4];
-    frame.fill((id, PART_INDICATOR), rect(x, y, width, INDICATOR_HEIGHT), colour, round);
-    x += width;
+    // The indicator runs along the bar, `INDICATOR_LIFT` from the output's edge: a piece `len`
+    // long that starts `at` along the cell.
+    let (along, across) = if edge.vertical() {
+        (r.loc.y + (r.size.h - total) / 2, r.loc.x)
+    } else {
+        (r.loc.x + (r.size.w - total) / 2, r.loc.y)
+    };
+    let thick = if edge.vertical() { r.size.w } else { r.size.h };
+    let lifted = match edge {
+        PanelPosition::Bottom | PanelPosition::Right => across + thick - INDICATOR_LIFT - INDICATOR_HEIGHT,
+        PanelPosition::Top | PanelPosition::Left => across + INDICATOR_LIFT,
+    };
+    let piece = |at: i32, len: i32| {
+        if edge.vertical() {
+            rect(lifted, at, INDICATOR_HEIGHT, len)
+        } else {
+            rect(at, lifted, len, INDICATOR_HEIGHT)
+        }
+    };
+    let mut at = along;
+    frame.fill((id, PART_INDICATOR), piece(at, width), colour, round);
+    at += width;
     for n in 0..extra {
-        x += EXTRA_GAP;
-        frame.fill(
-            (id, PART_EXTRA + n as u8),
-            rect(x, y, EXTRA_DOT, INDICATOR_HEIGHT),
-            colour,
-            round,
-        );
-        x += EXTRA_DOT;
+        at += EXTRA_GAP;
+        frame.fill((id, PART_EXTRA + n as u8), piece(at, EXTRA_DOT), colour, round);
+        at += EXTRA_DOT;
     }
 }
 
@@ -595,6 +613,14 @@ impl Tasks {
         let groups = self.groups(cx.desk);
         let placed = self.placed.borrow().get(cx.output).cloned().unwrap_or_default();
         let cell_of = |key: &str| placed.cells.iter().find(|(placed, _)| placed == key).map(|(_, r)| *r);
+        // Along the bar: a cell's start and length, and the pointer's place in the cell.
+        let vertical = cx.theme.bar_vertical();
+        let span = |r: &Rect| if vertical { (r.loc.y, r.size.h) } else { (r.loc.x, r.size.w) };
+        let how = match how {
+            PanelActivation::DragStart { x, y } if vertical => PanelActivation::DragStart { x: y, y: x },
+            PanelActivation::DragMove { x, y } if vertical => PanelActivation::DragMove { x: y, y: x },
+            how => how,
+        };
         match how {
             PanelActivation::DragStart { x, .. } => {
                 let Some(group) = groups.iter().find(|group| group.widget() == widget) else {
@@ -603,10 +629,11 @@ impl Tasks {
                 let (Some(app), Some(cell)) = (group.pinned.as_ref(), cell_of(&group.key)) else {
                     return Vec::new();
                 };
+                let start = span(&cell).0;
                 self.pin_drag = Some(PinDrag {
                     app: app.id.clone(),
-                    origin: f64::from(cell.loc.x) + x,
-                    cell_x: cell.loc.x,
+                    origin: f64::from(start) + x,
+                    cell_x: start,
                     moved: false,
                 });
                 Vec::new()
@@ -631,7 +658,10 @@ impl Tasks {
                 let target = slots
                     .iter()
                     .min_by(|(_, a), (_, b)| {
-                        let distance = |r: &Rect| (f64::from(r.loc.x) + f64::from(r.size.w) / 2.0 - at).abs();
+                        let distance = |r: &Rect| {
+                            let (start, len) = span(r);
+                            (f64::from(start) + f64::from(len) / 2.0 - at).abs()
+                        };
                         distance(a).total_cmp(&distance(b))
                     })
                     .map(|(n, _)| *n);
@@ -712,6 +742,7 @@ impl Component for Tasks {
                 *r,
                 open,
                 opts,
+                cx.theme.bar_edge,
             );
             if group.pinned.is_some() {
                 // A pinned cell is dragged to another place among them.
@@ -722,6 +753,7 @@ impl Component for Tasks {
         if let Some(r) = place.overflow {
             let mut button = PanelButton {
                 open: cx.open == Some(OVERFLOW),
+                vertical: paint.vertical,
                 ..PanelButton::default()
             };
             button.level = Some(panel_button_anim(paint.anim, &ctx, OVERFLOW, &button, paint.now));
@@ -974,6 +1006,7 @@ impl PanelPopup for OverflowPopup {
                 r,
                 false,
                 HitOpts::default(),
+                PanelPosition::Bottom,
             );
         }
         frame

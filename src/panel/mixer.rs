@@ -577,6 +577,11 @@ impl Component for Mixer {
     }
 
     fn bar_item(&self, cx: &Cx<'_>, measure: &mut TextMeasure<'_>) -> Option<BarItem> {
+        // In a column the percentage goes under the glyph: as long as the two lines.
+        if cx.theme.bar_vertical() {
+            let fonts = [cx.theme.font(PanelText::Glyph), cx.theme.font(PanelText::Caption)];
+            return Some(BarItem::Fixed(super::bar::stacked_length(fonts)));
+        }
         // 12 + glyph + 4 + "100%" + 12 (03 §6.1): the widest percentage, so the button keeps its
         // width as the volume moves, and when there is none to show.
         let glyph = cx.theme.font(PanelText::Glyph).size.round() as i32;
@@ -610,6 +615,7 @@ impl Component for Mixer {
                 tooltip: true,
                 ..HitOpts::default()
             },
+            vertical: paint.vertical,
             ..PanelButton::default()
         };
         let ctx = Ctx {

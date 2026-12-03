@@ -85,6 +85,17 @@ pub enum ButtonContent<'a> {
     Image { image: ImageKey, size: i32 },
     /// Text, centred (the clock).
     Text(Label<'a>),
+    /// Lines of text one under the other, each centred, the block centred in the button: the
+    /// clock in a bar that is a column. At most [`STACK_LINES`] are drawn.
+    Stack(&'a [Label<'a>]),
+}
+
+/// The most lines a [`ButtonContent::Stack`] draws.
+pub const STACK_LINES: usize = 6;
+
+/// How tall a [`ButtonContent::Stack`] of `fonts` is: its lines, one under the other.
+pub fn stack_height(fonts: impl IntoIterator<Item = Font>) -> i32 {
+    fonts.into_iter().take(STACK_LINES).map(line).sum()
 }
 
 /// How a bar button is drawn and acts.
@@ -99,10 +110,14 @@ pub struct PanelButton {
     pub level: Option<f32>,
     /// How hovering it is timed and whether it has a tooltip.
     pub opts: HitOpts,
-    /// The highlight's height: [`PANEL_HIGHLIGHT`].
+    /// The highlight's height: [`PANEL_HIGHLIGHT`] (its width in a `vertical` button).
     pub highlight: i32,
     /// The room at either end before the content: [`PANEL_PADDING`].
     pub padding: i32,
+    /// The button is in a column (a bar along the left or the right edge of the output): `r` is
+    /// as wide as the bar, the highlight [`PanelButton::highlight`] wide centred in it and as
+    /// tall as `r`, and a glyph's caption goes under the glyph, not beside it.
+    pub vertical: bool,
 }
 
 impl Default for PanelButton {
@@ -114,6 +129,7 @@ impl Default for PanelButton {
             opts: HitOpts::default(),
             highlight: PANEL_HIGHLIGHT,
             padding: PANEL_PADDING,
+            vertical: false,
         }
     }
 }
@@ -192,9 +208,31 @@ fn text_rect(x: i32, w: i32, middle_y: i32, font: Font) -> Rect {
     rect(x, middle_y - h / 2, w.max(0), h)
 }
 
-/// A bar button in `r` (the bar's height): the hit is all of `r`, the highlight
-/// `button.highlight` tall centred in it, radius `control_radius`; `content` on top. A bar button
-/// is never a focus stop: the bar does not take the keyboard (03 §1.3).
+/// The lines of a button one under the other in `r`, each centred across it and the block
+/// centred along it; `colour` gives each label's colour.
+fn stack(frame: &mut Frame, id: WidgetId, r: Rect, lines: &[Label<'_>], colour: impl Fn(&Label<'_>) -> Rgba) {
+    let lines = &lines[..lines.len().min(STACK_LINES)];
+    let total = stack_height(lines.iter().map(|label| label.font));
+    let mut y = r.loc.y + (r.size.h - total) / 2;
+    for (n, label) in lines.iter().enumerate() {
+        let h = line(label.font);
+        let at = rect(r.loc.x, y, r.size.w.max(0), h);
+        frame.text(
+            (id, PART_OWN + n as u8),
+            at,
+            label.text,
+            label.font,
+            colour(label),
+            Align::Centre,
+        );
+        y += h;
+    }
+}
+
+/// A bar button in `r` (the bar's height; its width for a `vertical` one): the hit is all of
+/// `r`, the highlight `button.highlight` tall centred in it (wide, for a vertical one), radius
+/// `control_radius`; `content` on top. A bar button is never a focus stop: the bar does not take
+/// the keyboard (03 §1.3).
 pub fn panel_button(
     frame: &mut Frame,
     ctx: &Ctx<'_>,
@@ -205,8 +243,13 @@ pub fn panel_button(
 ) {
     let theme = ctx.theme;
     let opacity: f32 = if button.enabled { 1.0 } else { 0.4 };
-    let high = button.highlight.clamp(0, r.size.h);
-    let highlight = rect(r.loc.x, r.loc.y + (r.size.h - high) / 2, r.size.w, high);
+    let highlight = if button.vertical {
+        let wide = button.highlight.clamp(0, r.size.w.max(0));
+        rect(r.loc.x + (r.size.w - wide) / 2, r.loc.y, wide, r.size.h)
+    } else {
+        let high = button.highlight.clamp(0, r.size.h);
+        rect(r.loc.x, r.loc.y + (r.size.h - high) / 2, r.size.w, high)
+    };
     let level = button.level.unwrap_or_else(|| panel_button_level(ctx, id, button));
     let round = radii(theme.control_radius as f32);
     frame.fill((id, PART_HOVER), highlight, panel_highlight(theme, level), round);
@@ -218,6 +261,11 @@ pub fn panel_button(
             let at = text_rect(r.loc.x, r.size.w, middle_y, glyph.font);
             frame.text((id, PART_OWN), at, glyph.text, glyph.font, colour(glyph), Align::Centre);
         }
+        // In a column the caption goes under the glyph.
+        ButtonContent::GlyphCaption { glyph, caption } if button.vertical => {
+            stack(frame, id, r, &[*glyph, *caption], colour);
+        }
+        ButtonContent::Stack(lines) => stack(frame, id, r, lines, colour),
         ButtonContent::GlyphCaption { glyph, caption } => {
             // The glyph gets a square of its size, as the bar measures it (03 §6.1).
             let glyph_w = glyph.font.size.round() as i32;
@@ -576,6 +624,83 @@ mod tests {
         assert_eq!((texts[0].0.loc.x, texts[0].0.size.w), (512, 16));
         assert_eq!((texts[1].0.loc.x, texts[1].0.size.w), (532, 10));
         assert_eq!(texts[1].2, panel.negative);
+    }
+
+    #[test]
+    fn a_button_of_a_column_is_inset_from_its_sides_and_stacks_its_caption() {
+        let panel = PanelTheme::default();
+        let theme = panel.kit();
+        let state = WidgetState::default();
+        let ctx = Ctx {
+            theme: &theme,
+            state: &state,
+        };
+        let column = PanelButton {
+            vertical: true,
+            ..PanelButton::default()
+        };
+        // A cell 40 long in a bar 46 wide: the highlight is 32 wide, centred, and as long as the
+        // cell; the hit is the whole cell, the screen's edge included.
+        let r = rect(0, 200, 46, 40);
+        let glyph = Label::new("\u{f0f3}", panel.font(PanelText::Glyph));
+        let mut frame = Frame::new((46, 720).into());
+        panel_button(&mut frame, &ctx, 1, r, &ButtonContent::Glyph(glyph), &column);
+        assert_eq!(fills(&frame), vec![(rect(7, 200, 32, 40), OFF)]);
+        assert_eq!(frame.hits[0].rect, r);
+        let (at, _, _) = &texts(&frame)[0];
+        assert_eq!((at.loc.x, at.size.w, at.loc.y + at.size.h / 2), (0, 46, 220), "centred both ways");
+
+        // A caption goes under its glyph, both centred across the bar, the pair centred along it.
+        let caption = Label::new("100%", panel.font(PanelText::Caption)).color(panel.negative);
+        let (glyph_line, caption_line) = (line(glyph.font), line(caption.font));
+        let r = rect(0, 300, 46, 12 + glyph_line + caption_line);
+        let mut frame = Frame::new((46, 720).into());
+        panel_button(
+            &mut frame,
+            &ctx,
+            2,
+            r,
+            &ButtonContent::GlyphCaption { glyph, caption },
+            &column,
+        );
+        let drawn = texts(&frame);
+        assert_eq!(drawn.len(), 2);
+        assert_eq!(drawn[0].0, rect(0, 306, 46, glyph_line));
+        assert_eq!(drawn[1].0, rect(0, 306 + glyph_line, 46, caption_line));
+        assert_eq!((drawn[1].1.as_str(), drawn[1].2), ("100%", panel.negative));
+        assert_eq!(stack_height([glyph.font, caption.font]), glyph_line + caption_line);
+
+        // Stacked lines (the clock): one under the other, centred; never more than six.
+        let font = panel.font(PanelText::Body);
+        let lines = [Label::new("12", font), Label::new("56", font)];
+        let r = rect(0, 600, 46, 60);
+        let mut frame = Frame::new((46, 720).into());
+        panel_button(&mut frame, &ctx, 3, r, &ButtonContent::Stack(&lines), &column);
+        let drawn = texts(&frame);
+        let h = line(font);
+        assert_eq!(
+            drawn.iter().map(|(at, text, _)| (*at, text.as_str())).collect::<Vec<_>>(),
+            vec![
+                (rect(0, 630 - h, 46, h), "12"),
+                (rect(0, 630, 46, h), "56"),
+            ]
+        );
+        let many = [Label::new("a", font); 9];
+        let mut frame = Frame::new((46, 720).into());
+        panel_button(&mut frame, &ctx, 4, rect(0, 0, 46, 400), &ButtonContent::Stack(&many), &column);
+        assert_eq!(texts(&frame).len(), STACK_LINES);
+        // In a row a stack is drawn the same way, and a caption stays beside its glyph.
+        let mut frame = Frame::new((400, 46).into());
+        panel_button(
+            &mut frame,
+            &ctx,
+            5,
+            rect(100, 0, 60, 46),
+            &ButtonContent::Stack(&lines),
+            &PanelButton::default(),
+        );
+        assert_eq!(fills(&frame), vec![(rect(100, 7, 60, 32), OFF)]);
+        assert_eq!(texts(&frame).len(), 2);
     }
 
     #[test]

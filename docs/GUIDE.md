@@ -585,7 +585,8 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
 panel = true
 ```
 
-Skarn draws a desktop panel itself: one bar along the bottom of each output (46 px) with the launcher,
+Skarn draws a desktop panel itself: one bar along the bottom of each output (46 px; `[panel] position`
+puts it along the top, the left or the right instead) with the launcher,
 workspace pills, the open applications (live previews on hover, per-application volume and media
 controls), the system tray, the notification bell, the volume button, the control centre and the clock;
 above it the popups, and around it the toasts, the lock screen, the polkit password dialog, the
@@ -702,7 +703,7 @@ The tables, briefly (see the example file for details):
 | `[screenshot]` | `path`, `save`, `clipboard`, `notify`, `copy_saves`, `freeze`, `cursor`, `tone_mapping`, `tone_mapping_knee`, `tone_mapping_peak`, `png_compression`, `ocr_command`, `ocr_language`, `ocr_save`, `colors`, `widths`, `text_sizes`, `text_font`, `text_bold`, `dim`, `window_snap`; see `docs/SCREENSHOT.md` |
 | `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on), and with the panel `lock_after` (300 s) and `screen_off_after` (600 s), 0 = never |
 | `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies), and for the panel's lock screen `pam_service` (`"skarn-lock"`), `pam_config_dir`, `lock_on_sleep` (true), `lock_on_logind_request` (true) |
-| `[panel]` | with `[general] panel = true`: `position` (`"bottom"`), `height` (46), `font`, `font_size` (13), `outputs`, `workspace_pills`, `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday`, `polkit_agent`, `sandbox`; the sub-tables `[panel.launcher]`, `[panel.weather]`, `[panel.notifications]`, `[panel.clipboard]`, `[panel.wallpaper]`, `[panel.mixer]`, `[panel.tray]` and `[panel.system_monitor]`; every key is in `docs/PANEL.md` |
+| `[panel]` | with `[general] panel = true`: `position` (`"bottom"`, `"top"`, `"left"` or `"right"`), `height` (46), `font`, `font_size` (13), `outputs`, `workspace_pills`, `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday`, `polkit_agent`, `sandbox`; the sub-tables `[panel.launcher]`, `[panel.weather]`, `[panel.notifications]`, `[panel.clipboard]`, `[panel.wallpaper]`, `[panel.mixer]`, `[panel.tray]` and `[panel.system_monitor]`; every key is in `docs/PANEL.md` |
 | `[blur]` | the global blur look: `enabled` (true), `size` (12 logical px), `passes` (3), `noise` (0.0117), `brightness` (0.8172), `contrast` (0.8916), `vibrancy` (0.1696), `vibrancy_darkness` (0), `xray` (false), `client_requests` (true: honour `ext-background-effect-v1` and KDE's blur); see `docs/EFFECTS.md` |
 | `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` | rules (at most 256): match fields (`app_id`, `title`, `namespace`, `kind`, ... as whole-value regular expressions, `exclude`) and effect fields (`opacity`, `opacity_inactive`, `opacity_fullscreen`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`, `blur_vibrancy`, `blur_xray`, `blur_radius`, `unset`); see `docs/EFFECTS.md` |
 | `[panel.effects.<kind>]` | opacity and blur per panel surface kind (`bar`, `launcher`, ..., `toast`, `lock`) or group (`popups`, `menus`, `covers`, `all`); see `docs/EFFECTS.md` |

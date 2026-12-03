@@ -1,28 +1,34 @@
-//! The bar's exclusive zone (02 §8.3, contract A22): the strip along the bottom of each output
-//! that shows a bar is taken from the windows' work area, so a maximized window ends above the
-//! bar and a new one is never placed under it.
+//! The bar's exclusive zone (02 §8.3, contract A22): the strip along the bar's edge of each
+//! output that shows a bar (`[panel] position`: the bottom, the top, the left or the right) is
+//! taken from the windows' work area, so a maximized window ends at the bar and a new one is
+//! never placed under it.
 //!
 //! The strip is subtracted in [`Skarn::work_area`], the one place every placement, every fit and
 //! the IPC's `outputs` ask, so there is nothing else to keep in step. Layer-shell clients are
 //! still arranged by Smithay from the whole output (its `layer` module is crate-private): a
-//! client bar anchored to the bottom is drawn over the panel's strip, and both zones are taken
-//! from the windows. When the strip changes (the panel switched, its height or `outputs`
-//! changed, an output added) the maximized windows are fitted again ([`Skarn::refit_maximized`]),
-//! through the same comparison of the combined area the layers' changes use (`LastZone`).
+//! client bar anchored to the same edge is drawn over the panel's strip, and both zones are
+//! taken from the windows. When the strip changes (the panel switched, its height, its edge or
+//! `outputs` changed, an output added) the maximized windows are fitted again
+//! ([`Skarn::refit_maximized`]), through the same comparison of the combined area the layers'
+//! changes use (`LastZone`).
 //!
 //! The zone is the bar's strip of its *target* shape (a flat bar under a maximized window
 //! reserves `height`, a floating one `height + margin`) and nothing at all while `[panel]
 //! visibility` lets the bar hide (`autohide`, `dodge`: the bar overlays the windows).
 //!
-//! The zone keeps each output's bar height rather than its rectangle: the strip is worked out
-//! from the output's current size when asked, so a mode or scale change (which has no hook,
-//! L18) can never leave a stale strip behind; the arrange that follows it re-fits the windows.
+//! The zone keeps each output's strip as a thickness and an edge rather than a rectangle: the
+//! strip is worked out from the output's current size when asked, so a mode or scale change
+//! (which has no hook, L18) can never leave a stale strip behind; the arrange that follows it
+//! re-fits the windows.
 
 use std::collections::BTreeMap;
 
 use smithay::output::Output;
 
-use super::host::place::{place, Place};
+use super::{
+    config::PanelPosition,
+    host::place::{beside_bar, edge_strip},
+};
 use crate::{
     state::Skarn,
     ui::kit::{rect, Rect},
@@ -32,71 +38,77 @@ use crate::{
 /// is what it was.
 #[derive(Debug, Default)]
 pub struct BarZone {
-    /// The bar's height (logical) on each output that shows a bar.
-    heights: BTreeMap<String, i32>,
+    /// What the bar reserves on each output that shows one: how thick (logical) and along which
+    /// edge.
+    strips: BTreeMap<String, (i32, PanelPosition)>,
 }
 
 impl BarZone {
     /// The bar's strip on `output` (output-local logical), or `None` when it shows no bar.
     pub fn strip(&self, output: &Output) -> Option<Rect> {
-        let height = *self.heights.get(&output.name())?;
+        let (reserved, edge) = *self.strips.get(&output.name())?;
         let (size, _) = crate::ui::output_logical(output)?;
-        strip(size.w, size.h, height)
+        strip(size.w, size.h, reserved, edge)
     }
 
-    /// The bar's height on `output`, 0 when it shows no bar.
-    pub fn height(&self, output: &str) -> i32 {
-        self.heights.get(output).copied().unwrap_or(0)
+    /// How thick the bar's strip is on `output`, 0 when it shows no bar.
+    pub fn reserved(&self, output: &str) -> i32 {
+        self.strips.get(output).map_or(0, |(reserved, _)| *reserved)
     }
 
     /// Whether no output has a strip.
     pub fn is_empty(&self) -> bool {
-        self.heights.is_empty()
+        self.strips.is_empty()
     }
 
-    /// Sets the bar's height on `output` (0: no bar); whether that changed anything.
-    fn set(&mut self, output: &str, height: i32) -> bool {
-        let before = if height > 0 {
-            self.heights.insert(output.to_owned(), height)
+    /// Sets the bar's strip on `output`: `reserved` thick (0: no bar) along `edge`; whether that
+    /// changed anything.
+    fn set(&mut self, output: &str, reserved: i32, edge: PanelPosition) -> bool {
+        let before = if reserved > 0 {
+            self.strips.insert(output.to_owned(), (reserved, edge))
         } else {
-            self.heights.remove(output)
+            self.strips.remove(output)
         };
-        before.unwrap_or(0) != height.max(0)
+        match before {
+            Some(before) => before != (reserved, edge),
+            None => reserved > 0,
+        }
     }
 }
 
-/// The strip of a bar `height` high on an output of `w` × `h` (logical): its bottom rows, the
-/// whole width. Worked out by the host's own placement, so the zone and the drawn strip can
-/// never disagree (02 §8.2).
-fn strip(w: i32, h: i32, height: i32) -> Option<Rect> {
-    let strip = place(&Place::BarStrip, (w, height).into(), rect(0, 0, w, h), None);
+/// The strip of a bar that reserves `reserved` along `edge` of an output of `w` × `h` (logical):
+/// its rows or columns along that edge, from end to end. Worked out by the host's own placement,
+/// so the zone and the drawn strip can never disagree (02 §8.2).
+fn strip(w: i32, h: i32, reserved: i32, edge: PanelPosition) -> Option<Rect> {
+    let strip = edge_strip(edge, reserved, rect(0, 0, w, h));
     (!strip.size.is_empty()).then_some(strip)
 }
 
 /// The windows' area on an output at `output` (global logical): `layers`, the area the layer
-/// surfaces' exclusive zones leave (global, S1's work area), less the rows from the top of the
-/// bar's `strip` (output-local) down.
+/// surfaces' exclusive zones leave (global, S1's work area), less the bar's `strip`
+/// (output-local) along its edge.
 ///
-/// Should nothing be left (a bar as high as the output), the layers' area stands: windows under
+/// Should nothing be left (a bar as thick as the output), the layers' area stands: windows under
 /// a bar are better than windows with no room at all, as S1 decided for the layers.
 pub fn windows_area(output: Rect, layers: Rect, strip: Option<Rect>) -> Rect {
     let Some(strip) = strip.filter(|strip| !strip.size.is_empty()) else {
         return layers;
     };
-    let above = rect(
-        output.loc.x,
-        output.loc.y,
-        output.size.w,
-        strip.loc.y.clamp(0, output.size.h),
+    let beside = beside_bar(rect(0, 0, output.size.w, output.size.h), Some(strip));
+    let beside = rect(
+        output.loc.x + beside.loc.x,
+        output.loc.y + beside.loc.y,
+        beside.size.w,
+        beside.size.h,
     );
-    match layers.intersection(above) {
+    match layers.intersection(beside) {
         Some(area) if !area.size.is_empty() => area,
         _ => layers,
     }
 }
 
 impl Skarn {
-    /// Brings the zone up to date with the panel: a strip of the theme's bar height on every
+    /// Brings the zone up to date with the panel: a strip of the theme's bar along its edge on every
     /// output `[panel] outputs` names while the panel is on, none otherwise, and the maximized
     /// windows of the outputs whose strip changed fitted again. Called where the host opens and
     /// closes its bars; cheap and without effect when nothing changed, and returns at once while
@@ -108,22 +120,23 @@ impl Skarn {
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         let names: Vec<String> = outputs.iter().map(Output::name).collect();
         // Outputs that went away take their strip with them.
-        self.panel.zone.heights.retain(|name, _| names.contains(name));
+        self.panel.zone.strips.retain(|name, _| names.contains(name));
+        let shape = self.panel.theme.bar_shape();
         let mut moved = Vec::new();
         for (output, name) in outputs.iter().zip(&names) {
             let shows = self.panel.enabled && self.panel.config.outputs.includes(name);
             // What the windows lose follows the bar's *targets* (flat or floating, able to hide
             // or not), never the animation between them: `crate::panel::react`.
-            let height = if shows {
-                crate::panel::react::zone_height(
-                    self.panel.theme.bar_shape(),
+            let reserved = if shows {
+                crate::panel::react::zone_reserved(
+                    shape,
                     self.panel.config.visibility,
                     self.panel.host.bar_flat_target(name),
                 )
             } else {
                 0
             };
-            if self.panel.zone.set(name, height) {
+            if self.panel.zone.set(name, reserved, shape.edge) {
                 moved.push(output);
             }
         }
@@ -142,12 +155,46 @@ mod tests {
         rect(1920, 0, 2560, 1440)
     }
 
+    /// The strip of a bar along the bottom, as most of these tests have it.
+    fn strip(w: i32, h: i32, reserved: i32) -> Option<Rect> {
+        super::strip(w, h, reserved, PanelPosition::Bottom)
+    }
+
     #[test]
     fn the_strip_is_the_bottom_rows_of_the_output() {
         assert_eq!(strip(2560, 1440, 46), Some(rect(0, 1394, 2560, 46)));
         // Never more than the output.
         assert_eq!(strip(800, 30, 46), Some(rect(0, 0, 800, 30)));
         assert_eq!(strip(800, 600, 0), None);
+    }
+
+    #[test]
+    fn the_strip_of_each_edge_is_taken_from_that_side_of_the_windows() {
+        let on = |edge| super::strip(2560, 1440, 46, edge);
+        assert_eq!(on(PanelPosition::Top), Some(rect(0, 0, 2560, 46)));
+        assert_eq!(on(PanelPosition::Left), Some(rect(0, 0, 46, 1440)));
+        assert_eq!(on(PanelPosition::Right), Some(rect(2514, 0, 46, 1440)));
+        // No client bar: the output less the strip, wherever the output is.
+        let area = |edge| windows_area(output(), output(), on(edge));
+        assert_eq!(area(PanelPosition::Bottom), rect(1920, 0, 2560, 1394));
+        assert_eq!(area(PanelPosition::Top), rect(1920, 46, 2560, 1394));
+        assert_eq!(area(PanelPosition::Left), rect(1920 + 46, 0, 2514, 1440));
+        assert_eq!(area(PanelPosition::Right), rect(1920, 0, 2514, 1440));
+        // A client bar at the top and the panel's on the left: both are taken.
+        let top = rect(1920, 40, 2560, 1400);
+        assert_eq!(
+            windows_area(output(), top, on(PanelPosition::Left)),
+            rect(1966, 40, 2514, 1400)
+        );
+        // A client bar on the same edge, lower than the panel's: it sits on the strip.
+        let low = rect(1920, 30, 2560, 1410);
+        assert_eq!(
+            windows_area(output(), low, on(PanelPosition::Top)),
+            rect(1920, 46, 2560, 1394)
+        );
+        // A column as wide as the output leaves the layers' area.
+        let whole = super::strip(2560, 1440, 4000, PanelPosition::Right);
+        assert_eq!(windows_area(output(), output(), whole), output());
     }
 
     #[test]
@@ -186,16 +233,21 @@ mod tests {
     }
 
     #[test]
-    fn setting_a_height_says_whether_it_changed() {
+    fn setting_a_strip_says_whether_it_changed() {
+        let bottom = PanelPosition::Bottom;
         let mut zone = BarZone::default();
-        assert!(!zone.set("A", 0));
-        assert!(zone.set("A", 46));
-        assert!(!zone.set("A", 46));
-        assert_eq!(zone.height("A"), 46);
-        assert!(zone.set("A", 60));
-        assert!(zone.set("A", 0));
+        assert!(!zone.set("A", 0, bottom));
+        assert!(zone.set("A", 46, bottom));
+        assert!(!zone.set("A", 46, bottom));
+        assert_eq!(zone.reserved("A"), 46);
+        assert!(zone.set("A", 60, bottom));
+        // Another edge is another strip, as thick or not.
+        assert!(zone.set("A", 60, PanelPosition::Left));
+        assert!(!zone.set("A", 60, PanelPosition::Left));
+        assert!(zone.set("A", 0, PanelPosition::Left));
         assert!(zone.is_empty());
-        assert_eq!(zone.height("A"), 0);
+        assert_eq!(zone.reserved("A"), 0);
+        assert!(!zone.set("A", 0, bottom));
     }
 
     /*
@@ -246,7 +298,7 @@ mod tests {
         let off = Config::without_panel();
         let on = panel(true, &off);
         apply(&mut harness, &off, &on);
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 46);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 46);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 674)));
         assert_eq!(asked_height(&window), tall - 46);
 
@@ -288,7 +340,7 @@ mod tests {
         on.general.panel = true;
         assert!(on.panel.floating);
         apply(&mut harness, &off, &on);
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 54);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 54);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 666)));
 
         // A wider gap takes more, and so does a taller bar; the radius moves nothing.
@@ -309,13 +361,65 @@ mod tests {
         let mut docked = taller.clone();
         docked.panel.floating = false;
         apply(&mut harness, &taller, &docked);
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 60);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 60);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 660)));
         // A zero margin, floating, takes the bar's height alone.
         let mut flush = taller.clone();
         flush.panel.margin = 0;
         apply(&mut harness, &docked, &flush);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 660)));
+    }
+
+    #[test]
+    fn the_work_area_follows_the_bar_s_edge() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
+        let mut app = harness.connect();
+        let toplevel = app.window(&mut harness, 400, 300);
+        let window = harness.state.space.elements().next().cloned().expect("the window");
+        harness.state.maximize_window(&window);
+        app.sync(&mut harness);
+        toplevel.surface.commit();
+        app.sync(&mut harness);
+        let off = Config::without_panel();
+        let mut last = off.clone();
+        let asked = |window: &smithay::desktop::Window| {
+            let toplevel = window.toplevel().expect("a Wayland window");
+            let size = toplevel.with_pending_state(|state| state.size).expect("a size");
+            (size.w, size.h)
+        };
+        // Docked, 46 px thick: each edge takes its rows or columns, and the maximized window
+        // is fitted to what is left.
+        for (position, area) in [
+            (PanelPosition::Bottom, rect(0, 0, 1280, 674)),
+            (PanelPosition::Top, rect(0, 46, 1280, 674)),
+            (PanelPosition::Left, rect(46, 0, 1234, 720)),
+            (PanelPosition::Right, rect(0, 0, 1234, 720)),
+        ] {
+            let mut on = panel(true, &off);
+            on.panel.position = position;
+            apply(&mut harness, &last, &on);
+            assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 46, "{position:?}");
+            assert_eq!(harness.state.work_area(&output), Some(area), "{position:?}");
+            let frame = harness.state.window_frame(&window).map(|(frame, _)| frame);
+            if let Some(frame) = frame {
+                assert!(area.contains_rect(frame), "{position:?}: {frame:?} in {area:?}");
+            }
+            let (w, h) = asked(&window);
+            assert!(w <= area.size.w && h <= area.size.h, "{position:?}: {w} x {h}");
+            last = on;
+        }
+        // Floating on the left: the card's 46 px and the 8 px gap.
+        let mut floating = last.clone();
+        floating.panel.floating = true;
+        floating.panel.position = PanelPosition::Left;
+        apply(&mut harness, &last, &floating);
+        // The maximized window flattens the bar (`reactive_maximized`): 46 px again.
+        assert!(matches!(harness.state.panel.zone.reserved("OUT-1"), 46 | 54));
+        apply(&mut harness, &floating, &off);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 720)));
     }
 
     #[test]
@@ -327,11 +431,11 @@ mod tests {
         let second = harness.add_output("OUT-2", (800, 600), (1280, 0));
         let off = Config::without_panel();
         apply(&mut harness, &off, &panel(true, &off));
-        assert_eq!(harness.state.panel.zone.height("OUT-2"), 46);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-2"), 46);
         harness.state.space.unmap_output(&second);
         harness.state.on_output_removed(&second);
         harness.state.panel_zone_sync();
-        assert_eq!(harness.state.panel.zone.height("OUT-2"), 0);
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 46);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-2"), 0);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 46);
     }
 }

@@ -236,7 +236,7 @@ impl BarScene {
         let anchor = self.widget(CLOCK);
         let id = self
             .host
-            .open(SurfaceSpec::tooltip(fixtures::OUTPUT, anchor, self.bar), self.now);
+            .open(SurfaceSpec::tooltip(fixtures::OUTPUT, anchor, self.bar, Edge::Above), self.now);
         self.ui.surfaces.insert(id, UiSurface::Tooltip);
         self.ui.tooltip = Some(OpenTooltip {
             id,

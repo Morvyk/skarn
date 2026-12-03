@@ -4,7 +4,8 @@
 //! The pointer rested for 500 ms on a widget whose hit asked for a tooltip, and no button went
 //! down since: [`ShellHost::tooltip`](super::host::ShellHost::tooltip) names it. If its component
 //! has a text for it ([`Component::tooltip`](super::component::Component::tooltip)), a tooltip
-//! surface opens 5 px above the widget ([`SurfaceSpec::tooltip`]), sized with `tooltip_size` and
+//! surface opens 5 px from the widget, on the side away from the output's edge the bar is along
+//! (above a bar along the bottom; [`SurfaceSpec::tooltip`]), sized with `tooltip_size` and
 //! drawn with `tooltip`; it takes neither the pointer nor the keyboard, and belongs to the bar (it
 //! closes with it). It closes when the host no longer names the widget (the pointer left, a button
 //! went down) and while the widget's popup is open. Its text follows the wall clock (the clock's
@@ -14,7 +15,7 @@ use std::{sync::Arc, time::Duration};
 
 use super::{
     component::{OpenTooltip, UiSurface},
-    host::SurfaceSpec,
+    host::{Edge, SurfaceSpec},
 };
 use crate::{state::Skarn, ui::kit::RichText};
 
@@ -48,7 +49,9 @@ impl Skarn {
         let Some(anchor) = host.widget_rect(owner.0, owner.1) else {
             return;
         };
-        let id = host.open(SurfaceSpec::tooltip(&output, anchor, owner.0), now);
+        // Only the bar's widgets have tooltips: away from the edge the bar is along.
+        let edge = Edge::away_from(panel.theme.bar_edge);
+        let id = host.open(SurfaceSpec::tooltip(&output, anchor, owner.0, edge), now);
         ui.surfaces.insert(id, UiSurface::Tooltip);
         ui.tooltip = Some(OpenTooltip {
             id,

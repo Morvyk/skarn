@@ -236,10 +236,14 @@ pub struct TransitionStep {
 }
 
 impl Transition {
-    /// A popup fades in over 110 ms and rises 6 px.
+    /// How far a popup slides as it opens, logical pixels.
+    pub const POPUP_SLIDE: i32 = 6;
+
+    /// A popup fades in over 110 ms and rises 6 px (one above its button; the panel turns the
+    /// slide for a bar along another edge).
     pub const POPUP: Transition = Transition {
         fade_ms: 110,
-        slide: (0, 6),
+        slide: (0, Transition::POPUP_SLIDE),
         ease: Ease::OutCubic,
     };
 

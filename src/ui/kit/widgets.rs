@@ -147,6 +147,36 @@ pub fn card(frame: &mut Frame, ctx: &Ctx<'_>, r: Rect) {
     frame.fill((id, 1), inset(r, 1), ctx.theme.card, radii(radius - 1.0));
 }
 
+/// The width (logical pixels) of a card's rim at an output of `scale`: a whole number of
+/// physical pixels, one below a scale of 2 (1 px at 1 and at 1.5, 2 px at 2).
+pub fn rim_width(scale: f64) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (scale.floor().max(1.0) / scale) as f32
+}
+
+/// A card with a rim: `fill` rounded by `radius` in `r` (part 0 of `id`), and on it a hairline
+/// of `rim` along its edge (part 1), for an output of `scale`.
+///
+/// The rim is one stroke inside the card, not a card of `rim` with a smaller one of `fill`
+/// nested in it: two nested fills round to whole pixels each on their own, which at a
+/// fractional scale leaves the ring two pixels wide on two sides and one on the others, and the
+/// ring of a translucent `rim` lies on whatever is behind the card (the bare desktop, inside the
+/// hole of the card's own shadow: a pale seam around it). The stroke is [`rim_width`] wide, over
+/// the card's own colour, the same on every side.
+pub fn rimmed_card(frame: &mut Frame, id: WidgetId, r: Rect, fill: Rgba, rim: Rgba, radius: f32, scale: f64) {
+    use super::shape::{Paint, Shape};
+    frame.fill((id, 0), r, fill, radii(radius));
+    frame.shape(
+        (id, 1),
+        r,
+        Shape::Stroke {
+            radii: radii(radius),
+            width: rim_width(scale),
+            paint: Paint::Solid(rim),
+        },
+    );
+}
+
 /// A line of text; `color` defaults to the text colour.
 pub fn label(
     frame: &mut Frame,
@@ -672,6 +702,55 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_rimmed_card_is_one_fill_and_a_stroke_of_whole_physical_pixels() {
+        use crate::ui::kit::shape::{Paint, Shape, ShapeKey};
+
+        // One physical pixel below a scale of 2, two from 2, three from 3.
+        for (scale, physical) in [(1.0, 1.0), (1.25, 1.0), (1.5, 1.0), (1.75, 1.0), (2.0, 2.0), (3.0, 3.0)] {
+            let width = f64::from(rim_width(scale)) * scale;
+            assert!((width - physical).abs() < 1e-3, "{scale}: {width}");
+        }
+        assert_eq!(rim_width(0.0), 1.0);
+        assert_eq!(rim_width(f64::NAN), 1.0);
+
+        let (fill, rim) = (Rgba::rgba(0x20, 0x23, 0x26, 0xf0), Rgba::rgba(0xff, 0xff, 0xff, 0x14));
+        let id = widget_id("card/rimmed");
+        let r = rect(8, 1386, 2544, 46);
+        let mut frame = Frame::new((2560, 1440).into());
+        rimmed_card(&mut frame, id, r, fill, rim, 14.0, 1.5);
+        // The card's colour over all of it: nothing of the rim's colour is under the card or
+        // around it.
+        assert_eq!(fills(&frame), vec![(r, fill)]);
+        let stroke = match &frame.prims[1] {
+            Prim::Shape { key, rect, shape, .. } => {
+                assert_eq!((*key, *rect), ((id, 1), r), "in front of the fill, over the same box");
+                *shape
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(frame.prims.len(), 2);
+        match stroke {
+            Shape::Stroke { radii, width, paint } => {
+                assert_eq!(radii, [14.0; 4]);
+                assert!((f64::from(width) * 1.5 - 1.0).abs() < 1e-3);
+                assert_eq!(paint, Paint::Solid(rim));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Rasterised at 1.5, the rim is as wide on every side: one pixel of the rim's colour
+        // along each edge of the texture, and none in the second row or column.
+        let key = ShapeKey::new(&stroke, r.size, (3816, 69).into());
+        let image = key.rasterise().expect("drawn");
+        let alpha = |x: i32, y: i32| image.pixels[(y * 3816 + x) as usize * 4 + 3];
+        let (mid_x, mid_y) = (1908, 34);
+        let edge = [alpha(mid_x, 0), alpha(mid_x, 68), alpha(0, mid_y), alpha(3815, mid_y)];
+        assert!(edge.iter().all(|a| *a == edge[0] && *a > 0), "{edge:?}");
+        let inside = [alpha(mid_x, 1), alpha(mid_x, 67), alpha(1, mid_y), alpha(3814, mid_y)];
+        assert!(inside.iter().all(|a| *a <= 1), "{inside:?}");
+        assert_eq!(alpha(mid_x, mid_y), 0, "nothing over the card's middle");
     }
 
     #[test]

@@ -487,6 +487,85 @@ fn the_bar_is_the_bottom_strip_behind_its_content() {
 }
 
 #[test]
+fn the_bar_is_along_the_edge_its_position_names() {
+    use crate::{
+        panel::config::PanelPosition,
+        ui::kit::{Prim, Shape},
+    };
+
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    // Docked, 46 px thick: (the edge, where the bar is, its line on the side of the windows).
+    for (edge, at, line) in [
+        (PanelPosition::Bottom, rect(0, 674, 1280, 46), rect(0, 0, 1280, 1)),
+        (PanelPosition::Top, rect(0, 0, 1280, 46), rect(0, 45, 1280, 1)),
+        (PanelPosition::Left, rect(0, 0, 46, 720), rect(45, 0, 1, 720)),
+        (PanelPosition::Right, rect(1234, 0, 46, 720), rect(0, 0, 1, 720)),
+    ] {
+        fx.theme.bar_edge = edge;
+        fx.theme.generation += 1;
+        assert!(fx.layout(bar));
+        assert_eq!(fx.host.rect(bar), Some(at), "{edge:?}");
+        let frame = fx.host.frame(bar).unwrap();
+        assert_eq!(frame.size, at.size, "{edge:?}");
+        assert_eq!(frame.prims[0].rect(), rect(0, 0, at.size.w, at.size.h), "{edge:?}");
+        assert_eq!((frame.prims[1].key(), frame.prims[1].rect()), ((STRIP, 1), line), "{edge:?}");
+        // A popup keeps off the strip wherever it is.
+        let popup = fx.open(TestSurface::Popup, SurfaceSpec::new(Band::Popup, OUT, Place::Centred));
+        assert!(fx.layout(popup));
+        let card = fx.host.rect(popup).unwrap();
+        assert!(card.intersection(at).is_none_or(|common| common.size.is_empty()), "{edge:?}: {card:?}");
+        fx.host.close(popup);
+    }
+
+    // Floating: the card keeps 8 px from its edge and both ends, and has a rim, not a line.
+    fx.theme.bar_floating = true;
+    fx.theme.bar_margin = 8;
+    fx.theme.bar_radius = 14;
+    for (edge, at) in [
+        (PanelPosition::Bottom, rect(8, 666, 1264, 46)),
+        (PanelPosition::Top, rect(8, 8, 1264, 46)),
+        (PanelPosition::Left, rect(8, 8, 46, 704)),
+        (PanelPosition::Right, rect(1226, 8, 46, 704)),
+    ] {
+        fx.theme.bar_edge = edge;
+        fx.theme.generation += 1;
+        assert!(fx.layout(bar));
+        assert_eq!(fx.host.rect(bar), Some(at), "{edge:?}");
+        let (bar_colour, border) = (fx.theme.bar, fx.theme.border);
+        let frame = fx.host.frame(bar).unwrap();
+        let bounds = rect(0, 0, at.size.w, at.size.h);
+        // One fill of the bar's colour over the whole card, then the rim as one stroke over the
+        // same box: no fill of the border's colour under the card or around it (the pale seam
+        // and the uneven ring of two nested fills at a fractional scale).
+        assert!(
+            matches!(&frame.prims[0], Prim::Fill { key, rect, color, radii, .. }
+                if *key == (STRIP, 0) && *rect == bounds && *color == bar_colour && *radii == [14.0; 4]),
+            "{edge:?}: {:?}",
+            frame.prims[0]
+        );
+        assert!(
+            matches!(&frame.prims[1], Prim::Shape { key, rect, shape: Shape::Stroke { radii, width, .. }, .. }
+                if *key == (STRIP, 1) && *rect == bounds && *radii == [14.0; 4]
+                    // One physical pixel at the fixture's scale of 1.5.
+                    && (*width * 1.5 - 1.0).abs() < 1e-3),
+            "{edge:?}: {:?}",
+            frame.prims[1]
+        );
+        assert!(
+            !frame
+                .prims
+                .iter()
+                .any(|prim| matches!(prim, Prim::Fill { color, .. } if *color == border)),
+            "{edge:?}"
+        );
+        let spec = fx.host.spec(bar).unwrap();
+        assert_eq!(spec.corner_radii, [14.0; 4], "{edge:?}");
+        assert!(spec.shadow.is_some(), "{edge:?}");
+    }
+}
+
+#[test]
 fn a_bar_popup_opens_above_its_button_and_off_the_bar() {
     let mut fx = Fixture::new();
     let bar = fx.bar();
@@ -2375,7 +2454,7 @@ fn a_spec_knows_its_kind_from_its_band_and_its_constructor() {
         kind(SurfaceSpec::menu(OUT, Place::Centred, None, false)),
         PanelKind::TaskMenu
     );
-    let tooltip = SurfaceSpec::tooltip(OUT, rect(0, 0, 10, 10), ShellId(1));
+    let tooltip = SurfaceSpec::tooltip(OUT, rect(0, 0, 10, 10), ShellId(1), Edge::Above);
     assert_eq!(kind(tooltip), PanelKind::Tooltip);
     // The wallpaper has no kind: nothing is behind it, the rules do not address it.
     let wallpaper = SurfaceSpec::wallpaper(OUT);

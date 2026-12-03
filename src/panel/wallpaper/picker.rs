@@ -506,8 +506,15 @@ impl Picker {
         let radius = theme.radius as f32;
         // An edge rather than a shadow: over the whole output, a shadow under so large a card
         // would be drawn again with every change of the card.
-        frame.fill((CARD, 0), g.card, cx.theme.border, [radius; 4]);
-        frame.fill((CARD, 1), inset(g.card, 1), cx.theme.popup, [radius - 1.0; 4]);
+        crate::ui::kit::widgets::rimmed_card(
+            &mut frame,
+            CARD,
+            g.card,
+            cx.theme.popup,
+            cx.theme.border,
+            radius,
+            lcx.scale,
+        );
         frame.hit(CARD, g.card, CursorIcon::Default);
 
         // The field's inside is the panel's translucent card colour, which would let the field's

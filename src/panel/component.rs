@@ -304,6 +304,10 @@ pub struct BarPaint<'a> {
     pub state: &'a WidgetState,
     pub anim: &'a mut AnimState,
     pub now: Duration,
+    /// The bar is a column (along the left or the right edge of the output): the item's place
+    /// is as wide as the bar and as tall as the item asked to be long ([`bar`], "A bar that is a
+    /// column").
+    pub vertical: bool,
 }
 
 /// A panel component (see the module documentation). Every method but the first five has a
@@ -701,6 +705,7 @@ impl PanelUi {
             state: lcx.state,
             anim,
             now: lcx.now,
+            vertical: cx.theme.bar_vertical(),
         };
         bar::draw(&self.components, &cx, size, lcx.measure, &mut paint);
         frame

@@ -116,14 +116,16 @@ impl ShellHost {
             .is_some_and(|surface| surface.spec.output == output && surface.spec.band != Band::Bar)
     }
 
-    /// How `output`'s bar is drawn at `now`: how far down it is slid (logical pixels), how shown
-    /// it is (its opacity), and whether it moves, so the next frame is wanted. It is slid by its
-    /// card, the gap and its shadow when it is all the way hidden.
-    pub(crate) fn bar_motion(&self, output: &str, theme: &PanelTheme, now: Duration) -> (f32, f32, bool) {
+    /// How `output`'s bar is drawn at `now`: how far it is slid towards the output's edge it is
+    /// along (logical pixels, x and y), how shown it is (its opacity), and whether it moves, so
+    /// the next frame is wanted. It is slid by its card, the gap and its shadow when it is all
+    /// the way hidden.
+    pub(crate) fn bar_motion(&self, output: &str, theme: &PanelTheme, now: Duration) -> ((f32, f32), f32, bool) {
         let state = self.react(output);
         let shown = state.shown.value(now).clamp(0.0, 1.0);
-        let distance = (state.shape(theme.bar_shape(), now).reserved() + 16) as f32;
-        (distance * (1.0 - shown), shown, state.animating(now))
+        let shape = state.shape(theme.bar_shape(), now);
+        let distance = (shape.reserved() + 16) as f32;
+        (shape.slid(distance * (1.0 - shown)), shown, state.animating(now))
     }
 }
 
@@ -214,7 +216,7 @@ impl Skarn {
             let theme = &self.panel.theme;
             let shape = self.panel.host.bar_target_shape(&name, theme);
             let (w, h) = (geometry.size.w, geometry.size.h);
-            let strip = rect(0, h - shape.reserved().min(h), w, shape.reserved().min(h));
+            let strip = shape.strip(rect(0, 0, w, h));
             let bar = shape.card(strip);
             let facts = Facts {
                 maximized,
@@ -222,7 +224,12 @@ impl Skarn {
                 at_edge: may_reveal
                     && !covered
                     && on_output
-                    && react::in_hot_zone(local.y, h, self.panel.config.autohide_hot_zone_px),
+                    && react::in_hot_zone(
+                        (local.x, local.y),
+                        (w, h),
+                        shape.edge,
+                        self.panel.config.autohide_hot_zone_px,
+                    ),
                 on_bar: hides && !covered && on_output && strip.to_f64().contains(local),
                 held_open: self.panel.host.keeps_bar(&name),
                 covered,
@@ -366,7 +373,7 @@ mod tests {
         // The very first configure is the final one: the area above the flush 46 px bar.
         assert_eq!(asked_height(&window), 720 - 46);
         assert!(harness.state.panel.host.bar_flat_target("OUT-1"));
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 46);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 46);
         app.sync(&mut harness);
         toplevel.surface.commit();
         app.sync(&mut harness);
@@ -391,7 +398,7 @@ mod tests {
         harness.state.unmaximize_window(&window);
         settle(&mut harness);
         assert!(!harness.state.panel.host.bar_flat_target("OUT-1"));
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 54);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 54);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 666)));
         let shape = harness.state.panel.host.bar_shape_at("OUT-1", &theme, end + Duration::from_secs(5));
         assert_eq!((shape.margin, shape.radius, shape.floating), (8, theme.bar_radius, true));
@@ -463,7 +470,7 @@ mod tests {
         apply(&mut harness, &off, &autohide);
         harness.state.pointer_motion_to(point(640.0, 300.0), 0, InputSource::Physical);
         settle(&mut harness);
-        assert_eq!(harness.state.panel.zone.height("OUT-1"), 0);
+        assert_eq!(harness.state.panel.zone.reserved("OUT-1"), 0);
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 720)));
         let host = &harness.state.panel.host;
         assert!(!host.bar_takes_input("OUT-1"), "hidden with a delay of 0");

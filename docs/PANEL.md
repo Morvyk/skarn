@@ -1,6 +1,7 @@
 # The native panel
 
-Skarn can draw its own desktop panel: a bar along the bottom of each output with the launcher,
+Skarn can draw its own desktop panel: a bar along one edge of each output (the bottom by default)
+with the launcher,
 workspaces, open applications, system tray, notifications, volume, control centre and clock, and
 around it the popups, the notification server, the lock screen, the polkit password dialog, the
 clipboard history, the wallpaper and the wallpaper picker. It is the S2 milestone; the Quickshell
@@ -78,10 +79,13 @@ reload at once; `sandbox` and `polkit_agent` apply when the helpers next start.
 
 ## The bar
 
-One bar on the **bottom** edge of every output (`[panel] outputs` limits which), 46 logical pixels
+One bar on the **bottom** edge of every output (`[panel] outputs` limits which; `position` moves it
+to another edge, see [The bar's edge](#the-bars-edge)), 46 logical pixels
 tall (`height`, 32 to 96; 69 physical pixels at scale 1.5). By default it **floats**: a rounded card
 (`radius`, 14) that keeps `margin` (8) logical pixels from the output's sides and bottom edge, with a
-1 px `panel_border` line and a soft shadow, the desktop showing around it. `floating = false` is the
+hairline `panel_border` rim and a soft shadow, the desktop showing around it. The rim is one physical
+pixel wide at every scale below 2 (two at 2), the same on all four sides, and lies on the card, not
+around it. `floating = false` is the
 docked bar: one strip along the whole edge, a 1 px line along its top, no rounding and no shadow.
 Maximised windows and new windows fit above it, and a fullscreen window covers it. Left to right:
 
@@ -109,6 +113,42 @@ below the windows by default (`blur_xray`). With `margin = 0` the card touches t
 and the zone is `height`. `margin` and `radius` do nothing with `floating = false`. A fullscreen
 window that covers the output hides the bar and reserves no zone, floating or not. The bar, toasts and popups are part of
 what screenshots and screencasts see; the lock screen never is.
+
+### The bar's edge
+
+`[panel] position` is the edge of the output the bar is along: `"bottom"` (the default), `"top"`,
+`"left"` or `"right"`. It applies on reload; what is open closes as the bar moves. Everything said of
+the bottom bar holds turned to the other edge:
+
+* **The strip** is the rows (top, bottom) or the columns (left, right) along that edge, `height`
+  thick (`height + margin` while the bar floats), from end to end. `height` is therefore the bar's
+  *thickness*: the width of a bar along the left or the right. Windows lose that strip from that side
+  (`work_area` in `skarn msg outputs`), and a floating bar keeps `margin` from the edge it is along
+  and from the two at its ends. The docked bar's 1 px line is on the side that faces the windows.
+* **Popups, menus and tooltips** open on the side away from the edge, 5 px from the bar: under a bar
+  along the top, to the right of one along the left, to the left of one along the right, and they
+  slide in from the bar. The launcher keeps the corner at its button (it grows down and to the right
+  from a bar along the top or the left, down and to the left from one along the right) and its resize
+  handles are on the two edges away from that corner. Toasts stay at the bottom right of what the
+  strip leaves: left of a bar along the right, at the output's own bottom edge when the bar is
+  elsewhere.
+* **`autohide` and `dodge`** are revealed at the edge the bar is along (its `autohide_hot_zone_px`
+  rows or columns), and the bar slides out over that edge.
+
+**Along the left or the right the bar is a column.** The same items run down it in the same order:
+the launcher at the top, the workspace pills, a divider, the open applications, and from the bottom up
+the clock, the control centre, the volume, Bluetooth, the network, the bell, a divider and the tray.
+Every item is as wide as the bar and draws itself to fit:
+
+* a button's highlight is inset from the bar's two sides, and an open application's indicator is on
+  the output's edge side of its icon (as it is under the icon in the bottom bar);
+* the workspace pills are 24 px squares, the active one longer;
+* the volume's percentage and the bell's unread count go under their icons;
+* the clock's text is stacked: each word of `clock_format` on its own line, and a word too wide for
+  the bar is cut at its `:` (or `.`, `/`, `-`), so `12:56` in a 46 px bar is `12` over `56`. A bar
+  thick enough for the whole time (about 50 px or more at the default font) shows it on one line. At
+  most six lines are shown;
+* open applications that do not fit go to the `…` cell as before, now counted down the column.
 
 ### The reactive bar
 
@@ -140,7 +180,8 @@ a timer. There is no ping-pong: the bar follows the windows' *state*, the strip 
 target, the windows' size follows the strip, and nothing reads a size back. Toast and popup positions
 follow the target too.
 
-**`visibility = "autohide"`.** The bar is hidden until the pointer touches the output's bottom edge:
+**`visibility = "autohide"`.** The bar is hidden until the pointer touches the output's bottom edge
+(the edge the bar is along, with another `position`):
 the bottom `autohide_hot_zone_px` (2) rows of the output, corners included (no pointer barrier is
 needed: the pointer is clamped to the output, so it rests in the zone). The bar slides in and fades in
 over `reactive_duration_ms`. It stays while the pointer is over the bar's strip, and `autohide_delay_ms`
@@ -603,16 +644,16 @@ must come out absolute.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `position` | `"bottom"` | the bar's edge; only `"bottom"` is accepted |
-| `height` | `46` | the bar's height in logical pixels, 32 to 96 (an error outside); windows follow |
+| `position` | `"bottom"` | the edge of the output the bar is along: `"bottom"`, `"top"`, `"left"` or `"right"` (see [The bar's edge](#the-bars-edge)); windows follow |
+| `height` | `46` | the bar's thickness in logical pixels (its height along the top or the bottom, its width along the left or the right), 32 to 96 (an error outside); windows follow |
 | `floating` | `true` | a rounded card detached from the output's edges; `false` is the docked strip. Windows follow |
-| `margin` | `8` | the floating bar's gap to the output's sides and bottom edge, 0 to 64 logical pixels (an error outside); the zone is `height + margin`; ignored while docked |
+| `margin` | `8` | the floating bar's gap to the output's edges (the one it is along and the two at its ends), 0 to 64 logical pixels (an error outside); the zone is `height + margin`; ignored while docked |
 | `radius` | `14` | the floating bar's corner radius in logical pixels, 0 to 64 (an error outside), cut to half the height; ignored while docked. A fixed value, not derived from `[decorations] corner_radius` |
 | `visibility` | `"always"` | `"always"`, `"autohide"` or `"dodge"` (see [The reactive bar](#the-reactive-bar)); the last two reserve no zone |
 | `reactive_maximized` | `true` | the bar goes flush and square under a maximized window of its output |
 | `reactive_duration_ms` | `180` | that change, and the slide of a hiding bar, 0 to 2000 milliseconds (an error outside); 0 is at once |
 | `autohide_delay_ms` | `400` | how long a hiding bar stays after the pointer left it and nothing is open, 0 to 10000 |
-| `autohide_hot_zone_px` | `2` | the rows along the output's bottom edge that reveal a hidden bar, 1 to 16 logical pixels |
+| `autohide_hot_zone_px` | `2` | the rows (or columns) along the bar's edge of the output that reveal a hidden bar, 1 to 16 logical pixels |
 | `font` | `"JetBrainsMono Nerd Font"` | the panel's font family as `fc-list` shows it; `""` is the monospace font |
 | `font_size` | `13.0` | in logical pixels, 8 to 32 (13 is 10 pt) |
 | `outputs` | `"all"` | `"all"` or a list of output names (1 to 16) that get a bar |

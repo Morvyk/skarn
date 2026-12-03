@@ -415,8 +415,8 @@ source lays it out at the size it was given and its content scrolls.
 
 | `Place` | Where |
 |---------|-------|
-| `BarStrip` | the output's bottom strip, full width, as tall as the card asks: the bar's `reserved` height, `height + margin` while it floats. The bar's card is `BarShape::card` of it |
-| `Anchored { anchor, edge, gap, align }` | on `edge`'s side (`Above`, `Below`, `Left`, `Right`) of a rectangle, `gap` away (negative overlaps), lined up as `CrossAlign::{Centre, Start, End}` says; flips to the side with room, else the asked side cut to what it has |
+| `BarStrip` | the bar's strip, which its shape places (`BarShape::strip`): the rows or columns along the output's edge `[panel] position` names, from end to end, `reserved` thick (`height + margin` while it floats). The bar's card is `BarShape::card` of it. `beside_bar` is what the strip leaves of the output: the room of everything else |
+| `Anchored { anchor, edge, gap, align }` | on `edge`'s side (`Above`, `Below`, `Left`, `Right`) of a rectangle, `gap` away (negative overlaps), lined up as `CrossAlign::{Centre, Start, End}` says; flips to the side with room, else the asked side cut to what it has. A bar item's popup, menu and tooltip use `Edge::away_from(position)`: the side away from the output's edge |
 | `AtPoint { point, offset }` | at a point plus offset, mirrored on an axis that would cross the far edge |
 | `Centred` | centred in the work area (the output without the strip) |
 | `Fixed(point)` | where the owner computed, never moved (toasts) |
