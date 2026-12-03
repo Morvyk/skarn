@@ -83,7 +83,8 @@ One bar on the **bottom** edge of every output (`[panel] outputs` limits which; 
 to another edge, see [The bar's edge](#the-bars-edge)), 46 logical pixels
 tall (`height`, 32 to 96; 69 physical pixels at scale 1.5). By default it **floats**: a rounded card
 (`radius`, 14) that keeps `margin` (8) logical pixels from the output's sides and bottom edge, with a
-hairline `panel_border` rim and a soft shadow, the desktop showing around it. The rim is one physical
+hairline `panel_border` rim and a soft shadow (`[shadows] panel`: `"drop"`, `"even"` or `"off"`, for
+the bar, the popups, the menus and the toasts alike), the desktop showing around it. The rim is one physical
 pixel wide at every scale below 2 (two at 2), the same on all four sides, and lies on the card, not
 around it. `floating = false` is the
 docked bar: one strip along the whole edge, a 1 px line along its top, no rounding and no shadow.

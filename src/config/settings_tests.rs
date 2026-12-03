@@ -83,6 +83,7 @@ fn reference() -> BTreeMap<String, Value> {
     add::<PanelEffectFields>(&mut out, "panel.effects.{kind}");
     add::<BlurConfig>(&mut out, "blur");
     add::<crate::anim::AnimConfig>(&mut out, "animations");
+    add::<crate::shadows::ShadowsConfig>(&mut out, "shadows");
     add::<WindowRule>(&mut out, "window_rule.{rule}");
     add::<LayerRule>(&mut out, "layer_rule.{rule}");
     add::<PanelRule>(&mut out, "panel_rule.{rule}");

@@ -464,8 +464,12 @@ and the surface's rectangle, the pointer's hit region, is the card. The wallpape
 (`Painter::paint_under`), so it is the last of the surface's elements, fades and slides with it and
 is in every list the surface is in, captures included. The frame the source laid out is left alone:
 the shadow is the host's, not the component's. Constants: `ShadowStyle::POPUP` (sigma 12, 4 px down,
-black at 40 %, radius 8) and `ShadowStyle::TOAST` (sigma 8). A card of the kit's frame that wants a
-shadow of its own inside the surface uses `Frame::shadow`.
+black at 40 %, radius 8) and `ShadowStyle::TOAST` (sigma 8). These are *presets*: what is drawn is
+the preset under `[shadows]`'s look for the panel (`ShadowLook::of_panel`, applied when the surface
+is painted), which scales its blur and offset with `panel_size`, takes the offset away for `"even"`,
+sets the colour's alpha from `panel_opacity` and leaves the shadow out for `"off"`; the default look
+draws each preset as it is. A card of the kit's frame that wants a shadow of its own inside the
+surface uses `Frame::shadow`.
 
 **The backdrop of a blurred surface** is the host's too. A surface whose effects resolve to
 `blur = true` (`ShellHost::effects(id)`: `kind`, `matched`, `resolved`, `blur`, `blurred()`,

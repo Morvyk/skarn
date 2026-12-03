@@ -233,7 +233,7 @@ struct ParagraphLook {
 type DotKey = (u32, bool, FontFamily, Rgba, u32, u64);
 
 /// A shadow's element identity: its id, and a commit that moves when the shadow changes.
-struct ShadowPart {
+pub(crate) struct ShadowPart {
     id: Id,
     commit: CommitCounter,
     /// The shadow last drawn, its box relative to the element's geometry.
@@ -241,7 +241,7 @@ struct ShadowPart {
 }
 
 impl ShadowPart {
-    fn new() -> ShadowPart {
+    pub(crate) fn new() -> ShadowPart {
         ShadowPart {
             id: Id::new(),
             commit: CommitCounter::default(),
@@ -250,7 +250,7 @@ impl ShadowPart {
     }
 
     /// The element drawing `shadow` (its box relative to `geometry`) over `geometry`.
-    fn element(&mut self, geometry: Rectangle<i32, Physical>, shadow: ShadowParams) -> ShadowElement {
+    pub(crate) fn element(&mut self, geometry: Rectangle<i32, Physical>, shadow: ShadowParams) -> ShadowElement {
         if self.shadow != Some(shadow) {
             self.shadow = Some(shadow);
             self.commit.increment();
@@ -1178,7 +1178,7 @@ fn icon_hash(source: &IconSource) -> u64 {
 /// and moved by `offset`, its corners grown with it, and the shadow reaches 3σ past it. `None`
 /// when there is no box or nothing of it shows.
 #[allow(clippy::too_many_arguments)]
-fn shadow_geometry(
+pub(crate) fn shadow_geometry(
     card: Rectangle<i32, Physical>,
     radii: [f32; 4],
     blur: f32,
@@ -1253,7 +1253,7 @@ fn moved(rect: Rectangle<i32, Physical>, shift: Point<i32, Physical>) -> Rectang
 }
 
 /// `color` drawn at group opacity `opacity`, premultiplied as fills are.
-fn faded_premultiplied(color: Rgba, opacity: f32) -> Color32F {
+pub(crate) fn faded_premultiplied(color: Rgba, opacity: f32) -> Color32F {
     let color = color.to_color32f();
     if opacity >= 1.0 {
         return color;

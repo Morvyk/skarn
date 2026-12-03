@@ -46,6 +46,7 @@ mod power;
 mod render;
 mod screenshot;
 mod selection;
+mod shadows;
 mod shell;
 mod snap;
 mod shortcuts_inhibit;

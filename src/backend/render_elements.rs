@@ -1360,7 +1360,7 @@ pub fn output_elements_with(
 }
 
 /// The elements of `window` on the output at `output_geometry`, front to back: its surfaces and
-/// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
+/// popups, then its decoration and, where `[shadows] windows` has it cast one, its shadow. Nothing when neither the window nor its frame overlaps the
 /// output. `content` learns whether any of its surfaces is HDR.
 ///
 /// `mode` says whether the window shows its rules' opacity ([`EffectsMode::Display`]: the display
@@ -1486,6 +1486,19 @@ pub(crate) fn framed_window_elements_blurred(
             scale,
             output_color,
         ));
+        // The window's shadow (`[shadows] windows`), behind its surfaces and its frame, in front
+        // of its backdrop. A capture of the window alone has none: it is not of the window.
+        if mode == EffectsMode::Display {
+            elements.extend(decorations.window_shadow(
+                window,
+                &layout,
+                rect.loc,
+                output_geometry.loc,
+                scale,
+                output_color,
+                window_alpha(window, mode),
+            ));
+        }
     }
     elements.extend(backdrop);
     elements
@@ -1548,6 +1561,16 @@ pub(crate) fn window_elements_at(
                 output_geometry.loc,
                 scale,
                 output_color,
+            ));
+            // Its shadow leaves with it.
+            elements.extend(decorations.window_shadow(
+                window,
+                &layout,
+                rect.loc,
+                output_geometry.loc,
+                scale,
+                output_color,
+                window_alpha(window, EffectsMode::Display),
             ));
             rect
         }

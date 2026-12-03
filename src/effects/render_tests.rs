@@ -614,3 +614,209 @@ fn a_layer_surface_gets_its_rule_opacity_and_a_window_capture_none() {
     assert_eq!(alpha(&bar.surface), Some(0.4));
     assert_eq!(alpha(&other.surface), Some(1.0));
 }
+
+/// `[shadows] windows` ([`crate::shadows`]): no window casts a shadow by default; with it on, a
+/// window Skarn decorates casts one around its frame, as the renderer's own model has it, cast
+/// downwards (`drop`) or the same above and below (`even`), fading with the window and never
+/// drawn under it; a capture of the window alone has none, and neither has a maximized window.
+#[test]
+fn a_window_casts_a_shadow_only_when_shadows_asks_for_one() {
+    use crate::{
+        backend::render_elements::decoration_frame,
+        shadows::{ShadowKind, ShadowLook},
+    };
+
+    let Some((mut harness, output)) = world(false) else {
+        return;
+    };
+    let tolerance = 2.5 / 255.0;
+    let mut socket = TestSocket::connect(&mut harness, "shadows");
+    let mut app = harness.connect();
+    // A wide green window, and a small red one over its middle: the red one's shadow falls on
+    // the green.
+    let (under, _under) = window_sized(&mut harness, &mut app, GREEN, (20, 40), (280, 180));
+    let (over, over_toplevel) = window_sized(&mut harness, &mut app, RED, (110, 90), (100, 60));
+    // Both as clients that asked Skarn to decorate them: only those cast a shadow of Skarn's.
+    for window in [&under, &over] {
+        let toplevel = window.toplevel().expect("a Wayland window");
+        crate::window::set_decorations(toplevel, crate::window::Decorations::Server);
+    }
+    harness.state.schedule_repaint_all();
+    settle(&mut harness, &output, &mut app);
+    let (frame, layout) =
+        decoration_frame(&harness.state.decorations, &harness.state.space, &over).expect("the window has a frame");
+    assert!(layout.titlebar_height > 0, "Skarn draws its titlebar");
+    let middle = frame.loc.x + frame.size.w / 2;
+    let below = Point::from((middle, frame.loc.y + frame.size.h + 3));
+    let above = Point::from((middle, frame.loc.y - 4));
+    let far = inside(&harness, &under, 8, 170);
+    let probe = inside(&harness, &over, 50, 30);
+    let green = |image: &Image, at: Point<i32, Logical>| image.at(at)[1];
+
+    // The display's shadows, and whether a capture of the red window alone has one.
+    let shadows = |harness: &mut Harness| -> (usize, usize) {
+        let id = output.user_data().get::<OutputId>().copied().unwrap();
+        let state = &mut harness.state;
+        let geometry = state.space.output_geometry(&output).unwrap();
+        let device = state.backend.devices.get_mut(&id.node).unwrap();
+        let sdr = OutputColorState::SDR;
+        let count = |list: &[SkarnRenderElement]| {
+            list.iter()
+                .filter(|element| matches!(element, SkarnRenderElement::Shadow(_)))
+                .count()
+        };
+        let (list, _, _) = output_elements_at(
+            &output,
+            &state.space,
+            &mut state.decorations,
+            Vec::new(),
+            &mut device.renderer,
+            &sdr,
+            Scale::from(1.0),
+            None,
+        );
+        let raw = framed_window_elements(
+            &over,
+            &state.space,
+            &mut state.decorations,
+            geometry,
+            &mut device.renderer,
+            Scale::from(1.0),
+            &sdr,
+            &mut OutputContent::default(),
+            EffectsMode::Raw,
+        );
+        (count(&list), count(&raw))
+    };
+    let look = |harness: &mut Harness, kind: ShadowKind| {
+        let look = ShadowLook {
+            kind,
+            size: 20.0,
+            opacity: 0.4,
+        };
+        harness.state.decorations.set_window_shadow(look);
+        harness.state.schedule_repaint_all();
+    };
+
+    // Off, as it is by default: the green shows as it is all round the red window.
+    assert_eq!(harness.state.decorations.window_shadow_look().kind, ShadowKind::Off);
+    let plain = socket.readback(&mut harness);
+    let lit = green(&plain, far);
+    assert!(lit > 0.9, "the green window shows: {lit}");
+    assert!((green(&plain, below) - lit).abs() <= tolerance && (green(&plain, above) - lit).abs() <= tolerance);
+    let red = plain.at(probe);
+    assert_eq!(shadows(&mut harness), (0, 0));
+
+    // A drop shadow: darker under the frame than above it, as the renderer's model says, and
+    // nothing of it far away or on the window itself.
+    look(&mut harness, ShadowKind::Drop);
+    settle(&mut harness, &output, &mut app);
+    let drop = socket.readback(&mut harness);
+    let model = |at: Point<i32, Logical>, offset: i32, opacity: f32| {
+        let coverage = crate::render::shadow_coverage(
+            (at.x as f32 + 0.5, at.y as f32 + 0.5),
+            [
+                frame.loc.x as f32,
+                (frame.loc.y + offset) as f32,
+                frame.size.w as f32,
+                frame.size.h as f32,
+            ],
+            [layout.radius as f32; 4],
+            20.0,
+        );
+        lit * (1.0 - opacity * coverage)
+    };
+    let (under_it, over_it) = (green(&drop, below), green(&drop, above));
+    assert!((under_it - model(below, 7, 0.4)).abs() < 0.02, "below: {under_it} for {}", model(below, 7, 0.4));
+    assert!((over_it - model(above, 7, 0.4)).abs() < 0.02, "above: {over_it} for {}", model(above, 7, 0.4));
+    assert!(under_it < lit - 0.15 && under_it < over_it - 0.05, "cast downwards: {under_it} {over_it} {lit}");
+    same(drop.at(probe), red, tolerance, "the window itself is not shaded");
+    // Both decorated windows cast one on the display; the capture of a window has none.
+    assert_eq!(shadows(&mut harness), (2, 0));
+    // A window that draws its own titlebar draws its own shadow too: none from Skarn.
+    crate::window::set_decorations(under.toplevel().unwrap(), crate::window::Decorations::ClientOnly);
+    assert_eq!(shadows(&mut harness), (1, 0));
+    crate::window::set_decorations(under.toplevel().unwrap(), crate::window::Decorations::Server);
+
+    // An even shadow: as dark above the frame as below it.
+    look(&mut harness, ShadowKind::Even);
+    settle(&mut harness, &output, &mut app);
+    let even = socket.readback(&mut harness);
+    let (under_it, over_it) = (green(&even, below), green(&even, above));
+    assert!((under_it - model(below, 0, 0.4)).abs() < 0.02 && (over_it - model(above, 0, 0.4)).abs() < 0.02);
+    assert!((under_it - over_it).abs() < 0.03 && under_it < lit - 0.1, "{under_it} {over_it}");
+
+    // A translucent window: its shadow fades with it, and none of it is under the window (the
+    // green shows through the red at full strength).
+    look(&mut harness, ShadowKind::Drop);
+    assert!(harness.state.set_window_opacity(&over, Some(0.5)).unwrap());
+    settle(&mut harness, &output, &mut app);
+    let faded = socket.readback(&mut harness);
+    assert!((green(&faded, below) - model(below, 7, 0.2)).abs() < 0.02, "{}", green(&faded, below));
+    assert_blend(faded.at(probe), red, plain.at(far), 0.5, tolerance, "no shadow under the window");
+    assert!(harness.state.set_window_opacity(&over, None).unwrap());
+
+    // Maximized, it has nothing around it to cast one on: only the green window's is left.
+    harness.state.maximize_window(&over);
+    app.sync(&mut harness);
+    over_toplevel.surface.commit();
+    app.sync(&mut harness);
+    settle(&mut harness, &output, &mut app);
+    assert_eq!(shadows(&mut harness), (1, 0));
+    harness.state.unmaximize_window(&over);
+    app.sync(&mut harness);
+    over_toplevel.surface.commit();
+    app.sync(&mut harness);
+
+    // Off again: as it was.
+    look(&mut harness, ShadowKind::Off);
+    settle(&mut harness, &output, &mut app);
+    let off = socket.readback(&mut harness);
+    assert!((green(&off, below) - lit).abs() <= tolerance);
+    assert_eq!(shadows(&mut harness), (0, 0));
+    std::mem::forget(_under);
+}
+
+/// Applying the config hands `[shadows] windows` to the decorations, and the panel's look to its
+/// theme: a reload restyles both.
+#[test]
+fn applying_the_config_sets_both_shadow_looks() {
+    use crate::shadows::{ShadowKind, ShadowLook};
+
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.add_output("OUT-1", (1280, 720), (0, 0));
+    let base = crate::config::Config::default();
+    harness.state.apply_config(&base);
+    assert_eq!(harness.state.decorations.window_shadow_look().kind, ShadowKind::Off);
+    let config = parse(
+        "[shadows]\nwindows = \"drop\"\nwindows_size = 30\nwindows_opacity = 0.5\npanel = \"even\"\npanel_size = 16\n",
+    )
+    .unwrap();
+    harness.state.apply_config(&config);
+    harness.state.apply_panel_config(&base, &config);
+    harness.dispatch();
+    assert_eq!(
+        harness.state.decorations.window_shadow_look(),
+        ShadowLook {
+            kind: ShadowKind::Drop,
+            size: 30.0,
+            opacity: 0.5
+        }
+    );
+    assert_eq!(
+        harness.state.panel.theme.shadows,
+        ShadowLook {
+            kind: ShadowKind::Even,
+            size: 16.0,
+            opacity: 0.4
+        }
+    );
+    // Back to the defaults.
+    harness.state.apply_config(&base);
+    harness.state.apply_panel_config(&config, &base);
+    harness.dispatch();
+    assert_eq!(harness.state.decorations.window_shadow_look().kind, ShadowKind::Off);
+    assert_eq!(harness.state.panel.theme.shadows, ShadowLook::PANEL);
+}

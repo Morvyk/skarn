@@ -1294,6 +1294,34 @@ gpu = "auto"
 
 
 # ---------------------------------------------------------------------------
+# [shadows]: the shadows of the panel's surfaces and of windows. Each has a kind,
+# a size and an opacity. A kind is "drop" (cast downwards, as light from above),
+# "even" (the same on every side) or "off". The size is the blur in logical
+# pixels, 2 ... 64 (a shadow shows to about twice that); the opacity is how dark it
+# is, 0 ... 1. No shadow is drawn under what casts it, so a translucent window
+# or bar does not show its own shadow through itself. Applied on reload.
+# ---------------------------------------------------------------------------
+[shadows]
+
+# The panel: the floating bar, popups, menus and toasts. The size is a popup's;
+# the bar's and the toasts' are two thirds of it. The docked bar and tooltips
+# cast none.
+panel = "drop"
+panel_size = 12
+panel_opacity = 0.4
+
+# Windows: off by default. With "drop" or "even", every window Skarn draws a
+# title bar for casts one around its frame, which fades with the window's opacity
+# (rules, animations). A window that draws its own title bar draws its own shadow
+# too and gets none from Skarn; neither does a maximized or a fullscreen window.
+# Screenshots and screencasts of an output show the shadows; a capture of one
+# window is of the window alone.
+windows = "off"
+windows_size = 20
+windows_opacity = 0.4
+
+
+# ---------------------------------------------------------------------------
 # [blur]: the look of blurred backgrounds (frosted glass behind translucent
 # windows, layer surfaces and panel surfaces). Which surfaces are blurred is
 # decided by the rules below, or by the application itself when it asks for blur

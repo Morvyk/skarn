@@ -341,6 +341,82 @@ default = "6"
 section = "Windows"
 
 [[field]]
+path = ["shadows", "panel"]
+kind = "enum"
+page = "Appearance"
+label = "Panel shadows"
+help = "The shadow of the panel's floating bar, popups, menus and toasts: \"drop\" (cast downwards, as light from above), \"even\" (the same on every side) or \"off\". No shadow is drawn under the surface that casts it, so a translucent bar does not show its own shadow through itself. The docked bar and tooltips cast none."
+sample = "\"drop\""
+source = "src/shadows.rs"
+default = "\"drop\""
+choices = ["off", "drop", "even"]
+section = "Shadows"
+
+[[field]]
+path = ["shadows", "panel_size"]
+kind = "integer"
+page = "Appearance"
+label = "Panel shadow size"
+help = "How far the panel's shadows spread: the blur of a popup's shadow in logical pixels, 2 ... 64 (a shadow shows to about twice that). The bar's and the toasts' are two thirds of it."
+sample = "12"
+source = "src/shadows.rs"
+default = "12"
+min = 2
+max = 64
+section = "Shadows"
+
+[[field]]
+path = ["shadows", "panel_opacity"]
+kind = "number"
+page = "Appearance"
+label = "Panel shadow opacity"
+help = "How dark the panel's shadows are, 0 ... 1."
+sample = "0.4"
+source = "src/shadows.rs"
+default = "0.4"
+min = 0
+max = 1
+section = "Shadows"
+
+[[field]]
+path = ["shadows", "windows"]
+kind = "enum"
+page = "Appearance"
+label = "Window shadows"
+help = "The shadow of windows: \"off\" (the default), \"drop\" (cast downwards) or \"even\" (the same on every side). Every window Skarn draws a title bar for casts one around its frame, which fades with the window's opacity (rules, animations). A window that draws its own title bar draws its own shadow too and gets none from Skarn; neither does a maximized or a fullscreen window. Screenshots and screencasts of an output show the shadows; a capture of one window is of the window alone."
+sample = "\"off\""
+source = "src/shadows.rs"
+default = "\"off\""
+choices = ["off", "drop", "even"]
+section = "Shadows"
+
+[[field]]
+path = ["shadows", "windows_size"]
+kind = "integer"
+page = "Appearance"
+label = "Window shadow size"
+help = "How far a window's shadow spreads: its blur in logical pixels, 2 ... 64 (a shadow shows to about twice that). A drop shadow is cast a third of it downwards."
+sample = "20"
+source = "src/shadows.rs"
+default = "20"
+min = 2
+max = 64
+section = "Shadows"
+
+[[field]]
+path = ["shadows", "windows_opacity"]
+kind = "number"
+page = "Appearance"
+label = "Window shadow opacity"
+help = "How dark a window's shadow is, 0 ... 1; it fades further with the window's own opacity."
+sample = "0.4"
+source = "src/shadows.rs"
+default = "0.4"
+min = 0
+max = 1
+section = "Shadows"
+
+[[field]]
 path = ["decorations", "titlebar_height"]
 kind = "integer"
 page = "Appearance"

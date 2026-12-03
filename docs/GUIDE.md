@@ -398,6 +398,26 @@ blur = true
 blur = true
 ```
 
+**Shadows** are `[shadows]`. The panel's floating bar, popups, menus and toasts cast one by default
+(`panel = "drop"`); windows cast none unless asked to:
+
+```toml
+[shadows]
+windows = "drop"                      # "even": the same on every side; "off" (the default): none
+windows_size = 20                     # the blur in logical pixels, 2 to 64
+windows_opacity = 0.4                 # how dark, 0 to 1
+panel = "drop"                        # the panel's own: "drop", "even" or "off"
+```
+
+A drop shadow is cast downwards by a third of its size, an even one has no offset. Only windows
+Skarn draws a title bar for cast one: a window that draws its own title bar draws its own shadow
+too, and a maximized or fullscreen window has nothing around it to cast one on. A window's shadow
+fades with its opacity (rules, animations), and no shadow is drawn under what casts it, so a
+translucent window or bar does not show its own shadow through itself. Screenshots and screencasts
+of an output show the shadows; a capture of one window is of the window alone. The renderer draws
+them analytically (no texture, whatever the size), and `panel_size` (12) and `panel_opacity` (0.4)
+are the panel's two other keys: the size is a popup's, the bar's and the toasts' are two thirds of it.
+
 `app_id` and the other match fields are regular expressions over the whole value; `skarn msg windows`
 shows a window's app id and which rules matched it, `skarn msg layers` a layer surface's namespace,
 and `skarn msg set-window-opacity 0.8` / `set-window-blur toggle` override a window at runtime. The
@@ -731,6 +751,7 @@ The tables, briefly (see the example file for details):
 | `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies), and for the panel's lock screen `pam_service` (`"skarn-lock"`), `pam_config_dir`, `lock_on_sleep` (true), `lock_on_logind_request` (true) |
 | `[panel]` | with `[general] panel = true`: `position` (`"bottom"`, `"top"`, `"left"` or `"right"`), `height` (46), `font`, `font_size` (13), `outputs`, `workspace_pills`, `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday`, `polkit_agent`, `sandbox`; the sub-tables `[panel.launcher]`, `[panel.weather]`, `[panel.notifications]`, `[panel.clipboard]`, `[panel.wallpaper]`, `[panel.mixer]`, `[panel.tray]` and `[panel.system_monitor]`; every key is in `docs/PANEL.md` |
 | `[blur]` | the global blur look: `enabled` (true), `size` (12 logical px), `passes` (3), `noise` (0.0117), `brightness` (0.8172), `contrast` (0.8916), `vibrancy` (0.1696), `vibrancy_darkness` (0), `xray` (false), `client_requests` (true: honour `ext-background-effect-v1` and KDE's blur); see `docs/EFFECTS.md` |
+| `[shadows]` | `panel` (`"drop"`; `"even"`, `"off"`), `panel_size` (12), `panel_opacity` (0.4): the shadows of the panel's floating bar, popups, menus and toasts; `windows` (`"off"`; `"drop"`, `"even"`), `windows_size` (20), `windows_opacity` (0.4): the shadows of the windows Skarn decorates; see [Window and layer effects](#window-and-layer-effects) |
 | `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` | rules (at most 256): match fields (`app_id`, `title`, `namespace`, `kind`, ... as whole-value regular expressions, `exclude`) and effect fields (`opacity`, `opacity_inactive`, `opacity_fullscreen`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`, `blur_vibrancy`, `blur_xray`, `blur_radius`, `unset`); see `docs/EFFECTS.md` |
 | `[panel.effects.<kind>]` | opacity and blur per panel surface kind (`bar`, `launcher`, ..., `toast`, `lock`) or group (`popups`, `menus`, `covers`, `all`); see `docs/EFFECTS.md` |
 

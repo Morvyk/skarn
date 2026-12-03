@@ -18,7 +18,8 @@
 //!
 //! # Shadows
 //!
-//! A surface whose [`SurfaceSpec::shadow`](super::SurfaceSpec::shadow) is set casts it: its
+//! A surface whose [`SurfaceSpec::shadow`](super::SurfaceSpec::shadow) is set casts it, as
+//! `[shadows]` has the panel's shadows look (`panel = "off"`: none; [`crate::shadows`]): its
 //! painter paints a [`Prim::Shadow`] of the whole card behind the frame's own primitives
 //! ([`Painter::paint_under`]), so the shadow is the last of the surface's elements, fades and
 //! slides with it, and is in every list the surface is in (captures included). The frame the
@@ -303,7 +304,12 @@ impl ShellScene<'_> {
             output_color,
         };
         let card_radius = surface.spec.corner_radii[0];
-        let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style, card_radius));
+        // The preset the surface asks for, as `[shadows]` has the panel's shadows look (or none).
+        let shadow = surface
+            .spec
+            .shadow
+            .and_then(|preset| self.theme.shadows.of_panel(preset))
+            .map(|style| surface_shadow(&laid.frame, style, card_radius));
         let mut elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
         if let (Some(blur), Some(fx)) = (blur, surface.fx.as_ref().filter(|fx| fx.blurred())) {
             let slid = Point::from((slide.0.round() as i32, slide.1.round() as i32));
@@ -588,6 +594,31 @@ mod tests {
             (before.id(), before.current_commit()),
             (after.id(), after.current_commit())
         );
+
+        // `[shadows] panel = "even"`: the same shadow with no offset, around the card's own box;
+        // "off": the popup casts none, and the rest of it is drawn as before.
+        use crate::shadows::{ShadowKind, ShadowLook};
+        harness.state.panel.theme.shadows = ShadowLook {
+            kind: ShadowKind::Even,
+            ..ShadowLook::PANEL
+        };
+        let (_, shadows) = band(&mut harness);
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows[0].rect, card.to_physical_precise_round(1.0));
+        assert_eq!(shadows[0].sigma, ShadowStyle::POPUP.blur);
+        harness.state.panel.theme.shadows = ShadowLook {
+            size: 24.0,
+            opacity: 0.2,
+            ..ShadowLook::PANEL
+        };
+        let (_, shadows) = band(&mut harness);
+        assert_eq!(shadows[0].sigma, 24.0, "twice the size, twice the blur");
+        assert!((shadows[0].color.a() - 0.2).abs() < 0.01, "{:?}", shadows[0].color);
+        harness.state.panel.theme.shadows = ShadowLook::OFF;
+        let (without, shadows) = band(&mut harness);
+        assert!(shadows.is_empty(), "{without:?}");
+        assert_eq!(without.len(), elements.len() - 1, "only the shadow is gone");
+        harness.state.panel.theme.shadows = ShadowLook::PANEL;
 
         // A tooltip, without a shadow, casts none.
         harness.state.panel.host.close(popup);

@@ -18,6 +18,7 @@ use crate::{
         config::{PanelConfig, PanelPosition},
         host::BarShape,
     },
+    shadows::ShadowLook,
     ui::kit::{Font, FontFamily, Theme, LINE_HEIGHT_SCALE},
 };
 
@@ -93,6 +94,10 @@ pub struct PanelTheme {
     pub bar_height: i32,
     /// `[panel] position`: the edge of the output the bar is along.
     pub bar_edge: PanelPosition,
+    /// `[shadows] panel`, `panel_size` and `panel_opacity`: what the bar, the popups, the menus
+    /// and the toasts cast ([`ShadowLook::of_panel`]). The host sets it from the config
+    /// ([`PanelTheme::with_shadows`]); a theme built without it has the default look.
+    pub shadows: ShadowLook,
     /// `[panel] floating`: the bar is a rounded card inside its strip.
     pub bar_floating: bool,
     /// `[panel] margin`, logical pixels; 0 while the bar is docked.
@@ -154,6 +159,7 @@ impl PanelTheme {
             },
             bar_height: panel.height.clamp(32, 96) as i32,
             bar_edge: panel.position,
+            shadows: ShadowLook::PANEL,
             bar_floating: panel.floating,
             bar_margin: if panel.floating { panel.margin.min(64) as i32 } else { 0 },
             bar_radius: if panel.floating {
@@ -163,6 +169,11 @@ impl PanelTheme {
             },
             generation,
         }
+    }
+
+    /// The theme with the shadows `[shadows]` asks of the panel.
+    pub fn with_shadows(self, shadows: ShadowLook) -> PanelTheme {
+        PanelTheme { shadows, ..self }
     }
 
     /// The default theme with the bar docked: the tests that count the strip's pixels.

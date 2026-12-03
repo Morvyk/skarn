@@ -496,6 +496,10 @@ impl Skarn {
             self.config = config.clone();
         }
         self.apply_decorations_config(&config.decorations);
+        // `[shadows] windows`: the elements come, go or change by themselves; a frame shows it.
+        if self.decorations.set_window_shadow(config.shadows.windows_look()) {
+            self.schedule_repaint_all();
+        }
         self.anim_apply_config();
         self.effects_apply_config(config);
         self.capture.set_policy(config.capture.clients);

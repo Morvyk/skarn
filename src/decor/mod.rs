@@ -90,11 +90,13 @@ use tracing::{debug, info, warn};
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
     color::{ImageDescription, OutputColorState},
-    render::{CornerClip, VulkanRenderer},
+    render::{CornerClip, ShadowParams, VulkanRenderer},
+    shadows::ShadowLook,
     shell::ResizeEdge,
     state::Skarn,
     ui::kit::{
         image::{Fit, ImageKey, ImageStore},
+        paint::{faded_premultiplied, shadow_geometry, ShadowPart},
         raster::{self, Raster, RasterDone, RasterJob, Submitted},
         FontFamily,
     },
@@ -727,6 +729,9 @@ pub struct WindowDecoration {
     hover_background: SolidPart,
     cached_title: Option<CachedTitle>,
     cached_icon: Option<CachedIcon>,
+    /// The window's shadow elements, one per scale it is drawn at (the scale in thousandths):
+    /// see [`WindowDecoration::shadow_part`].
+    shadows: Vec<(i32, ShadowPart)>,
 }
 
 impl Default for WindowDecoration {
@@ -744,11 +749,31 @@ impl Default for WindowDecoration {
             hover_background: SolidPart::new(),
             cached_title: None,
             cached_icon: None,
+            shadows: Vec::new(),
         }
     }
 }
 
 impl WindowDecoration {
+    /// The most scales a window's shadow keeps an element for.
+    const SHADOW_SCALES: usize = 4;
+
+    /// The state of the shadow's element in a list drawn at `scale_key` (the scale in
+    /// thousandths). One per scale: the display and a capture at another scale (or two outputs
+    /// the window is on) would otherwise take turns at changing one element, and damage it on
+    /// every frame.
+    fn shadow_part(&mut self, scale_key: i32) -> &mut ShadowPart {
+        if let Some(at) = self.shadows.iter().position(|(key, _)| *key == scale_key) {
+            return &mut self.shadows[at].1;
+        }
+        if self.shadows.len() >= WindowDecoration::SHADOW_SCALES {
+            self.shadows.remove(0);
+        }
+        self.shadows.push((scale_key, ShadowPart::new()));
+        let last = self.shadows.len() - 1;
+        &mut self.shadows[last].1
+    }
+
     /// Replaces the icon source (no-op when unchanged).
     pub fn set_icon_source(&mut self, source: IconSource) {
         if self.icon_source != source {
@@ -793,6 +818,8 @@ pub struct Decorations {
     /// Pinged by the font loader thread when it is done, until the panel's host takes it
     /// ([`Decorations::take_fonts_loaded`]).
     fonts_loaded: Option<PingSource>,
+    /// `[shadows]`'s look for windows ([`Decorations::window_shadow`]).
+    window_shadow: ShadowLook,
     /// `[panel] font`, trimmed (`""`: fontconfig's monospace), for [`FontFamily::Panel`].
     panel_font: String,
     /// The family of [`FontFamily::Glyphs`] for `panel_font`, once the fonts are there to look
@@ -841,6 +868,7 @@ impl Decorations {
             icons,
             glyphs: HashMap::new(),
             fonts_loaded,
+            window_shadow: ShadowLook::OFF,
             panel_font: crate::panel::config::PanelConfig::default().font,
             glyphs_font: None,
             raster: Raster::default(),
@@ -1225,6 +1253,70 @@ impl Decorations {
     #[allow(dead_code)]
     pub(crate) fn local_offset(&self, unix_s: i64) -> Option<i32> {
         self.local_offsets.get(&(unix_s - unix_s.rem_euclid(60))).copied()
+    }
+
+    /// `[shadows]`'s look for windows, as last set.
+    #[cfg(test)]
+    pub(crate) fn window_shadow_look(&self) -> ShadowLook {
+        self.window_shadow
+    }
+
+    /// Sets `[shadows]`'s look for windows; whether it changed (the caller repaints).
+    pub fn set_window_shadow(&mut self, look: ShadowLook) -> bool {
+        let changed = self.window_shadow != look;
+        self.window_shadow = look;
+        changed
+    }
+
+    /// The shadow `window` casts (`[shadows] windows`, [`crate::shadows`]), for the back of its
+    /// elements; `None` when the windows cast none, for a window that draws its own titlebar
+    /// (and its own shadow with it) and for a maximized one.
+    ///
+    /// `frame_origin` is the frame's top-left corner in global logical coordinates,
+    /// `output_origin` the output's, `alpha` the window's opacity (its rules'), which the shadow
+    /// fades with. The shadow is the frame's box with the frame's corners, and none of it is
+    /// drawn under the frame: a translucent window does not show its own shadow through itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_shadow(
+        &self,
+        window: &Window,
+        layout: &FrameLayout,
+        frame_origin: Point<i32, Logical>,
+        output_origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        output_color: &OutputColorState,
+        alpha: f32,
+    ) -> Option<SkarnRenderElement> {
+        if layout.titlebar_height <= 0 || crate::window::is_maximized(window) {
+            return None;
+        }
+        let radius = layout.radius as f32;
+        let style = self.window_shadow.of_window(radius)?;
+        let sf = scale.x.max(0.1);
+        let card = physical_rect(frame_origin - output_origin, Rectangle::from_size(layout.size), scale);
+        let (geometry, shadow) = shadow_geometry(
+            card,
+            style.radii,
+            style.blur,
+            style.spread,
+            style.offset,
+            sf,
+            None,
+            Some(radius),
+        )?;
+        let shadow = ShadowParams {
+            color: faded_premultiplied(style.color, alpha),
+            ..shadow
+        };
+        let scale_key = (sf * 1000.0).round() as i32;
+        let element = with_decoration(window, |decoration| {
+            decoration.shadow_part(scale_key).element(geometry, shadow)
+        });
+        Some(SkarnRenderElement::Shadow(ColorManaged::new(
+            element,
+            ImageDescription::SDR_SRGB,
+            output_color,
+        )))
     }
 
     /// Builds the render elements of `window`'s decoration, front to back.

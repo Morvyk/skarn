@@ -1512,8 +1512,9 @@ pub struct PanelConfigDiff {
     /// The clocks: `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday` (the
     /// next tick; the wall clock re-arms, a format gaining seconds ticks every second).
     pub clock: bool,
-    /// The panel's colours: `[decorations] accent` and the `panel_*` keys (the theme rebuilt, a
-    /// restyle at the next frame). The titlebar keys are not the panel's.
+    /// The panel's colours: `[decorations] accent` and the `panel_*` keys, and its shadows:
+    /// `[shadows] panel`, `panel_size`, `panel_opacity` (the theme rebuilt, a restyle at the
+    /// next frame). The titlebar keys and the windows' shadows are not the panel's.
     pub theme: bool,
     /// `[panel.effects]`: the popups' least background alpha follows whether a table blurs them
     /// (the theme rebuilt); the surfaces' own resolution follows the effects' generation, which
@@ -1550,7 +1551,8 @@ impl PanelConfigDiff {
             enabled: (old.general.panel != new.general.panel).then_some(new.general.panel),
             layout: layout_keys(&old.panel) != layout_keys(&new.panel),
             clock: clock_keys(&old.panel) != clock_keys(&new.panel),
-            theme: theme_keys(&old.decorations) != theme_keys(&new.decorations),
+            theme: theme_keys(&old.decorations) != theme_keys(&new.decorations)
+                || old.shadows.panel_look() != new.shadows.panel_look(),
             effects: old.panel.effects != new.panel.effects,
             launcher: launcher_keys(&old.panel) != launcher_keys(&new.panel),
             components: component_keys(&old.panel) != component_keys(&new.panel),

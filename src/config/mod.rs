@@ -90,6 +90,8 @@ pub struct Config {
     pub panel_rule: Vec<crate::effects::config::PanelRule>,
     /// Animations of windows and workspaces (see [`crate::anim`]).
     pub animations: crate::anim::AnimConfig,
+    /// The shadows of the panel's surfaces and of windows (see [`crate::shadows`]).
+    pub shadows: crate::shadows::ShadowsConfig,
 }
 
 impl Config {

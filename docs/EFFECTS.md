@@ -799,7 +799,8 @@ has no region to follow: set `blur_radius`.
 * **Popups of a window or a layer surface are not blurred** (a kitty's menu, a Quickshell menu):
   they stay opaque and unblurred even if they ask. Panel popups are blurred through
   `[panel.effects]`.
-* **Titlebars, borders, shadows and the modal dialogs** take no opacity or blur.
+* **Titlebars, borders and the modal dialogs** take no opacity or blur. A window's shadow
+  (`[shadows] windows`) fades with the window's opacity and is never drawn under the window.
 * **Opacity blends in PQ on an HDR output** (a dark translucent window looks darker over a bright
   desktop than in SDR); linear-light compositing of the whole scene is not built.
 * **HDR content on an SDR display** is not clipped before it is blurred and can bleed (brief with

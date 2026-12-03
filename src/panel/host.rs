@@ -166,6 +166,11 @@ pub enum Dismiss {
 /// A soft shadow under a surface (02 §6.2): the card's box blurred by `blur` (σ, logical
 /// pixels), grown by `spread` and moved by `offset`, in `color`, with the card's corner radii.
 /// The host draws it behind the surface as a [`Prim::Shadow`](crate::ui::kit::Prim::Shadow) (`scene.rs`).
+///
+/// What a surface's spec holds is a *preset* (the popups', the bar's, the toasts'): what is
+/// drawn is the preset under `[shadows]`'s look for the panel
+/// ([`ShadowLook::of_panel`](crate::shadows::ShadowLook::of_panel)), which may scale it, centre
+/// it or leave it out. With the default look a preset is drawn as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowStyle {
     pub blur: f32,
@@ -1414,7 +1419,8 @@ impl Skarn {
     /// anything drawn from it changed.
     fn panel_host_theme(&mut self) {
         let generation = self.panel.theme.generation + 1;
-        let theme = super::theme::PanelTheme::from_config(&self.config.decorations, &self.panel.config, generation);
+        let theme = super::theme::PanelTheme::from_config(&self.config.decorations, &self.panel.config, generation)
+            .with_shadows(self.config.shadows.panel_look());
         if theme.differs(&self.panel.theme) {
             // The bar moved to another edge: what is open was placed beside the old one.
             if theme.bar_edge != self.panel.theme.bar_edge {
