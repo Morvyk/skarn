@@ -14,7 +14,10 @@
 use crate::{
     decor::{DecorationsConfig, Rgba},
     effects::{config::BlurSetting, PanelEffects},
-    panel::{config::PanelConfig, host::BarShape},
+    panel::{
+        config::{PanelConfig, PanelPosition},
+        host::BarShape,
+    },
     ui::kit::{Font, FontFamily, Theme, LINE_HEIGHT_SCALE},
 };
 
@@ -86,8 +89,10 @@ pub struct PanelTheme {
     pub font_family: String,
     /// `[panel] font_size`, logical pixels.
     pub font_size: f32,
-    /// `[panel] height`, logical pixels.
+    /// `[panel] height`, logical pixels: the bar's thickness.
     pub bar_height: i32,
+    /// `[panel] position`: the edge of the output the bar is along.
+    pub bar_edge: PanelPosition,
     /// `[panel] floating`: the bar is a rounded card inside its strip.
     pub bar_floating: bool,
     /// `[panel] margin`, logical pixels; 0 while the bar is docked.
@@ -148,6 +153,7 @@ impl PanelTheme {
                 BASE_SIZE
             },
             bar_height: panel.height.clamp(32, 96) as i32,
+            bar_edge: panel.position,
             bar_floating: panel.floating,
             bar_margin: if panel.floating { panel.margin.min(64) as i32 } else { 0 },
             bar_radius: if panel.floating {
@@ -177,7 +183,13 @@ impl PanelTheme {
             margin: self.bar_margin,
             radius: self.bar_radius,
             floating: self.bar_floating,
+            edge: self.bar_edge,
         }
+    }
+
+    /// Whether the bar is a column (along the left or the right edge): its items stack.
+    pub fn bar_vertical(&self) -> bool {
+        self.bar_edge.vertical()
     }
 
     /// Whether `other` draws differently from `self`: everything but the generation, which the

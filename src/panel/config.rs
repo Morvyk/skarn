@@ -97,17 +97,20 @@ zero_or_bounded!(scan_timeout_seconds, "scan_timeout_seconds", 30, 3600);
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelConfig {
-    /// Which edge the bar is on: `"bottom"`, the only value S2 accepts.
+    /// Which edge of the output the bar is along: `"bottom"` (the default), `"top"`, `"left"` or
+    /// `"right"`.
     pub position: PanelPosition,
-    /// The bar's height in logical pixels, 32 ..= 96. Out of range is an error, not clamped: the
-    /// reserved zone follows it.
+    /// The bar's thickness in logical pixels, 32 ..= 96: its height along the top or the bottom
+    /// edge, its width along the left or the right one. Out of range is an error, not clamped:
+    /// the reserved zone follows it.
     #[serde(deserialize_with = "height")]
     pub height: u32,
     /// Whether the bar floats: a rounded card `margin` away from the output's edges, with the
     /// desktop around it. `false` is the docked strip along the whole edge.
     pub floating: bool,
-    /// The gap between a floating bar and the output's sides and bottom edge, in logical
-    /// pixels, 0 ..= 64. The windows' zone is `height + margin`. Ignored while docked.
+    /// The gap between a floating bar and the output's edges (the one it is along and the two
+    /// at its ends), in logical pixels, 0 ..= 64. The windows' zone is `height + margin`. Ignored
+    /// while docked.
     #[serde(deserialize_with = "margin")]
     pub margin: u32,
     /// The corner radius of a floating bar in logical pixels, 0 ..= 64 (cut to half the height
@@ -115,7 +118,7 @@ pub struct PanelConfig {
     #[serde(deserialize_with = "radius")]
     pub radius: Option<u32>,
     /// When the bar shows: `"always"` (the default; reactive, see `reactive_maximized`),
-    /// `"autohide"` (hidden until the pointer touches the bottom edge) or `"dodge"` (hidden while
+    /// `"autohide"` (hidden until the pointer touches the bar's edge) or `"dodge"` (hidden while
     /// a window overlaps it). Hidden bars reserve no zone: windows use the whole output.
     pub visibility: PanelVisibility,
     /// Whether the bar stops floating and loses its rounding (margin and radius 0, flush with
@@ -129,7 +132,7 @@ pub struct PanelConfig {
     /// autohiding or dodging bar goes away again, in milliseconds, 0 ..= 10000.
     #[serde(deserialize_with = "autohide_delay")]
     pub autohide_delay_ms: u32,
-    /// The height of the strip along the output's bottom edge that reveals a hidden bar, in
+    /// The depth of the strip along the bar's edge of the output that reveals a hidden bar, in
     /// logical pixels, 1 ..= 16.
     #[serde(deserialize_with = "hot_zone")]
     pub autohide_hot_zone_px: u32,
@@ -439,20 +442,42 @@ impl PanelVisibility {
     }
 }
 
-/// `[panel] position`. Only the bottom edge in S2 (contract §0.4 lists the others as follow-ups).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+/// `[panel] position`: the edge of the output the bar is along. Along the top or the bottom the
+/// bar is a row; along the left or the right it is a column, and its items stack (docs/PANEL.md,
+/// "The bar's edge").
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase", try_from = "String")]
 pub enum PanelPosition {
     #[default]
     Bottom,
+    Top,
+    Left,
+    Right,
 }
 
 impl PanelPosition {
+    /// Every position, in the order the settings offer them.
+    pub const ALL: [PanelPosition; 4] = [
+        PanelPosition::Bottom,
+        PanelPosition::Top,
+        PanelPosition::Left,
+        PanelPosition::Right,
+    ];
+
     /// The config spelling.
     pub fn as_str(self) -> &'static str {
         match self {
             PanelPosition::Bottom => "bottom",
+            PanelPosition::Top => "top",
+            PanelPosition::Left => "left",
+            PanelPosition::Right => "right",
         }
+    }
+
+    /// Whether the bar is a column (along the left or the right edge): its items stack and
+    /// `[panel] height` is its width.
+    pub fn vertical(self) -> bool {
+        matches!(self, PanelPosition::Left | PanelPosition::Right)
     }
 }
 
@@ -460,13 +485,12 @@ impl TryFrom<String> for PanelPosition {
     type Error = String;
 
     fn try_from(text: String) -> Result<Self, String> {
-        match text.as_str() {
-            "bottom" => Ok(PanelPosition::Bottom),
-            "top" | "left" | "right" => Err(format!(
-                "panel position {text:?} is not supported yet (only \"bottom\")"
-            )),
-            _ => Err(format!("unknown panel position {text:?} (only \"bottom\")")),
-        }
+        PanelPosition::ALL
+            .into_iter()
+            .find(|position| position.as_str() == text)
+            .ok_or_else(|| {
+                format!("unknown panel position {text:?} (\"bottom\", \"top\", \"left\" or \"right\")")
+            })
     }
 }
 
@@ -1503,8 +1527,8 @@ pub struct PanelConfigDiff {
     /// `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard] ignore_apps` (Skarn
     /// filters offers before the helper sees them, A21), `persist_max_mib` and `persist_primary`.
     pub components: bool,
-    /// `[idle] lock_after`, `screen_off_after` and the `lock_inhibit_*` flags: re-armed, counting
-    /// from now (L5).
+    /// `[idle] lock_after`, `screen_off_after` and the `lock_inhibit_*` and
+    /// `screen_off_inhibit_*` flags: re-armed, counting from now (L5).
     pub idle: bool,
     /// skarn-panel-helper's config, when any key it is built from changed
     /// ([`PanelConfig::helper_config`]): sent as `ToHelper::Config`. `sandbox` applies at the
@@ -1535,11 +1559,15 @@ impl PanelConfigDiff {
                 old.idle.screen_off_after,
                 old.idle.lock_inhibit_fullscreen,
                 old.idle.lock_inhibit_mpris,
+                old.idle.screen_off_inhibit_fullscreen,
+                old.idle.screen_off_inhibit_mpris,
             ) != (
                 new.idle.lock_after,
                 new.idle.screen_off_after,
                 new.idle.lock_inhibit_fullscreen,
                 new.idle.lock_inhibit_mpris,
+                new.idle.screen_off_inhibit_fullscreen,
+                new.idle.screen_off_inhibit_mpris,
             ),
             helper: (helper(old) != new_helper).then_some(new_helper),
             auth: (auth(old) != new_auth).then_some(new_auth),
@@ -1908,18 +1936,24 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bottom_edge() {
-        let err = error("[panel]\nposition = \"top\"\n");
+    fn the_bar_goes_on_any_edge() {
+        for (text, position, vertical) in [
+            ("bottom", PanelPosition::Bottom, false),
+            ("top", PanelPosition::Top, false),
+            ("left", PanelPosition::Left, true),
+            ("right", PanelPosition::Right, true),
+        ] {
+            let parsed = panel(&format!("[panel]\nposition = \"{text}\"\n")).unwrap().position;
+            assert_eq!((parsed, parsed.vertical(), parsed.as_str()), (position, vertical, text));
+        }
+        assert_eq!(PanelConfig::default().position, PanelPosition::Bottom);
+        let err = error("[panel]\nposition = \"middle\"\n");
         assert_eq!(
             err,
-            "line 2, column 12: panel position \"top\" is not supported yet (only \"bottom\")"
+            "line 2, column 12: unknown panel position \"middle\" (\"bottom\", \"top\", \"left\" or \"right\")"
         );
-        assert!(error("[panel]\nposition = \"left\"\n").contains("not supported yet"));
-        assert!(error("[panel]\nposition = \"middle\"\n").contains("unknown panel position"));
-        assert_eq!(
-            panel("[panel]\nposition = \"bottom\"\n").unwrap().position,
-            PanelPosition::Bottom
-        );
+        // The spelling is exact.
+        assert!(error("[panel]\nposition = \"Top\"\n").contains("unknown panel position"));
     }
 
     #[test]
@@ -2545,9 +2579,10 @@ gpu = "nvidia"
         assert!(PanelConfigDiff::between(&base, &base, &env()).is_empty());
         assert!(PanelConfigDiff::between(&example(), &example(), &env()).is_empty());
 
-        // (the keys set, the one class that must change). `[panel] position` has one value.
+        // (the keys set, the one class that must change).
         let cases: &[(&[(&str, serde_json::Value)], &str)] = &[
             (&[("general.panel", json!(true))], "enabled"),
+            (&[("panel.position", json!("left"))], "layout"),
             (&[("panel.height", json!(40))], "layout"),
             (&[("panel.floating", json!(false))], "layout"),
             (&[("panel.margin", json!(12))], "layout"),
@@ -2649,7 +2684,7 @@ gpu = "nvidia"
         }
         let mut keys = Vec::new();
         leaves("panel", &serde_json::to_value(&base.panel).unwrap(), &mut keys);
-        for key in keys.iter().filter(|key| *key != "panel.position") {
+        for key in keys.iter() {
             assert!(
                 cases
                     .iter()
@@ -2757,6 +2792,8 @@ gpu = "nvidia"
             ("idle", "screen_off_after"),
             ("idle", "lock_inhibit_fullscreen"),
             ("idle", "lock_inhibit_mpris"),
+            ("idle", "screen_off_inhibit_fullscreen"),
+            ("idle", "screen_off_inhibit_mpris"),
             ("lock", "pam_service"),
             ("lock", "pam_config_dir"),
             ("lock", "lock_on_sleep"),

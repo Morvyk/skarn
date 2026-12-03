@@ -415,8 +415,8 @@ source lays it out at the size it was given and its content scrolls.
 
 | `Place` | Where |
 |---------|-------|
-| `BarStrip` | the output's bottom strip, full width, as tall as the card asks: the bar's `reserved` height, `height + margin` while it floats. The bar's card is `BarShape::card` of it |
-| `Anchored { anchor, edge, gap, align }` | on `edge`'s side (`Above`, `Below`, `Left`, `Right`) of a rectangle, `gap` away (negative overlaps), lined up as `CrossAlign::{Centre, Start, End}` says; flips to the side with room, else the asked side cut to what it has |
+| `BarStrip` | the bar's strip, which its shape places (`BarShape::strip`): the rows or columns along the output's edge `[panel] position` names, from end to end, `reserved` thick (`height + margin` while it floats). The bar's card is `BarShape::card` of it. `beside_bar` is what the strip leaves of the output: the room of everything else |
+| `Anchored { anchor, edge, gap, align }` | on `edge`'s side (`Above`, `Below`, `Left`, `Right`) of a rectangle, `gap` away (negative overlaps), lined up as `CrossAlign::{Centre, Start, End}` says; flips to the side with room, else the asked side cut to what it has. A bar item's popup, menu and tooltip use `Edge::away_from(position)`: the side away from the output's edge |
 | `AtPoint { point, offset }` | at a point plus offset, mirrored on an axis that would cross the far edge |
 | `Centred` | centred in the work area (the output without the strip) |
 | `Fixed(point)` | where the owner computed, never moved (toasts) |
@@ -676,7 +676,7 @@ default look and a neutral one over colour bars) and `effects-rounded` (24 px co
 
 | Suite | Directory | Scenes | Gate |
 |-------|-----------|--------|------|
-| `panel` | `tests/golden/panel/` | the panel's scenes, with text and icons (icon rectangles are left out) | the font digest and the cosmic-text version in `manifest.json`: a mismatch skips the comparison with one line, and `SKARN_PREVIEW_STRICT=1` makes the skip a failure |
+| `panel` | `tests/golden/panel/` | the panel's scenes, with text and icons (icon rectangles are left out) | the font digest and the cosmic-text version in `manifest.json`, and the default `[decorations]`: a mismatch skips the comparison with one line, and `SKARN_PREVIEW_STRICT=1` makes the skip a failure |
 | `effects` | `tests/golden/effects/` | the `effects-*` scenes: rectangles and gradients only, no text and no icon | the fixture version alone: strict everywhere, a missing or stale manifest fails whether or not `SKARN_PREVIEW_STRICT` is set |
 
 A golden is `<scene>-<scale>x.png` cropped to what the scene draws (the effects crop keeps a 16 px
@@ -688,6 +688,14 @@ bless is its own commit. `SKARN_BLESS_SUITE=effects`, `panel` or `all` (the defa
 `--bless` to one suite, so a machine with other fonts can bless the effects goldens without
 rewriting the panel's (the panel's are font-specific): `SKARN_BLESS_SUITE=effects skarn
 --ui-preview out --bless`. `--golden-dir <dir>` moves both suites (the effects one to `<dir>/effects`).
+
+The preview draws with **your** `[decorations]`, so it shows the panel as it will look, and every
+colour of the panel is a `[decorations]` key. The panel's goldens are those of the default
+`[decorations]`: with a theme of your own (colours picked in the settings, say) every scene would
+differ, so the panel suite is skipped with one line that says so, and `--bless` refuses to store
+your colours as the reference. To compare or bless, run the preview without your config:
+`XDG_CONFIG_HOME=$(mktemp -d) skarn --ui-preview out [--bless]`. The effects scenes bring their own
+`[decorations]` and are compared whatever yours is.
 
 With validation on (`SKARN_VK_VALIDATION=1` with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` and the
 layer's search paths; `e2e/README.md` lists the variables) the log must show "enabling VK_LAYER_KHRONOS_validation" and no "hazard" or

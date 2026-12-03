@@ -791,8 +791,8 @@ impl State {
         let mut frame = Frame::new(size);
         // An edge rather than a shadow: a popup that places itself has none (L45).
         let radius = kit.radius as f32;
-        frame.fill((CARD_ID, 0), frame.bounds(), theme.border, [radius; 4]);
-        frame.fill((CARD_ID, 1), inset(frame.bounds(), 1), theme.popup, [radius - 1.0; 4]);
+        let bounds = frame.bounds();
+        crate::ui::kit::widgets::rimmed_card(&mut frame, CARD_ID, bounds, theme.popup, theme.border, radius, lcx.scale);
         frame.hit(CARD_ID, frame.bounds(), CursorIcon::Default);
 
         let ctx = Ctx {

@@ -211,6 +211,7 @@ fn a_snapshot_then_deltas_equals_a_fresh_snapshot() {
                     locked: true,
                     idle_inhibited: false,
                     lock_held_by: Vec::new(),
+                    screen_off_held_by: Vec::new(),
                     last_activity_ms: Some(5),
                 },
             },

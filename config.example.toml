@@ -858,10 +858,20 @@ screen_off_after = 600
 # playing; a paused or stopped player does not hold it off. When that ends the
 # lock_after count starts again from then, so it never locks at once. The lock
 # action (Super+L, skarn msg lock) always locks immediately. These two hold
-# only the lock off; screen_off_after is held off by idle inhibitors alone.
+# only the lock off; the screens have the two keys below.
 # skarn msg session lists what is holding the lock off (lock_held_by).
 lock_inhibit_fullscreen = true
 lock_inhibit_mpris = true
+
+# screen_off_after does not turn the outputs off while a window is fullscreen
+# and covers its output, nor while a media player on the session bus (MPRIS)
+# is playing, as long as the session is not locked (behind the lock screen
+# the outputs go off as usual). When that ends the screen_off_after count
+# starts again from then. Set one to false to let the screens go dark
+# anyway (music playing overnight, say); the lock's keys above are separate.
+# skarn msg session lists what is keeping the screens on (screen_off_held_by).
+screen_off_inhibit_fullscreen = true
+screen_off_inhibit_mpris = true
 
 
 # ---------------------------------------------------------------------------
@@ -915,25 +925,31 @@ lock_on_logind_request = true
 # ---------------------------------------------------------------------------
 [panel]
 
-# Which edge the bar is on: only "bottom" for now.
+# Which edge of the output the bar is along: "bottom", "top", "left" or "right".
+# Along the left or the right the bar is a column: its items stack (the launcher at the
+# top, the clock at the bottom, its time as hours over minutes when it is too wide), a
+# volume or an unread count goes under its icon, and popups open beside the bar.
+# Windows, popups and toasts keep off the bar wherever it is.
 position = "bottom"
 
-# The bar's height in logical pixels, 32 ... 96. Maximized windows fit above it.
+# The bar's thickness in logical pixels, 32 ... 96: its height along the top or the
+# bottom, its width along the left or the right. Maximized windows fit beside it.
 height = 46
 
 # A floating bar: a rounded card with `margin` logical pixels (0 ... 64) between it and
-# the output's sides and bottom edge, the desktop showing around it and clicks in the
-# gap reaching what is below. Maximized windows fit above the bar and its gap
-# (height + margin). `radius` is the card's corner radius in logical pixels (0 ... 64,
-# at most half the height); unset, it follows [decorations] corner_radius. false is the
-# docked strip along the whole edge: margin and radius then do nothing.
+# the output's edges (the one it is along and the two at its ends), the desktop showing
+# around it and clicks in the gap reaching what is below. Maximized windows fit beside
+# the bar and its gap (height + margin). `radius` is the card's corner radius in logical
+# pixels (0 ... 64, at most half the height); unset, it follows [decorations]
+# corner_radius. false is the docked strip along the whole edge: margin and radius then
+# do nothing.
 floating = true
 margin = 8
 # radius = 14
 
 # When the bar shows. "always" (the default): always, and it reserves its strip, so
-# windows end above it. "autohide": hidden until the pointer touches the output's bottom
-# edge, then it slides in; it goes again `autohide_delay_ms` after the pointer left it and
+# windows end at it. "autohide": hidden until the pointer touches the output's edge the
+# bar is along, then it slides in; it goes again `autohide_delay_ms` after the pointer left it and
 # nothing in the panel is open (a popup, a menu, a tooltip, a toast). "dodge": hidden while
 # any window of the output's shown workspace overlaps the bar, shown when none does,
 # revealed at the edge like autohide. A bar that can hide reserves no strip: windows use
@@ -953,7 +969,7 @@ reactive_maximized = true
 reactive_duration_ms = 180
 
 # autohide / dodge: how long the pointer must have left the bar before it hides, 0 ... 10000
-# ms, and the height of the strip along the bottom edge that reveals it, 1 ... 16 logical
+# ms, and the depth of the strip along the bar's edge that reveals it, 1 ... 16 logical
 # pixels (the screen corners included).
 autohide_delay_ms = 400
 autohide_hot_zone_px = 2

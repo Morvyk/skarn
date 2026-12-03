@@ -6,6 +6,9 @@
 //! msg`, a window moved. A click shows the pill's workspace on the bar's output; the wheel over
 //! the pills steps through that output's list without wrapping.
 //!
+//! In a bar that is a column the pills run down it: each is [`PILL_WIDTH`] across and as long as
+//! it is wide in a row (the active one longer), and the wheel works over the bar's whole width.
+//!
 //! The active pill is wider, and its width moves over 150 ms whenever another workspace becomes
 //! the active one. The bar asks every item for its width through `&self`, so the room the pills
 //! take is the settled one (one active pill, however far the tween got: a switch never moves
@@ -179,12 +182,24 @@ impl Component for Pills {
     fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
         let theme = cx.theme;
         let pills = pills(cx.world, cx.output);
-        let spans = pill_spans(&pills, place.rect.loc.x, place.rect.size.w, paint.anim, paint.now);
+        let vertical = paint.vertical;
+        // Along the bar: x and widths in a row, y and heights in a column.
+        let (start, room) = if vertical {
+            (place.rect.loc.y, place.rect.size.h)
+        } else {
+            (place.rect.loc.x, place.rect.size.w)
+        };
+        let spans = pill_spans(&pills, start, room, paint.anim, paint.now);
         let y = place.rect.loc.y + (place.rect.size.h - PILL_HEIGHT) / 2;
+        let column_x = place.rect.loc.x + (place.rect.size.w - PILL_WIDTH) / 2;
         let last = pills.len().saturating_sub(1);
         for (index, (pill, (x, width))) in pills.iter().zip(spans).enumerate() {
             let id = pill.widget();
-            let r = rect(x, y, width, PILL_HEIGHT);
+            let r = if vertical {
+                rect(column_x, x, PILL_WIDTH, width)
+            } else {
+                rect(x, y, width, PILL_HEIGHT)
+            };
             let (fill, text) = if pill.active {
                 (theme.accent, theme.on_accent)
             } else if pill.urgent {
@@ -201,9 +216,14 @@ impl Component for Pills {
             // The whole bar's height is the target, the screen edge included (03 §1.5), and the
             // gap after a pill is its own, so the wheel works anywhere over the pills.
             let reach = if index < last { width + PILL_GAP } else { width };
+            let target = if vertical {
+                rect(place.rect.loc.x, x, place.rect.size.w, reach)
+            } else {
+                rect(x, place.rect.loc.y, reach, place.rect.size.h)
+            };
             paint.frame.hit_with(
                 id,
-                rect(x, place.rect.loc.y, reach, place.rect.size.h),
+                target,
                 CursorIcon::Pointer,
                 HitOpts {
                     tooltip: true,
@@ -487,6 +507,7 @@ mod tests {
             state: &state,
             anim,
             now,
+            vertical: false,
         };
         item.draw_bar(&cx, &place, &mut paint);
         shown

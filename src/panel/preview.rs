@@ -236,7 +236,7 @@ impl BarScene {
         let anchor = self.widget(CLOCK);
         let id = self
             .host
-            .open(SurfaceSpec::tooltip(fixtures::OUTPUT, anchor, self.bar), self.now);
+            .open(SurfaceSpec::tooltip(fixtures::OUTPUT, anchor, self.bar, Edge::Above), self.now);
         self.ui.surfaces.insert(id, UiSurface::Tooltip);
         self.ui.tooltip = Some(OpenTooltip {
             id,
@@ -1947,7 +1947,7 @@ pub(crate) fn preview_task_menu(
         &format!("{name}: the menu above its cell"),
         at.loc.y + at.size.h == cell.loc.y - 5
             && at.size.w >= tasks::menu::MENU_WIDTH
-            && labels == ["New Tab", "New window", "", "Close all windows", "Force kill"],
+            && labels == ["New Tab", "New window", "Pin to panel", "", "Close all windows", "Force kill"],
         format!("menu {at:?}, cell {cell:?}, {labels:?}"),
     );
     let pixels = read(renderer, &target, output.fourcc())?;

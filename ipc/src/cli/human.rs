@@ -607,6 +607,9 @@ fn session(session: &SessionState) -> String {
     if !session.lock_held_by.is_empty() {
         write!(text, "\nAuto-lock held off by: {}", session.lock_held_by.join(", ")).unwrap();
     }
+    if !session.screen_off_held_by.is_empty() {
+        write!(text, "\nScreen-off held off by: {}", session.screen_off_held_by.join(", ")).unwrap();
+    }
     if let Some(ms) = session.last_activity_ms {
         write!(text, "\nLast input at: {ms} ms").unwrap();
     }

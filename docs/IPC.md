@@ -552,8 +552,10 @@ composed, "All monitors" in the picker) or, for screenshots, `{"region": Rect}`.
 on a shown surface of a lit output, or an `inhibit-idle` holder, keeps the session awake),
 `lock_held_by` (what holds the panel's idle auto-lock, `[idle] lock_after`, off: `"fullscreen"` for a
 fullscreen window covering its output, `"mpris"` for a playing media player; `[]` when nothing does
-or the panel is off; the lock action is never held) and
-`last_activity_ms` (when a person last used a keyboard, pointer or virtual device; `null` before
+or the panel is off; the lock action is never held), `screen_off_held_by` (the same names for what
+keeps the idle timer from switching the outputs off, `[idle] screen_off_after`, by the
+`screen_off_inhibit_*` keys; `[]` when nothing does, while the session is locked or the panel is off)
+and `last_activity_ms` (when a person last used a keyboard, pointer or virtual device; `null` before
 the first). There is no `idle` boolean: idleness depends on a timeout the client chooses, so a
 client derives it from `last_activity_ms` or binds ext-idle-notify. The IPC's input actions and the
 typist never move `last_activity_ms`, and a change of that field alone is published at most once a

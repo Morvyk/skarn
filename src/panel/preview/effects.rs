@@ -848,7 +848,8 @@ struct Probe<'a> {
     fronts: Vec<(&'a Frame, Point<i32, Logical>, f32)>,
     /// Areas drawn by something this check does not model.
     skip: Vec<Rectangle<i32, Physical>>,
-    /// The shadows drawn over the blur and what is beneath, behind the fills (the card's box, physical).
+    /// The surfaces' own shadows, drawn over the blur and what is beneath around each card (the
+    /// card's box, physical): none of a shadow is drawn under its card (`Prim::Shadow`'s hole).
     shadows: Vec<(Rectangle<i32, Physical>, ShadowStyle)>,
 }
 
@@ -889,10 +890,18 @@ impl Probe<'_> {
                 }
                 let mut colour = colour.unwrap_or_else(|| self.beneath.at(x, y));
                 for (card, style) in &self.shadows {
-                    // A black blurred box in the output's encoding, as the shadow element draws it.
+                    // A black blurred box in the output's encoding, as the shadow element draws it:
+                    // outside the card only (a surface's shadow has the card's box for a hole).
                     let f = output.scale as f32;
+                    let at = (x as f32 + 0.5, y as f32 + 0.5);
+                    let hole = [
+                        card.loc.x as f32,
+                        card.loc.y as f32,
+                        card.size.w as f32,
+                        card.size.h as f32,
+                    ];
                     let coverage = crate::render::shadow_coverage(
-                        (x as f32 + 0.5, y as f32 + 0.5),
+                        at,
                         [
                             card.loc.x as f32 + style.offset.0 as f32 * f,
                             card.loc.y as f32 + style.offset.1 as f32 * f,
@@ -901,7 +910,7 @@ impl Probe<'_> {
                         ],
                         style.radii.map(|r| r * f),
                         style.blur * f,
-                    );
+                    ) * crate::render::outside_hole(at, hole, style.radii[0] * f);
                     for value in &mut colour {
                         *value *= 1.0 - coverage * f32::from(style.color.a) / 255.0;
                     }
@@ -1324,7 +1333,7 @@ fn popup_real(
         blurred: vec![blurred],
         fronts: vec![(frame, card.loc, 1.0)],
         skip: Vec::new(),
-        // The card's shadow is in front of its backdrop, and over what is around it.
+        // The card's shadow is over what is around it, and not under the card.
         shadows: vec![(shape, ShadowStyle::POPUP)],
     };
     let found = probe.run(grown(shape, (24.0 * output.scale) as i32));

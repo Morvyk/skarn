@@ -656,6 +656,11 @@ pub struct SessionState {
     /// Empty when nothing does, and without the panel, whose lock it is. The lock action is
     /// never held.
     pub lock_held_by: Vec<String>,
+    /// What keeps the outputs from being switched off by the idle timer (`[idle]
+    /// screen_off_after`) now, besides `idle_inhibited`: the same names, by the
+    /// `screen_off_inhibit_*` keys. Empty when nothing does, while the session is locked, and
+    /// without the panel. `set-output-power` is never held.
+    pub screen_off_held_by: Vec<String>,
     /// The time (on the `time_ms` clock) of the last physical or virtual-device input, `None`
     /// before the first (contract A20, A36). IPC input and the typist never move it. A change of
     /// this field alone is published at most once a second. There is no boolean `idle`: idleness

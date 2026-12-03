@@ -291,9 +291,9 @@ impl SurfaceSpec {
     }
 
     /// The tooltip of a widget of `parent` at `anchor` (output-local) on `output` (02 §7.6): 5 px
-    /// above it (a bar item's lands 5 px above the bar), taking neither the pointer nor the
-    /// keyboard, without a shadow.
-    pub fn tooltip(output: &str, anchor: Rect, parent: ShellId) -> SurfaceSpec {
+    /// from it on its `edge` side (a bar item's lands 5 px from the bar, away from the output's
+    /// edge: [`Edge::away_from`]), taking neither the pointer nor the keyboard, without a shadow.
+    pub fn tooltip(output: &str, anchor: Rect, parent: ShellId, edge: Edge) -> SurfaceSpec {
         SurfaceSpec {
             input: false,
             parent: Some(parent),
@@ -303,7 +303,7 @@ impl SurfaceSpec {
                 output,
                 Place::Anchored {
                     anchor,
-                    edge: Edge::Above,
+                    edge,
                     gap: 5,
                     align: CrossAlign::Centre,
                 },
@@ -985,6 +985,13 @@ impl ShellHost {
         self.find(Band::Bar, output)
     }
 
+    /// Whether `id` is a bar.
+    pub fn bar_surface(&self, id: ShellId) -> bool {
+        self.surfaces
+            .get(&id)
+            .is_some_and(|surface| surface.spec.band == Band::Bar)
+    }
+
     /// The wallpaper surface of `output`, if it has one.
     pub fn wallpaper(&self, output: &str) -> Option<ShellId> {
         self.find(Band::Wallpaper, output)
@@ -1104,12 +1111,7 @@ impl ShellHost {
             return None;
         }
         let bounds = Rectangle::from_size(known.size);
-        Some(place::place(
-            &Place::BarStrip,
-            (known.size.w, self.bar_target_shape(output, theme).reserved()).into(),
-            bounds,
-            None,
-        ))
+        Some(self.bar_target_shape(output, theme).strip(bounds))
     }
 
     /// Lays `id` out if anything it is laid out from changed; false when it cannot be (its output
@@ -1165,12 +1167,15 @@ impl ShellHost {
             host: known.size,
             scale: known.scale,
         };
-        let asked = match spec.place {
-            Place::BarStrip => Size::from((known.size.w, shape.reserved())),
-            Place::Cover => known.size,
-            _ => source.size(id, &mut cx),
+        let mut placed = match spec.place {
+            // The bar's strip is its shape's: along the edge `[panel] position` names.
+            Place::BarStrip => shape.strip(bounds),
+            Place::Cover => place::place(&spec.place, known.size, bounds, bar),
+            _ => {
+                let asked = source.size(id, &mut cx);
+                place::place(&spec.place, asked, bounds, bar)
+            }
         };
-        let mut placed = place::place(&spec.place, asked, bounds, bar);
         // The bar's card inside its strip, and what shapes it: the shadow and the blurred
         // backdrop follow the theme, so a reload needs no other hook.
         let corner = if spec.band == Band::Bar && shape.floating {
@@ -1179,16 +1184,17 @@ impl ShellHost {
         } else {
             0.0
         };
+        let scale = known.scale;
         let mut frame = source.layout(id, placed.size, &mut cx);
         frame.size = placed.size;
         match spec.band {
             Band::Bar if shape.floating => {
-                float_backdrop(&mut frame, STRIP, theme.bar, theme.border, corner);
+                float_backdrop(&mut frame, STRIP, theme.bar, theme.border, corner, scale);
                 spec.shadow = Some(ShadowStyle::bar(corner));
                 spec.corner_radii = [corner; 4];
             }
             Band::Bar => {
-                backdrop(&mut frame, STRIP, theme.bar, Some(theme.border));
+                backdrop(&mut frame, STRIP, theme.bar, Some((theme.border, shape.edge)));
                 spec.shadow = None;
                 spec.corner_radii = [0.0; 4];
             }
@@ -1264,32 +1270,42 @@ impl ShellHost {
     }
 }
 
-/// Puts a fill of `color` over the whole frame behind everything in it, with a 1 px line of
-/// `edge` along its top: the bar's strip and its edge, the wallpaper's backdrop. The host draws
-/// them, so the drawn strip and the reserved one can never disagree (02 §8.2).
-fn backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Option<Rgba>) {
+/// Puts a fill of `color` over the whole frame behind everything in it, with a 1 px line along
+/// the side that faces the windows when `line` gives its colour and the output's edge the frame
+/// is along (the top of a bar along the bottom, the right of one along the left): the docked
+/// bar's strip and its edge, the wallpaper's backdrop. The host draws them, so the drawn strip
+/// and the reserved one can never disagree (02 §8.2).
+fn backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, line: Option<(Rgba, super::config::PanelPosition)>) {
+    use super::config::PanelPosition;
     let mut back = Frame::new(frame.size);
     let bounds = frame.bounds();
     back.fill((id, 0), bounds, color, [0.0; 4]);
-    if let Some(edge) = edge {
-        back.fill((id, 1), rect(0, 0, bounds.size.w, 1.min(bounds.size.h)), edge, [0.0; 4]);
+    if let Some((edge, along)) = line {
+        let (w, h) = (bounds.size.w, bounds.size.h);
+        let (thin_w, thin_h) = (1.min(w), 1.min(h));
+        let at = match along {
+            PanelPosition::Bottom => rect(0, 0, w, thin_h),
+            PanelPosition::Top => rect(0, h - thin_h, w, thin_h),
+            PanelPosition::Left => rect(w - thin_w, 0, thin_w, h),
+            PanelPosition::Right => rect(0, 0, thin_w, h),
+        };
+        back.fill((id, 1), at, edge, [0.0; 4]);
     }
     back.prims.append(&mut frame.prims);
     frame.prims = back.prims;
 }
 
-/// The floating bar's card: `edge` for a 1 px border, `color` inside it, both rounded by
-/// `radius` (the popups' card, `launcher`'s). The host draws them, as it does the docked strip.
-fn float_backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Rgba, radius: f32) {
+/// The floating bar's card: `color` rounded by `radius`, and on it a hairline of `edge` along
+/// its rim. The host draws them, as it does the docked strip.
+///
+/// The rim is the kit's ([`rimmed_card`](crate::ui::kit::widgets::rimmed_card)): one stroke on
+/// the card, a whole number of physical pixels wide at the output's `scale`, the same on every
+/// side, where two nested fills left a ring of uneven width on the bare desktop, a pale seam
+/// between the card and its shadow.
+fn float_backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Rgba, radius: f32, scale: f64) {
     let mut back = Frame::new(frame.size);
     let bounds = frame.bounds();
-    back.fill((id, 0), bounds, edge, [radius; 4]);
-    back.fill(
-        (id, 1),
-        crate::ui::kit::inset(bounds, 1),
-        color,
-        [(radius - 1.0).max(0.0); 4],
-    );
+    crate::ui::kit::widgets::rimmed_card(&mut back, id, bounds, color, edge, radius, scale);
     back.prims.append(&mut frame.prims);
     frame.prims = back.prims;
 }
@@ -1400,6 +1416,11 @@ impl Skarn {
         let generation = self.panel.theme.generation + 1;
         let theme = super::theme::PanelTheme::from_config(&self.config.decorations, &self.panel.config, generation);
         if theme.differs(&self.panel.theme) {
+            // The bar moved to another edge: what is open was placed beside the old one.
+            if theme.bar_edge != self.panel.theme.bar_edge {
+                self.panel.host.end_drag();
+                self.panel.host.dismiss_chains(None);
+            }
             self.panel.theme = theme;
             self.panel.host.invalidate_all();
         }

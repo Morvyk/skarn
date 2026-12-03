@@ -139,11 +139,17 @@ pub struct IdleConfig {
     #[serde(deserialize_with = "idle_seconds::screen_off_after")]
     pub screen_off_after: u32,
     /// Hold `lock_after` off while a window is fullscreen and covers its output (the explicit
-    /// lock action still locks at once). Does not hold `screen_off_after` off.
+    /// lock action still locks at once). `screen_off_after` has its own key.
     pub lock_inhibit_fullscreen: bool,
     /// Hold `lock_after` off while an MPRIS player on the session bus is playing (paused or
-    /// stopped ones do not). Does not hold `screen_off_after` off.
+    /// stopped ones do not). `screen_off_after` has its own key.
     pub lock_inhibit_mpris: bool,
+    /// Hold `screen_off_after` off while a window is fullscreen and covers its output and the
+    /// session is not locked (a film, a game played with a controller).
+    pub screen_off_inhibit_fullscreen: bool,
+    /// Hold `screen_off_after` off while an MPRIS player on the session bus is playing and the
+    /// session is not locked.
+    pub screen_off_inhibit_mpris: bool,
 }
 
 impl Default for IdleConfig {
@@ -155,6 +161,8 @@ impl Default for IdleConfig {
             screen_off_after: 600,
             lock_inhibit_fullscreen: true,
             lock_inhibit_mpris: true,
+            screen_off_inhibit_fullscreen: true,
+            screen_off_inhibit_mpris: true,
         }
     }
 }
@@ -166,13 +174,15 @@ impl IdleConfig {
     /// For `--check-config`.
     pub fn describe(&self) -> String {
         format!(
-            "wake_on_key={} wake_on_pointer={} lock_after={} screen_off_after={} lock_inhibit_fullscreen={} lock_inhibit_mpris={}",
+            "wake_on_key={} wake_on_pointer={} lock_after={} screen_off_after={} lock_inhibit_fullscreen={} lock_inhibit_mpris={} screen_off_inhibit_fullscreen={} screen_off_inhibit_mpris={}",
             self.wake_on_key,
             self.wake_on_pointer,
             self.lock_after,
             self.screen_off_after,
             self.lock_inhibit_fullscreen,
-            self.lock_inhibit_mpris
+            self.lock_inhibit_mpris,
+            self.screen_off_inhibit_fullscreen,
+            self.screen_off_inhibit_mpris
         )
     }
 

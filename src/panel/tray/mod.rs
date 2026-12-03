@@ -248,6 +248,7 @@ impl Tray {
                     tooltip: true,
                     ..HitOpts::default()
                 },
+                vertical: paint.vertical,
                 ..PanelButton::default()
             };
             button.level = Some(panel_button_anim(paint.anim, &ctx, id, &button, paint.now));

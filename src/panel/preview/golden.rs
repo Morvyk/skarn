@@ -11,6 +11,13 @@
 //! the fixture's (the fixture's apps have no installed icon and a machine with a theme draws
 //! them), so every icon primitive's rectangle is left out of the comparison.
 //!
+//! The preview draws with the user's `[decorations]` (so it shows the panel as it will look), and
+//! every colour of the panel is a `[decorations]` key: the goldens are those of the **default**
+//! `[decorations]`. With any other (colours picked in the settings, say) every scene would differ,
+//! so the comparison is skipped the same way, with one line that says so; an empty
+//! `XDG_CONFIG_HOME` compares them (`XDG_CONFIG_HOME=$(mktemp -d) skarn --ui-preview`). `--bless`
+//! refuses a `[decorations]` of the user's own rather than store its colours as the reference.
+//!
 //! `--bless` rewrites the PNGs and the manifest from this run; `--golden-dir <dir>` moves them.
 //!
 //! The effects scenes (`effects-*`, [`super::effects`], contract §10.4) are a second suite with its
@@ -35,7 +42,7 @@ use cosmic_text::Family;
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
 
 use crate::{
-    decor::{physical_rect, Decorations},
+    decor::{physical_rect, Decorations, DecorationsConfig},
     panel::config::PanelConfig,
     ui::{
         kit::{grow, widget_id, Frame, Prim},
@@ -194,7 +201,8 @@ enum Mode {
     Check,
     /// Write.
     Bless,
-    /// The goldens were made with other fonts: only the model and damage checks decide.
+    /// The goldens were made with other fonts or another `[decorations]`: only the model and
+    /// damage checks decide.
     Skip(String),
     /// The suite has no usable manifest, and nothing excuses it (the effects suite is never skipped).
     Stale(String),
@@ -262,9 +270,24 @@ pub(crate) fn begin(deco: &mut Decorations) -> Result<(), Box<dyn Error>> {
         cosmic_text: Some(cosmic_text_version()),
         fixture_version: FIXTURE_VERSION,
     };
+    // The goldens are of the default `[decorations]` (see the module documentation).
+    let themed = *deco.config() != DecorationsConfig::default();
     let mode = if options.bless {
+        if themed {
+            return Err(format!(
+                "--bless: the panel's goldens are those of the default [decorations], and {} has its own; \
+                 bless with an empty XDG_CONFIG_HOME",
+                crate::config::config_path().display()
+            )
+            .into());
+        }
         prepare_bless(&options)?;
         Mode::Bless
+    } else if themed {
+        Mode::Skip(format!(
+            "[decorations] in {} is not the default the goldens are made with; an empty XDG_CONFIG_HOME compares them",
+            crate::config::config_path().display()
+        ))
     } else {
         match fs::read_to_string(options.dir.join("manifest.json"))
             .ok()

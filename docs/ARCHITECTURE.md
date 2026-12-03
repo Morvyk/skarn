@@ -1954,7 +1954,7 @@ and `main` returns 0. A crash restores nothing.
 
 S2, the native panel, is done, and so is milestone EFX (window, layer and panel rules for opacity and
 blur, client-requested blur: `docs/EFFECTS.md`). Follow-ups they left: a vendored layer-shell arrange so a
-client bar can stack above the native panel, panel positions other than the bottom, smooth scrolling,
+client bar can stack above the native panel, smooth scrolling,
 compose and dead keys in the panel's text fields, a volume OSD, `first_weekday`, seccomp for the panel
 helper; for the effects, blur of popups of windows and layer surfaces, rules for titlebars and borders,
 and other rule effects than opacity and blur (workspace, size, position: the engine takes new fields).

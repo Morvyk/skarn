@@ -605,8 +605,9 @@ impl Skarn {
         if *id == PopupId::ControlCentre {
             crate::panel::control_centre::weather::register(self.decorations.images_mut());
         }
-        // Above its button; from a key (no button), above the component's button on that
-        // output's bar, else above the bar's middle.
+        // Beside its button, away from the output's edge the bar is along (above a bar along
+        // the bottom); from a key (no button), beside the component's button on that output's
+        // bar, else beside the bar's middle.
         let button = origin
             .filter(|(surface, _)| Some(*surface) == bar)
             .or_else(|| Some((bar?, components[owner].button_of(id)?)));
@@ -615,15 +616,17 @@ impl Skarn {
             .and_then(|(surface, widget)| host.widget_rect(surface, widget))
             .or_else(|| bar.and_then(|bar| host.rect(bar)));
         // The launcher is resized from its top and right edges: it keeps its left edge on its
-        // button's, so its bottom-left corner holds still while it grows.
+        // button's (its top edge, beside a bar along the left or the right), so the corner at
+        // its button holds still while it grows.
         let align = match id {
             PopupId::Launcher => CrossAlign::Start,
             _ => CrossAlign::Centre,
         };
+        let edge = Edge::away_from(self.panel.theme.bar_edge);
         let place = match anchor {
             Some(anchor) => Place::Anchored {
                 anchor,
-                edge: Edge::Above,
+                edge,
                 gap: 5,
                 align,
             },
@@ -632,7 +635,11 @@ impl Skarn {
         let mut spec = SurfaceSpec {
             keyboard: popup.keyboard(),
             shadow: Some(ShadowStyle::POPUP),
-            animation: Some(Transition::POPUP),
+            // It comes in from its button's side.
+            animation: Some(Transition {
+                slide: edge.slide_in(Transition::POPUP_SLIDE),
+                ..Transition::POPUP
+            }),
             kind: id.kind(),
             corner_radii: ShadowStyle::POPUP.radii,
             ..SurfaceSpec::new(Band::Popup, output, place)
@@ -723,16 +730,24 @@ impl Skarn {
             debug!(?owner, "a menu without a component to answer it is not opened");
             return;
         };
-        // No anchor given: above the bar widget it came from.
+        // No anchor given: beside the bar widget it came from. A bar widget's menu opens away
+        // from the output's edge the bar is along; one of a card in a popup (a given anchor)
+        // above it, with room, as before.
+        let from_bar = origin.is_some_and(|(surface, _)| self.panel.host.bar_surface(surface));
         let anchor = match origin {
             Some((surface, widget)) if anchor.is_empty() => {
                 self.panel.host.widget_rect(surface, widget).unwrap_or(anchor)
             }
             _ => anchor,
         };
+        let edge = if from_bar {
+            Edge::away_from(self.panel.theme.bar_edge)
+        } else {
+            Edge::Above
+        };
         let place = Place::Anchored {
             anchor,
-            edge: Edge::Above,
+            edge,
             gap: 5,
             align: CrossAlign::Centre,
         };
@@ -750,13 +765,23 @@ impl Skarn {
     ) {
         let now: Duration = self.clock.now().into();
         let parent = self.panel.ui.popup.as_ref().map(|open| open.id);
+        // A menu beside its anchor comes in from the anchor's side, as a popup does.
+        let slide = match &place {
+            Place::Anchored { edge, .. } => Some(edge.slide_in(Transition::POPUP_SLIDE)),
+            _ => None,
+        };
         let stack = MenuStack::open(&mut self.panel.host, model, place, output, parent, now);
         let ui = &mut self.panel.ui;
         let kind = owner.menu_kind();
         for level in stack.levels() {
             ui.surfaces.insert(level, UiSurface::Menu);
             // Its submenus take the kind of this level as they open.
-            self.panel.host.update(level, |spec| spec.kind = kind);
+            self.panel.host.update(level, |spec| {
+                spec.kind = kind;
+                if let (Some(slide), Some(animation)) = (slide, spec.animation.as_mut()) {
+                    animation.slide = slide;
+                }
+            });
         }
         ui.menus.push(OpenMenu {
             owner: component,

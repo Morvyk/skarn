@@ -6,7 +6,9 @@
 //! on the minute with the default `%H:%M`, so the bar asks for seconds only when the format shows
 //! them, and the tooltip (`%H:%M:%S`) asks for them only while it is open. An idle desktop
 //! therefore wakes once a minute for the clock and damages only its rectangle then. Its width is
-//! that of the format's widest output, so the bar never moves as it ticks.
+//! that of the format's widest output, so the bar never moves as it ticks. In a bar that is a
+//! column (along the left or the right edge) the text is stacked: its words one under the other,
+//! and a time too wide for the bar hours over minutes ([`bar::stacked`]).
 //!
 //! The date helpers the calendar and the control centre's clock card use (CMP.11) are here too.
 
@@ -92,17 +94,26 @@ impl Component for Clock {
             .format_with_items(cx.config.clock_format.items())
             .to_string();
         let font = cx.theme.font(PanelText::Strong);
-        Some(BarItem::Fixed(bar::text_button_width(
-            measure,
-            &bar::digits_template(&sample),
-            font,
-        )))
+        let template = bar::digits_template(&sample);
+        if cx.theme.bar_vertical() {
+            // As long as its lines are tall; the widest output has the most lines.
+            let lines = bar::stacked(&template, font, bar::column_room(cx.theme.bar_height));
+            return Some(BarItem::Fixed(bar::stacked_length(lines.iter().map(|_| font))));
+        }
+        Some(BarItem::Fixed(bar::text_button_width(measure, &template, font)))
     }
 
     fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
         let text = format_time(&cx.now, &cx.config.clock_format);
-        let label = Label::new(&text, cx.theme.font(PanelText::Strong));
+        let font = cx.theme.font(PanelText::Strong);
         let open = cx.open == Some(CLOCK);
+        if paint.vertical {
+            let lines = bar::stacked(&text, font, bar::column_room(cx.theme.bar_height));
+            let labels: Vec<Label<'_>> = lines.iter().map(|line| Label::new(line, font)).collect();
+            bar::button(paint, CLOCK, place.rect, &ButtonContent::Stack(&labels), open, true);
+            return;
+        }
+        let label = Label::new(&text, font);
         bar::button(paint, CLOCK, place.rect, &ButtonContent::Text(label), open, true);
     }
 

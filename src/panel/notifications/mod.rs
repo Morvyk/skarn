@@ -721,6 +721,11 @@ impl Component for Notifications {
         // zeros so the bell keeps its width while the count stays as long.
         let glyph = cx.theme.font(PanelText::Glyph).size.round() as i32;
         let caption = self.caption();
+        // In a column the count goes under the bell: as long as the two lines.
+        if cx.theme.bar_vertical() && !caption.is_empty() {
+            let fonts = [cx.theme.font(PanelText::Glyph), cx.theme.font(PanelText::Caption)];
+            return Some(BarItem::Fixed(super::bar::stacked_length(fonts)));
+        }
         let count = if caption.is_empty() {
             0
         } else {
@@ -753,6 +758,7 @@ impl Component for Notifications {
                 tooltip: true,
                 ..HitOpts::default()
             },
+            vertical: paint.vertical,
             ..PanelButton::default()
         };
         let ctx = Ctx {

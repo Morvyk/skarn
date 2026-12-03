@@ -281,7 +281,7 @@ impl ShellScene<'_> {
             animating |= bar_motion.2;
             (bar_motion.0, bar_motion.1)
         } else {
-            (0.0, 1.0)
+            ((0.0, 0.0), 1.0)
         };
         let thumbs = Thumbs {
             source,
@@ -292,7 +292,7 @@ impl ShellScene<'_> {
             origin: rect.loc,
             offset: step.map_or(Point::default(), |step| {
                 Point::from((f64::from(step.offset.0), f64::from(step.offset.1)))
-            }) + Point::from((0.0, f64::from(slide))),
+            }) + Point::from((f64::from(slide.0), f64::from(slide.1))),
             // The open transition's factor times the rule's: the whole card, its shadow and its
             // text fade together (§3.3).
             opacity: step.map_or(1.0, |step| step.opacity) * rule * shown,
@@ -306,7 +306,8 @@ impl ShellScene<'_> {
         let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style, card_radius));
         let mut elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
         if let (Some(blur), Some(fx)) = (blur, surface.fx.as_ref().filter(|fx| fx.blurred())) {
-            let card = physical_rect(rect.loc + Point::from((0, slide.round() as i32)), laid.frame.bounds(), scale);
+            let slid = Point::from((slide.0.round() as i32, slide.1.round() as i32));
+            let card = physical_rect(rect.loc + slid, laid.frame.bounds(), scale);
             let alpha = step.map_or(1.0, |step| step.opacity) * shown;
             let backdrop = backdrop_request(&surface.backdrop, fx, card, surface.spec.corner_radii, alpha, blur);
             if let Some(backdrop) = backdrop {
