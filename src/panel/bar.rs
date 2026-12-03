@@ -402,9 +402,10 @@ pub(super) fn button(
 
 /// The launcher button's widget.
 pub const LAUNCHER: WidgetId = widget_id("bar/launcher");
-/// Its glyph: the Nerd Font's Arch logo (`nf-md-arch`), as the port's; the icon theme's
-/// `start-here` is a later refinement (UX §2.1).
-const LAUNCHER_GLYPH: &str = "\u{f08c7}";
+/// Its glyph: the Nerd Font's grid of applications (`nf-md-apps`), which says "applications" on
+/// any distribution (the port's was the Arch logo); the icon theme's `start-here` is a later
+/// refinement (UX §2.1).
+const LAUNCHER_GLYPH: &str = "\u{f003b}";
 
 /// The launcher's button (UX §2.1): leftmost, 46 wide; a click toggles the launcher above it. It
 /// has no tooltip.

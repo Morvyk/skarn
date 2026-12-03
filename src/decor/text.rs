@@ -1469,7 +1469,7 @@ mod tests {
         // in the families a machine may resolve them to: the ink of a glyph wider or taller than
         // its advance and line box must not be cut at the image's edge.
         let mut r = renderer().lock().unwrap();
-        let glyphs = "\u{f08c7} \u{f0f3} \u{f057e} \u{f0581} \u{f075f} \u{f04ad} \u{f1064} \u{f0425} \
+        let glyphs = "\u{f003b} \u{f08c7} \u{f0f3} \u{f057e} \u{f0581} \u{f075f} \u{f04ad} \u{f1064} \u{f0425} \
                       \u{f0709} \u{f0e08} \u{f303} \u{f1f6} \u{f110} \u{f062e} \u{f0a7a} \u{f0349}";
         let families = [
             None,
