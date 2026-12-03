@@ -621,14 +621,26 @@ fn merge(into: &mut toml::Table, from: toml::Table) {
     }
 }
 
-/// The directory of the build's binaries: the test executable lives in `<profile>/deps/`.
+/// The directory of the build's binaries, found from where the test executable is
+/// ([`profile_dir_of`]).
 pub fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("cannot find the test executable");
     let dir = exe.parent().expect("the test executable has no directory");
+    profile_dir_of(dir)
+}
+
+/// The profile directory for a test executable in `dir`. Cargo has put test executables in
+/// `<profile>/deps/`, and since its build-directory layout in
+/// `<profile>/build/<package>/<hash>/out/`; the binaries are in `<profile>/` either way.
+fn profile_dir_of(dir: &Path) -> PathBuf {
     if dir.file_name() == Some(OsStr::new("deps")) {
-        dir.parent().unwrap().to_owned()
-    } else {
-        dir.to_owned()
+        return dir.parent().unwrap().to_owned();
+    }
+    // `out` under a hash under a package under `build`: four levels below the profile.
+    let build = dir.ancestors().nth(3).filter(|_| dir.file_name() == Some(OsStr::new("out")));
+    match build.filter(|build| build.file_name() == Some(OsStr::new("build"))).and_then(Path::parent) {
+        Some(profile) => profile.to_owned(),
+        None => dir.to_owned(),
     }
 }
 
@@ -1854,6 +1866,17 @@ pub fn json_lines(text: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_profile_directory_is_found_from_either_layout_of_cargo() {
+        let profile = Path::new("/t/debug");
+        assert_eq!(profile_dir_of(Path::new("/t/debug/deps")), profile);
+        assert_eq!(profile_dir_of(Path::new("/t/debug/build/skarn-e2e/ac300dd86e7f3c7a/out")), profile);
+        // Anything else is taken as it is (a binary run from where it was copied to).
+        assert_eq!(profile_dir_of(Path::new("/opt/skarn/bin")), Path::new("/opt/skarn/bin"));
+        assert_eq!(profile_dir_of(Path::new("/t/debug/other/a/b/out")), Path::new("/t/debug/other/a/b/out"));
+        assert_eq!(profile_dir_of(Path::new("/out")), Path::new("/out"));
+    }
 
     fn builder() -> SessionBuilder {
         SessionBuilder::new()
