@@ -1,4 +1,6 @@
 # Skarn, built from the latest commit on GitHub (`makepkg -si` in this directory).
+# That is the default branch; `SKARN_BRANCH=<branch> makepkg -si` builds another one, to try a
+# branch before it is merged.
 #
 # The dependencies come from the binaries, not from guesses: the shared libraries in each
 # program's DT_NEEDED (readelf -d) and the ones it dlopens (Vulkan through ash, libwayland-client
@@ -65,7 +67,7 @@ makedepends=(
   'git'
 )
 
-source=("skarn::git+${url}.git")
+source=("skarn::git+${url}.git${SKARN_BRANCH:+#branch=${SKARN_BRANCH}}")
 sha256sums=('SKIP')
 
 pkgver() {
