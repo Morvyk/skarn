@@ -485,6 +485,8 @@ pub struct Skarn {
     pub lid: crate::lid::Lid,
     /// The outputs that show another output ([`crate::mirror`]).
     pub mirror: crate::mirror::MirrorState,
+    /// The outputs that are shown magnified ([`crate::zoom`]).
+    pub zoom: crate::zoom::ZoomState,
     /// wlr-output-management: the monitors as kanshi and its like see and arrange them.
     pub output_management: crate::output_management::OutputManagementState,
     /// The XDG autostart entries still to run (see [`crate::autostart`]).
@@ -756,6 +758,7 @@ impl Skarn {
             night_light: crate::night_light::NightLight::default(),
             lid: crate::lid::Lid::default(),
             mirror: crate::mirror::MirrorState::default(),
+            zoom: crate::zoom::ZoomState::default(),
             output_management,
             autostart: crate::autostart::Autostart::default(),
         })

@@ -701,6 +701,13 @@ vrr = "auto"
 # More you may want (none is bound by default):
 # "Super+WheelDown" = { focus-workspace = "r+1" }
 # "Super+WheelUp" = { focus-workspace = "r-1" }
+# Zoom: the display shows the output larger, and the shown part follows the pointer.
+# "+25" is a quarter larger than now, "-25" undoes exactly that, "200" is twice as
+# large as it is, "100" as it is (at most "3200"). Screenshots and recordings are
+# of the output as it is.
+# "Super+Ctrl+WheelUp" = { zoom = "+25" }
+# "Super+Ctrl+WheelDown" = { zoom = "-25" }
+# "Super+Ctrl+0" = { zoom = "100" }
 # "Swipe4Up" = "toggle-fullscreen"
 # "Super+Return" = { spawn = "${TERMINAL:-kitty}" }
 # "Super+Q" = "close-window"

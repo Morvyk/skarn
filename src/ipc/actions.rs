@@ -463,6 +463,7 @@ impl Skarn {
                 ActionStart::Done(self.inhibit_idle_action(*state, reason.as_deref(), origin))
             }
             Action::NightLight { state } => ActionStart::Done(self.night_light_action(*state)),
+            Action::Zoom { change, output } => ActionStart::Done(self.zoom_action(*change, output.as_deref())),
             Action::SwitchKeyboardLayout { layout } => ActionStart::Done(self.switch_keyboard_layout(layout)),
             Action::ToggleShortcutsInhibit {} => match self.toggle_shortcuts_inhibit() {
                 Some(toggled) => {

@@ -984,6 +984,7 @@ fn changed_fields_names_every_field() {
             ..VrrInfo::default()
         },
         brightness: 0.75,
+        zoom: 2.0,
         hdr: HdrInfo {
             capable: true,
             ..HdrInfo::default()

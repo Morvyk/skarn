@@ -72,6 +72,7 @@ mod window;
 mod workspace;
 mod x11_helper;
 mod xwayland;
+mod zoom;
 
 use std::{
     io::{self, Write},

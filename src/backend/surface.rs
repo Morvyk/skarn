@@ -784,6 +784,8 @@ struct RenderContext<'a> {
     cursor_plane_max: Option<(u32, u32)>,
     /// Another output mirrors this one: what it shows is kept as a picture.
     mirrored: bool,
+    /// The output is shown magnified ([`crate::zoom`]).
+    zoom: Option<crate::zoom::Zoom>,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -1037,7 +1039,11 @@ fn render_frame(
     // The final display resolve: the output's brightness, and the night light unless this frame
     // shows real HDR content that is to stay exact. With one, nothing is scanned out directly.
     let presentation = surface.color.presentation(content.hdr_content);
-    let resolved = !presentation.is_identity();
+    // The part of the composed scene a zoomed output shows, in the scene's pixels.
+    let view = context
+        .zoom
+        .map(|zoom| crate::zoom::view(output.current_transform().transform_size(mode_size), zoom.factor, zoom.focus));
+    let resolved = !presentation.is_identity() || view.is_some();
     let flags = frame_flags(surface.disable_direct_scanout || resolved, surface.extra_frame_flags, color_state.is_hdr());
     stages.elements = started.elapsed();
     let blur_started = std::time::Instant::now();
@@ -1080,7 +1086,7 @@ fn render_frame(
         surface.sink.render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?
     } else {
         let (resolved, states) = super::brightness::compose(
-            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation,
+            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation, view,
         )?;
         let mut frame = surface.sink.render_frame(renderer, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
         // Feedback still belongs to the original surfaces, all composited in the scene.
@@ -1101,7 +1107,11 @@ fn render_frame(
             color_state,
             &elements,
             clear_color,
-            &content,
+            mirror::Told {
+                hdr_content: content.hdr_content,
+                lock: content.lock,
+                view,
+            },
         ) {
             Ok(changed) => {
                 picture_changed = changed;
@@ -1516,6 +1526,7 @@ impl Skarn {
         let cursor_frame = self.backend.cursor.icon(cursor_icon, cursor_scale, now.into());
         let cursor_animation = self.backend.cursor.next_frame_delay(cursor_icon, cursor_scale, now.into());
         let mirrored = self.is_mirrored(&output.name());
+        let zoom = self.zoom_for_frame(&output);
 
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
@@ -1553,6 +1564,7 @@ impl Skarn {
             snap: &mut self.snap,
             cursor_plane_max,
             mirrored,
+            zoom,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);

@@ -232,6 +232,7 @@ from the version. Skarn reports, in this order:
 | `x11-icons` | besides `icons`, the X11 helper is connected to XWayland, so X11 windows' `_NET_WM_ICON` pixels are read |
 | `software-brightness` | final linear-light display dimming through `[outputs] brightness` and `configure-output brightness`; captures remain undimmed |
 | `night-light` | always: the `night-light` action over `[night_light]`, a warmer display after dark; captures are never tinted, and real HDR content is left exact unless `[night_light] hdr` is true |
+| `zoom` | always: the `zoom` action magnifies an output on the display, the shown part following the pointer; captures are of the output as it is, and no colour is converted |
 | `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
 | `configure-output` | the backend applies `configure-output`, including headless connectors |
 | `clipboard-history` | the panel is on and `[panel.clipboard] enable` is true: the [clipboard history](#clipboard-history) exists (`clipboard-set` works without it) |
@@ -471,6 +472,7 @@ How workspaces behave is `docs/WORKSPACES.md`.
 | `vrr` | object | `{supported, mode: "off" \| "on" \| "auto", active}` |
 | `hdr` | object | `{capable, mode: "off" \| "on" \| "auto", active, sdr_white (cd/m²), sdr_transfer: "gamma22" \| "srgb", sdr_saturation (0 to 2, 1 is exact; SDR content in HDR mode only)}`; `active` is whether it is in HDR (PQ) mode now |
 | `brightness` | number | final software brightness, 0.05–1.0 (default 1.0); distinct from hardware brightness and HDR SDR white |
+| `zoom` | number | how many times as large the display shows it (the `zoom` action), 1.0–32.0; 1.0 is as it is |
 | `work_area` | Rect | `logical` minus the exclusive zones of layer surfaces and, with the native panel on, its bar's strip: `height` for a docked bar, `height + margin` for a floating one (the default) |
 | `active_workspace` | string \| null | the numbered workspace it shows |
 | `special_workspace` | string \| null | the special workspace shown over it |
@@ -737,6 +739,7 @@ What these do in detail, and their errors (`no-outputs`, `no-such-output`, `no-s
 | `toggle-hdr` | **`output`**: a connector name, or `"*"` for the output **under the pointer** | output | switches HDR on or off until the next reload. Other output references are `unsupported` (`data.feature = "output-references"`) | `{}` |
 | `inhibit-idle` | **`state`** = toggle, *`reason`* | output | holds or releases an idle inhibitor: one per IPC connection, released when it closes; bindings share one (a caffeine toggle), and a binding fired by an IPC `key` holds the connection's | `{}` |
 | `night-light` | **`state`** = toggle | output | turns the night light (`[night_light]`) on or off whatever its schedule says. The schedule takes over again once it says the same: a night light switched off in the evening is back the next one, one switched on in the afternoon follows the schedule from nightfall. With `enabled = false` there is no schedule and the action alone decides. Captures never show the night light | `{}` |
+| `zoom` | **`change`**: `"+N"` / `"-N"` (1…100) or `"N"` (100…3200), percent; *`output`*: a connector name, default the output under the pointer | output | magnifies what the display shows of an output: `"+25"` shows everything a quarter larger than now, `"-25"` undoes exactly that, `"200"` is twice as large as it is and `"100"` as it is (at most 32 times). The shown part follows the pointer, which is on the screen where it is on the output. Nothing but the display changes: layout, focus and clients are as before, captures are of the output as it is, an output that mirrors it shows the magnified part, and a finger on a zoomed touchscreen touches what is shown under it. An unknown output is `no-such-output` | `{output}` |
 | `switch-keyboard-layout` | **`layout`** | window | sets the active layout; an unknown name or index is `invalid-params` | `{layout}` |
 | `toggle-shortcuts-inhibit` | – | window | takes the keyboard back from an application that inhibits shortcuts, or gives it back; nothing focused is `no-focused-window` | `{}` |
 
@@ -1094,7 +1097,7 @@ runs with that connection's classes.
 | `read` | `version` and every query but `cursor` (`window-icon` and `config-get` included), `subscribe` to every topic but `cursor`, `pick-window` | the exposure ext-foreign-toplevel-list already gives regular clients |
 | `cursor` | `cursor`, the `cursor` topic | where the user is looking, continuously |
 | `window` | the window (`set-window-opacity` and `set-window-blur` included), workspace and keyboard-layout actions, `toggle-shortcuts-inhibit`, `emit-event` | rearranging the desktop |
-| `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle`, `brightness`, `night-light` | modesets, dark screens, keeping the session awake, the picture's brightness and warmth |
+| `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle`, `brightness`, `night-light`, `zoom` | modesets, dark screens, keeping the session awake, the picture's brightness, warmth and magnification |
 | `input` | `pointer-move`, `pointer-move-relative`, `pointer-button`, `pointer-scroll`, `key`, `send-keys`, `type`, `release-input` | driving other applications |
 | `capture` | `screenshot` (method and action), `pick-color`, `stop-sharing`, `stop-capture`, `set-window-no-screencast` | other applications' pixels (lifting a window's "no screen cast" uncovers them) |
 | `binds` | `register-bind`, `unregister-bind` | observing chords |

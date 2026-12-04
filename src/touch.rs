@@ -167,7 +167,13 @@ impl Skarn {
             AbsoluteKind::Touchscreen => output.current_transform(),
             AbsoluteKind::Tablet => Transform::Normal,
         };
-        Some(lay_over(at, transform, geometry))
+        let location = lay_over(at, transform, geometry);
+        Some(match kind {
+            // A finger touches what the screen shows under it, which on a zoomed output is not
+            // what lies there. A pen moves the pointer, and the zoom follows the pointer.
+            AbsoluteKind::Touchscreen => self.zoom_unmap(&output, location),
+            AbsoluteKind::Tablet => location,
+        })
     }
 
     pub(crate) fn on_touch_down<B: InputBackend>(&mut self, event: B::TouchDownEvent) {

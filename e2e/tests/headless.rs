@@ -501,6 +501,57 @@ scenario! {
     }
 }
 
+scenario! {
+    /// HL-6e: zoom in a running session: the `zoom` action magnifies what the display shows of
+    /// the output (the readback), the IPC says by how much, and a capture is of the output as it
+    /// is. At 100 % the display shows what it showed.
+    fn hl6e_zoom_magnifies_the_display_and_no_capture() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let _window = s.solid_window("zoomed", [0, 200, 255]);
+        s.wait_window(|w| w.app_id == "zoomed" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let before = s.readback("HEADLESS-1", None);
+        let capture = |name: &str| probes::capture_output(&s, "HEADLESS-1", &s.dirs().path().join(name));
+        let captured = capture("before.png");
+
+        let reply = s.ipc().action(json!({ "zoom": "400" })).expect("zoom failed");
+        assert_eq!(reply["output"], "HEADLESS-1", "{reply}");
+        assert_eq!(output(&s.ipc().outputs(), "HEADLESS-1").zoom, 4.0);
+        s.wait_idle();
+        // The pointer is in the top-left corner: the display shows that sixteenth of the output,
+        // four times as large. Away from edges every pixel is the one it magnifies.
+        let zoomed = s.readback("HEADLESS-1", None);
+        assert_ne!(zoomed, before, "the display shows the output as before");
+        let (mut same, mut all) = (0u32, 0u32);
+        for y in (400..2160).step_by(40) {
+            for x in (400..3840).step_by(40) {
+                all += 1;
+                same += u32::from(zoomed.pixel(x, y).near(before.pixel(x / 4, y / 4), 1));
+            }
+        }
+        assert!(same * 100 >= all * 98, "{same} of {all} sampled pixels are the magnified output's");
+        // A capture is of the output as it is.
+        let during = capture("during.png");
+        let differences = during.differences(&captured, 1, |_, _| false);
+        assert!(differences.is_empty(), "{} pixels of the capture changed with the zoom", differences.len());
+
+        // A step out of a step in is where it was; 100 % is the output as it was.
+        s.ipc().action(json!({ "zoom": "+25" })).expect("zoom failed");
+        assert_eq!(output(&s.ipc().outputs(), "HEADLESS-1").zoom, 5.0);
+        s.ipc().action(json!({ "zoom": { "change": "-25", "output": "HEADLESS-1" } })).expect("zoom failed");
+        assert_eq!(output(&s.ipc().outputs(), "HEADLESS-1").zoom, 4.0);
+        s.ipc().action(json!({ "zoom": "100" })).expect("zoom failed");
+        assert_eq!(output(&s.ipc().outputs(), "HEADLESS-1").zoom, 1.0);
+        s.wait_idle();
+        assert_eq!(s.readback("HEADLESS-1", None), before, "at 100 % the display shows what it showed");
+        let err = s.ipc().action(json!({ "zoom": { "change": "200", "output": "DP-9" } })).unwrap_err();
+        assert_eq!(err.code(), Some(skarn_ipc::ErrorCode::NoSuchOutput), "{err:?}");
+        Ok(())
+    }
+}
+
 /// A readback of `rect` of `output` with the encoding Skarn reports for it.
 fn readback_encoded(s: &Session, output: &str, rect: Option<LogicalRect>) -> (String, Image) {
     let path = s.dirs().path().join(format!("hdr-{}.png", std::process::id()));

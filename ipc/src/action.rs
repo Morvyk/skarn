@@ -559,6 +559,51 @@ impl FromStr for VolumeChange {
     }
 }
 
+/// A change of an output's zoom for `zoom`, in percent: `"+25"` shows everything a quarter larger
+/// than it is shown now and `"-25"` undoes exactly that (steps of 1…100); `"200"` shows it twice
+/// as large as it is, and `"100"` as it is (100…3200). Always a string, so a bare `25` cannot be
+/// mistaken for a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZoomChange {
+    In(u16),
+    Out(u16),
+    Set(u16),
+}
+
+impl ZoomChange {
+    /// The most `Set` holds: 32 times.
+    pub const MAX: u16 = 3200;
+}
+
+impl fmt::Display for ZoomChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ZoomChange::In(n) => write!(f, "+{n}"),
+            ZoomChange::Out(n) => write!(f, "-{n}"),
+            ZoomChange::Set(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for ZoomChange {
+    type Err = String;
+    fn from_str(s: &str) -> Result<ZoomChange, String> {
+        let bad = || format!("bad zoom change `{s}`: expected \"+N\" or \"-N\" (1…100) or \"N\" (100…3200)");
+        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let n: u16 = digits.parse().map_err(|_| bad())?;
+        match s.as_bytes()[0] {
+            b'+' if (1..=100).contains(&n) => Ok(ZoomChange::In(n)),
+            b'-' if (1..=100).contains(&n) => Ok(ZoomChange::Out(n)),
+            b'+' | b'-' => Err(bad()),
+            _ if (100..=ZoomChange::MAX).contains(&n) => Ok(ZoomChange::Set(n)),
+            _ => Err(bad()),
+        }
+    }
+}
+
 /// A keyboard layout: `"next"`, `"prev"`, an index, or a layout name (short `"se"` or full
 /// `"Swedish"`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -871,6 +916,14 @@ impl Serialize for OutputRef {
 }
 
 string_serde!(VolumeChange, "a volume change: \"+N\", \"-N\" or \"N\"");
+
+string_serde!(ZoomChange, "a zoom change: \"+N\", \"-N\" or \"N\"");
+
+impl Serialize for ZoomChange {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 impl Serialize for VolumeChange {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1413,6 +1466,13 @@ pub enum Action {
         #[serde(default)]
         state: Toggle,
     },
+    /// Magnify an output, or show it as it is again: what the display shows is larger, and the
+    /// part shown follows the pointer. The output the pointer is on unless one is named.
+    Zoom {
+        change: ZoomChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<OutputName>,
+    },
 }
 
 fn kill() -> Signal {
@@ -1502,6 +1562,7 @@ impl Action {
         "brightness",
         "snap-window",
         "night-light",
+        "zoom",
     ];
 
     /// The only alias: the American spelling of `centre-window`.
@@ -1594,6 +1655,7 @@ impl Action {
             Action::Brightness { .. } => "brightness",
             Action::SnapWindow { .. } => "snap-window",
             Action::NightLight { .. } => "night-light",
+            Action::Zoom { .. } => "zoom",
         }
     }
 
@@ -1636,6 +1698,7 @@ impl Action {
             "toggle-mute" => "target",
             "media" => "command",
             "brightness" => "change",
+            "zoom" => "change",
             "snap-window" => "target",
             _ => return None,
         })
@@ -1694,7 +1757,8 @@ impl Action {
             | Action::ToggleHdr { .. }
             | Action::InhibitIdle { .. }
             | Action::Brightness { .. }
-            | Action::NightLight { .. } => Class::Output,
+            | Action::NightLight { .. }
+            | Action::Zoom { .. } => Class::Output,
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }
@@ -2073,6 +2137,23 @@ mod tests {
         }
         // Always a string: a bare number could be read as either a step or a level.
         assert!(serde_json::from_str::<VolumeChange>("5").is_err());
+
+        for (text, change) in [
+            ("+25", ZoomChange::In(25)),
+            ("-100", ZoomChange::Out(100)),
+            ("100", ZoomChange::Set(100)),
+            ("3200", ZoomChange::Set(3200)),
+        ] {
+            assert_eq!(text.parse::<ZoomChange>().unwrap(), change, "{text}");
+            assert_eq!(change.to_string(), text);
+            assert_eq!(serde_json::to_string(&change).unwrap(), format!("\"{text}\""));
+        }
+        for bad in [
+            "", "+", "-", "+0", "-0", "+101", "-101", "99", "0", "3201", "70000", "200%", "2x", " 200", "two",
+        ] {
+            assert!(bad.parse::<ZoomChange>().is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<ZoomChange>("200").is_err());
 
         assert_eq!(PanelPopupName::ALL.len(), 10);
         assert_eq!(

@@ -182,7 +182,7 @@ fields!(Window; id, created_seq, title, app_id, initial_title, initial_app_id, p
 fields!(Workspace; id, number, name, label, special, output, home_output, active, focused, urgent, persistent,
     windows, has_fullscreen, last_window);
 fields!(Output; name, description, make, model, serial, pnp_id, physical_size_mm, logical, scale, transform,
-    mode, modes, focused, power, vrr, hdr, brightness, work_area, active_workspace, special_workspace, workspaces,
+    mode, modes, focused, power, vrr, hdr, brightness, zoom, work_area, active_workspace, special_workspace, workspaces,
     overridden);
 fields!(Layer; id, namespace, output, layer, geometry, anchor, exclusive_zone, keyboard_interactivity, focused,
     pid, program, effects);

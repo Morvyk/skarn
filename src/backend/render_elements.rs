@@ -336,6 +336,8 @@ pub struct PhysicalTexture {
     opaque: bool,
     /// The texture's changes, in texture pixels, mapped into `rect` by its scale factor.
     damage: DamageSnapshot<i32, BufferCoords>,
+    /// The part of the texture that is drawn onto `rect`, in texture pixels; `None`: all of it.
+    part: Option<Rectangle<f64, BufferCoords>>,
 }
 
 impl PhysicalTexture {
@@ -356,7 +358,27 @@ impl PhysicalTexture {
             rect,
             opaque,
             damage: DamageSnapshot::empty(),
+            part: None,
         }
+    }
+
+    /// Only `part` of the texture (texture pixels) is drawn, onto the whole rectangle: a
+    /// magnified view of a composed scene ([`crate::zoom`]). A part that reaches outside the
+    /// texture is cut to it. The element's damage is the texture's inside the part; whoever
+    /// changes the part between two draws says so itself (a new part moves every pixel).
+    pub fn with_part(mut self, part: Rectangle<f64, BufferCoords>) -> Self {
+        let size = self.texture.size().to_f64();
+        let x0 = part.loc.x.clamp(0.0, size.w);
+        let y0 = part.loc.y.clamp(0.0, size.h);
+        let x1 = (part.loc.x + part.size.w).clamp(x0, size.w);
+        let y1 = (part.loc.y + part.size.h).clamp(y0, size.h);
+        self.part = (x1 > x0 && y1 > y0).then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()));
+        self
+    }
+
+    /// The part of the texture that is drawn: [`PhysicalTexture::with_part`]'s, else all of it.
+    fn drawn_part(&self) -> Rectangle<f64, BufferCoords> {
+        self.part.unwrap_or_else(|| Rectangle::from_size(self.texture.size().to_f64()))
     }
 
     /// The texture is an entire composed scene, drawn as the output's final display resolve.
@@ -385,7 +407,7 @@ impl Element for PhysicalTexture {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
-        Rectangle::from_size(self.texture.size().to_f64())
+        self.drawn_part()
     }
 
     fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
@@ -397,17 +419,20 @@ impl Element for PhysicalTexture {
         let Some(damage) = self.damage.damage_since(commit) else {
             return DamageSet::from_slice(&[whole]);
         };
-        let size = self.texture.size();
-        let fx = f64::from(self.rect.size.w) / f64::from(size.w.max(1));
-        let fy = f64::from(self.rect.size.h) / f64::from(size.h.max(1));
+        let part = self.drawn_part();
+        let fx = f64::from(self.rect.size.w) / part.size.w.max(1.0);
+        let fy = f64::from(self.rect.size.h) / part.size.h.max(1.0);
+        // A magnified texel is interpolated with its neighbours: a change reaches one texel
+        // further than itself on the screen.
+        let reach = if self.part.is_some() { 1.0 } else { 0.0 };
         damage
             .iter()
             .filter_map(|rect| {
                 // Outwards to whole pixels, so a scaled texture never loses the edge of a change.
-                let x0 = (f64::from(rect.loc.x) * fx).floor() as i32;
-                let y0 = (f64::from(rect.loc.y) * fy).floor() as i32;
-                let x1 = (f64::from(rect.loc.x + rect.size.w) * fx).ceil() as i32;
-                let y1 = (f64::from(rect.loc.y + rect.size.h) * fy).ceil() as i32;
+                let x0 = ((f64::from(rect.loc.x) - reach - part.loc.x) * fx).floor() as i32;
+                let y0 = ((f64::from(rect.loc.y) - reach - part.loc.y) * fy).floor() as i32;
+                let x1 = ((f64::from(rect.loc.x + rect.size.w) + reach - part.loc.x) * fx).ceil() as i32;
+                let y1 = ((f64::from(rect.loc.y + rect.size.h) + reach - part.loc.y) * fy).ceil() as i32;
                 Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()).intersection(whole)
             })
             .collect()

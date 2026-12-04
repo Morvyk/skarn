@@ -54,6 +54,19 @@ pub(super) struct Picture {
     hdr_content: bool,
     /// The lock the frame it holds shows ([`OutputContent::lock`]).
     lock: Option<(u64, bool)>,
+    /// The part of it the output shows, when it is zoomed ([`crate::zoom::view`]).
+    view: Option<Rectangle<f64, Physical>>,
+}
+
+/// What a frame says of itself, which goes with the picture of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Told {
+    /// Whether it shows real HDR content.
+    pub(super) hdr_content: bool,
+    /// The lock it shows ([`OutputContent::lock`]).
+    pub(super) lock: Option<(u64, bool)>,
+    /// The part of it the output shows, when it is zoomed ([`crate::zoom::view`]).
+    pub(super) view: Option<Rectangle<f64, Physical>>,
 }
 
 /// A [`Picture`] as a mirror draws it.
@@ -66,6 +79,8 @@ pub(super) struct Shown {
     description: ImageDescription,
     hdr_content: bool,
     pub(super) lock: Option<(u64, bool)>,
+    /// The part of it to show: what the output it is of shows of it.
+    view: Option<Rectangle<f64, Physical>>,
 }
 
 /// The format of a picture drawn in `color`: what an SDR framebuffer holds fits in 8 bits, a PQ
@@ -81,8 +96,8 @@ fn picture_format(renderer: &VulkanRenderer, color: &OutputColorState) -> Fourcc
 impl Picture {
     /// Brings the picture in `slot` up to date with `elements` on `clear`, the list the output
     /// `output` shows in `color` (which the renderer is set to), making it first when there is
-    /// none for that size, scale and encoding. Returns whether it changed. A picture that
-    /// failed is dropped: the next frame makes it again.
+    /// none for that size, scale and encoding. `told` is what the frame says of itself. Returns
+    /// whether it changed. A picture that failed is dropped: the next frame makes it again.
     pub(super) fn update(
         slot: &mut Option<Picture>,
         renderer: &mut VulkanRenderer,
@@ -90,7 +105,7 @@ impl Picture {
         color: OutputColorState,
         elements: &[SkarnRenderElement],
         clear: Color32F,
-        content: &OutputContent,
+        told: Told,
     ) -> Result<bool, VulkanError> {
         let Some(mode) = output.current_mode() else {
             *slot = None;
@@ -117,6 +132,7 @@ impl Picture {
                 drawn: false,
                 hdr_content: false,
                 lock: None,
+                view: None,
             });
         }
         let picture = slot.as_mut().expect("the picture was just made");
@@ -138,9 +154,13 @@ impl Picture {
             }
         };
         // What the frame says of itself goes with the picture, drawn anew or not.
-        let told = (content.hdr_content, content.lock);
-        let mut changed = told != (picture.hdr_content, picture.lock);
-        (picture.hdr_content, picture.lock) = told;
+        let held = Told {
+            hdr_content: picture.hdr_content,
+            lock: picture.lock,
+            view: picture.view,
+        };
+        let mut changed = told != held;
+        (picture.hdr_content, picture.lock, picture.view) = (told.hdr_content, told.lock, told.view);
         if let Some(damage) = damage {
             // Upright, its origin at the top-left corner: the tracker's physical coordinates are
             // the texture's pixels.
@@ -165,6 +185,7 @@ impl Picture {
             description: self.color.description,
             hdr_content: self.hdr_content,
             lock: self.lock,
+            view: self.view,
         })
     }
 }
@@ -177,6 +198,8 @@ pub(super) struct Drawn {
     lock: Option<(u64, bool)>,
     /// Whether there was a picture to show.
     picture: bool,
+    /// The part of the picture that was shown.
+    view: Option<Rectangle<f64, Physical>>,
 }
 
 /// Draws the frame of the mirror `surface`: `shown` fitted into its screen over black, or black
@@ -203,6 +226,7 @@ pub(super) fn render_mirror_frame(
         presentation,
         lock,
         picture: shown.is_some(),
+        view: shown.as_ref().and_then(|shown| shown.view),
     };
     if surface.mirror_drawn != Some(drawn) {
         surface.sink.reset_buffers();
@@ -213,6 +237,14 @@ pub(super) fn render_mirror_frame(
         let texture = PhysicalTexture::new(shown.id, renderer.context_id(), shown.texture, rect, true)
             .with_damage(shown.damage)
             .with_presentation(presentation);
+        // What a zoomed output shows of its picture is what its mirror shows of it.
+        let texture = match shown.view {
+            Some(view) => texture.with_part(Rectangle::new(
+                (view.loc.x, view.loc.y).into(),
+                (view.size.w, view.size.h).into(),
+            )),
+            None => texture,
+        };
         elements.push(SkarnRenderElement::Physical(ColorManaged::new(texture, shown.description, &color_state)));
     }
     // Nothing of a mirror is scanned out directly: its one element is a picture to be converted.

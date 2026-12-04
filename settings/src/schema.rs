@@ -195,6 +195,7 @@ pub const ACTIONS: &[&str] = &[
     "brightness",
     "snap-window",
     "night-light",
+    "zoom",
 ];
 
 pub fn fields() -> &'static [Field] {

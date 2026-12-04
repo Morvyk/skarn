@@ -1,6 +1,9 @@
 //! An upright FP16 composition cache and a single final linear-light display resolve: the
 //! output's `brightness` and the night light's tint ([`super::hdr::Presentation`]).
 //! The original scene is untouched, so capture consumers never see either.
+//!
+//! The same composed scene is what a zoomed output shows a part of ([`crate::zoom`]): the part
+//! is drawn over the whole screen, with the resolve when there is one and as it is otherwise.
 
 use super::{
     hdr::Presentation,
@@ -30,6 +33,8 @@ pub(super) struct Scene {
     scale: f64,
     color: OutputColorState,
     presentation: Presentation,
+    /// The part of the scene the last frame showed ([`crate::zoom::view`]); `None`: all of it.
+    view: Option<Rectangle<f64, Physical>>,
     texture: VulkanTexture,
     tracker: OutputDamageTracker,
     damage: DamageBag<i32, Buffer>,
@@ -44,6 +49,7 @@ pub(super) fn compose(
     elements: &[SkarnRenderElement],
     clear: Color32F,
     presentation: Presentation,
+    view: Option<Rectangle<f64, Physical>>,
 ) -> Result<(SkarnRenderElement, RenderElementStates), RenderFailure> {
     let mode = output
         .current_mode()
@@ -63,6 +69,7 @@ pub(super) fn compose(
             scale,
             color,
             presentation,
+            view,
             texture,
             tracker: OutputDamageTracker::new(size, Scale::from(scale), Transform::Normal),
             damage: DamageBag::new(8),
@@ -97,8 +104,10 @@ pub(super) fn compose(
         );
         scene.drawn = true;
     }
-    if scene.presentation != presentation {
+    // A new resolve or a new part changes every pixel of the screen, whatever the scene did.
+    if scene.presentation != presentation || scene.view != view {
         scene.presentation = presentation;
+        scene.view = view;
         scene
             .damage
             .add([Rectangle::from_size((size.w, size.h).into())]);
@@ -115,6 +124,15 @@ pub(super) fn compose(
     )
     .with_damage(scene.damage.snapshot())
     .with_presentation(presentation);
+    // The scene is upright with its origin at the top-left corner: its physical pixels are the
+    // texture's.
+    let texture = match view {
+        Some(view) => texture.with_part(Rectangle::new(
+            (view.loc.x, view.loc.y).into(),
+            (view.size.w, view.size.h).into(),
+        )),
+        None => texture,
+    };
     Ok((
         SkarnRenderElement::Physical(ColorManaged::passthrough(texture, &color)),
         states,

@@ -336,6 +336,9 @@ pub struct Output {
     /// Software presentation multiplier; 1.0 leaves native scanout eligible.
     #[serde(default = "default_brightness")]
     pub brightness: f32,
+    /// How many times as large the display shows it (the `zoom` action); 1.0: as it is.
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
     /// The logical output minus the exclusive zones of layer surfaces.
     pub work_area: Rect,
     pub active_workspace: Option<WorkspaceId>,
@@ -366,6 +369,7 @@ impl Default for Output {
             vrr: Default::default(),
             hdr: Default::default(),
             brightness: 1.0,
+            zoom: 1.0,
             work_area: Default::default(),
             active_workspace: Default::default(),
             special_workspace: Default::default(),
@@ -376,6 +380,7 @@ impl Default for Output {
 }
 
 fn default_brightness() -> f32 { 1.0 }
+fn default_zoom() -> f64 { 1.0 }
 
 /// A display mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

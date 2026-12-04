@@ -1663,5 +1663,28 @@
         ]
       }
     ]
+  },
+  {
+    "name": "zoom",
+    "label": "Zoom",
+    "seed": {
+      "change": "+25"
+    },
+    "fields": [
+      {
+        "name": "change",
+        "kind": "string",
+        "optional": false,
+        "sample": "+25",
+        "choices": []
+      },
+      {
+        "name": "output",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      }
+    ]
   }
 ]

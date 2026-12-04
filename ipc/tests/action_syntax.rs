@@ -573,6 +573,22 @@ fn every_action_parses_in_its_three_forms() {
         &[r#"{"night-light":{"state":"on"}}"#],
     );
     add(forms(
+        Action::Zoom {
+            change: ZoomChange::In(25),
+            output: None,
+        },
+        &[r#"{ zoom = "+25" }"#, r#"{ zoom = { change = "+25" } }"#],
+        &[r#"{"zoom":"+25"}"#],
+    ));
+    forms(
+        Action::Zoom {
+            change: ZoomChange::Set(200),
+            output: Some("DP-1".into()),
+        },
+        &[r#"{ zoom = { change = "200", output = "DP-1" } }"#],
+        &[r#"{"zoom":{"change":"200","output":"DP-1"}}"#],
+    );
+    add(forms(
         Action::SwitchKeyboardLayout {
             layout: LayoutRef::Next,
         },
@@ -1179,9 +1195,8 @@ fn bindable_pointer_only_and_classes_are_exact() {
     let class_of = |name: &str| match name {
         "exit" | "vt" | "lock" => Class::Session,
         "reload-config" | "spawn" => Class::Exec,
-        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" | "night-light" => {
-            Class::Output
-        }
+        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" | "night-light"
+        | "zoom" => Class::Output,
         "screenshot" | "stop-sharing" | "stop-capture" | "set-window-no-screencast" => Class::Capture,
         name if ipc_only.contains(&name) => Class::Input,
         _ => Class::Window,

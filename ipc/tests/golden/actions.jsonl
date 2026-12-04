@@ -93,3 +93,5 @@
 {"snap-window":{"target":"top-right","id":"7"}}
 {"night-light":{"state":"toggle"}}
 {"night-light":{"state":"on"}}
+{"zoom":{"change":"+25"}}
+{"zoom":{"change":"200","output":"DP-1"}}
