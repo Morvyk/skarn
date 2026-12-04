@@ -85,7 +85,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     parts.push("VRR".into());
                 }
             }
-            None => parts.push("not connected".into()),
+            None => match live.and_then(|o| o.mirroring.as_ref()) {
+                Some(source) => parts.push(format!("mirrors {source}")),
+                None if live.is_some() => parts.push("disabled".into()),
+                None => parts.push("not connected".into()),
+            },
         }
         parts.join(" · ")
     };
@@ -97,6 +101,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         "mode",
         "scale",
         "transform",
+        "mirror",
         "hdr",
         "vrr",
         "tearing",
@@ -356,6 +361,56 @@ fn setting<'a>(
             .into()
         }
         "position" => return Vec::new(),
+        // Mirroring is one monitor's: there is no default for all of them.
+        "mirror" if selected == "*" => return Vec::new(),
+        "mirror" => {
+            // Off (the key is removed), and the other monitors that are connected. One that is
+            // named and is not among them stays in the list: it is what the file says.
+            let others = app
+                .live
+                .iter()
+                .flat_map(|s| s.outputs.outputs.iter())
+                .filter(|o| o.name != selected);
+            let mut choices = vec![Choice {
+                value: String::new(),
+                label: "Off".into(),
+            }];
+            choices.extend(others.map(|o| Choice {
+                    value: o.name.clone(),
+                    label: match o.current.as_ref() {
+                        Some(c) if !format!("{}{}", c.make, c.model).trim().is_empty() => {
+                            format!("{} ({} {})", o.name, c.make, c.model)
+                        }
+                        _ => o.name.clone(),
+                    },
+                }));
+            if !value.is_empty() && !choices.iter().any(|c| c.value == value) {
+                choices.push(Choice {
+                    value: value.clone(),
+                    label: format!("{value} (not connected)"),
+                });
+            }
+            if !value.is_empty() {
+                note = Some(match live.map(|o| o.mirroring.as_deref()) {
+                    Some(Some(source)) if source == value => format!("Shows what {value} shows"),
+                    Some(_) => format!("A screen of its own while {value} is off or mirrors"),
+                    None => "Applies once this monitor is connected".into(),
+                });
+            }
+            if choices.len() == 1 {
+                // No other monitor is known (or Skarn is not running): by name.
+                text_input("Off", &value)
+                    .on_input(edit)
+                    .id(format!("field-{}", field.id()))
+                    .width(COMPACT)
+                    .into()
+            } else {
+                let shown = choices.iter().find(|c| c.value == value).cloned();
+                pick_list(choices, shown, move |choice: Choice| edit(choice.value))
+                    .width(COMPACT)
+                    .into()
+            }
+        }
         "mode" => {
             let modes = live.map(|o| o.modes.as_slice()).unwrap_or(&[]);
             if modes.is_empty() {

@@ -41,6 +41,7 @@ mod ipc;
 mod layer;
 mod lock;
 mod lid;
+mod mirror;
 mod autostart;
 mod night_light;
 mod output_management;

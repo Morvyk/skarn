@@ -49,7 +49,7 @@
 {"id":46,"error":{"code":"wrong-workspace-kind","message":"special workspaces have no number"}}
 {"id":47,"error":{"code":"ocr-unavailable","message":"tesseract not found"}}
 {"id":44,"ok":{}}
-{"id":45,"ok":{"outputs":[{"name":"DP-1","current":null,"modes":[],"hdr_capable":null,"vrr_capable":null,"tearing_capable":null,"edid_max_luminance":null,"edid_min_luminance":null,"edid_max_fall":null,"configuration":{}}],"revision":"example-revision","config_reloads":4}}
+{"id":45,"ok":{"outputs":[{"name":"DP-1","current":null,"modes":[],"hdr_capable":null,"vrr_capable":null,"tearing_capable":null,"mirroring":null,"edid_max_luminance":null,"edid_min_luminance":null,"edid_max_fall":null,"configuration":{}}],"revision":"example-revision","config_reloads":4}}
 {"id":46,"ok":{"lease":1,"state":"previewing","remaining_ms":15000,"message":""}}
 {"id":47,"ok":{"lease":1,"state":"persisting","remaining_ms":5000,"message":""}}
 {"id":48,"ok":{"lease":1,"state":"reverted","remaining_ms":0,"message":"reverted by the editor"}}

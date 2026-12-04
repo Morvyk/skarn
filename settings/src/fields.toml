@@ -3071,6 +3071,15 @@ source = "src/config/mod.rs"
 default = "false"
 
 [[field]]
+path = ["outputs", "{output}", "mirror"]
+kind = "string"
+page = "Monitors"
+label = "Mirror"
+help = "Shows what another monitor shows, fitted into this one with black bars where the shapes differ, instead of being a screen of its own: it then has no workspaces, no panel and no windows. While the monitor it names is off or unplugged, this one is an ordinary screen again. Unset: no mirroring."
+sample = "\"DP-1\""
+source = "src/config/mod.rs"
+
+[[field]]
 path = ["outputs", "{output}", "brightness"]
 kind = "number"
 page = "Monitors"

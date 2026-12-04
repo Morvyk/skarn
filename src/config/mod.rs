@@ -619,6 +619,9 @@ output_config! {
     vrr: crate::backend::vrr::VrrMode = crate::backend::vrr::VrrMode::Off;
     /// Let a fullscreen window that asks for it tear (see [`crate::tearing`]). Off unless asked for.
     tearing: bool = false;
+    /// The output whose picture this one shows instead of being a screen of its own (see
+    /// [`crate::mirror`]).
+    mirror: Option<String> = None;
 }
 
 /// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's

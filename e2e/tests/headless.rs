@@ -421,6 +421,86 @@ scenario! {
     }
 }
 
+scenario! {
+    /// HL-6d: mirroring in a running session: `configure-output mirror` makes the second output
+    /// show what the first shows, fitted into its own shape over black. It is no output of the
+    /// session then (no `wl_output`, none of the IPC's), `output-settings` names what it shows,
+    /// it follows what the first shows, and clearing the key makes it a screen again.
+    fn hl6d_an_output_mirrors_another() -> Result<(), Skip> {
+        gate()?;
+        // 16:9 on 4:3: the picture is 1920x1080 in the middle, 180 rows of black above and below.
+        let s = SessionBuilder::new().output("HEADLESS-2", 1920, 1440, 60).start()?;
+        let offered = |s: &Session| {
+            probes::run(s, &["outputs"], PATIENCE)[0]["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mirroring = |s: &Session| {
+            let reply = s.ipc().request("output-settings", json!({})).expect("output-settings failed");
+            let entry = reply["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == "HEADLESS-2")
+                .cloned()
+                .expect("HEADLESS-2 is listed");
+            (entry["mirroring"].clone(), entry["current"].is_null())
+        };
+        assert_eq!(offered(&s), ["HEADLESS-1", "HEADLESS-2"]);
+        assert_eq!(mirroring(&s), (Value::Null, false));
+
+        s.ipc()
+            .action(json!({ "configure-output": { "output": "HEADLESS-2", "mirror": "HEADLESS-1" } }))
+            .expect("configure-output failed");
+        wait_until("HEADLESS-2 to mirror", PATIENCE, || (s.ipc().outputs().len() == 1).then_some(()));
+        assert_eq!(offered(&s), ["HEADLESS-1"]);
+        assert_eq!(mirroring(&s), (json!("HEADLESS-1"), true));
+
+        // The share of every eighth pixel of rows `from..to` of the mirror that is `colour`.
+        let share = |image: &Image, rows: std::ops::Range<u32>, colour: Rgb| {
+            let (mut all, mut same) = (0u32, 0u32);
+            for y in rows.step_by(8) {
+                for x in (0..image.width).step_by(8) {
+                    all += 1;
+                    same += u32::from(image.pixel(x, y).near(colour, 2));
+                }
+            }
+            f64::from(same) / f64::from(all)
+        };
+        let (magenta, black) = (Rgb(255, 0, 255), Rgb(0, 0, 0));
+        let window = s.solid_window_with("mirrored", [255, 0, 255], &["--fullscreen"]);
+        s.wait_window(|w| w.app_id == "mirrored" && w.fullscreen && w.output.as_deref() == Some("HEADLESS-1"));
+        let shown = wait_until("the mirror to show the window", PATIENCE, || {
+            s.wait_idle();
+            let image = s.readback("HEADLESS-2", None);
+            (share(&image, 180..1260, magenta) > 0.99).then_some(image)
+        });
+        assert_eq!((shown.width, shown.height), (1920, 1440));
+        assert_eq!(share(&shown, 0..180, black), 1.0, "black above the picture");
+        assert_eq!(share(&shown, 1260..1440, black), 1.0, "black below the picture");
+
+        // It follows what the first output shows.
+        drop(window);
+        s.ipc().wait_no_window(|w| w.app_id == "mirrored", PATIENCE);
+        wait_until("the mirror to show the window gone", PATIENCE, || {
+            s.wait_idle();
+            (share(&s.readback("HEADLESS-2", None), 180..1260, magenta) == 0.0).then_some(())
+        });
+
+        // A screen again.
+        s.ipc()
+            .action(json!({ "configure-output": { "output": "HEADLESS-2", "clear": ["mirror"] } }))
+            .expect("configure-output failed");
+        wait_until("HEADLESS-2 to be a screen again", PATIENCE, || (s.ipc().outputs().len() == 2).then_some(()));
+        assert_eq!(offered(&s), ["HEADLESS-1", "HEADLESS-2"]);
+        assert_eq!(mirroring(&s), (Value::Null, false));
+        Ok(())
+    }
+}
+
 /// A readback of `rect` of `output` with the encoding Skarn reports for it.
 fn readback_encoded(s: &Session, output: &str, rect: Option<LogicalRect>) -> (String, Image) {
     let path = s.dirs().path().join(format!("hdr-{}.png", std::process::id()));

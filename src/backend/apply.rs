@@ -253,6 +253,7 @@ pub struct OutputConfigPatch {
     pub clear: std::collections::BTreeSet<String>,
     pub vrr: Option<VrrMode>,
     pub tearing: Option<bool>,
+    pub mirror: Option<String>,
 }
 
 impl OutputConfigPatch {
@@ -298,11 +299,20 @@ impl OutputConfigPatch {
         for (key, value, zero) in [("max_luminance", action.max_luminance, false), ("min_luminance", action.min_luminance, true), ("max_fall", action.max_fall, false)] {
             if value.is_some_and(|v| !v.is_finite() || v < 0.0 || (!zero && v == 0.0)) { return Err(format!("{key} must be a finite {}luminance", if zero { "nonnegative " } else { "positive " })); }
         }
+        if let Some(mirror) = &action.mirror {
+            if mirror.is_empty() || mirror == "*" {
+                return Err(r#"mirror: expected the name of an output (clear = ["mirror"] ends it)"#.into());
+            }
+            if mirror.as_str() == action.output.as_str() {
+                return Err(format!("mirror: {mirror} cannot show its own picture"));
+            }
+        }
         for key in &action.clear {
             let set = match key.as_str() {
                 "mode" => action.mode.is_some(), "scale" => action.scale.is_some(), "position" => action.position.is_some(),
                 "transform" => action.transform.is_some(), "max_luminance" => action.max_luminance.is_some(),
                 "min_luminance" => action.min_luminance.is_some(), "max_fall" => action.max_fall.is_some(),
+                "mirror" => action.mirror.is_some(),
                 _ => return Err(format!("{key} cannot be cleared")),
             };
             if set { return Err(format!("{key} cannot be both set and cleared")); }
@@ -334,6 +344,7 @@ impl OutputConfigPatch {
             clear: action.clear.iter().cloned().collect(),
             vrr,
             tearing: action.tearing,
+            mirror: action.mirror.clone(),
         })
     }
 
@@ -354,11 +365,12 @@ impl OutputConfigPatch {
                 "mode" => self.mode = None, "scale" => self.scale = None, "position" => self.position = None,
                 "transform" => self.transform = None, "max_luminance" => self.max_luminance = None,
                 "min_luminance" => self.min_luminance = None, "max_fall" => self.max_fall = None,
+                "mirror" => self.mirror = None,
                 _ => {},
             }
         }
         self.clear.extend(newer.clear.iter().cloned());
-        for (key, set) in [("mode", newer.mode.is_some()), ("scale", newer.scale.is_some()), ("position", newer.position.is_some()), ("transform", newer.transform.is_some()), ("max_luminance", newer.max_luminance.is_some()), ("min_luminance", newer.min_luminance.is_some()), ("max_fall", newer.max_fall.is_some())] {
+        for (key, set) in [("mode", newer.mode.is_some()), ("scale", newer.scale.is_some()), ("position", newer.position.is_some()), ("transform", newer.transform.is_some()), ("max_luminance", newer.max_luminance.is_some()), ("min_luminance", newer.min_luminance.is_some()), ("max_fall", newer.max_fall.is_some()), ("mirror", newer.mirror.is_some())] {
             if set { self.clear.remove(key); }
         }
         take(&mut self.sdr_transfer, newer.sdr_transfer);
@@ -377,6 +389,7 @@ impl OutputConfigPatch {
         take(&mut self.brightness, newer.brightness);
         take(&mut self.vrr, newer.vrr);
         take(&mut self.tearing, newer.tearing);
+        take(&mut self.mirror, newer.mirror);
     }
 
     /// Writes the keys the patch sets into `config`.
@@ -392,6 +405,7 @@ impl OutputConfigPatch {
                 "mode" => config.mode = None, "scale" => config.scale = None, "position" => config.position = None,
                 "transform" => config.transform = None, "max_luminance" => config.max_luminance = None,
                 "min_luminance" => config.min_luminance = None, "max_fall" => config.max_fall = None,
+                "mirror" => config.mirror = None,
                 _ => {},
             }
         }
@@ -425,6 +439,9 @@ impl OutputConfigPatch {
         }
         if let Some(tearing) = self.tearing {
             config.tearing = tearing;
+        }
+        if let Some(mirror) = &self.mirror {
+            config.mirror = Some(mirror.clone());
         }
     }
 }
@@ -539,6 +556,8 @@ impl Skarn {
         // Each output above was decided as the others stood then: now that all are, once more
         // for the laptop's own screen (`[lid] disable_internal`, or another monitor's `enabled`).
         self.lid_refresh();
+        // And for the mirrors: the output one names may be on or off now.
+        self.mirror_refresh();
         self.outputs_reconfigured();
         self.refresh_covering_all();
     }
@@ -757,6 +776,15 @@ impl Skarn {
                     "connector has no output (initialisation failed earlier), skipping"
                 );
             }
+            return Ok(());
+        }
+        // A screen that is to mirror, or a mirror that is to be a screen or to show another
+        // output: taken down and set up again ([`crate::mirror`]).
+        if self.mirror_of(&name) != self.mirror_source(&name) {
+            info!(output = name, "the output's part changes (mirror)");
+            self.remove_output(node, crtc);
+            self.after_output_removed(node);
+            self.connector_connected(node, connector.clone(), crtc);
             return Ok(());
         }
         self.apply_surface_config(node, crtc, connector, &config)

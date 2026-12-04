@@ -115,6 +115,8 @@ use crate::{
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
 };
 
+mod mirror;
+
 /// The DRM output type used for every CRTC.
 pub type SkarnDrmOutput =
     DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, FrameUserData, DrmDeviceFd>;
@@ -333,6 +335,15 @@ pub struct SurfaceData {
     /// The last locked frame on screen: its generation (0: none yet) and whether the output's
     /// lock surface was in it. What `locked` waits for ([`crate::lock::lock_ready`]).
     lock_presented: (u64, bool),
+    /// The output this one shows instead of being a screen of its own ([`crate::mirror`]): it is
+    /// in no layout and has no `wl_output`, and its frames are that output's picture.
+    pub mirror: Option<String>,
+    /// What this output shows, while another mirrors it.
+    picture: Option<mirror::Picture>,
+    /// The picture could not be drawn (said once).
+    picture_failed: bool,
+    /// What a mirror's last frame was drawn with.
+    mirror_drawn: Option<mirror::Drawn>,
 }
 
 /// Tearing on one output: whether it may, and what became of the frame in flight.
@@ -349,13 +360,14 @@ pub struct Tearing {
 }
 
 impl SurfaceData {
-    /// Creates the per-CRTC state. `global` is the `wl_output` global, removed on drop.
+    /// Creates the per-CRTC state. `global` is the `wl_output` global, removed on drop; a
+    /// mirror has none.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         output: Output,
         connector: connector::Handle,
         display_handle: DisplayHandle,
-        global: GlobalId,
+        global: Option<GlobalId>,
         sink: OutputSink,
         dmabuf_feedback: Option<SurfaceDmabufFeedback>,
         disable_direct_scanout: bool,
@@ -368,7 +380,7 @@ impl SurfaceData {
             output,
             connector,
             display_handle,
-            global: Some(global),
+            global,
             sink,
             dmabuf_feedback,
             disable_direct_scanout,
@@ -402,6 +414,10 @@ impl SurfaceData {
             power: PowerState::default(),
             lock_queued: None,
             lock_presented: (0, false),
+            mirror: None,
+            picture: None,
+            picture_failed: false,
+            mirror_drawn: None,
         }
     }
 
@@ -737,6 +753,8 @@ struct RenderOutcome {
     scanout: Option<pacing::ScanoutRefusal>,
     /// Where the render's time went.
     stages: pacing::Stages,
+    /// The picture the output's mirrors show changed.
+    picture_changed: bool,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -764,6 +782,8 @@ struct RenderContext<'a> {
     snap: &'a mut crate::snap::SnapState,
     /// The largest buffer of the device's cursor plane.
     cursor_plane_max: Option<(u32, u32)>,
+    /// Another output mirrors this one: what it shows is kept as a picture.
+    mirrored: bool,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -1069,6 +1089,34 @@ fn render_frame(
     };
     stages.compose = compose_started.elapsed();
     let scissored = Scissored::from_render(&renderer.take_stats()).with_chains(&chains);
+    // What the output shows, for the outputs that mirror it: drawn after the frame, so behind
+    // it on the GPU, from the same list. A picture that cannot be drawn costs the mirrors
+    // their picture, never this output its frame.
+    let mut picture_changed = false;
+    if context.mirrored {
+        match mirror::Picture::update(
+            &mut surface.picture,
+            renderer,
+            &output,
+            color_state,
+            &elements,
+            clear_color,
+            &content,
+        ) {
+            Ok(changed) => {
+                picture_changed = changed;
+                surface.picture_failed = false;
+            }
+            Err(err) => {
+                if !std::mem::replace(&mut surface.picture_failed, true) {
+                    warn!(output = output.name(), "cannot draw the picture the output's mirrors show: {err}");
+                }
+            }
+        }
+        let _ = renderer.take_stats();
+    } else {
+        surface.picture = None;
+    }
     let output_px = output
         .current_mode()
         .map(|mode| u64::try_from(mode.size.w).unwrap_or(0) * u64::try_from(mode.size.h).unwrap_or(0))
@@ -1210,6 +1258,7 @@ fn render_frame(
         pointer: pointer_shown,
         refusal,
         scanout,
+        picture_changed,
     })
 }
 
@@ -1424,6 +1473,18 @@ impl Skarn {
             return;
         };
 
+        // A mirror shows another output's picture: it has no scene of its own.
+        let mirror = self
+            .backend
+            .devices
+            .get(&node)
+            .and_then(|device| device.surfaces.get(&crtc))
+            .and_then(|surface| surface.mirror.clone());
+        if let Some(source) = mirror {
+            self.render_mirror_surface(node, crtc, &output, &source, frame_target);
+            return;
+        }
+
         // A client cursor surface that died (client exit, surface destroyed) would otherwise
         // leave the pointer invisible until the next motion event replaces the status.
         if matches!(&self.client_cursor, smithay::input::pointer::CursorImageStatus::Surface(s) if !smithay::utils::IsAlive::alive(s))
@@ -1454,6 +1515,7 @@ impl Skarn {
         };
         let cursor_frame = self.backend.cursor.icon(cursor_icon, cursor_scale, now.into());
         let cursor_animation = self.backend.cursor.next_frame_delay(cursor_icon, cursor_scale, now.into());
+        let mirrored = self.is_mirrored(&output.name());
 
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
@@ -1490,6 +1552,7 @@ impl Skarn {
             anim_now: frame_target.into(),
             snap: &mut self.snap,
             cursor_plane_max,
+            mirrored,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);
@@ -1513,6 +1576,10 @@ impl Skarn {
                 // Captures of the output draw what this frame shows, behind it on the GPU: the
                 // frame is queued already, so they never delay its flip.
                 self.capture_after_output_render(node, crtc, frame_target.into());
+                // Its mirrors show what it shows now.
+                if outcome.picture_changed {
+                    self.schedule_repaint_mirrors(&output.name());
+                }
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
                 if let Some(wait) = outcome.vrr_wake {
                     self.repaint_output_after(&output, wait);
@@ -1594,55 +1661,68 @@ impl Skarn {
                 if !matches!(failure, RenderFailure::DeviceInactive) {
                     self.capture_after_output_render(node, crtc, frame_target.into());
                 }
-                let device = self.backend.devices.get_mut(&node);
-                let surface = device.as_ref().and_then(|d| d.surfaces.get(&crtc));
-                let errors = surface.map(|s| s.consecutive_errors).unwrap_or(0);
-                let hdr = surface.map(|s| s.color.state.is_hdr()).unwrap_or(false);
-                match failure {
-                    RenderFailure::DeviceInactive => {
-                        debug!(output = output.name(), "device inactive, waiting for session activation");
-                    }
-                    RenderFailure::Retry => {
-                        debug!(output = output.name(), "transient rendering failure, retrying");
-                        self.bump_errors_and_retry(node, crtc, frame_duration, errors);
-                    }
-                    RenderFailure::TestFailed => {
-                        warn!(output = output.name(), "atomic test failed, resetting the drm device");
-                        if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
-                            if let Err(err) = kms.drm_output_manager.device_mut().reset_state() {
-                                error!("failed to reset the drm device: {err}");
-                            }
-                        }
-                        // The reset disabled every connector: check the colour properties
-                        // again once a frame is on screen.
-                        self.mark_color_reapply(node);
-                        self.bump_errors_and_retry(node, crtc, frame_duration, errors);
-                        // `reset_state` disabled every connector of the device: the sibling
-                        // outputs need a full frame too, not just the one that failed.
-                        self.schedule_repaint_all();
-                        // An HDR configuration the driver keeps rejecting at commit time would
-                        // loop through reset and retry forever: give up on HDR instead.
-                        if hdr_fallback_due(hdr, errors.saturating_add(1)) {
-                            self.fall_back_to_sdr(node, crtc, "atomic test failed repeatedly");
-                        }
-                    }
-                    RenderFailure::Other(message) => {
-                        error!(output = output.name(), "rendering failed: {message}");
-                        self.bump_errors_and_retry(node, crtc, frame_duration, errors);
-                        if hdr_fallback_due(hdr, errors.saturating_add(1)) {
-                            self.fall_back_to_sdr(node, crtc, &message);
-                        }
-                    }
-                    RenderFailure::DeviceLost => {
-                        error!(
-                            output = output.name(),
-                            "the GPU was lost (the kernel log may say why: an NVRM Xid line); stopping"
-                        );
-                        self.backend.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
-                        self.running = false;
-                        self.loop_signal.stop();
+                self.render_failed(node, crtc, &output, failure, frame_duration);
+            }
+        }
+    }
+
+    /// What follows a render of `output` that failed: a retry later, a reset of the device, HDR
+    /// given up after too many, or the end of the session when the GPU is lost.
+    fn render_failed(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        output: &Output,
+        failure: RenderFailure,
+        frame_duration: Duration,
+    ) {
+        let device = self.backend.devices.get_mut(&node);
+        let surface = device.as_ref().and_then(|d| d.surfaces.get(&crtc));
+        let errors = surface.map(|s| s.consecutive_errors).unwrap_or(0);
+        let hdr = surface.map(|s| s.color.state.is_hdr()).unwrap_or(false);
+        match failure {
+            RenderFailure::DeviceInactive => {
+                debug!(output = output.name(), "device inactive, waiting for session activation");
+            }
+            RenderFailure::Retry => {
+                debug!(output = output.name(), "transient rendering failure, retrying");
+                self.bump_errors_and_retry(node, crtc, frame_duration, errors);
+            }
+            RenderFailure::TestFailed => {
+                warn!(output = output.name(), "atomic test failed, resetting the drm device");
+                if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
+                    if let Err(err) = kms.drm_output_manager.device_mut().reset_state() {
+                        error!("failed to reset the drm device: {err}");
                     }
                 }
+                // The reset disabled every connector: check the colour properties
+                // again once a frame is on screen.
+                self.mark_color_reapply(node);
+                self.bump_errors_and_retry(node, crtc, frame_duration, errors);
+                // `reset_state` disabled every connector of the device: the sibling
+                // outputs need a full frame too, not just the one that failed.
+                self.schedule_repaint_all();
+                // An HDR configuration the driver keeps rejecting at commit time would
+                // loop through reset and retry forever: give up on HDR instead.
+                if hdr_fallback_due(hdr, errors.saturating_add(1)) {
+                    self.fall_back_to_sdr(node, crtc, "atomic test failed repeatedly");
+                }
+            }
+            RenderFailure::Other(message) => {
+                error!(output = output.name(), "rendering failed: {message}");
+                self.bump_errors_and_retry(node, crtc, frame_duration, errors);
+                if hdr_fallback_due(hdr, errors.saturating_add(1)) {
+                    self.fall_back_to_sdr(node, crtc, &message);
+                }
+            }
+            RenderFailure::DeviceLost => {
+                error!(
+                    output = output.name(),
+                    "the GPU was lost (the kernel log may say why: an NVRM Xid line); stopping"
+                );
+                self.backend.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
+                self.running = false;
+                self.loop_signal.stop();
             }
         }
     }

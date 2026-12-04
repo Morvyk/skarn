@@ -308,11 +308,13 @@ impl canvas::Program<Message> for Canvas<'_> {
             let tags = format!(
                 "{}{}{}{}",
                 if !monitor.connected {
-                    "Disconnected  "
+                    "Disconnected  ".to_owned()
                 } else if !monitor.enabled {
-                    "Disabled  "
+                    "Disabled  ".to_owned()
+                } else if let Some(source) = &monitor.mirror {
+                    format!("Mirrors {source}  ")
                 } else {
-                    ""
+                    String::new()
                 },
                 if monitor.focused { "Focused  " } else { "" },
                 if monitor.pointer { "Pointer  " } else { "" },
@@ -507,6 +509,7 @@ mod tests {
                 connected: true,
                 focused: false,
                 pointer: false,
+                mirror: None,
             })
             .collect();
         layout.selected = Some("B".into());

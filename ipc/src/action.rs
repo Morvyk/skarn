@@ -809,6 +809,10 @@ pub struct ConfigureOutput {
     /// Whether a fullscreen window that asks for it may tear on the output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tearing: Option<bool>,
+    /// The output whose picture this one shows instead of being a screen of its own;
+    /// `clear = ["mirror"]` makes it a screen of its own again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
     /// `"off"`, `"on"` or `"auto"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<String>,

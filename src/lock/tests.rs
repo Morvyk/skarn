@@ -950,6 +950,71 @@ fn a_lock_blanks_at_once_and_is_confirmed_once_its_surface_is_on_screen() {
     assert!(share(&back, [255, 0, 0]) > 0.05, "the window shows again");
 }
 
+/// A mirror ([`crate::mirror`]) shows what its screen shows: while the session is locked that is
+/// the lock or nothing, and `locked` waits for the mirror's frame as for every output's.
+#[test]
+fn a_mirror_shows_the_lock_or_nothing_and_locked_waits_for_it() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    harness.state.config =
+        crate::config::parse("[general]\npanel = false\n[outputs.\"HDMI-A-1\"]\nmirror = \"HEADLESS-1\"\n").unwrap();
+    let spec = HeadlessOutputSpec::parse("HDMI-A-1=320x240@60").unwrap();
+    harness.state.add_headless_output(&spec).expect("the output is added");
+    pump_until(&mut harness, "the second monitor to mirror the first", |state| {
+        state.mirror_of("HDMI-A-1").as_deref() == Some("HEADLESS-1")
+    });
+    let mirror = harness.state.mirror_outputs().remove(0);
+    let dir = Dir::new("lock-mirror");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    let (_app, _window) = red_window(&mut harness);
+    pump_for(&mut harness, Duration::from_millis(80));
+    let desktop = socket.readback(&mut harness, &dir, "HDMI-A-1");
+    assert!(share(&desktop, [255, 0, 0]) > 0.05, "the mirror shows the window");
+
+    // A locker that has not drawn yet: nothing of the session on the mirror either, and
+    // `locked` only once the mirror showed a frame of this lock.
+    let mut locker = Locker::regular(&mut harness, None);
+    locker.lock(&mut harness);
+    assert!(harness.state.is_locked());
+    let generation = harness.state.lock.current_generation();
+    assert!(
+        harness.state.lock_presented(&mirror).is_some_and(|(of, _)| of < generation) || !locker.seen.locked,
+        "not confirmed before the mirror showed the lock"
+    );
+    locker.wait_locked(&mut harness);
+    assert!(locker.seen.locked && !locker.seen.finished);
+    assert!(
+        harness.state.lock_presented(&mirror).is_some_and(|(of, _)| of >= generation),
+        "the mirror showed a frame of the lock before it was confirmed"
+    );
+    let blank = socket.readback(&mut harness, &dir, "HDMI-A-1");
+    assert_eq!(share(&blank, [255, 0, 0]), 0.0, "nothing of the session shows on the mirror");
+    assert!(share(&blank, [0, 0, 0]) > 0.9, "[lock] color");
+
+    // The lock surface, once drawn, is what the mirror shows.
+    let shm = locker.seen.shm.clone().unwrap();
+    fill(&shm, &locker.qh, &locker.surfaces[0].1, 320, 240, BLUE);
+    assert!(locker.sync(&mut harness));
+    pump_for(&mut harness, Duration::from_millis(100));
+    let locked = socket.readback(&mut harness, &dir, "HDMI-A-1");
+    assert!(share(&locked, [0, 0, 255]) > 0.9, "the lock surface fills the mirror");
+    assert_eq!(share(&locked, [255, 0, 0]), 0.0);
+
+    // A mirror that is asked for a frame while it has no picture of this lock draws black: the
+    // picture of the session it had before is not one.
+    let mut again = Locker::regular(&mut harness, None);
+    assert!(locker.unlock(&mut harness), "a valid unlock");
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    pump_for(&mut harness, Duration::from_millis(100));
+    let back = socket.readback(&mut harness, &dir, "HDMI-A-1");
+    assert!(share(&back, [255, 0, 0]) > 0.05, "the window shows again on the mirror");
+    again.lock(&mut harness);
+    again.wait_locked(&mut harness);
+    let relocked = socket.readback(&mut harness, &dir, "HDMI-A-1");
+    assert_eq!(share(&relocked, [255, 0, 0]), 0.0, "locked again: nothing of the session");
+}
+
 #[test]
 fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
     let Some((mut harness, output)) = headless() else {

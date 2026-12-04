@@ -483,6 +483,8 @@ pub struct Skarn {
     pub night_light: crate::night_light::NightLight,
     /// The laptop lid (see [`crate::lid`]).
     pub lid: crate::lid::Lid,
+    /// The outputs that show another output ([`crate::mirror`]).
+    pub mirror: crate::mirror::MirrorState,
     /// wlr-output-management: the monitors as kanshi and its like see and arrange them.
     pub output_management: crate::output_management::OutputManagementState,
     /// The XDG autostart entries still to run (see [`crate::autostart`]).
@@ -753,6 +755,7 @@ impl Skarn {
             idle,
             night_light: crate::night_light::NightLight::default(),
             lid: crate::lid::Lid::default(),
+            mirror: crate::mirror::MirrorState::default(),
             output_management,
             autostart: crate::autostart::Autostart::default(),
         })

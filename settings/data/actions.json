@@ -1005,6 +1005,13 @@
         "choices": []
       },
       {
+        "name": "mirror",
+        "kind": "string",
+        "optional": true,
+        "sample": "DP-1",
+        "choices": []
+      },
+      {
         "name": "hdr",
         "kind": "enum",
         "optional": true,

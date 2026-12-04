@@ -16,10 +16,13 @@ pub struct Monitor {
     pub connected: bool,
     pub focused: bool,
     pub pointer: bool,
+    /// The monitor it shows instead of being a screen of its own (`[outputs] mirror`).
+    pub mirror: Option<String>,
 }
 impl Monitor {
+    /// Whether it is a screen of the arrangement: connected, enabled and no mirror.
     pub fn active(&self) -> bool {
-        self.connected && self.enabled && self.rect.is_some()
+        self.connected && self.enabled && self.mirror.is_none() && self.rect.is_some()
     }
 }
 
@@ -94,6 +97,7 @@ impl Layout {
                     connected: false,
                     focused: false,
                     pointer: false,
+                    mirror: None,
                 });
             }
         }

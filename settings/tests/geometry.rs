@@ -138,6 +138,7 @@ fn live(name: &str) -> Monitor {
         connected: true,
         focused: false,
         pointer: false,
+        mirror: None,
     }
 }
 

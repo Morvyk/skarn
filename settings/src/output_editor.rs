@@ -80,6 +80,20 @@ pub fn changed_live_outputs(doc: &Document, live: &OutputSettingsReply) -> bool 
     })
 }
 
+/// The monitor `name` shows instead of being a screen of its own once `patches` are applied, by
+/// the compositor's own rule: the one its `mirror` names, when that is another monitor that is
+/// enabled and asks for no mirror itself.
+pub fn mirrored(patches: &[ConfigureOutput], name: &str) -> Option<String> {
+    let asks = |name: &str| {
+        patches
+            .iter()
+            .find(|patch| patch.output == name && patch.enabled.unwrap_or(true))
+            .map(|patch| patch.mirror.clone())
+    };
+    let source = asks(name)??;
+    (source != name && asks(&source) == Some(None)).then_some(source)
+}
+
 /// Project valid draft values into the canvas without committing a half-typed number to TOML.
 pub fn project(
     model: &skarn_settings::model::Model,
@@ -144,6 +158,7 @@ pub fn project(
         monitor.scale = patch.scale.unwrap_or(1.0);
         monitor.transform = patch.transform.clone().unwrap_or_else(|| "normal".into());
         monitor.enabled = patch.enabled.unwrap_or(true);
+        monitor.mirror = mirrored(&patches, &entry.name);
         if let Some((size, _)) = skarn_settings::geometry::logical_size(
             [mode.width, mode.height],
             monitor.scale,
@@ -156,7 +171,7 @@ pub fn project(
                 width: size[0],
                 height: size[1],
             });
-            if monitor.enabled {
+            if monitor.enabled && monitor.mirror.is_none() {
                 next_x = next_x.max(x.saturating_add(size[0]));
             }
             monitor.mode = format!(
@@ -207,6 +222,46 @@ mod tests {
         assert_eq!(patches[0].brightness, Some(0.6));
         assert_eq!(patches[0].scale, Some(1.5));
         assert!(patches[0].clear.contains(&"max_fall".into()));
+        assert!(patches[0].clear.contains(&"mirror".into()), "no mirror asked for: none kept");
         assert!(model.document.text().contains("# local"));
+    }
+
+    /// The canvas shows a monitor as a mirror by the rule the compositor decides it with.
+    #[test]
+    fn a_monitor_mirrors_one_that_is_enabled_and_asks_for_no_mirror() {
+        let live = OutputSettingsReply {
+            outputs: ["DP-1", "HDMI-A-1", "HDMI-A-2"]
+                .into_iter()
+                .map(|name| OutputSettings {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let of = |text: &str| {
+            let patches = patches(&Document::parse(text).unwrap(), &live).unwrap();
+            ["DP-1", "HDMI-A-1", "HDMI-A-2"].map(|name| mirrored(&patches, name))
+        };
+        assert_eq!(of(""), [None, None, None]);
+        assert_eq!(
+            of("[outputs.HDMI-A-1]\nmirror = \"DP-1\"\n"),
+            [None, Some("DP-1".into()), None]
+        );
+        // Not itself, not a monitor that is off or unknown, not a mirror, and no ring.
+        assert_eq!(of("[outputs.HDMI-A-1]\nmirror = \"HDMI-A-1\"\n"), [None, None, None]);
+        assert_eq!(
+            of("[outputs.DP-1]\nenabled = false\n[outputs.HDMI-A-1]\nmirror = \"DP-1\"\n"),
+            [None, None, None]
+        );
+        assert_eq!(of("[outputs.HDMI-A-1]\nmirror = \"DP-9\"\n"), [None, None, None]);
+        assert_eq!(
+            of("[outputs.HDMI-A-1]\nmirror = \"DP-1\"\n[outputs.HDMI-A-2]\nmirror = \"HDMI-A-1\"\n"),
+            [None, Some("DP-1".into()), None]
+        );
+        assert_eq!(
+            of("[outputs.HDMI-A-1]\nmirror = \"DP-1\"\n[outputs.DP-1]\nmirror = \"HDMI-A-1\"\n"),
+            [None, None, None]
+        );
     }
 }

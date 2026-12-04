@@ -497,6 +497,18 @@ vrr = "off"
 # Linux 6.8 or later and a driver with such page flips; without them it does nothing.
 tearing = false
 
+# Mirroring: this output shows what another one shows, fitted into its own screen
+# with black bars where the shapes differ, instead of being a screen of its own. It
+# then has no workspaces, no panel and no windows, and the pointer does not go there:
+# what you do on the other screen is seen on both (a projector, a television, a second
+# monitor turned to an audience). Its own mode and transform still apply. Name the
+# output to show, for the output that is to show it:
+#   [outputs."HDMI-A-1"]
+#   mirror = "DP-1"
+# While the named output is off, unplugged or itself a mirror, this one is an ordinary
+# screen again, so the session is never left without one. Unset: no mirroring.
+# mirror = "DP-1"
+
 # A real example: the HDR monitor on DP-1 switches to HDR automatically when HDR
 # content shows up; everything else keeps the "*" defaults.
 [outputs."DP-1"]

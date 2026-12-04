@@ -628,6 +628,12 @@ impl Skarn {
         self.lock.phase.kind() != PhaseKind::Unlocked
     }
 
+    /// The generation of the lock the session is under, `None` while it is not locked: what a
+    /// frame must show to be a frame of the lock ([`crate::backend::render_elements::OutputContent::lock`]).
+    pub(crate) fn lock_generation(&self) -> Option<u64> {
+        self.is_locked().then(|| self.lock.current_generation())
+    }
+
     /// While the session is locked, records `focus` as where the keyboard goes at unlock and
     /// returns true: the caller, a path that sets the keyboard focus, leaves it alone. `None`
     /// keeps the focus recorded so far. False when the session is not locked.
@@ -833,7 +839,13 @@ impl Skarn {
                 dark: self.output_power(output) == OutputPower::Off,
                 presented: (
                     generation,
-                    with_surface || (internal && self.panel.host.secure_drawn(&output.name())),
+                    // A mirror shows the lock screen of the output it mirrors.
+                    with_surface
+                        || (internal
+                            && self
+                                .panel
+                                .host
+                                .secure_drawn(&self.mirror_of(&output.name()).unwrap_or_else(|| output.name()))),
                 ),
             },
             // No backend state: it shows nothing.
@@ -861,7 +873,9 @@ impl Skarn {
         let statuses: Vec<OutputLockStatus> = self
             .space
             .outputs()
-            .map(|output| self.output_lock_status(output))
+            .cloned()
+            .chain(self.mirror_outputs())
+            .map(|output| self.output_lock_status(&output))
             .collect();
         if !lock_ready(generation, self.backend.is_active(), waited, statuses) {
             return;
@@ -892,7 +906,9 @@ impl Skarn {
         let statuses: Vec<OutputLockStatus> = self
             .space
             .outputs()
-            .map(|output| self.output_lock_status(output))
+            .cloned()
+            .chain(self.mirror_outputs())
+            .map(|output| self.output_lock_status(&output))
             .collect();
         let waited = match &self.lock.phase {
             LockPhase::Internal { since, .. } => since.elapsed() >= LOCK_SURFACE_WAIT,

@@ -101,6 +101,7 @@ fn revision(outputs: &[OutputSettings]) -> String {
     let values: Vec<_> = outputs.iter().map(|o| json!({
         "name": o.name, "modes": o.modes, "configuration": o.configuration,
         "hdr_capable": o.hdr_capable, "vrr_capable": o.vrr_capable, "tearing_capable": o.tearing_capable,
+        "mirroring": o.mirroring,
         "current": o.current.as_ref().map(|c| json!({"mode": c.mode, "logical": c.logical,
             "scale": c.scale, "transform": c.transform, "hdr_policy": c.hdr.mode, "power": c.power}))
     })).collect();
@@ -139,12 +140,18 @@ fn check_layout(
     let mut rects = Vec::new();
     let mut next_x = 0i64;
     let mut lit = false;
+    // Which output each one asks to mirror, for those that are to be on.
+    let asks = |name: &str| targets.get(name).filter(|config| config.enabled).map(|config| config.mirror.clone());
     for output in outputs {
         let config = &targets[&output.name];
         if !config.enabled {
             continue;
         }
         let mode = selected_mode(&output.modes, config)?;
+        // A mirror is in no layout: its mode is all that is checked.
+        if crate::mirror::source(&output.name, &asks).is_some() {
+            continue;
+        }
         let scale = config.scale.unwrap_or(1.0);
         if !scale.is_finite() || !(0.5..=8.0).contains(&scale) {
             return Err(invalid("scale must be in 0.5 ..= 8"));
@@ -285,6 +292,7 @@ impl Skarn {
                 entry.hdr_capable = Some(surface.color.hdr_capable);
                 entry.vrr_capable = Some(surface.vrr.supported());
                 entry.tearing_capable = Some(surface.tearing.supported);
+                entry.mirroring = surface.mirror.clone();
                 let caps = surface.color.capabilities;
                 entry.edid_max_luminance = caps.max_luminance;
                 entry.edid_min_luminance = caps.min_luminance;
@@ -639,7 +647,8 @@ impl Skarn {
                         && m.refresh as u32 == wanted.refresh_mhz
                 });
             }
-            if let Some([x, y]) = config.position {
+            // A mirror is in no layout: it has no place to be at.
+            if let Some([x, y]) = config.position.filter(|_| s.mirror.is_none()) {
                 ready &= self
                     .space
                     .output_geometry(&s.output)

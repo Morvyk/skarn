@@ -125,7 +125,8 @@ pub enum DeviceAddError {
 
 /// Gives a new output its current mode, transform, scale and position, maps it into `space` and
 /// records its [`OutputId`] and identity. Shared by every backend, before the output's sink exists
-/// (a free function: the caller still holds its device).
+/// (a free function: the caller still holds its device). A mirror (`screen` false) is in no
+/// layout: it is not mapped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn map_new_output(
     space: &mut Space<Window>,
@@ -136,9 +137,12 @@ pub(crate) fn map_new_output(
     position: Point<i32, Logical>,
     id: OutputId,
     identity: OutputIdentity,
+    screen: bool,
 ) {
     output.change_current_state(Some(mode), Some(transform), Some(scale), Some(position));
-    space.map_output(output, position);
+    if screen {
+        space.map_output(output, position);
+    }
     output.user_data().insert_if_missing(|| id);
     output.user_data().insert_if_missing(move || identity);
 }
@@ -352,6 +356,8 @@ impl Skarn {
         let output_name = output_name(&connector);
         // With the closed lid's say ([`crate::lid`]).
         let config = self.output_config_live(&output_name);
+        // A screen of the session, or a mirror of one ([`crate::mirror`]).
+        let mirror = self.mirror_source(&output_name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
@@ -364,7 +370,7 @@ impl Skarn {
             return;
         }
         kms.disabled_outputs.remove(&connector.handle());
-        info!(?crtc, "setting up connector {output_name}");
+        info!(?crtc, mirror = ?mirror, "setting up connector {output_name}");
 
         let Some(drm_mode) = select_mode(connector.modes(), config.mode.as_deref(), &output_name) else {
             warn!(output = output_name, "connector has no modes");
@@ -447,10 +453,12 @@ impl Skarn {
                 serial_number: identity.serial.clone(),
             },
         );
-        let global = output.create_global::<Skarn>(&self.display_handle);
+        // A mirror is no output of the clients'.
+        let global = mirror.is_none().then(|| output.create_global::<Skarn>(&self.display_handle));
         // The configured position, else right of the existing outputs.
         let position: Point<i32, Logical> = match config.position {
             Some([x, y]) => (x, y).into(),
+            None if mirror.is_some() => (0, 0).into(),
             None => {
                 let x = self
                     .space
@@ -478,7 +486,7 @@ impl Skarn {
             }
         }
         let id = OutputId { node, crtc };
-        map_new_output(&mut self.space, &output, wl_mode, transform, scale, position, id, identity);
+        map_new_output(&mut self.space, &output, wl_mode, transform, scale, position, id, identity, mirror.is_none());
 
         // The SDR swapchain format is only known after `initialize_output`; a placeholder
         // until then (nothing below reads it).
@@ -535,7 +543,9 @@ impl Skarn {
             Err(err) => {
                 warn!(output = output_name, "failed to initialise the drm output: {err}");
                 self.space.unmap_output(&output);
-                self.display_handle.remove_global::<Skarn>(global);
+                if let Some(global) = global {
+                    self.display_handle.remove_global::<Skarn>(global);
+                }
                 // Its bandwidth fallback may have committed frames on the other outputs.
                 self.reclear_powered_off(node);
                 return;
@@ -587,6 +597,7 @@ impl Skarn {
             vrr,
         );
         surface.tearing = tearing;
+        surface.mirror = mirror;
         self.finish_output_setup(OutputId { node, crtc }, surface, &config);
     }
 
@@ -596,6 +607,7 @@ impl Skarn {
     pub(crate) fn finish_output_setup(&mut self, id: OutputId, surface: SurfaceData, config: &OutputConfig) {
         let OutputId { node, crtc } = id;
         let output = surface.output.clone();
+        let mirror = surface.mirror.clone();
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
@@ -628,7 +640,11 @@ impl Skarn {
         self.backend.reset_device_buffers(Some(node));
         self.reclear_powered_off(node);
         self.schedule_repaint_device_outputs(node);
-        self.on_output_added(&output);
+        match mirror {
+            // No screen of the session: nothing of it is told of one.
+            Some(source) => self.mirror_added(&output, &source),
+            None => self.on_output_added(&output),
+        }
     }
 
     /// Tears the output of an unplugged connector down.
@@ -663,9 +679,12 @@ impl Skarn {
             .devices
             .get(&node)
             .and_then(|device| device.surfaces.get(&crtc))
-            .map(|surface| surface.output.clone());
-        if let Some(output) = output {
-            self.on_output_removed(&output);
+            .map(|surface| (surface.output.clone(), surface.mirror.is_some()));
+        match output {
+            // A mirror was no screen of the session: nothing of it has one to forget.
+            Some((output, true)) => self.mirror_removed(&output),
+            Some((output, false)) => self.on_output_removed(&output),
+            None => {}
         }
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;

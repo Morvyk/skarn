@@ -107,6 +107,9 @@ pub struct OutputSettings {
     pub vrr_capable: Option<bool>,
     /// Whether the driver has page flips that do not wait for the vertical blank.
     pub tearing_capable: Option<bool>,
+    /// The output it shows now instead of being a screen of its own (`[outputs] mirror`): it is
+    /// on, and `current` is null because it is in no layout.
+    pub mirroring: Option<String>,
     pub edid_max_luminance: Option<f32>,
     pub edid_min_luminance: Option<f32>,
     pub edid_max_fall: Option<f32>,

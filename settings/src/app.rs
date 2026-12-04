@@ -825,10 +825,12 @@ impl App {
                     transform: current
                         .map(|o| o.transform.clone())
                         .unwrap_or_else(|| "normal".into()),
-                    enabled: current.is_some(),
+                    // A mirror is on although it is in no layout.
+                    enabled: current.is_some() || entry.mirroring.is_some(),
                     connected: true,
                     focused: current.is_some_and(|o| o.focused),
                     pointer: snapshot.pointer_output.as_deref() == Some(&entry.name),
+                    mirror: entry.mirroring.clone(),
                 }
             })
             .collect();

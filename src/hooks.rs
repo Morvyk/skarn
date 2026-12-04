@@ -315,6 +315,7 @@ impl Skarn {
         self.panel_desk_dirty();
         self.night_light_output_added();
         self.lid_outputs_changed();
+        self.mirror_outputs_changed();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -332,6 +333,7 @@ impl Skarn {
         self.panel_host_output_removed(output);
         self.panel_desk_dirty();
         self.lid_outputs_changed();
+        self.mirror_outputs_changed();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

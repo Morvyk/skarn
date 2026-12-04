@@ -106,6 +106,8 @@ pub enum PowerCause {
     Wake,
     /// `[idle] screen_off_after` passed without input (the panel's idle timer, S2 CMP.14).
     Idle,
+    /// The output it mirrors went off or came on ([`crate::mirror`]).
+    Mirror,
 }
 
 impl fmt::Display for PowerCause {
@@ -116,6 +118,7 @@ impl fmt::Display for PowerCause {
             PowerCause::Bind => "binding",
             PowerCause::Wake => "wake",
             PowerCause::Idle => "idle",
+            PowerCause::Mirror => "mirror",
         })
     }
 }
@@ -452,6 +455,16 @@ impl Skarn {
             OutputPower::Off => self.power_off(id.node, id.crtc, cause),
             OutputPower::On => self.power_on(id.node, id.crtc, cause),
         }
+        // Its mirrors go dark and come back with it: a picture nothing draws any more is
+        // nothing to keep showing.
+        for mirror in self.mirrors_of(&output.name()) {
+            if let Some(id) = mirror.user_data().get::<OutputId>().copied() {
+                match mode {
+                    OutputPower::Off => self.power_off(id.node, id.crtc, PowerCause::Mirror),
+                    OutputPower::On => self.power_on(id.node, id.crtc, PowerCause::Mirror),
+                }
+            }
+        }
     }
 
     /// Switches every output off or on for `cause`.
@@ -514,9 +527,16 @@ impl Skarn {
             }
         }
         surface.power.switched_off();
+        let mirror = surface.mirror.is_some();
         let timers = surface.stop_repainting();
         for token in timers {
             self.handle.remove(token);
+        }
+        if mirror {
+            // No client has a surface on a mirror: nothing to pace, nobody to tell. A mirror
+            // that went dark shows no unlocked picture, which the lock may be waiting for.
+            self.lock_check();
+            return;
         }
         self.arm_pacer(node, crtc);
         self.on_output_power_changed(&output, false);
@@ -564,7 +584,9 @@ impl Skarn {
         if render {
             self.schedule_render_now(node, crtc);
         }
-        self.on_output_power_changed(&output, true);
+        if self.mirror_of(&output.name()).is_none() {
+            self.on_output_power_changed(&output, true);
+        }
     }
 
     /// The flip of `crtc` completed (`frame_finish`): an off that waited for it happens now.

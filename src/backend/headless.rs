@@ -702,6 +702,8 @@ impl Skarn {
             info!(output = name, "headless output disabled by the configuration");
             return Ok(None);
         }
+        // A screen of the session, or a mirror of one ([`crate::mirror`]).
+        let mirror = self.mirror_source(&name);
         if config.vrr != VrrMode::Off {
             debug!(output = name, "[outputs] vrr does not apply to a headless output");
         }
@@ -729,10 +731,12 @@ impl Skarn {
                 serial_number: String::new(),
             },
         );
-        let global = output.create_global::<Skarn>(&self.display_handle);
+        // A mirror is no output of the clients'.
+        let global = mirror.is_none().then(|| output.create_global::<Skarn>(&self.display_handle));
         // The configured position, else right of the existing outputs, top-aligned.
         let position: Point<i32, Logical> = match config.position {
             Some([x, y]) => (x, y).into(),
+            None if mirror.is_some() => (0, 0).into(),
             None => {
                 let x = self
                     .space
@@ -758,11 +762,13 @@ impl Skarn {
             serial: name.clone(),
         };
         let id = OutputId { node, crtc };
-        map_new_output(&mut self.space, &output, mode, transform, scale, position, id, identity);
+        map_new_output(&mut self.space, &output, mode, transform, scale, position, id, identity, mirror.is_none());
 
         let Some(device) = self.backend.devices.get_mut(&node) else {
             self.space.unmap_output(&output);
-            self.display_handle.remove_global::<Skarn>(global);
+            if let Some(global) = global {
+                self.display_handle.remove_global::<Skarn>(global);
+            }
             return Err(HeadlessOutputError::NotHeadless);
         };
         // HDR is a new offscreen target, not a swapchain of dma-bufs: FP16 must be one.
@@ -773,7 +779,9 @@ impl Skarn {
             Ok(sink) => sink,
             Err(err) => {
                 self.space.unmap_output(&output);
-                self.display_handle.remove_global::<Skarn>(global);
+                if let Some(global) = global {
+                    self.display_handle.remove_global::<Skarn>(global);
+                }
                 return Err(HeadlessOutputError::Target(name, err));
             }
         };
@@ -809,6 +817,7 @@ impl Skarn {
         // Nothing is scanned out, so nothing can tear: `supported` stays false.
         let mut surface = surface;
         surface.tearing.allowed = config.tearing;
+        surface.mirror = mirror;
         self.finish_output_setup(id, surface, &config);
         self.fixup_window_positions();
         Ok(Some(output))
@@ -829,6 +838,12 @@ impl Skarn {
         let Some((crtc, output)) = output else {
             return self.create_headless_output(&spec).map(|_| ()).map_err(|e| format!("{e:?}"));
         };
+        // A screen that is to mirror, or a mirror that is to be a screen or to show another
+        // output: taken down and set up again ([`crate::mirror`]).
+        if self.mirror_of(name) != self.mirror_source(name) {
+            self.disable_headless_output(name).map_err(|e| format!("{e:?}"))?;
+            return self.create_headless_output(&spec).map(|_| ()).map_err(|e| format!("{e:?}"));
+        }
         let wanted_mode = spec.selected_mode(config.mode.as_deref()).ok_or("headless connector does not offer that mode")?;
         let scale = parse_scale(config.scale, name);
         let transform = config.transform.as_deref().and_then(parse_transform).unwrap_or(Transform::Normal);
