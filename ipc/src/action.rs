@@ -1193,6 +1193,24 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         app: bool,
     },
+    /// Keep a window above the windows that are not kept so, or let it back among them (`toggle`
+    /// by default). A fullscreen window that covers its output covers it too. It lasts until it
+    /// is switched off or the window closes.
+    SetWindowAlwaysOnTop {
+        #[serde(default)]
+        state: Toggle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
+    /// Put a window on every workspace of its output, or back on one (`toggle` by default): while
+    /// it is on, the window goes along when its output shows another workspace. A fullscreen
+    /// window stays where it is.
+    SetWindowPinned {
+        #[serde(default)]
+        state: Toggle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
     /// Move a window to a workspace; with `follow` (the default) the workspace and the window are
     /// focused too.
     MoveWindowToWorkspace {
@@ -1435,6 +1453,8 @@ impl Action {
         "set-window-opacity",
         "set-window-blur",
         "set-window-no-screencast",
+        "set-window-always-on-top",
+        "set-window-pinned",
         "move-window-to-workspace",
         "move-window-to-output",
         "focus-workspace",
@@ -1524,6 +1544,8 @@ impl Action {
             Action::SetWindowOpacity { .. } => "set-window-opacity",
             Action::SetWindowBlur { .. } => "set-window-blur",
             Action::SetWindowNoScreencast { .. } => "set-window-no-screencast",
+            Action::SetWindowAlwaysOnTop { .. } => "set-window-always-on-top",
+            Action::SetWindowPinned { .. } => "set-window-pinned",
             Action::MoveWindowToWorkspace { .. } => "move-window-to-workspace",
             Action::MoveWindowToOutput { .. } => "move-window-to-output",
             Action::FocusWorkspace { .. } => "focus-workspace",
@@ -1583,7 +1605,7 @@ impl Action {
             | "inhibit-idle" => "state",
             "tag-window" => "tag",
             "set-window-opacity" => "opacity",
-            "set-window-blur" | "set-window-no-screencast" => "state",
+            "set-window-blur" | "set-window-no-screencast" | "set-window-always-on-top" | "set-window-pinned" => "state",
             "move-window-to-workspace" | "focus-workspace" => "workspace",
             "move-window-to-output" | "move-workspace-to-output" | "focus-output" | "toggle-hdr" => "output",
             "toggle-special-workspace" | "rename-workspace" => "name",
@@ -1634,6 +1656,8 @@ impl Action {
             | Action::TagWindow { .. }
             | Action::SetWindowOpacity { .. }
             | Action::SetWindowBlur { .. }
+            | Action::SetWindowAlwaysOnTop { .. }
+            | Action::SetWindowPinned { .. }
             | Action::MoveWindowToWorkspace { .. }
             | Action::MoveWindowToOutput { .. }
             | Action::SnapWindow { .. }

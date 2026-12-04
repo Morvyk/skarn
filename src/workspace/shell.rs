@@ -249,7 +249,7 @@ impl Skarn {
 
     /// The transient parent of `window` among the managed windows: its xdg or portal parent, or
     /// the managed X11 window its `WM_TRANSIENT_FOR` names.
-    fn window_parent(&self, window: &Window) -> Option<Window> {
+    pub(crate) fn window_parent(&self, window: &Window) -> Option<Window> {
         win::transient_parent_window(window).or_else(|| {
             let xid = win::x11_transient_for(window)?;
             self.managed_windows()
@@ -368,6 +368,14 @@ impl Skarn {
     pub(crate) fn apply_workspace_changes(&mut self, changes: Vec<Change<Window>>) {
         if changes.is_empty() {
             return;
+        }
+        // The pinned windows of a workspace an output hides go along to the one it shows
+        // ([`crate::placement`]); their moves come last, as moves do.
+        let mut changes = changes;
+        let carried = self.carry_pinned(&changes);
+        if !carried.is_empty() {
+            self.workspaces.dirty = true;
+            changes.extend(carried);
         }
         let mut touched: Vec<String> = Vec::new();
         let mut hides: Vec<(WorkspaceId, String)> = Vec::new();

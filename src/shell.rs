@@ -128,6 +128,11 @@ struct WindowState {
     /// The size of the window's geometry at its last commit: a commit that changes it reports a
     /// `GEOMETRY` change ([`finish_resize`]).
     committed_size: Size<i32, Logical>,
+    /// Where the rules that opened the window put its frame ([`crate::placement`]), until its
+    /// first picture is placed.
+    open_position: Option<crate::effects::opening::OpenPosition>,
+    /// The rules that match the window were asked how it opens.
+    opened_by_rule: bool,
 }
 
 type WindowStateCell = RefCell<WindowState>;
@@ -156,6 +161,25 @@ pub(crate) fn shift_saved_geometry(window: &Window, delta: Point<i32, Logical>) 
             saved.loc += delta;
         }
     });
+}
+
+/// A rule opened `window` with `open_focus = false`: it does not wait for the keyboard.
+pub(crate) fn open_without_focus(window: &Window) {
+    with_window_state(window, |state| state.awaiting_focus = false);
+}
+
+/// Where the rules that opened `window` put its frame, for its first picture.
+pub(crate) fn set_open_position(window: &Window, position: Option<crate::effects::opening::OpenPosition>) {
+    with_window_state(window, |state| state.open_position = position);
+}
+
+pub(crate) fn take_open_position(window: &Window) -> Option<crate::effects::opening::OpenPosition> {
+    with_window_state(window, |state| state.open_position.take())
+}
+
+/// Whether the rules have yet to be asked how `window` opens; they have been from now on.
+pub(crate) fn take_unopened(window: &Window) -> bool {
+    with_window_state(window, |state| !std::mem::replace(&mut state.opened_by_rule, true))
 }
 
 /// Whether `window`, which has just come on screen with its workspace, was waiting for its first
@@ -2210,6 +2234,11 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
                     .unwrap_or(true)
             });
             if !initial_configure_sent {
+                // It has said what it is and has no size yet: the rules say how it opens, and
+                // its first configure carries what they said ([`crate::placement`]).
+                if take_unopened(&window) {
+                    state.open_by_rule(&window);
+                }
                 toplevel.send_configure();
                 return;
             }
@@ -2234,7 +2263,9 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
         });
         if place {
             state.refresh_window_title(&window);
-            state.place_new_window(&window);
+            if !state.place_by_rule(&window) {
+                state.place_new_window(&window);
+            }
             state.on_window_opened(&window);
         }
         if focus {

@@ -159,6 +159,8 @@ pub const ACTIONS: &[&str] = &[
     "set-window-opacity",
     "set-window-blur",
     "set-window-no-screencast",
+    "set-window-always-on-top",
+    "set-window-pinned",
     "move-window-to-workspace",
     "move-window-to-output",
     "focus-workspace",

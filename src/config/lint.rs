@@ -584,6 +584,9 @@ struct RuleView {
     name: String,
     table: &'static str,
     effects: EffectFields,
+    /// A `[[window_rule]]` that says how a window opens (`open_*`): it is not idle even without
+    /// an effect.
+    opens: bool,
     /// No match field and no `exclude`: it applies to every subject.
     catch_all: bool,
     /// A `[[panel_rule]]` that names the group `all` (which has the lock screen in it).
@@ -625,6 +628,7 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
             name: name("window_rule", at, rule.line.0),
             table: "window_rule",
             effects: rule.effects(),
+            opens: !rule.opening().is_empty(),
             catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
             names_all: false,
             panel_reach: (false, false),
@@ -635,6 +639,7 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
             name: name("layer_rule", at, rule.line.0),
             table: "layer_rule",
             effects: rule.effects(),
+            opens: false,
             catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
             names_all: false,
             panel_reach: (false, false),
@@ -645,6 +650,7 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
             name: name("panel_rule", at, rule.line.0),
             table: "panel_rule",
             effects: rule.effects(),
+            opens: false,
             catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
             names_all: rule
                 .kind
@@ -717,7 +723,7 @@ pub fn effect_notes(cfg: &Config, panel_effects: &PanelEffects) -> Vec<String> {
     let views = rule_views(cfg);
     for view in &views {
         let fx = &view.effects;
-        if fx.is_empty() {
+        if fx.is_empty() && !view.opens {
             notes.push(format!("{} sets no effect", view.name));
             continue;
         }
@@ -1346,10 +1352,10 @@ mod tests {
             .collect();
         let text = format!("{head}{uncommented}");
         let config = parse(&text).unwrap();
-        assert_eq!((config.window_rule.len(), config.layer_rule.len(), config.panel_rule.len()), (2, 2, 1));
+        assert_eq!((config.window_rule.len(), config.layer_rule.len(), config.panel_rule.len()), (4, 2, 1));
         let lines = report(Path::new("config.example.toml"), &config, &env(), &facts());
         assert!(!lines.iter().any(|line| line.contains("note:")), "{lines:#?}");
-        assert!(lines.iter().any(|line| line == "  window_rules: 2"));
+        assert!(lines.iter().any(|line| line == "  window_rules: 4"));
         // The first recipe is on its own line of the file, which the report names.
         let line_of_first = text.lines().position(|line| line == "[[window_rule]]").unwrap() + 1;
         assert!(lines.iter().any(|line| line.starts_with(&format!("    window_rule 1 (line {line_of_first}): app_id=^(?:kitty)$ -> "))), "{lines:#?}");
@@ -1359,6 +1365,9 @@ mod tests {
     fn a_rule_that_sets_nothing_is_noted() {
         let notes = effect_notes_of("[[window_rule]]\napp_id = \"a\"\n\n[[layer_rule]]\nnamespace = \"b\"\nopacity = 0.9\n");
         assert_eq!(notes, ["window_rule 1 (line 1) sets no effect"]);
+        // A rule that only says how a window opens does something.
+        let notes = effect_notes_of("[[window_rule]]\napp_id = \"a\"\nopen_workspace = 3\n");
+        assert_eq!(notes, [] as [&str; 0]);
     }
 
     #[test]

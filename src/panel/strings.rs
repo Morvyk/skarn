@@ -155,6 +155,10 @@ pub const WINDOW_MAXIMIZE: &str = "Maximize";
 pub const WINDOW_RESTORE: &str = "Restore";
 pub const WINDOW_FULLSCREEN: &str = "Fullscreen";
 pub const WINDOW_LEAVE_FULLSCREEN: &str = "Leave fullscreen";
+/// A tick: the window lies above the windows that are not ticked.
+pub const WINDOW_ALWAYS_ON_TOP: &str = "Always on top";
+/// A tick: the window is on every workspace of its monitor.
+pub const WINDOW_PINNED: &str = "On all workspaces";
 pub const WINDOW_MOVE_TO_WORKSPACE: &str = "Move to workspace";
 pub const WINDOW_MOVE_TO_OUTPUT: &str = "Move to monitor";
 pub const WINDOW_CLOSE: &str = "Close";

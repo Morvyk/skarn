@@ -3,7 +3,8 @@
 //! header bars of GTK and libadwaita applications). In order:
 //!
 //! * **Minimize**, **Maximize** (or **Restore** while maximized), **Fullscreen** (or **Leave
-//!   fullscreen**), a separator;
+//!   fullscreen**), the ticks **Always on top** and **On all workspaces**
+//!   (`set-window-always-on-top`, `set-window-pinned`: [`crate::placement`]), a separator;
 //! * **Move to workspace**, a submenu of workspaces 1 to 9 with the window's own marked, and
 //!   **Move to monitor**, a submenu of the outputs with the window's marked, when there is more
 //!   than one; **No screen cast**, ticked while screen captures show the window black
@@ -52,6 +53,8 @@ pub const FORCE_KILL: u32 = 7;
 const SEPARATOR_STATE: u32 = 8;
 const SEPARATOR_CLOSE: u32 = 9;
 pub const NO_SCREENCAST: u32 = 10;
+pub const ALWAYS_ON_TOP: u32 = 11;
+pub const PINNED: u32 = 12;
 /// Workspace `n` is `WORKSPACES + n`.
 pub const WORKSPACES: u32 = 100;
 /// The `n`th output of the desk's list is `OUTPUTS + n`.
@@ -108,6 +111,14 @@ pub fn model(window: &Window, desk: &DeskView, shortcuts: &Shortcuts) -> MenuMod
             ),
             &shortcuts.fullscreen,
         ),
+        MenuItem {
+            kind: MenuKind::Check(window.always_on_top),
+            ..MenuItem::new(ALWAYS_ON_TOP, strings::WINDOW_ALWAYS_ON_TOP)
+        },
+        MenuItem {
+            kind: MenuKind::Check(window.pinned),
+            ..MenuItem::new(PINNED, strings::WINDOW_PINNED)
+        },
         MenuItem::separator(SEPARATOR_STATE),
     ];
     let current = workspace_number(window, desk);
@@ -184,6 +195,14 @@ pub fn intents(id: &str, path: &[u32], desk: &DeskView) -> Vec<Intent> {
                 follow: true,
             }
         }
+        [ALWAYS_ON_TOP] => Action::SetWindowAlwaysOnTop {
+            state: Toggle::Toggle,
+            id,
+        },
+        [PINNED] => Action::SetWindowPinned {
+            state: Toggle::Toggle,
+            id,
+        },
         [NO_SCREENCAST] => Action::SetWindowNoScreencast {
             state: Toggle::Toggle,
             id,
@@ -380,6 +399,37 @@ mod tests {
     }
 
     #[test]
+    fn the_on_top_and_all_workspaces_rows_are_ticks_that_toggle_this_window() {
+        let shortcuts = Shortcuts::default();
+        let mut marked = window(false, false, Some(42));
+        let kind = |window: &Window, id: u32| {
+            let model = model(window, &desk(&["DP-1"]), &shortcuts);
+            model.items.iter().find(|item| item.id == id).map(|item| item.kind.clone())
+        };
+        assert_eq!(kind(&marked, ALWAYS_ON_TOP), Some(MenuKind::Check(false)));
+        assert_eq!(kind(&marked, PINNED), Some(MenuKind::Check(false)));
+        marked.always_on_top = true;
+        assert_eq!(kind(&marked, ALWAYS_ON_TOP), Some(MenuKind::Check(true)));
+        assert_eq!(kind(&marked, PINNED), Some(MenuKind::Check(false)));
+        marked.pinned = true;
+        assert_eq!(kind(&marked, PINNED), Some(MenuKind::Check(true)));
+        assert_eq!(
+            intents("w1", &[ALWAYS_ON_TOP], &desk(&["DP-1"])),
+            [Intent::Action(Action::SetWindowAlwaysOnTop {
+                state: Toggle::Toggle,
+                id: Some("w1".into()),
+            })]
+        );
+        assert_eq!(
+            intents("w1", &[PINNED], &desk(&["DP-1"])),
+            [Intent::Action(Action::SetWindowPinned {
+                state: Toggle::Toggle,
+                id: Some("w1".into()),
+            })]
+        );
+    }
+
+    #[test]
     fn the_rows_follow_the_windows_state() {
         let shortcuts = Shortcuts {
             fullscreen: Some("Super+F11".into()),
@@ -393,6 +443,8 @@ mod tests {
                 "Minimize",
                 "Maximize",
                 "Fullscreen",
+                "Always on top",
+                "On all workspaces",
                 "",
                 "Move to workspace",
                 "No screen cast",
@@ -425,6 +477,8 @@ mod tests {
                 "Minimize",
                 "Restore",
                 "Leave fullscreen",
+                "Always on top",
+                "On all workspaces",
                 "",
                 "Move to workspace",
                 "Move to monitor",

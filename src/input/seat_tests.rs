@@ -591,11 +591,31 @@ impl App {
     /// [`App::window`] with every pixel `pixel` (`wl_shm` ARGB8888 in memory: B, G, R, A), for
     /// tests that look at what the compositor draws of it.
     pub(crate) fn window_filled(&mut self, harness: &mut Harness, width: i32, height: i32, pixel: [u8; 4]) -> Toplevel {
+        self.window_named(harness, None, width, height, pixel)
+    }
+
+    /// [`App::window`] of an application that says its id before its first commit, as real ones
+    /// do: what the window rules that open a window read.
+    pub(crate) fn window_of_app(&mut self, harness: &mut Harness, app_id: &str, width: i32, height: i32) -> Toplevel {
+        self.window_named(harness, Some(app_id), width, height, [0; 4])
+    }
+
+    fn window_named(
+        &mut self,
+        harness: &mut Harness,
+        app_id: Option<&str>,
+        width: i32,
+        height: i32,
+        pixel: [u8; 4],
+    ) -> Toplevel {
         let globals = self.globals();
         let surface = globals.compositor.create_surface(&self.qh, ());
         let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
         let toplevel = xdg_surface.get_toplevel(&self.qh, ());
         toplevel.set_title("seat test".into());
+        if let Some(app_id) = app_id {
+            toplevel.set_app_id(app_id.into());
+        }
         surface.commit();
         // The initial configure, acknowledged as it arrives.
         self.sync(harness);

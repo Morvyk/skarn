@@ -1134,6 +1134,42 @@ impl<W: Clone + PartialEq> WorkspaceSet<W> {
         Ok(finish(changes))
     }
 
+    /// The members `windows` of `from` (each with its offset from the workspace's output, for one
+    /// the space holds) join `to` on top of its windows, parked, without anything being shown,
+    /// hidden or focused: the windows that are on every workspace of an output go along when it
+    /// shows another ([`crate::placement`]). A fullscreen window stays: fullscreen is a
+    /// workspace's. The moves, for the batch that shows `to`.
+    pub fn carry(&mut self, windows: &[(W, Point<i32, Logical>)], from: WorkspaceId, to: WorkspaceId) -> Vec<Change<W>> {
+        let mut changes = Vec::new();
+        if from == to || self.get(to).is_none() {
+            return changes;
+        }
+        for (window, offset) in windows {
+            let Some(ws) = self.ws_mut(from) else {
+                break;
+            };
+            if ws.fullscreen.as_ref() == Some(window) {
+                continue;
+            }
+            let Some(index) = ws.members.iter().position(|member| member.window == *window) else {
+                continue;
+            };
+            let member = ws.members.remove(index);
+            if ws.last_focus.as_ref() == Some(window) {
+                ws.last_focus = None;
+            }
+            if let Some(target) = self.ws_mut(to) {
+                target.members.push(Member {
+                    window: window.clone(),
+                    parked: Some(member.parked.unwrap_or(*offset)),
+                    minimized: member.minimized,
+                });
+            }
+            changes.push(Change::Moved { window: window.clone(), from, to });
+        }
+        changes
+    }
+
     /// `rename-workspace`: `None` or `""` removes the name.
     pub fn rename(&mut self, id: WorkspaceId, name: Option<String>) -> Result<Vec<Change<W>>, WorkspaceError> {
         let ws = self.get(id).ok_or(WorkspaceError::NoSuchWorkspace)?;
@@ -1820,6 +1856,50 @@ mod tests {
 
     // ---------------------------------------------------------------------------------------
     // focus (01 §3.8)
+
+    #[test]
+    fn carried_windows_join_the_workspace_their_output_shows() {
+        let mut set = WorkspaceSet::<Win>::new(Behaviour::default(), Vec::new());
+        set.output_added("A", area(0, 0));
+        let one = set.slot("A").unwrap().active;
+        for window in [1, 2, 3, 4] {
+            set.add_window(window, one, None);
+        }
+        // 3 is fullscreen (it stays with its workspace) and 4 minimized (it goes as it is).
+        set.set_fullscreen(&3, true);
+        set.park(one, &4, at(7, 9));
+        set.set_last_focus(&2);
+        let changes = set.focus(&n(2)).unwrap();
+        let two = set.slot("A").unwrap().active;
+        assert_ne!(one, two);
+        // What the compositor does before it applies the batch.
+        let carried = set.carry(&[(2, at(40, 50)), (3, at(0, 0)), (4, at(1, 1)), (9, at(0, 0))], one, two);
+        assert_eq!(
+            carried,
+            [
+                Change::Moved { window: 2, from: one, to: two },
+                Change::Moved { window: 4, from: one, to: two }
+            ]
+        );
+        let members = |set: &WorkspaceSet<Win>, id| -> Vec<Win> {
+            set.get(id).unwrap().members.iter().map(|member| member.window).collect()
+        };
+        assert_eq!(members(&set, one), [1, 3]);
+        assert_eq!(members(&set, two), [2, 4]);
+        assert_eq!(set.member(&2).unwrap().parked, Some(at(40, 50)), "where it is on the output");
+        assert_eq!(set.member(&4).unwrap().parked, Some(at(7, 9)), "where it was parked already");
+        assert_eq!(set.get(one).unwrap().last_focus, None, "the workspace it left does not remember it");
+        // The batch, as the compositor applies it: what the hidden workspace still holds is
+        // parked, what the shown one holds comes up.
+        assert!(changes.contains(&Change::Hide { workspace: one, output: "A".into() }));
+        for window in [1, 3] {
+            set.park(one, &window, at(0, 0));
+        }
+        assert_eq!(set.unpark(two), [(2, at(40, 50)), (4, at(7, 9))]);
+        // Nothing to carry to the workspace itself, or to one that is not there.
+        assert!(set.carry(&[(2, at(0, 0))], two, two).is_empty());
+        assert_eq!(members(&set, two), [2, 4]);
+    }
 
     #[test]
     fn focusing_a_hidden_workspace_shows_it_and_parks_the_old_one() {

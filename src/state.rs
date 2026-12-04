@@ -377,6 +377,8 @@ pub struct Skarn {
     pub trigger_binds: Vec<crate::gestures::TriggerBind>,
     /// What the wheel and the swipe in progress have got to towards a binding.
     pub gestures: crate::gestures::GestureTracks,
+    /// Some window may be kept on top ([`crate::placement`]): the stack is looked at each turn.
+    pub on_top_any: bool,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -679,6 +681,7 @@ impl Skarn {
             pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
             trigger_binds: crate::gestures::compile_trigger_binds(&Config::default()),
             gestures: Default::default(),
+            on_top_any: false,
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,

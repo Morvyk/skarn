@@ -663,6 +663,60 @@
     ]
   },
   {
+    "name": "set-window-always-on-top",
+    "label": "Set window always on top",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
+    "name": "set-window-pinned",
+    "label": "Set window pinned",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv",
+        "choices": []
+      }
+    ]
+  },
+  {
     "name": "move-window-to-workspace",
     "label": "Move window to workspace",
     "seed": {

@@ -28,6 +28,7 @@ pub mod client;
 pub mod config;
 pub mod context;
 pub mod layer;
+pub mod opening;
 pub mod pattern;
 pub mod protocol;
 pub mod rules;

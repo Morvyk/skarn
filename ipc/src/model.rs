@@ -122,6 +122,12 @@ pub struct Window {
     /// Screen captures show it black: `set-window-no-screencast` or the window menu marked it,
     /// or a window it is a dialog of.
     pub no_screencast: bool,
+    /// It stays above the windows that are not kept so (`set-window-always-on-top`, the window
+    /// menu, a rule's `open_on_top`).
+    pub always_on_top: bool,
+    /// It is on every workspace of its output (`set-window-pinned`, the window menu, a rule's
+    /// `open_pinned`): `workspace` is the one that output shows.
+    pub pinned: bool,
     /// Tags set with `tag-window` (sorted, unique).
     pub tags: Vec<String>,
     pub icon: WindowIcon,

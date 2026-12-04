@@ -3789,6 +3789,87 @@ min = 0.1
 max = 1
 
 [[field]]
+path = ["window_rule", "{rule}", "open_focus"]
+kind = "bool"
+page = "Effects"
+label = "Open focused"
+help = "false: a window that opens does not take the keyboard"
+sample = "false"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_fullscreen"]
+kind = "bool"
+page = "Effects"
+label = "Open fullscreen"
+help = "A window that opens is fullscreen"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_maximized"]
+kind = "bool"
+page = "Effects"
+label = "Open maximized"
+help = "A window that opens is maximized"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_on_top"]
+kind = "bool"
+page = "Effects"
+label = "Open always on top"
+help = "A window that opens stays above the windows that are not kept on top"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_output"]
+kind = "string"
+page = "Effects"
+label = "Open on output"
+help = "The output a window opens on, on the workspace it shows (\"DP-2\"). open_workspace wins over it"
+sample = "\"DP-2\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_pinned"]
+kind = "bool"
+page = "Effects"
+label = "Open on all workspaces"
+help = "A window that opens is on every workspace of its output"
+sample = "true"
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_position"]
+kind = "string"
+page = "Effects"
+label = "Open at"
+help = "Where the frame of a window that opens goes in its output's work area: \"center\", or \"X,Y\" from the top left corner, each in pixels or a percentage of the room the frame leaves (\"100%,0\" is the top right corner, \"100%,100%\" the bottom right)"
+sample = "\"100%,0\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_size"]
+kind = "string"
+page = "Effects"
+label = "Open with size"
+help = "The size of the frame of a window that opens: \"WIDTHxHEIGHT\", each in pixels or a percentage of its output's work area (\"1200x800\", \"60%x70%\")"
+sample = "\"1200x800\""
+source = "src/effects/config.rs"
+
+[[field]]
+path = ["window_rule", "{rule}", "open_workspace"]
+kind = "union"
+page = "Effects"
+label = "Open on workspace"
+help = "The workspace a window opens on: a number, a name, \"special\" or \"special:NAME\", \"empty\". It is not switched to"
+sample = "3"
+source = "src/effects/config.rs"
+
+[[field]]
 path = ["window_rule", "{rule}", "output"]
 kind = "pattern"
 page = "Effects"

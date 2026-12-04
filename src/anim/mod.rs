@@ -154,6 +154,11 @@ pub struct Anim<W = Window, G = GhostElements> {
     /// Popups fading in, by the id of their surface's elements.
     popups: Vec<(Id, String, Tween)>,
     pending: Vec<Pending<W, G>>,
+    /// Windows that stay where they are while their output slides (a window that is on every
+    /// workspace): `(output, window)`, for the slide that runs.
+    still: Vec<(String, W)>,
+    /// The same for the switch that is being put together ([`Anim::hold_still`]).
+    still_pending: Vec<(String, W)>,
     /// Pictures of windows that were asked to close, with when: a client that goes away without
     /// destroying its surface first has nothing left to draw by the time it is gone.
     closing: Vec<(Duration, Pending<W, G>)>,
@@ -189,6 +194,8 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
             slides: Vec::new(),
             popups: Vec::new(),
             pending: Vec::new(),
+            still: Vec::new(),
+            still_pending: Vec::new(),
             closing: Vec::new(),
             hint: None,
             stats: Cell::new(Stats::default()),
@@ -450,8 +457,15 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         (now.saturating_sub(since) <= CLOSING_KEPT).then_some(pending)
     }
 
+    /// `window` stays on `output` through the switch that is being put together: if the output
+    /// slides for it ([`Anim::slide`]), this window does not.
+    pub fn hold_still(&mut self, output: &str, window: W) {
+        self.still_pending.push((output.to_owned(), window));
+    }
+
     /// Forgets what was stashed (a switch that does not slide).
     pub fn discard_pending(&mut self) {
+        self.still_pending.clear();
         self.pending.clear();
     }
 
@@ -464,10 +478,16 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
     /// stashed windows of the old one slide out the other way, the windows on the output slide in.
     /// Returns whether it animates.
     pub fn slide(&mut self, output: &str, direction: i32, now: Duration) -> bool {
+        let (held, other): (Vec<_>, Vec<_>) = std::mem::take(&mut self.still_pending)
+            .into_iter()
+            .partition(|(still_on, _)| still_on == output);
+        self.still_pending = other;
         let Some((duration, curve)) = self.timing(Kind::Workspace).filter(|_| direction != 0) else {
             self.pending.retain(|pending| pending.output != output);
             return false;
         };
+        self.still.retain(|(still_on, _)| still_on != output);
+        self.still.extend(held);
         let (mine, other): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|pending| pending.output == output);
@@ -503,6 +523,7 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         self.live.retain(|live| live.output != output);
         self.ghosts.retain(|ghost| ghost.output != output);
         self.slides.retain(|slide| slide.output != output);
+        self.still.retain(|(still_on, _)| still_on != output);
         self.popups.retain(|(_, popup_output, _)| popup_output != output);
         self.pending.retain(|pending| pending.output != output);
         self.bump_finished((before - self.count()) as u64);
@@ -510,6 +531,8 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
 
     /// Drops everything about `window` that is not a ghost (it is going away for good).
     pub fn forget(&mut self, window: &W) {
+        self.still.retain(|(_, held)| held != window);
+        self.still_pending.retain(|(_, held)| held != window);
         self.drop_live(window);
     }
 
@@ -530,6 +553,10 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
         self.ghosts.retain(|ghost| now < ghost.end());
         self.closing.retain(|(since, _)| now.saturating_sub(*since) <= CLOSING_KEPT);
         self.slides.retain(|slide| !slide.tween.finished(now));
+        if !self.still.is_empty() {
+            let slides = &self.slides;
+            self.still.retain(|(still_on, _)| slides.iter().any(|slide| slide.output == *still_on));
+        }
         self.popups.retain(|(_, _, tween)| !tween.finished(now));
         let ended = before - self.count();
         self.bump_finished(ended as u64);
@@ -580,7 +607,8 @@ impl<W: PartialEq + Clone, G> Anim<W, G> {
                 }
             }
         }
-        let shift = self.slide_offset(output, now) * width;
+        let still = self.still.iter().any(|(still_on, held)| still_on == output && held == window);
+        let shift = if still { 0.0 } else { self.slide_offset(output, now) * width };
         if !moved && shift == 0.0 {
             return None;
         }

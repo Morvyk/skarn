@@ -388,6 +388,18 @@ impl Skarn {
             Action::SetWindowBlur { state, id } => {
                 ActionStart::Done(self.set_window_blur_action(*state, id.as_deref()))
             }
+            Action::SetWindowAlwaysOnTop { state, id } => {
+                ActionStart::Done(self.target_window(id.as_deref(), "set-window-always-on-top").map(|window| {
+                    self.set_window_on_top(&window, state.apply(win::is_on_top(&window)));
+                    self.reply_window(&window)
+                }))
+            }
+            Action::SetWindowPinned { state, id } => {
+                ActionStart::Done(self.target_window(id.as_deref(), "set-window-pinned").map(|window| {
+                    self.set_window_pinned(&window, state.apply(win::is_pinned(&window)));
+                    self.reply_window(&window)
+                }))
+            }
             Action::SetWindowNoScreencast { state, id, app } => ActionStart::Done(
                 self.target_window(id.as_deref(), "set-window-no-screencast")
                     .map(|window| {
@@ -1403,6 +1415,8 @@ mod tests {
             (r#"{"set-window-opacity":0.8}"#, Class::Window),
             (r#"{"set-window-blur":"toggle"}"#, Class::Window),
             ("set-window-no-screencast", Class::Capture),
+            ("set-window-always-on-top", Class::Window),
+            ("set-window-pinned", Class::Window),
             (r#"{"switch-keyboard-layout":"next"}"#, Class::Window),
             (r#"{"stop-capture":3}"#, Class::Capture),
         ] {

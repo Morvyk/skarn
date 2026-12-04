@@ -689,6 +689,8 @@ fn fold<M, S>(entries: &[Entry<M>], subject: &S, matches: impl Fn(&M, &S) -> boo
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     windows: Vec<Entry<WindowMatch>>,
+    /// What each window rule says about opening ([`super::opening`]), beside `windows`.
+    openings: Vec<super::opening::OpenFields>,
     layers: Vec<Entry<LayerMatch>>,
     panels: Vec<Entry<PanelMatch>>,
     panel_effects: PanelEffects,
@@ -706,6 +708,7 @@ impl Rules {
     ) -> Rules {
         let (mut window_uses, mut layer_uses, mut panel_uses) =
             (WindowUses::empty(), LayerUses::empty(), PanelUses::KIND);
+        let windows_in = windows;
         let windows = windows
             .iter()
             .enumerate()
@@ -722,6 +725,7 @@ impl Rules {
                 }
             })
             .collect();
+        let openings = windows_in.iter().map(WindowRule::opening).collect();
         let layers = layers
             .iter()
             .enumerate()
@@ -756,6 +760,7 @@ impl Rules {
             .collect();
         Rules {
             windows,
+            openings,
             layers,
             panels,
             panel_effects: panel_effects.clone(),
@@ -774,6 +779,11 @@ impl Rules {
             &config.panel_rule,
             panel_effects,
         )
+    }
+
+    /// Whether any window rule says how a window opens ([`resolve_opening`]).
+    pub fn has_openings(&self) -> bool {
+        self.openings.iter().any(|opening| !opening.is_empty())
     }
 
     pub fn window_rule_count(&self) -> usize {
@@ -861,7 +871,15 @@ impl Rules {
     /// followed by one more-indented line per rule, then `[panel.effects]`.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = vec![format!("window_rules: {}", self.windows.len())];
-        lines.extend(self.windows.iter().map(|entry| entry.describe("window_rule")));
+        lines.extend(self.windows.iter().zip(&self.openings).map(|(entry, opening)| {
+            let line = entry.describe("window_rule");
+            if opening.is_empty() {
+                line
+            } else {
+                // A rule that only says how the window opens sets no effect: its `-` goes.
+                format!("{} {}", line.strip_suffix(" -").unwrap_or(&line), opening.describe())
+            }
+        }));
         lines.push(format!("layer_rules: {}", self.layers.len()));
         lines.extend(self.layers.iter().map(|entry| entry.describe("layer_rule")));
         lines.push(format!("panel_rules: {}", self.panels.len()));
@@ -877,6 +895,18 @@ pub fn resolve_window(rules: &Rules, subject: &WindowSubject) -> Resolution {
     let mut effects = EffectSet::default();
     let matched = fold(&rules.windows, subject, WindowMatch::matches, &mut effects);
     Resolution { effects, matched }
+}
+
+/// What the window rules say about `subject` opening: the `open_*` keys of those that match it,
+/// in file order ([`super::opening`]).
+pub fn resolve_opening(rules: &Rules, subject: &WindowSubject) -> super::opening::OpenFields {
+    let mut open = super::opening::OpenFields::default();
+    for (entry, opening) in rules.windows.iter().zip(&rules.openings) {
+        if !opening.is_empty() && entry.applies(subject, WindowMatch::matches) {
+            open.apply(opening);
+        }
+    }
+    open
 }
 
 /// Resolves a layer surface: the layer rules in file order.
@@ -945,6 +975,62 @@ mod tests {
         PanelSubject {
             kind,
             output: "DP-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_rules_that_match_a_window_say_how_it_opens() {
+        let rules = rules(
+            r#"
+            [[window_rule]]
+            app_id = "mail"
+            opacity = 0.9
+            open_workspace = 9
+            open_size = "800x600"
+            open_focus = false
+
+            [[window_rule]]
+            title = "Picture-in-Picture"
+            open_position = "100%,100%"
+            open_on_top = true
+            open_pinned = true
+
+            [[window_rule]]
+            app_id = "mail"
+            title = "Compose.*"
+            open_workspace = "special:compose"
+            open_output = "DP-2"
+            open_maximized = true
+
+            [[window_rule]]
+            app_id = "mail"
+            exclude = { title = "Compose.*" }
+            open_fullscreen = true
+            "#,
+        );
+        assert!(rules.has_openings());
+        let open = |app_id: &str, title: &str| resolve_opening(&rules, &window(app_id, title)).describe();
+        assert_eq!(open("mail", "Inbox"), "open_workspace=9 open_size=800x600 open_fullscreen=true open_focus=false");
+        // A later rule's key replaces an earlier one's, key by key.
+        assert_eq!(
+            open("mail", "Compose: hello"),
+            "open_workspace=special:compose open_output=DP-2 open_size=800x600 open_maximized=true open_focus=false"
+        );
+        assert_eq!(open("firefox", "Picture-in-Picture"), "open_position=100%,100% open_on_top=true open_pinned=true");
+        assert_eq!(open("kitty", "zsh"), "");
+        // Rules that only say how windows look open nothing.
+        assert!(!super::tests::rules("[[window_rule]]\napp_id = \"kitty\"\nopacity = 0.9\n").has_openings());
+        assert!(!Rules::default().has_openings());
+        // What an opening key may hold is checked when the file is read.
+        for wrong in [
+            "open_size = \"wide\"",
+            "open_position = \"left\"",
+            "open_workspace = 0",
+            "open_output = \"\"",
+            "open_focus = \"no\"",
+        ] {
+            let text = format!("[[window_rule]]\napp_id = \"x\"\n{wrong}\n");
+            assert!(parse(&text).is_err(), "{wrong}");
         }
     }
 

@@ -214,6 +214,33 @@ fn a_workspace_switch_slides_the_windows_in_and_the_old_ones_out() {
 }
 
 #[test]
+fn a_window_held_still_does_not_slide_with_its_output() {
+    let mut anim = Test::default();
+    // Window 7 stays on the output through the switch (it is on every workspace); 8 was held
+    // for another output's switch, which does not slide.
+    anim.hold_still("A", 7);
+    anim.hold_still("B", 8);
+    assert!(anim.slide("A", 1, ms(0)));
+    assert!(anim.window_xf(&7, "A", ms(0), FRAME, (0.0, 0.0), 1.0, 1920.0).is_none(), "drawn as it is");
+    let other = anim.window_xf(&9, "A", ms(0), FRAME, (0.0, 0.0), 1.0, 1920.0).unwrap();
+    assert_eq!(other.dst.loc.x - other.src.loc.x, 1920.0);
+    // The slide over, it is held no more; the next switch slides it unless it is held again.
+    assert!(anim.prune(ms(260), alive));
+    anim.discard_pending();
+    assert!(anim.slide("A", -1, ms(1000)));
+    let later = anim.window_xf(&7, "A", ms(1000), FRAME, (0.0, 0.0), 1.0, 1920.0).unwrap();
+    assert_eq!(later.dst.loc.x - later.src.loc.x, -1920.0);
+    assert!(anim.slide("B", 1, ms(1000)));
+    assert!(anim.window_xf(&8, "B", ms(1000), FRAME, (0.0, 0.0), 1.0, 1920.0).is_some(), "what was discarded holds nothing");
+    // A switch that does not slide holds nothing over for the next one.
+    anim.prune(ms(2000), alive);
+    anim.hold_still("A", 7);
+    assert!(!anim.slide("A", 0, ms(2000)));
+    assert!(anim.slide("A", 1, ms(2000)));
+    assert!(anim.window_xf(&7, "A", ms(2000), FRAME, (0.0, 0.0), 1.0, 1920.0).is_some());
+}
+
+#[test]
 fn switching_back_to_the_left_slides_the_other_way() {
     let mut anim = Test::default();
     anim.slide("A", -1, ms(0));

@@ -1623,6 +1623,24 @@ popup = { enabled = true, duration_ms = 100, curve = "ease-out" }
 #   unset               give earlier rules' values back: ["opacity"], ["blur"] (blur and
 #                       every blur_*) or any single field name
 #
+# [[window_rule]] also says how a window opens. These are read once, when the window
+# appears (it has said its app_id and title; it is not focused or maximized yet), and
+# a later rule's field replaces an earlier one's:
+#   open_workspace      the workspace it opens on, which is not switched to: 3, "mail",
+#                       "special", "special:music", "empty"
+#   open_output         the output it opens on ("DP-2"); open_workspace wins over it
+#   open_size           "1200x800", or percentages of the work area: "60%x70%"
+#   open_position       "center", or "X,Y" from the work area's top left corner, each in
+#                       pixels or as a percentage of the room the frame leaves
+#                       ("100%,0" is the top right corner, "100%,100%" the bottom right)
+#   open_maximized, open_fullscreen     true: it opens so
+#   open_focus          false: it does not take the keyboard
+#   open_on_top         true: it stays above the windows that are not kept on top
+#                       (`skarn msg set-window-always-on-top`, the window menu)
+#   open_pinned         true: it is on every workspace of its output
+#                       (`skarn msg set-window-pinned`, the window menu)
+# A dialog opens with its window whatever open_workspace and open_output say.
+#
 # Popups of a translucent window stay opaque; a window capture shows the window's own
 # pixels, a screenshot of a screen shows what the screen shows.
 # ---------------------------------------------------------------------------
@@ -1641,6 +1659,22 @@ popup = { enabled = true, duration_ms = 100, curve = "ease-out" }
 # exclude = { title = "Picture-in-Picture" }
 # opacity_fullscreen = 1.0
 # blur = false
+
+# The mail client opens on workspace 9, maximized, without taking the keyboard:
+# [[window_rule]]
+# app_id = "thunderbird"
+# open_workspace = 9
+# open_maximized = true
+# open_focus = false
+
+# A picture-in-picture video: small, in the bottom right corner, over everything, on
+# every workspace:
+# [[window_rule]]
+# title = "Picture-in-Picture"
+# open_size = "480x270"
+# open_position = "100%,100%"
+# open_on_top = true
+# open_pinned = true
 
 # A launcher, blurred harder than the rest:
 # [[layer_rule]]

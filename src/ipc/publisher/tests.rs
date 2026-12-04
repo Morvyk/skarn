@@ -935,6 +935,8 @@ fn changed_fields_names_every_field() {
         idle_inhibiting: true,
         captured: true,
         no_screencast: true,
+        always_on_top: true,
+        pinned: true,
         tags: vec!["x".into()],
         icon: WindowIcon {
             source: IconSourceKind::X11,

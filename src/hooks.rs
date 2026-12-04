@@ -58,6 +58,9 @@ bitflags::bitflags! {
         const ICON = 1 << 8;
         /// Whether screen captures show it ([`crate::window::set_no_screencast`]).
         const NO_SCREENCAST = 1 << 9;
+        /// Whether it is kept above the other windows, or on every workspace of its output
+        /// ([`crate::placement`]).
+        const PLACEMENT = 1 << 10;
     }
 }
 
@@ -459,7 +462,7 @@ mod tests {
     #[test]
     fn window_change_bits_are_distinct() {
         let all: Vec<WindowChange> = WindowChange::all().iter().collect();
-        assert_eq!(all.len(), 10);
+        assert_eq!(all.len(), 11);
         for (index, change) in all.iter().enumerate() {
             assert_eq!(change.bits().count_ones(), 1, "{change:?} is one bit");
             for other in &all[index + 1..] {

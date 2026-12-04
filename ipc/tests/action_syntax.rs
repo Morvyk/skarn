@@ -375,6 +375,30 @@ fn every_action_parses_in_its_three_forms() {
         &[&format!(r#"{{"set-window-no-screencast":{{"state":true,"id":"{W}","app":true}}}}"#)],
     );
     add(forms(
+        Action::SetWindowAlwaysOnTop { state: Toggle::Toggle, id: None },
+        &[
+            r#""set-window-always-on-top""#,
+            r#"{ set-window-always-on-top = "toggle" }"#,
+            r#"{ set-window-always-on-top = { state = "toggle" } }"#,
+        ],
+        &[r#"{"set-window-always-on-top":{}}"#],
+    ));
+    forms(
+        Action::SetWindowAlwaysOnTop { state: Toggle::On, id: window.clone() },
+        &[&format!(r#"{{ set-window-always-on-top = {{ state = "on", id = "{W}" }} }}"#)],
+        &[&format!(r#"{{"set-window-always-on-top":{{"state":true,"id":"{W}"}}}}"#)],
+    );
+    add(forms(
+        Action::SetWindowPinned { state: Toggle::Toggle, id: None },
+        &[r#""set-window-pinned""#, r#"{ set-window-pinned = "toggle" }"#],
+        &[r#"{"set-window-pinned":{}}"#],
+    ));
+    forms(
+        Action::SetWindowPinned { state: Toggle::Off, id: window.clone() },
+        &[&format!(r#"{{ set-window-pinned = {{ state = "off", id = "{W}" }} }}"#)],
+        &[&format!(r#"{{"set-window-pinned":{{"state":false,"id":"{W}"}}}}"#)],
+    );
+    add(forms(
         Action::MoveWindowToWorkspace {
             workspace: WorkspaceRef::Number(4),
             id: None,

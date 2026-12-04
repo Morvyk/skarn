@@ -146,6 +146,26 @@ language. Windows in Skarn are always floating.
 | `blur_radius` | number, 0 to 64 | Corner radius of the blurred shape in logical pixels. Without it, a server-decorated window's blur follows its decoration's rounded corners and anything else is a rectangle |
 | `unset` | list of [names](#the-names-unset-takes) | Give earlier rules' values back |
 
+#### Opening fields
+
+How a window opens. These are read once, when the window appears, and the window is matched as
+it is at that moment: it has said its application id and its title, it is not focused, maximized
+or fullscreen yet, and its workspace is the one it would open on without the rule. A change of
+title afterwards moves nothing. A later rule's field replaces an earlier one's. A dialog opens with the window it belongs to, whatever
+`open_workspace` and `open_output` say.
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `open_workspace` | a workspace: `3`, `"mail"`, `"special"`, `"special:music"`, `"empty"` | The workspace it opens on. It is not switched to |
+| `open_output` | string | The output it opens on (`"DP-2"`), on the workspace that output shows. `open_workspace` wins over it |
+| `open_size` | `"WIDTHxHEIGHT"` | The size of its frame, titlebar and border included: each in pixels or a percentage of the output's work area (`"1200x800"`, `"60%x70%"`) |
+| `open_position` | `"center"` or `"X,Y"` | Where its frame goes in the work area: from the top left corner, each in pixels or a percentage of the room the frame leaves (`"100%,0"` is the top right corner) |
+| `open_maximized` | bool | It opens maximized |
+| `open_fullscreen` | bool | It opens fullscreen |
+| `open_focus` | bool | `false`: it does not take the keyboard when it opens |
+| `open_on_top` | bool | It stays above the windows that are not kept on top (`set-window-always-on-top`, the window menu) |
+| `open_pinned` | bool | It is on every workspace of its output (`set-window-pinned`, the window menu) |
+
 ### `[[layer_rule]]`
 
 A rule for `zwlr_layer_shell_v1` surfaces: rofi, a Quickshell bar, a notification daemon, a

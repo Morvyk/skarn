@@ -457,6 +457,8 @@ pub struct WindowFacts {
     inhibits_idle: Cell<bool>,
     x11_urgency_hint: Cell<bool>,
     no_screencast: Cell<bool>,
+    on_top: Cell<bool>,
+    pinned: Cell<bool>,
     shield_id: std::cell::OnceCell<smithay::backend::renderer::element::Id>,
 }
 
@@ -572,6 +574,29 @@ pub fn set_no_screencast(window: &Window, on: bool) -> bool {
 /// Whether `window` itself is marked ([`set_no_screencast`]); [`shielded`] is what captures ask.
 pub fn no_screencast(window: &Window) -> bool {
     with_facts(window, |facts| facts.no_screencast.get())
+}
+
+/// Marks `window` as kept above the windows that are not ([`crate::placement`]), or lifts that;
+/// `true` when that changed it. [`Skarn::set_window_on_top`](crate::state::Skarn) is the one
+/// caller: it reports the change and restacks.
+pub fn set_on_top(window: &Window, on: bool) -> bool {
+    with_facts(window, |facts| facts.on_top.replace(on) != on)
+}
+
+/// Whether `window` itself is marked ([`set_on_top`]); [`stays_on_top`] is what the stack asks.
+pub fn is_on_top(window: &Window) -> bool {
+    with_facts(window, |facts| facts.on_top.get())
+}
+
+/// Marks `window` as being on every workspace of its output ([`crate::placement`]), or lifts
+/// that; `true` when that changed it.
+pub fn set_pinned(window: &Window, on: bool) -> bool {
+    with_facts(window, |facts| facts.pinned.replace(on) != on)
+}
+
+/// Whether `window` is on every workspace of its output ([`set_pinned`]).
+pub fn is_pinned(window: &Window) -> bool {
+    with_facts(window, |facts| facts.pinned.get())
 }
 
 /// How far up a chain of dialogs [`shielded`] looks: xdg-shell refuses a loop, and nothing real

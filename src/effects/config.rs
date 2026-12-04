@@ -796,6 +796,7 @@ macro_rules! rule_types {
         $(#[$mmeta:meta])* $match_name:ident,
         $(#[$rmeta:meta])* $rule_name:ident;
         match { $( $(#[$fm:meta])* $fname:ident : $fty:ty ),* $(,)? }
+        own { $($own:tt)* }
         extras { $($extras:tt)* }
     ) => {
         $(#[$mmeta])*
@@ -830,6 +831,7 @@ macro_rules! rule_types {
                 /// Which line of the file the rule is on (`--check-config`); not a key.
                 #[serde(skip)]
                 pub line: SourceLine,
+                $($own)*
             }
             extras { $($extras)* }
         }
@@ -896,6 +898,33 @@ rule_types! {
         /// Any of the window's `tag-window` tags.
         tag: PatternList,
     }
+    own {
+        /// The workspace the window opens on ([`super::opening`], as every `open_*` key).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_workspace: Option<skarn_ipc::action::WorkspaceRef>,
+        /// The output it opens on.
+        #[serde(deserialize_with = "super::opening::output_name", skip_serializing_if = "Option::is_none")]
+        pub open_output: Option<String>,
+        /// The size of its frame: `"1200x800"`, `"60%x70%"`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_size: Option<super::opening::OpenSize>,
+        /// Where its frame goes: `"center"`, `"100,50"`, `"100%,0%"`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_position: Option<super::opening::OpenPosition>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_maximized: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_fullscreen: Option<bool>,
+        /// `false`: it does not take the keyboard when it opens.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_focus: Option<bool>,
+        /// It stays above the other windows.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_on_top: Option<bool>,
+        /// It is on every workspace of its output.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub open_pinned: Option<bool>,
+    }
     extras {
         /// `true`/`"on"`, `false`/`"off"` or `"client"`.
         #[serde(deserialize_with = "blur_setting", skip_serializing_if = "Option::is_none")]
@@ -909,6 +938,23 @@ rule_types! {
         /// Corner radius of the blurred shape in logical pixels, 0 ..= 64.
         #[serde(deserialize_with = "blur_radius", skip_serializing_if = "Option::is_none", serialize_with = "short_option")]
         blur_radius: Option<f32>,
+    }
+}
+
+impl WindowRule {
+    /// What the rule says about a window that opens ([`super::opening`]).
+    pub fn opening(&self) -> super::opening::OpenFields {
+        super::opening::OpenFields {
+            workspace: self.open_workspace.clone(),
+            output: self.open_output.clone(),
+            size: self.open_size,
+            position: self.open_position,
+            maximized: self.open_maximized,
+            fullscreen: self.open_fullscreen,
+            focus: self.open_focus,
+            on_top: self.open_on_top,
+            pinned: self.open_pinned,
+        }
     }
 }
 
@@ -927,6 +973,7 @@ rule_types! {
         /// `/proc/<pid>/comm` of the client.
         program: PatternList,
     }
+    own {}
     extras {
         /// `true`/`"on"`, `false`/`"off"` or `"client"`.
         #[serde(deserialize_with = "blur_setting", skip_serializing_if = "Option::is_none")]
@@ -948,6 +995,7 @@ rule_types! {
         /// The output the surface is on.
         output: PatternList,
     }
+    own {}
     extras {
         /// `true`/`"on"` or `false`/`"off"`: no `"client"`, and no `on` for the lock screen.
         #[serde(deserialize_with = "panel_blur", skip_serializing_if = "Option::is_none")]

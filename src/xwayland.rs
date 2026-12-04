@@ -454,9 +454,15 @@ impl XwmHandler for Skarn {
         // On a hidden workspace it is parked where it is placed below, stays mapped on the X
         // side and gets the focus only when the workspace is shown.
         self.assign_workspace(&window);
+        // The window rules say how it opens ([`crate::placement`]); a position of theirs is
+        // placed below, once the window is in the space.
+        crate::shell::take_unopened(&window);
+        let opened = self.open_by_rule(&window);
         // A window that asked for a position (a dialog placing itself) keeps it; anything
         // else is centred like a Wayland toplevel, its frame included.
-        if requested.loc.x != 0 || requested.loc.y != 0 {
+        if opened.position.is_some() && self.place_by_rule(&window) {
+            // The rule placed it.
+        } else if requested.loc.x != 0 || requested.loc.y != 0 {
             // The position the client asked for is where its frame goes, so the content is
             // offset by the titlebar and border (as `centre_window` does).
             let offset = self
@@ -474,7 +480,7 @@ impl XwmHandler for Skarn {
         self.refresh_window_icon(&window);
         // `WM_HINTS` in IconicState: the window asked to start minimized.
         let iconic = window.x11_surface().is_some_and(X11Surface::is_hidden);
-        if !iconic && !self.is_parked(&window) {
+        if !iconic && !self.is_parked(&window) && opened.focus != Some(false) {
             self.focus_window(&window, SERIAL_COUNTER.next_serial());
         }
         // A window mapped with its urgency hint already set (none comes with `property_notify`).
