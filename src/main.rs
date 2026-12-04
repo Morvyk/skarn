@@ -43,6 +43,7 @@ mod lock;
 mod lid;
 mod autostart;
 mod night_light;
+mod output_management;
 mod panel;
 mod gestures;
 mod ime;

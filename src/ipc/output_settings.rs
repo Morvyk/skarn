@@ -298,6 +298,64 @@ impl Skarn {
         }
     }
 
+    /// Several `configure-output` overrides as one arrangement (wlr-output-management's
+    /// `apply`, and its `test` when `apply` is false): each is checked as `configure-output`
+    /// checks it, against the outputs as the others leave them, so one output may take over
+    /// from another; then all are applied, the outputs that come on first. If the driver
+    /// refuses any of it, every override is put back as it was. Positions are taken as given:
+    /// unlike the settings app's preview, gaps and overlaps are the caller's business.
+    pub(crate) fn arrange_outputs(
+        &mut self,
+        actions: &[skarn_ipc::action::ConfigureOutput],
+        apply: bool,
+    ) -> Result<(), ErrorBody> {
+        self.output_preview_writer_allowed()?;
+        let snapshot = self.ipc_output_settings();
+        let mut overrides = self.backend.output_overrides.clone();
+        let mut seen = BTreeSet::new();
+        for action in actions {
+            let name = action.output.as_str();
+            if !seen.insert(name) {
+                return Err(invalid(format!("{name} is named twice")));
+            }
+            let entry = snapshot
+                .outputs
+                .iter()
+                .find(|output| output.name == name)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::NoSuchOutput, format!("no output `{name}`")))?;
+            let patch = overrides.next(name, action).map_err(invalid)?;
+            overrides.set(name, patch);
+            let wanted = overrides.effective(&self.config, name);
+            if wanted.enabled {
+                selected_mode(&entry.modes, &wanted).map_err(|err| invalid(format!("{name}: {}", err.message)))?;
+                let scale = wanted.scale.unwrap_or(1.0);
+                if !scale.is_finite() || !(0.5..=8.0).contains(&scale) {
+                    return Err(invalid(format!("{name}: scale must be in 0.5 ..= 8")));
+                }
+            }
+        }
+        // Something must be left to show the session: an output that is to be on and is not
+        // powered off now.
+        let lit = snapshot.outputs.iter().any(|output| {
+            overrides.effective(&self.config, &output.name).enabled
+                && output.current.as_ref().map_or(true, |current| current.power == Power::On)
+        });
+        if !lit {
+            return Err(invalid("the last lit monitor cannot be disabled"));
+        }
+        if !apply {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.backend.output_overrides, overrides);
+        if let Err(error) = self.apply_output_preview_map() {
+            tracing::warn!("arranging the outputs failed: {error}; the previous overrides are back");
+            self.backend.output_overrides = previous;
+            let _ = self.apply_output_preview_map();
+            return Err(ErrorBody::new(ErrorCode::IoError, error));
+        }
+        Ok(())
+    }
+
     pub(crate) fn output_preview_writer_allowed(&self) -> Result<(), ErrorBody> {
         if self.ipc.output_previews.active.is_some() {
             Err(ErrorBody::new(

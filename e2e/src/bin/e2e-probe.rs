@@ -16,6 +16,10 @@
 //!                                                       ext-image-copy-capture: one frame
 //! e2e-probe screencopy --output NAME --out PATH [--cursor] [--region X,Y,W,H] [--version N]
 //!                      [--damage]                       wlr-screencopy: one frame, as it comes
+//! e2e-probe output-management [--output NAME (--off | [--on] [--scale S] [--position X,Y]
+//!                              [--mode WxH@MHZ])] [--test]
+//!                                                       wlr-output-management: the heads, and
+//!                                                       one configuration applied (or tested)
 //! e2e-probe clip-set --mime M (--data TEXT | --file PATH) [--mime M2 (--data … | --file …)]…
 //!                                                       wlr-data-control: own the clipboard
 //! e2e-probe clip-get [--mime M] [--out PATH]            wlr-data-control: read the clipboard
@@ -113,6 +117,13 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
+use wayland_protocols_wlr::output_management::v1::client::{
+    zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1,
+    zwlr_output_configuration_v1::{self, ZwlrOutputConfigurationV1},
+    zwlr_output_head_v1::{self, ZwlrOutputHeadV1},
+    zwlr_output_manager_v1::{self, ZwlrOutputManagerV1},
+    zwlr_output_mode_v1::{self, ZwlrOutputModeV1},
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -205,6 +216,55 @@ struct State {
     shm: Option<WlShm>,
     capture: Capture,
     clipboard: Clipboard,
+    management: Management,
+}
+
+/// What wlr-output-management told.
+#[derive(Default)]
+struct Management {
+    heads: Vec<(ZwlrOutputHeadV1, ManagedHead)>,
+    /// Each mode's width, height and refresh (mHz).
+    modes: Vec<(ZwlrOutputModeV1, [i32; 3])>,
+    /// The serials of the `done` events.
+    done: Vec<u32>,
+    /// `succeeded`, `failed` or `cancelled`.
+    result: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct ManagedHead {
+    name: String,
+    modes: Vec<ZwlrOutputModeV1>,
+    enabled: bool,
+    current_mode: Option<ZwlrOutputModeV1>,
+    position: Option<(i32, i32)>,
+    scale: Option<f64>,
+    finished: bool,
+}
+
+impl Management {
+    fn mode(&self, mode: &ZwlrOutputModeV1) -> [i32; 3] {
+        self.modes.iter().find(|(known, _)| known == mode).map_or([0; 3], |(_, numbers)| *numbers)
+    }
+
+    fn json(&self) -> Value {
+        let heads: Vec<Value> = self
+            .heads
+            .iter()
+            .filter(|(_, head)| !head.finished)
+            .map(|(_, head)| {
+                json!({
+                    "name": head.name,
+                    "enabled": head.enabled,
+                    "modes": head.modes.iter().map(|mode| self.mode(mode)).collect::<Vec<_>>(),
+                    "mode": head.current_mode.as_ref().filter(|_| head.enabled).map(|mode| self.mode(mode)),
+                    "position": head.position.filter(|_| head.enabled).map(|(x, y)| [x, y]),
+                    "scale": head.scale.filter(|_| head.enabled),
+                })
+            })
+            .collect();
+        json!({ "serial": self.done.last(), "heads": heads })
+    }
 }
 
 /// The clipboard as wlr-data-control shows it, and what `clip-set` serves.
@@ -285,6 +345,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "export-frame" => export_frame(args, &conn, &globals, &mut queue, &mut state),
         "capture-output" => capture_output(args, &conn, &globals, &mut queue, &mut state),
         "screencopy" => screencopy(args, &conn, &globals, &mut queue, &mut state),
+        "output-management" => output_management(args, &conn, &globals, &mut queue, &mut state),
         "clip-set" => clip_set(args, &conn, &globals, &mut queue, &mut state),
         "clip-get" => clip_get(args, &conn, &globals, &mut queue, &mut state),
         other => Err(format!("unknown command {other:?}")),
@@ -1332,6 +1393,167 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
         }
     }
 }
+
+/// The heads wlr-output-management lists (`{"serial", "heads": [{name, enabled, modes, mode,
+/// position, scale}]}`); with `--output`, a configuration for that head is then applied
+/// (`--test`: tested), its answer printed (`{"result": …}`) and, once the compositor told what
+/// changed, the heads again.
+fn output_management(
+    args: &[String],
+    conn: &Connection,
+    globals: &GlobalList,
+    queue: &mut Queue,
+    state: &mut State,
+) -> Result<(), String> {
+    let qh = queue.handle();
+    let manager: ZwlrOutputManagerV1 = bind(globals, &qh, 4..=4)?;
+    wait(conn, queue, state, "the heads", |s| !s.management.done.is_empty())?;
+    emit(state.management.json());
+    let Some(name) = arg_value(args, "--output") else {
+        return Ok(());
+    };
+    let serial = *state.management.done.last().ok_or("no serial")?;
+    let (head, modes) = state
+        .management
+        .heads
+        .iter()
+        .find(|(_, head)| head.name == name && !head.finished)
+        .map(|(object, head)| (object.clone(), head.modes.clone()))
+        .ok_or_else(|| format!("no head {name}"))?;
+    let configuration = manager.create_configuration(serial, &qh, ());
+    if wl::has_flag(args, "--off") {
+        configuration.disable_head(&head);
+    } else {
+        let wanted = configuration.enable_head(&head, &qh, ());
+        if let Some(text) = arg_value(args, "--scale") {
+            wanted.set_scale(text.parse().map_err(|_| format!("--scale {text}: not a number"))?);
+        }
+        if let Some(text) = arg_value(args, "--position") {
+            let numbers: Vec<i32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            let [x, y] = <[i32; 2]>::try_from(numbers).map_err(|_| format!("--position {text}: not X,Y"))?;
+            wanted.set_position(x, y);
+        }
+        if let Some(text) = arg_value(args, "--mode") {
+            let numbers: Vec<i32> = text.split(['x', '@']).filter_map(|part| part.trim().parse().ok()).collect();
+            let numbers = <[i32; 3]>::try_from(numbers).map_err(|_| format!("--mode {text}: not WxH@MHZ"))?;
+            let mode = modes
+                .iter()
+                .find(|mode| state.management.mode(mode) == numbers)
+                .ok_or_else(|| format!("{name} has no mode {text}"))?;
+            wanted.set_mode(mode);
+        }
+    }
+    let told = state.management.done.len();
+    let test = wl::has_flag(args, "--test");
+    if test {
+        configuration.test();
+    } else {
+        configuration.apply();
+    }
+    wait(conn, queue, state, "the configuration's answer", |s| s.management.result.is_some())?;
+    let result = state.management.result.unwrap_or("?");
+    emit(json!({ "result": result }));
+    if result == "succeeded" && !test {
+        wait(conn, queue, state, "what changed", |s| s.management.done.len() > told)?;
+        emit(state.management.json());
+    }
+    configuration.destroy();
+    Ok(())
+}
+
+impl Dispatch<ZwlrOutputManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrOutputManagerV1,
+        event: zwlr_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_output_manager_v1::Event::Head { head } => state.management.heads.push((head, ManagedHead::default())),
+            zwlr_output_manager_v1::Event::Done { serial } => state.management.done.push(serial),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ZwlrOutputManagerV1, [
+        zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputHeadV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        head: &ZwlrOutputHeadV1,
+        event: zwlr_output_head_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, entry)) = state.management.heads.iter_mut().find(|(known, _)| known == head) else {
+            return;
+        };
+        match event {
+            zwlr_output_head_v1::Event::Name { name } => entry.name = name,
+            zwlr_output_head_v1::Event::Mode { mode } => entry.modes.push(mode),
+            zwlr_output_head_v1::Event::Enabled { enabled } => entry.enabled = enabled != 0,
+            zwlr_output_head_v1::Event::CurrentMode { mode } => entry.current_mode = Some(mode),
+            zwlr_output_head_v1::Event::Position { x, y } => entry.position = Some((x, y)),
+            zwlr_output_head_v1::Event::Scale { scale } => entry.scale = Some(scale),
+            zwlr_output_head_v1::Event::Finished => entry.finished = true,
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ZwlrOutputHeadV1, [
+        zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrOutputModeV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        mode: &ZwlrOutputModeV1,
+        event: zwlr_output_mode_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let modes = &mut state.management.modes;
+        if !modes.iter().any(|(known, _)| known == mode) {
+            modes.push((mode.clone(), [0; 3]));
+        }
+        let Some((_, numbers)) = modes.iter_mut().find(|(known, _)| known == mode) else {
+            return;
+        };
+        match event {
+            zwlr_output_mode_v1::Event::Size { width, height } => (numbers[0], numbers[1]) = (width, height),
+            zwlr_output_mode_v1::Event::Refresh { refresh } => numbers[2] = refresh,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrOutputConfigurationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrOutputConfigurationV1,
+        event: zwlr_output_configuration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.management.result = Some(match event {
+            zwlr_output_configuration_v1::Event::Succeeded => "succeeded",
+            zwlr_output_configuration_v1::Event::Failed => "failed",
+            zwlr_output_configuration_v1::Event::Cancelled => "cancelled",
+            _ => "?",
+        });
+    }
+}
+
+delegate_noop!(State: ignore ZwlrOutputConfigurationHeadV1);
 
 /// One wlr-screencopy frame of an output, or of `--region` of it (its logical coordinates), as
 /// a client of `--version` (3 unless given) gets it: the picture is written as it came, which

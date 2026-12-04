@@ -38,6 +38,7 @@ const GLOBALS: &[&str] = &[
     "zwp_input_method_manager_v2",
     "zwp_tablet_manager_v2",
     "zwlr_gamma_control_manager_v1",
+    "zwlr_output_manager_v1",
     "wp_tearing_control_manager_v1",
     "zwp_pointer_constraints_v1",
     "zwp_primary_selection_device_manager_v1",
@@ -361,6 +362,61 @@ scenario! {
         let (part, _) = probes::screencopy(&s, "SHOT", &dir.join("wired-part.png"), &["--region", "50,20,300,200"]);
         assert_eq!((part.width, part.height), (200, 300));
         same("a region of a turned output", &turned_back(&part, 300, 200), &upright.crop(50, 20, 300, 200));
+        Ok(())
+    }
+}
+
+scenario! {
+    /// HL-6c: wlr-output-management in a running session: a tool is told the monitors, a
+    /// configuration it applies is what the IPC then reports, a test changes nothing, and what
+    /// cannot be done fails.
+    fn hl6c_output_management_lists_and_arranges_the_outputs() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().output("HEADLESS-2", 1920, 1080, 60).start()?;
+        let manage = |args: &[&str]| {
+            let mut argv = vec!["output-management"];
+            argv.extend_from_slice(args);
+            probes::run(&s, &argv, PATIENCE)
+        };
+        let head = |line: &Value, name: &str| {
+            let heads = line["heads"].as_array().unwrap_or_else(|| panic!("no heads in {line}"));
+            heads.iter().find(|head| head["name"] == name).cloned().unwrap_or_else(|| panic!("no head {name} in {line}"))
+        };
+        let listed = manage(&[]);
+        let first = head(&listed[0], "HEADLESS-1");
+        assert_eq!(first["enabled"], true, "{first}");
+        assert_eq!(first["mode"], json!([3840, 2160, 60000]), "{first}");
+        assert_eq!(first["position"], json!([0, 0]), "{first}");
+        let second = head(&listed[0], "HEADLESS-2");
+        assert_eq!(second["modes"], json!([[1920, 1080, 60000]]), "{second}");
+
+        // A test changes nothing.
+        let tested = manage(&["--output", "HEADLESS-2", "--scale", "2", "--test"]);
+        assert_eq!(tested[1]["result"], "succeeded", "{tested:?}");
+        assert_eq!(output(&s.ipc().outputs(), "HEADLESS-2").scale, 1.0);
+
+        // An apply is told back to the tool, and is what the session has.
+        let applied = manage(&["--output", "HEADLESS-2", "--scale", "2", "--position", "0,2160"]);
+        assert_eq!(applied[1]["result"], "succeeded", "{applied:?}");
+        let second = head(&applied[2], "HEADLESS-2");
+        assert_eq!((&second["scale"], &second["position"]), (&json!(2.0), &json!([0, 2160])), "{second}");
+        let outputs = s.ipc().outputs();
+        let now = output(&outputs, "HEADLESS-2");
+        assert_eq!((now.scale, now.logical.x, now.logical.y, now.logical.width), (2.0, 0, 2160, 960));
+        assert!(now.overridden, "an override, as `configure-output` makes one");
+
+        // Off, and the head stays, disabled; the last monitor cannot go.
+        let off = manage(&["--output", "HEADLESS-2", "--off"]);
+        assert_eq!(off[1]["result"], "succeeded", "{off:?}");
+        assert_eq!(head(&off[2], "HEADLESS-2")["enabled"], false);
+        assert_eq!(s.ipc().outputs().len(), 1);
+        let last = manage(&["--output", "HEADLESS-1", "--off"]);
+        assert_eq!(last[1]["result"], "failed", "{last:?}");
+        assert_eq!(s.ipc().outputs().len(), 1);
+        let on = manage(&["--output", "HEADLESS-2"]);
+        assert_eq!(on[1]["result"], "succeeded", "{on:?}");
+        assert_eq!(head(&on[2], "HEADLESS-2")["enabled"], true);
+        assert_eq!(s.ipc().outputs().len(), 2);
         Ok(())
     }
 }

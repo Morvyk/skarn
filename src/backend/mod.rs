@@ -391,6 +391,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After everything that changes workspaces this turn: ext-workspace's clients hear of it
         // (one `done`).
         state.workspace_protocol_refresh();
+        // After everything that changes an output this turn: wlr-output-management's clients
+        // hear of it (one `done`). Nothing while none has the manager.
+        state.output_management_refresh();
         // After everything that shows or hides a surface this turn (workspaces, minimizing, output
         // power, the lock): whether an idle inhibitor counts.
         state.idle_refresh();

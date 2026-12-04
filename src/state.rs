@@ -483,6 +483,8 @@ pub struct Skarn {
     pub night_light: crate::night_light::NightLight,
     /// The laptop lid (see [`crate::lid`]).
     pub lid: crate::lid::Lid,
+    /// wlr-output-management: the monitors as kanshi and its like see and arrange them.
+    pub output_management: crate::output_management::OutputManagementState,
     /// The XDG autostart entries still to run (see [`crate::autostart`]).
     pub autostart: crate::autostart::Autostart,
 }
@@ -597,6 +599,7 @@ impl Skarn {
         // Drawing tablets' tools for the clients that take them ([`crate::tablet`]).
         let tablet = crate::tablet::TabletState::new(&dh);
         let gamma = crate::gamma::GammaState::new(&dh);
+        let output_management = crate::output_management::OutputManagementState::new(&dh);
         let tearing_control = crate::tearing::TearingControlState::new(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
 
@@ -750,6 +753,7 @@ impl Skarn {
             idle,
             night_light: crate::night_light::NightLight::default(),
             lid: crate::lid::Lid::default(),
+            output_management,
             autostart: crate::autostart::Autostart::default(),
         })
     }
