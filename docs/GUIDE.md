@@ -749,44 +749,43 @@ browser the same way. Install qt6-wayland then, or set `chromium_prefer_qt6 = fa
   the systemd user environment until the user manager stops;
   `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it.
 
-## Chromium, Electron and the keyring
+## Electron applications and the keyring
 
-Chromium, and with it every Electron application, chooses where its secrets go by the desktop it
-finds itself on: `XDG_CURRENT_DESKTOP` first, then `DESKTOP_SESSION`, then
+An Electron application chooses where its secrets go the way Chromium used to: by the desktop it
+finds itself on, read from `XDG_CURRENT_DESKTOP` first, then `DESKTOP_SESSION`, then
 `GNOME_DESKTOP_SESSION_ID`. On the desktops it knows by name it uses their keyring (the Secret
 Service on GNOME and its relatives, KWallet on Plasma). On any other, Skarn included, it uses none
-("basic text"): a browser keeps its passwords and cookies behind a key that is no secret, and an
-Electron application that asks for real encryption is told there is none, so one that takes that
-seriously keeps no login and has you sign in again at every start. The usual remedy is
+("basic text"): an application that asks for real encryption is told there is none, and one that
+takes that seriously keeps no login and has you sign in again at every start. The usual remedy is
 `--password-store=gnome-libsecret` on each such program's command line, and Electron applications
 read no variable for extra switches, so there is no telling them all at once that way.
 
 `[general] chromium_keyring` (on by default) therefore sets `GNOME_DESKTOP_SESSION_ID`, the mark
 GNOME's sessions used to carry, for every program Skarn starts and, with `export_environment`, for
 the programs D-Bus and systemd start while Skarn runs. `XDG_CURRENT_DESKTOP` stays `skarn`, so
-Chromium falls through to the mark and uses the Secret Service (`org.freedesktop.secrets`), whoever
-provides it: GNOME Keyring, KWallet 6, KeePassXC. Read off Electron 45 (Chromium 156) on a headless
-Skarn: `Selected backend for OSCrypt: BASIC_TEXT` without the variable, `GNOME_LIBSECRET` with it,
-the same as with the switch.
+Chromium's code falls through to the mark and uses the Secret Service (`org.freedesktop.secrets`),
+whoever provides it: GNOME Keyring, KWallet 6, KeePassXC. Read off Electron 45 (Chromium 156)
+started by a headless Skarn: `Selected backend for OSCrypt: BASIC_TEXT` without the variable,
+`GNOME_LIBSECRET` with it, the same as with the switch.
 
 * It needs a Secret Service, running or startable over D-Bus. With none nothing is gained and
   nothing lost. A keyring that is locked asks for its password when the first program wants it; one
   unlocked at login (PAM) does not.
-* What a browser saved before stays readable; what it saves from then on goes to the keyring. An
-  Electron application that kept nothing before has you sign in once more, and then remembers.
+* An application that kept nothing before has you sign in once more, and then remembers.
+* Chromium-based browsers of late (156 at least) need none of this: they use the Secret Service
+  wherever there is one. Older ones choose as Electron does, and gain the same.
 * A `--password-store` on a program's own command line still decides for that program.
-* The mark is a fallback for programs that cannot place a desktop by its name, and Chromium takes
-  more than the password store from it: its proxy settings come from GNOME's
-  (`gsettings get org.gnome.system.proxy mode`, `'none'` unless you set one) instead of the
-  `http_proxy` variables, and a Chromium browser whose theme you never chose takes GTK's (its
-  appearance settings choose another). `xdg-open` and the rest of xdg-utils open through `gio`
-  instead of looking the handler up themselves; both go by the same `mimeapps.list`. Qt and GTK go
-  by `XDG_CURRENT_DESKTOP` alone and are not affected.
+* The mark is a fallback for programs that cannot place a desktop by its name, and the password
+  store is not all that goes by it. Chromium's code, in browsers and Electron applications alike,
+  then takes its proxy settings from GNOME's (`gsettings get org.gnome.system.proxy mode`, `'none'`
+  unless you set one) instead of the `http_proxy` variables, and a Chromium-based browser whose
+  theme you never chose takes GTK's (its appearance settings choose another). `xdg-open` and the
+  rest of xdg-utils open through `gio` instead of looking the handler up themselves; both go by the
+  same `mimeapps.list`. Qt and GTK go by `XDG_CURRENT_DESKTOP` alone and are not affected.
 * `chromium_keyring = false` takes the variable back (also on reload): programs Skarn starts
   inherit what Skarn inherited, and the exported environment gets that value back, or loses the
-  variable. Give the programs you need it for their switch then: a browser in its flags file or in
-  `CHROME_EXTRA_FLAGS` (`[general] env`), an Electron application in the flags file its launcher
-  reads, if it has one.
+  variable. Give the applications you need it for their switch then, in the flags file their
+  launcher reads, if it has one.
 * A reload only reaches what starts afterwards, and after a crash Skarn's value stays in the
   systemd user environment until `systemctl --user unset-environment GNOME_DESKTOP_SESSION_ID` or
   the end of your last session.
@@ -865,7 +864,7 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `chromium_keyring` (true, see [Chromium, Electron and the keyring](#chromium-electron-and-the-keyring)), `gtk_button_layout` (`"icon:minimize,maximize,close"`, see [GTK applications and their title-bar buttons](#gtk-applications-and-their-title-bar-buttons)), `priority` (`"realtime"`, see [The compositor's priority](#the-compositors-priority)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
+| `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `chromium_keyring` (true, see [Electron applications and the keyring](#electron-applications-and-the-keyring)), `gtk_button_layout` (`"icon:minimize,maximize,close"`, see [GTK applications and their title-bar buttons](#gtk-applications-and-their-title-bar-buttons)), `priority` (`"realtime"`, see [The compositor's priority](#the-compositors-priority)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `brightness` (0.05–1.0), `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `sdr_saturation` (1.0: how vivid SDR content is in HDR mode, 0 to 2; HDR content is never touched, see `docs/HDR.md`), `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"flat"`/`"adaptive"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
@@ -989,7 +988,7 @@ what only a real session on the real machine can check.
 | `SKARN_EXPORT_NO_DMABUF=1` | Offer live window previews (hyprland-toplevel-export) shm buffers only |
 | `XKB_DEFAULT_LAYOUT` etc. | Keyboard layout (standard xkbcommon variables) |
 | `CHROME_EXTRA_FLAGS` | Handed on to children; `[general] chromium_prefer_qt6` adds `--qt-version=6` unless it already holds a `--qt-version` of 5 or 6 |
-| `GNOME_DESKTOP_SESSION_ID` | Set for children and the exported environment by `[general] chromium_keyring`, so that Chromium and Electron use the keyring; never read by Skarn |
+| `GNOME_DESKTOP_SESSION_ID` | Set for children and the exported environment by `[general] chromium_keyring`, so that Electron applications use the keyring; never read by Skarn |
 | `XDG_CURRENT_DESKTOP` | Kept for children and the exported environment when one of its entries is `skarn`, else replaced by `skarn` |
 | `SKARN_PORTAL=/path` | The portal binary to start instead of `xdg-desktop-portal-skarn` next to `skarn` or in the helper directory (development) |
 | `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` | Development: regular clients may bind the portal protocol too (`xdg-desktop-portal-skarn --dev`); every such bind is logged as an error |

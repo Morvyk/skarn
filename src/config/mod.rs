@@ -299,10 +299,9 @@ pub struct GeneralConfig {
     /// outside KDE Plasma 6, Chromium otherwise loads its Qt 5 shim first and hands it
     /// `-platform wayland`, which aborts the browser where qt5-wayland is not installed.
     pub chromium_prefer_qt6: bool,
-    /// Set `GNOME_DESKTOP_SESSION_ID` for Skarn's children ([`keyring_mark`]): on a desktop it
-    /// does not know by name, Chromium, and with it every Electron application, otherwise keeps
-    /// its secrets in no keyring at all, and an application that asks for real encryption keeps
-    /// no login.
+    /// Set `GNOME_DESKTOP_SESSION_ID` for Skarn's children ([`keyring_mark`]): on a desktop
+    /// Chromium's code does not know by name, an Electron application otherwise keeps its secrets
+    /// in no keyring at all, and one that asks for real encryption keeps no login.
     pub chromium_keyring: bool,
     /// Variables for every program Skarn starts, and for the session environment with
     /// `export_environment` ([`child_env`], [`export_env`]): `{ QT_QPA_PLATFORMTHEME = "qt6ct" }`.
@@ -1463,21 +1462,24 @@ pub fn inherited_chromium_flags() -> Option<&'static str> {
 /// The variable [`keyring_mark`] sets for Skarn's children under `[general] chromium_keyring`,
 /// and its value: the mark GNOME's sessions carried for years, with the value GNOME gave it.
 ///
-/// Chromium, and with it every Electron application, chooses where its secrets go by the desktop
-/// it finds itself on (`base::nix::GetDesktopEnvironment`): `XDG_CURRENT_DESKTOP` first, in
-/// which `skarn` is no desktop it knows, then `DESKTOP_SESSION`, then this variable, whose mere
-/// presence makes the desktop GNOME. On GNOME the store is the Secret Service
-/// (`GNOME_LIBSECRET`: GNOME Keyring, KWallet 6, KeePassXC, whoever owns
-/// `org.freedesktop.secrets`). On a desktop it does not know it is none (`BASIC_TEXT`), where
-/// Electron's `safeStorage` says that no encryption is available, and an application that asks
-/// keeps no login: one signs in again at every start. Both were read off Electron 45
-/// (Chromium 156) running on a headless Skarn: `Selected backend for OSCrypt: BASIC_TEXT`
-/// without the variable, `GNOME_LIBSECRET` with it.
+/// An Electron application chooses where its secrets go the way Chromium used to (Electron keeps
+/// `components/os_crypt/sync`, which Chromium 156 no longer has): by the desktop it finds itself
+/// on (`base::nix::GetDesktopEnvironment`), read from `XDG_CURRENT_DESKTOP` first, in which
+/// `skarn` is no desktop it knows, then `DESKTOP_SESSION`, then this variable, whose mere presence
+/// makes the desktop GNOME. On GNOME the store is the Secret Service (`GNOME_LIBSECRET`: GNOME
+/// Keyring, KWallet 6, KeePassXC, whoever owns `org.freedesktop.secrets`). On a desktop it does
+/// not know it is none (`BASIC_TEXT`), where `safeStorage` says that no encryption is available,
+/// and an application that asks keeps no login: one signs in again at every start. Both were read
+/// off Electron 45 (Chromium 156) started by a headless Skarn: `Selected backend for OSCrypt:
+/// BASIC_TEXT` without the variable, `GNOME_LIBSECRET` with it. Chromium 156 itself asks the
+/// Secret Service on a desktop it does not know as on GNOME (`FreedesktopSecretKeyProvider`), so
+/// its browsers gain nothing here.
 ///
-/// A browser can be told on its command line or in `CHROME_EXTRA_FLAGS`
-/// (`--password-store=gnome-libsecret`). An Electron application reads no variable for switches,
+/// An Electron application reads no variable for switches (`--password-store=gnome-libsecret`),
 /// so the desktop is the one thing all of them can be told at once. `XDG_CURRENT_DESKTOP` is not
-/// the place: Qt, GTK, the portal frontend and every `OnlyShowIn=` go by it.
+/// the place: Qt, GTK, the portal frontend and every `OnlyShowIn=` go by it. What else goes by
+/// the mark is in the guide: Chromium's proxy settings and the default theme of its browsers, and
+/// xdg-utils.
 pub const KEYRING_ENV: &str = "GNOME_DESKTOP_SESSION_ID";
 pub const KEYRING_MARK: &str = "this-is-deprecated";
 
