@@ -419,6 +419,8 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
     // Once the portal was told to stop, so that it exports nothing more: the environment every
     // session of the user shares goes back to what Skarn found (bounded, half a second at most).
     state.restore_session_env();
+    // While the CRTCs are still Skarn's.
+    state.gamma_restore_all();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
     match state.backend.fatal.take() {
@@ -571,6 +573,7 @@ fn init_udev(
                     // changed.
                     state.schedule_repaint_device(node);
                     state.reapply_output_color(node);
+                    state.gamma_reapply(node);
                 }
             }
         })

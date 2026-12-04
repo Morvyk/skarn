@@ -31,6 +31,7 @@ mod decor;
 mod dispatch;
 mod effects;
 mod foreign;
+mod gamma;
 mod gtk;
 mod helpers;
 mod hooks;

@@ -1291,6 +1291,7 @@ impl Skarn {
         );
         // 4. Everyone else.
         crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
+        self.gamma_output_color_changed(&output, target.is_hdr());
         self.schedule_repaint_output(&output);
         true
     }
@@ -1364,6 +1365,7 @@ impl Skarn {
             describe_state(&target)
         );
         crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
+        self.gamma_output_color_changed(&output, target.is_hdr());
         self.schedule_repaint_output(&output);
         true
     }

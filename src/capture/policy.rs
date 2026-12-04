@@ -131,6 +131,12 @@ pub fn may_control_output_power(class: ClientClass) -> bool {
     class == ClientClass::Regular
 }
 
+/// Whether a client of `class` may see wlr-gamma-control, which changes what the whole display
+/// shows: gammastep and its like are unsandboxed tools of the user's session.
+pub fn may_control_gamma(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// Whether a client of `class` may see ext-session-lock, which takes the screens and the input
 /// from every other client: a locker is an unsandboxed tool of the user's session, and nothing
 /// else needs it.

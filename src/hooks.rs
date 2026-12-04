@@ -323,6 +323,7 @@ impl Skarn {
         self.ipc_outputs_changed();
         self.ftm.mark_dirty();
         self.output_power_removed(output);
+        self.gamma_output_removed(output);
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_removed(output);
