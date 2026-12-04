@@ -42,9 +42,9 @@ use smithay::{
 
 use crate::{
     backend::render_elements::{ColorManaged, PhysicalTexture, SkarnRenderElement},
-    color::{ImageDescription, OutputColorState},
+    color::{math::Conversion, ImageDescription, OutputColorState},
     render::{PendingReadback, VulkanError, VulkanRenderer, VulkanTexture, VulkanTextureMapping},
-    screenshot::png::RgbaImage,
+    screenshot::png::{HdrImage, RgbaImage},
 };
 
 /// An output as the grid sees it: its area in the global layout and its scale.
@@ -214,33 +214,68 @@ pub(crate) fn compose(
     outputs: &[GridOutput],
     stills: &[(usize, &VulkanTexture)],
 ) -> Result<(VulkanTexture, SyncPoint), VulkanError> {
-    let sdr = OutputColorState::SDR;
-    let context = renderer.context_id();
-    let elements: Vec<SkarnRenderElement> = stills
+    let parts: Vec<Part<'_>> = stills
         .iter()
-        .map(|(index, texture)| {
+        .map(|(index, texture)| (*index, *texture, ImageDescription::SDR_SRGB))
+        .collect();
+    compose_in(renderer, grid, outputs, &parts, OutputColorState::SDR, Fourcc::Abgr8888)
+}
+
+/// A picture of an output for the composition: the output's index, the texture and what its
+/// pixels are.
+pub(crate) type Part<'a> = (usize, &'a VulkanTexture, ImageDescription);
+
+/// The HDR picture of a region ([`compose`] for `[screenshot] hdr`): a new FP16 texture of the
+/// grid's size in `state`, the HDR state of the screen the region is anchored at. The picture of
+/// an output in HDR mode is in that encoding already and is drawn as it is; the still of one in
+/// SDR mode is sRGB and is converted as that screen shows SDR content.
+pub(crate) fn compose_hdr(
+    renderer: &mut VulkanRenderer,
+    grid: &ExportGrid,
+    outputs: &[GridOutput],
+    parts: &[Part<'_>],
+    state: OutputColorState,
+) -> Result<(VulkanTexture, SyncPoint), VulkanError> {
+    compose_in(renderer, grid, outputs, parts, state, Fourcc::Abgr16161616f)
+}
+
+/// Draws `parts` onto `grid` in `state`, into a new texture of `fourcc`, over opaque black. The
+/// renderer's colour state is put back afterwards.
+fn compose_in(
+    renderer: &mut VulkanRenderer,
+    grid: &ExportGrid,
+    outputs: &[GridOutput],
+    parts: &[Part<'_>],
+    state: OutputColorState,
+    fourcc: Fourcc,
+) -> Result<(VulkanTexture, SyncPoint), VulkanError> {
+    let context = renderer.context_id();
+    let elements: Vec<SkarnRenderElement> = parts
+        .iter()
+        .map(|(index, texture, description)| {
             let size = texture.size();
             let rect = grid.placement(outputs, *index, (size.w, size.h).into());
             let element = PhysicalTexture::new(Id::new(), context.clone(), (*texture).clone(), rect, true);
-            SkarnRenderElement::Physical(ColorManaged::new(element, ImageDescription::SDR_SRGB, &sdr))
+            SkarnRenderElement::Physical(ColorManaged::new(element, *description, &state))
         })
         .collect();
     let display = renderer.output_color();
-    renderer.set_output_color(sdr);
-    let result = draw(renderer, grid.size, &elements, Color32F::BLACK);
+    renderer.set_output_color(state);
+    let result = draw(renderer, grid.size, &elements, Color32F::BLACK, fourcc);
     renderer.set_output_color(display);
     result
 }
 
-/// Draws `elements` (front to back) whole over `clear` into a new `Abgr8888` texture of `size`,
+/// Draws `elements` (front to back) whole over `clear` into a new texture of `fourcc` and `size`,
 /// at scale 1, in the renderer's current colour state.
 fn draw(
     renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     elements: &[SkarnRenderElement],
     clear: Color32F,
+    fourcc: Fourcc,
 ) -> Result<(VulkanTexture, SyncPoint), VulkanError> {
-    let mut texture = renderer.create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())?;
+    let mut texture = renderer.create_buffer(fourcc, (size.w, size.h).into())?;
     let sync = {
         let mut target = renderer.bind(&mut texture)?;
         let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
@@ -256,9 +291,10 @@ fn draw(
 /// The largest strip read back at once, in bytes (SH-18).
 pub const STRIP_BYTES: usize = 8 << 20;
 
-/// How many rows of `width` pixels a strip holds: as many as fit [`STRIP_BYTES`], at least one.
-pub fn strip_rows(width: u32) -> u32 {
-    let row = (width as usize * 4).max(1);
+/// How many rows of `width` pixels of `pixel` bytes a strip holds: as many as fit
+/// [`STRIP_BYTES`], at least one.
+pub fn strip_rows(width: u32, pixel: usize) -> u32 {
+    let row = (width as usize * pixel).max(1);
     (STRIP_BYTES / row).clamp(1, u32::MAX as usize) as u32
 }
 
@@ -278,8 +314,14 @@ struct Strip {
 pub(crate) struct Readback {
     /// Kept until every strip is copied.
     _texture: VulkanTexture,
-    /// Premultiplied RGBA8, rows packed, filled strip by strip.
-    image: RgbaImage,
+    /// Premultiplied RGBA, rows packed, filled strip by strip: bytes ([`Readback::start`]) or
+    /// half floats ([`Readback::start_hdr`]).
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    opaque: bool,
+    /// Bytes per pixel: 4 or [`HdrImage::PIXEL`].
+    pixel: usize,
     /// The strips still out, by index.
     strips: Vec<Option<Strip>>,
 }
@@ -294,8 +336,30 @@ impl Readback {
         region: Rectangle<i32, Buffer>,
         opaque: bool,
     ) -> Result<(Readback, Vec<StripFence>), VulkanError> {
+        Self::start_as(renderer, texture, region, opaque, Fourcc::Abgr8888, 4)
+    }
+
+    /// [`Readback::start`] for an HDR picture (an `Abgr16161616f` texture: four half floats a
+    /// pixel), which [`Readback::into_hdr`] gives.
+    pub fn start_hdr(
+        renderer: &mut VulkanRenderer,
+        texture: VulkanTexture,
+        region: Rectangle<i32, Buffer>,
+        opaque: bool,
+    ) -> Result<(Readback, Vec<StripFence>), VulkanError> {
+        Self::start_as(renderer, texture, region, opaque, Fourcc::Abgr16161616f, HdrImage::PIXEL)
+    }
+
+    fn start_as(
+        renderer: &mut VulkanRenderer,
+        texture: VulkanTexture,
+        region: Rectangle<i32, Buffer>,
+        opaque: bool,
+        fourcc: Fourcc,
+        pixel: usize,
+    ) -> Result<(Readback, Vec<StripFence>), VulkanError> {
         let (width, height) = (region.size.w as u32, region.size.h as u32);
-        let per_strip = strip_rows(width);
+        let per_strip = strip_rows(width, pixel);
         let mut strips = Vec::new();
         let mut fences = Vec::new();
         let mut first = 0;
@@ -305,7 +369,7 @@ impl Readback {
                 (region.loc.x, region.loc.y + first as i32).into(),
                 (region.size.w, (last - first) as i32).into(),
             );
-            let PendingReadback { mapping, fence } = renderer.copy_texture_async(&texture, rect, Fourcc::Abgr8888)?;
+            let PendingReadback { mapping, fence } = renderer.copy_texture_async(&texture, rect, fourcc)?;
             fences.push((strips.len(), fence));
             strips.push(Some(Strip {
                 rows: first..last,
@@ -315,7 +379,11 @@ impl Readback {
         }
         let readback = Readback {
             _texture: texture,
-            image: RgbaImage::new(width, height, opaque),
+            pixels: vec![0; width as usize * height as usize * pixel],
+            width,
+            height,
+            opaque,
+            pixel,
             strips,
         };
         Ok((readback, fences))
@@ -326,7 +394,7 @@ impl Readback {
     pub fn strip_ready(&mut self, renderer: &mut VulkanRenderer, index: usize) -> Result<bool, VulkanError> {
         if let Some(strip) = self.strips.get_mut(index).and_then(Option::take) {
             let bytes = renderer.map_texture(&strip.mapping)?;
-            let stride = self.image.stride();
+            let stride = self.width as usize * self.pixel;
             let start = strip.rows.start as usize * stride;
             let end = strip.rows.end as usize * stride;
             let len = end - start;
@@ -336,7 +404,7 @@ impl Readback {
                     bytes.len()
                 )));
             }
-            self.image.pixels[start..end].copy_from_slice(&bytes[..len]);
+            self.pixels[start..end].copy_from_slice(&bytes[..len]);
         }
         Ok(self.is_complete())
     }
@@ -348,7 +416,24 @@ impl Readback {
 
     /// The image, once complete.
     pub fn into_image(self) -> RgbaImage {
-        self.image
+        RgbaImage {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+            opaque: self.opaque,
+        }
+    }
+
+    /// The HDR picture of a readback started with [`Readback::start_hdr`], once complete. `sdr`
+    /// is how sRGB becomes its encoding ([`HdrImage::sdr`]).
+    pub fn into_hdr(self, sdr: Conversion) -> HdrImage {
+        HdrImage {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+            opaque: self.opaque,
+            sdr,
+        }
     }
 }
 
@@ -504,9 +589,12 @@ mod tests {
 
     #[test]
     fn strips_hold_at_most_eight_mebibytes() {
-        assert_eq!(strip_rows(3840), 546);
-        assert!(strip_rows(3840) as usize * 3840 * 4 <= STRIP_BYTES);
-        assert_eq!(strip_rows(1 << 22), 1, "a row longer than a strip is a strip");
-        assert_eq!(strip_rows(1), (STRIP_BYTES / 4) as u32);
+        assert_eq!(strip_rows(3840, 4), 546);
+        assert!(strip_rows(3840, 4) as usize * 3840 * 4 <= STRIP_BYTES);
+        assert_eq!(strip_rows(1 << 22, 4), 1, "a row longer than a strip is a strip");
+        assert_eq!(strip_rows(1, 4), (STRIP_BYTES / 4) as u32);
+        // An HDR picture's pixels are twice as large: half as many rows.
+        assert_eq!(strip_rows(3840, HdrImage::PIXEL), 273);
+        assert!(strip_rows(3840, HdrImage::PIXEL) as usize * 3840 * HdrImage::PIXEL <= STRIP_BYTES);
     }
 }

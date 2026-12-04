@@ -38,7 +38,7 @@ use crate::{
         annotate::{self, Annotation, FontSpecTemplate, NoText, Shape, TextRaster, ToPixels},
         config::{PathTemplate, PngCompression},
         ocr::{self, OcrError, OcrPlan},
-        png::{self, RgbaImage},
+        png::{self, HdrImage, RgbaImage},
         request::{ScreenshotError, ScreenshotId},
         save::{self, PathEnv, Staged},
     },
@@ -75,6 +75,9 @@ pub(crate) enum SavePlan {
 pub(crate) struct Job {
     pub id: ScreenshotId,
     pub image: RgbaImage,
+    /// The same picture as the screen in HDR mode showed it (`[screenshot] hdr`): saved next to
+    /// the file, when there is one.
+    pub hdr: Option<HdrImage>,
     /// Empty for OCR (SH-28): the text read, and the file saved with it, are never annotated.
     pub annotations: Vec<Annotation>,
     /// Global logical coordinates to `image`'s pixels.
@@ -110,6 +113,8 @@ pub(crate) enum WorkerEvent {
 pub(crate) struct WorkerOutput {
     /// Where the PNG was saved.
     pub path: Option<PathBuf>,
+    /// Where the HDR picture was saved, next to it.
+    pub hdr_path: Option<PathBuf>,
     /// The size of the PNG written to the file or the fd (0 when neither was asked for).
     pub bytes: u64,
     /// The OCR text, tidied.
@@ -225,6 +230,7 @@ fn run(
     let Job {
         id,
         mut image,
+        hdr,
         annotations,
         map,
         text_font,
@@ -250,20 +256,11 @@ fn run(
     if !annotations.is_empty() {
         check()?;
         let (width, height) = (image.width, image.height);
-        let mut target = PixmapMut::from_bytes(&mut image.pixels, width, height).ok_or_else(|| {
-            error(
-                ErrorCode::EncodeFailed,
-                format!("cannot annotate a {width}×{height} image"),
-            )
-        })?;
-        let has_text = annotations.iter().any(|a| matches!(a.shape, Shape::Text { .. }));
-        let raster: &mut dyn TextRaster = if has_text {
-            fonts.get_or_insert_with(TextRenderer::new)
-        } else {
-            &mut NoText
-        };
-        annotate::rasterise(&annotations, map, (0, 0), &mut target, raster, &text_font);
+        draw_annotations(&annotations, map, &text_font, fonts, &mut image.pixels, width, height)?;
     }
+    // Where the HDR picture goes is the file's place; whether it may replace one is the file's rule.
+    let hdr_overwrite = matches!(&save, Some(SavePlan::Path { overwrite: true, .. }));
+    let hdr_numbered = matches!(&save, Some(SavePlan::Template { .. }));
 
     // 2. The clipboard's PNG, sent at once.
     let mut fast: Option<Arc<[u8]>> = None;
@@ -345,7 +342,77 @@ fn run(
             Err(err) => warn!(path = %path.display(), "cannot write the screenshot thumbnail: {err}"),
         }
     }
+
+    // 7. The HDR picture, next to the file. The file is in place and the screenshot is delivered
+    //    whether or not this one could be written: a failure costs only the picture.
+    if let (Some(hdr), Some(path)) = (hdr, &output.path) {
+        let target = save::hdr_path(path);
+        let written = hdr_png(&hdr, &annotations, map, &text_font, fonts, compression).and_then(|bytes| {
+            if hdr_numbered {
+                save::write_new(&target, &bytes).map_err(|err| err.to_string())
+            } else {
+                save::write_path(&target, &bytes, hdr_overwrite)
+                    .map(|()| target.clone())
+                    .map_err(|err| err.to_string())
+            }
+        });
+        match written {
+            Ok(path) => output.hdr_path = Some(path),
+            Err(err) => warn!(path = %target.display(), "cannot save the screenshot's HDR picture: {err}"),
+        }
+    }
     Ok(output)
+}
+
+/// Draws `annotations` into `pixels`, premultiplied RGBA8 of `width` × `height`, over what is
+/// there.
+fn draw_annotations(
+    annotations: &[Annotation],
+    map: ToPixels,
+    text_font: &FontSpecTemplate,
+    fonts: &mut Option<TextRenderer>,
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), ScreenshotError> {
+    let mut target = PixmapMut::from_bytes(pixels, width, height).ok_or_else(|| {
+        error(
+            ErrorCode::EncodeFailed,
+            format!("cannot annotate a {width}×{height} image"),
+        )
+    })?;
+    let has_text = annotations.iter().any(|a| matches!(a.shape, Shape::Text { .. }));
+    let raster: &mut dyn TextRaster = if has_text {
+        fonts.get_or_insert_with(TextRenderer::new)
+    } else {
+        &mut NoText
+    };
+    annotate::rasterise(annotations, map, (0, 0), &mut target, raster, text_font);
+    Ok(())
+}
+
+/// The PNG of a screenshot's HDR picture ([`png::encode_hdr`]), with what the editor drew laid
+/// over it: the annotations are drawn once more, on nothing, and that drawing is converted to
+/// the picture's encoding where it covers it.
+fn hdr_png(
+    hdr: &HdrImage,
+    annotations: &[Annotation],
+    map: ToPixels,
+    text_font: &FontSpecTemplate,
+    fonts: &mut Option<TextRenderer>,
+    compression: PngCompression,
+) -> Result<Vec<u8>, String> {
+    let overlay = if annotations.is_empty() {
+        None
+    } else {
+        let mut drawn = vec![0u8; hdr.width as usize * hdr.height as usize * 4];
+        draw_annotations(annotations, map, text_font, fonts, &mut drawn, hdr.width, hdr.height)
+            .map_err(|err| err.message)?;
+        Some(drawn)
+    };
+    let mut out = Vec::new();
+    png::encode_hdr(hdr, overlay.as_deref(), compression, &mut out).map_err(|err| err.to_string())?;
+    Ok(out)
 }
 
 /// Saves `bytes` per `plan`. The outer error is a cancel (the job ends); the inner one the
@@ -533,6 +600,7 @@ mod tests {
         Job {
             id,
             image,
+            hdr: None,
             annotations: Vec::new(),
             map: ToPixels {
                 origin: Point::from((0.0, 0.0)),
@@ -596,6 +664,114 @@ mod tests {
             .chunks_exact(3)
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect()
+    }
+
+    /// An HDR picture of `width` × `height`: one PQ signal everywhere.
+    fn hdr_picture(width: u32, height: u32) -> HdrImage {
+        // 0.5 as a half float, and 1.0 for alpha.
+        let texel: Vec<u8> = [0x3800u16, 0x3800, 0x3800, 0x3c00].iter().flat_map(|half| half.to_le_bytes()).collect();
+        HdrImage {
+            width,
+            height,
+            pixels: texel.repeat((width * height) as usize),
+            opaque: true,
+            sdr: crate::color::math::conversion(
+                &crate::color::ImageDescription::SDR_SRGB,
+                &crate::color::OutputColorState::hdr(None, None, None, 203.0, crate::color::SdrTransfer::Gamma22),
+            ),
+        }
+    }
+
+    /// The samples of a 16-bit RGB PNG.
+    fn decode16(bytes: &[u8]) -> Vec<u16> {
+        let mut reader = ::png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((frame.color_type, frame.bit_depth), (::png::ColorType::Rgb, ::png::BitDepth::Sixteen));
+        assert!(reader.info().coding_independent_code_points.is_some());
+        buf[..frame.buffer_size()]
+            .chunks_exact(2)
+            .map(|sample| u16::from_be_bytes([sample[0], sample[1]]))
+            .collect()
+    }
+
+    /// A job with an HDR picture saves it next to the file, under the file's name with `-hdr`,
+    /// by the file's rule for what is there already; a job that saves no file saves no picture,
+    /// and a picture that cannot be saved costs only itself.
+    #[test]
+    fn the_hdr_picture_is_saved_next_to_the_file() {
+        let dir = TempDir::new("hdr");
+        let (worker, events) = worker();
+        let run = |save: Option<SavePlan>, annotated: bool| {
+            let id = next_id();
+            let mut job = job(id, background(64, 48));
+            job.hdr = Some(hdr_picture(64, 48));
+            job.save = save;
+            job.clipboard_png = job.save.is_none();
+            if annotated {
+                job.annotations = golden_shapes();
+                job.map = golden_pixels();
+            }
+            worker.submit(job).unwrap();
+            loop {
+                match next(&events) {
+                    WorkerEvent::ClipboardPng { .. } => {}
+                    WorkerEvent::Done { id: done, result } => {
+                        assert_eq!(done, id);
+                        break result;
+                    }
+                }
+            }
+        };
+        let at = |path: &Path, overwrite: bool| {
+            Some(SavePlan::Path {
+                path: path.to_owned(),
+                overwrite,
+            })
+        };
+
+        // A path of the caller's: the picture beside it.
+        let file = dir.0.join("shot.png");
+        let output = run(at(&file, false), false).unwrap();
+        assert_eq!(output.path.as_deref(), Some(file.as_path()));
+        let picture = dir.0.join("shot-hdr.png");
+        assert_eq!(output.hdr_path.as_deref(), Some(picture.as_path()));
+        let plain = decode16(&fs::read(&picture).unwrap());
+        assert_eq!(plain.len(), 64 * 48 * 3);
+        assert!(plain.iter().all(|sample| *sample == 32768), "the picture's own signal");
+        assert_eq!(output.bytes, fs::read(&file).unwrap().len() as u64, "the file's size, not the picture's");
+        assert_eq!(decode(&fs::read(&file).unwrap()), background(64, 48).pixels, "the file is as without");
+
+        // Replaced when the file may be, and with what the editor drew over it.
+        let output = run(at(&file, true), true).unwrap();
+        assert_eq!(output.hdr_path.as_deref(), Some(picture.as_path()));
+        let drawn = decode16(&fs::read(&picture).unwrap());
+        assert_ne!(drawn, plain, "the drawing is on the picture");
+        assert!(drawn.contains(&32768), "and the picture is under it");
+
+        // A picture that is there and may not be replaced: the file is saved, the picture is not.
+        let other = dir.0.join("other.png");
+        let taken = dir.0.join("other-hdr.png");
+        fs::write(&taken, b"mine").unwrap();
+        let output = run(at(&other, false), false).unwrap();
+        assert_eq!(output.path.as_deref(), Some(other.as_path()));
+        assert_eq!(output.hdr_path, None);
+        assert_eq!(fs::read(&taken).unwrap(), b"mine");
+
+        // By the template: each file's picture has its name, number included.
+        let first = run(Some(template(&dir.0)), false).unwrap();
+        let second = run(Some(template(&dir.0)), false).unwrap();
+        for output in [&first, &second] {
+            let file = output.path.clone().unwrap();
+            assert_eq!(output.hdr_path.clone().unwrap(), save::hdr_path(&file));
+            assert!(output.hdr_path.as_ref().unwrap().exists());
+        }
+        assert_ne!(first.path, second.path);
+        assert!(second.path.unwrap().to_string_lossy().ends_with("-2.png"));
+
+        // No file: no picture.
+        let output = run(None, false).unwrap();
+        assert_eq!((output.path, output.hdr_path), (None, None));
     }
 
     /// The pattern with every shape but text (fonts differ between machines), saved: the file

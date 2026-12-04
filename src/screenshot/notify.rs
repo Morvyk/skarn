@@ -194,6 +194,7 @@ mod tests {
             scale: 1.0,
             region: Rectangle::from_size((10.0, 10.0).into()),
             path: path.map(PathBuf::from),
+            hdr_path: None,
             bytes: 0,
             clipboard: clipboard.then_some(ClipboardContent::Image),
             text: text.map(String::from),

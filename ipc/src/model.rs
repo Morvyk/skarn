@@ -833,6 +833,8 @@ pub struct ScreenshotInfo {
     /// The captured area in the global logical layout (a window: its geometry then).
     pub region: RectF,
     pub path: Option<String>,
+    /// The HDR picture saved next to the file (`[screenshot] hdr`): 16 bits, PQ, BT.2020.
+    pub hdr_path: Option<String>,
     /// The size of the PNG written to the file or the fd.
     pub bytes: u64,
     pub clipboard: Option<ClipboardContent>,

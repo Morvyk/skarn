@@ -208,6 +208,19 @@ fn suffixed(path: &Path, n: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Where the HDR picture of the screenshot saved at `path` goes (`[screenshot] hdr`): next to
+/// it, as `stem-hdr.ext`.
+pub fn hdr_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map(OsStrExt::as_bytes).unwrap_or_default();
+    let mut name = OsString::from(std::ffi::OsStr::from_bytes(stem));
+    name.push("-hdr");
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
+}
+
 /// Writes all of `bytes` and syncs the data, so the rename that follows never exposes a file
 /// whose contents are still only in the page cache.
 fn write_whole(file: &mut File, bytes: &[u8]) -> io::Result<()> {
@@ -290,6 +303,19 @@ mod tests {
 
     use super::*;
     use crate::screenshot::config::PathTemplate;
+
+    #[test]
+    fn the_hdr_picture_goes_next_to_the_file_under_its_name() {
+        for (file, picture) in [
+            ("/a/b/Screenshot_20261205_101500.png", "/a/b/Screenshot_20261205_101500-hdr.png"),
+            // A numbered file's picture has its number.
+            ("/a/shot-2.png", "/a/shot-2-hdr.png"),
+            ("/a/shot.PNG", "/a/shot-hdr.PNG"),
+            ("/a/b.c/shot", "/a/b.c/shot-hdr"),
+        ] {
+            assert_eq!(hdr_path(Path::new(file)), Path::new(picture));
+        }
+    }
 
     /// A fresh directory under the system's temporary directory, removed at the end.
     struct TempDir(PathBuf);

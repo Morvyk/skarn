@@ -62,6 +62,8 @@ pub mod png;
 pub mod request;
 pub mod save;
 #[cfg(test)]
+mod hdr_tests;
+#[cfg(test)]
 mod tests;
 pub mod worker;
 
@@ -104,7 +106,7 @@ use crate::{
         scene,
         source::CaptureSource,
     },
-    color::OutputColorState,
+    color::{ImageDescription, OutputColorState},
     ipc::actions::{ActionOrigin, ActionStart, IpcError},
     selection::CompositorSelection,
     state::Skarn,
@@ -225,6 +227,8 @@ struct Job {
     timer: Option<RegistrationToken>,
     /// What it put on the clipboard so far.
     clipboard: Option<ClipboardContent>,
+    /// Its HDR picture, read back beside the image (`[screenshot] hdr`).
+    hdr: Option<HdrReadback>,
 }
 
 impl fmt::Debug for Job {
@@ -564,6 +568,25 @@ struct Source {
     scale: f64,
     hdr_content: bool,
     taken: SystemTime,
+    /// The same picture as the screen in HDR mode showed it, with `[screenshot] hdr` and HDR
+    /// content in it.
+    hdr: Option<HdrSource>,
+}
+
+/// The HDR picture of a [`Source`].
+struct HdrSource {
+    /// An `Abgr16161616f` texture and the rectangle of it, of the source's size.
+    texture: crate::render::VulkanTexture,
+    rect: Rectangle<i32, smithay::utils::Buffer>,
+    /// The state it is in: the HDR state of the screen it is of.
+    state: OutputColorState,
+}
+
+/// A screenshot's HDR picture on its way back from the GPU.
+struct HdrReadback {
+    readback: Readback,
+    /// How sRGB becomes the picture's encoding ([`png::HdrImage::sdr`]).
+    sdr: crate::color::math::Conversion,
 }
 
 fn error(code: ErrorCode, message: impl Into<String>) -> ScreenshotError {
@@ -706,6 +729,7 @@ impl Skarn {
                 taken: SystemTime::now(),
                 timer: None,
                 clipboard: None,
+                hdr: None,
             },
         );
         id
@@ -719,6 +743,28 @@ impl Skarn {
         };
         let (readback, fences) =
             Readback::start(renderer, source.texture, source.rect, source.opaque).map_err(render_failed)?;
+        // The HDR picture goes next to a saved file and nowhere else: not on the clipboard, not
+        // into an fd and not back as pixels. It is an extra, and a screenshot is taken without
+        // it when it cannot be read.
+        let saves = self
+            .screenshot
+            .jobs
+            .get(&id)
+            .is_some_and(|job| !job.deliveries.memory && !matches!(job.deliveries.save, SaveTarget::No));
+        let hdr = source.hdr.filter(|_| saves).and_then(|hdr| {
+            let sdr = crate::color::math::conversion(&ImageDescription::SDR_SRGB, &hdr.state);
+            match Readback::start_hdr(renderer, hdr.texture, hdr.rect, source.opaque) {
+                Ok((readback, fences)) => Some((HdrReadback { readback, sdr }, fences)),
+                Err(err) => {
+                    warn!("cannot read the screenshot's HDR picture back: {err}");
+                    None
+                }
+            }
+        });
+        let (hdr, hdr_fences) = match hdr {
+            Some((hdr, fences)) => (Some(hdr), fences),
+            None => (None, Vec::new()),
+        };
         let timer = self
             .handle
             .insert_source(Timer::from_duration(TIMEOUT), move |_, _, state| {
@@ -742,16 +788,22 @@ impl Skarn {
         job.hdr_content = source.hdr_content;
         job.taken = source.taken;
         job.timer = timer;
+        // Before any strip is taken in: the image waits for the HDR picture's strips too.
+        job.hdr = hdr;
         let mut ready = Vec::new();
-        for (index, fence) in fences {
+        let strips = fences
+            .into_iter()
+            .map(|strip| (false, strip))
+            .chain(hdr_fences.into_iter().map(|strip| (true, strip)));
+        for (hdr, (index, fence)) in strips {
             let Some(fence) = fence else {
-                ready.push(index);
+                ready.push((hdr, index));
                 continue;
             };
             let watched = self.handle.insert_source(
                 Generic::new(fence, Interest::READ, Mode::OneShot),
                 move |_, _, state| {
-                    state.screenshot_strip_ready(id, index);
+                    state.screenshot_strip_ready(id, hdr, index);
                     Ok(PostAction::Remove)
                 },
             );
@@ -761,11 +813,11 @@ impl Skarn {
                     "cannot watch a screenshot readback fence, waiting for it: {}",
                     err.error
                 );
-                ready.push(index);
+                ready.push((hdr, index));
             }
         }
-        for index in ready {
-            self.screenshot_strip_ready(id, index);
+        for (hdr, index) in ready {
+            self.screenshot_strip_ready(id, hdr, index);
         }
         Ok(())
     }
@@ -1093,14 +1145,20 @@ impl Skarn {
                 .into_iter()
                 .next()
                 .ok_or_else(|| render_failed("the output has no mode"))?;
+            let rect = Rectangle::from_size((still.size.w, still.size.h).into());
             return Ok(Source {
-                rect: Rectangle::from_size((still.size.w, still.size.h).into()),
+                rect,
                 opaque: true,
                 target: TakenTarget::Output(still.name.clone()),
                 region: still.area.to_f64(),
                 scale: still.scale,
                 hdr_content: still.hdr_content,
                 taken: frozen.taken,
+                hdr: still.hdr.filter(|_| still.hdr_content).map(|hdr| HdrSource {
+                    texture: hdr.texture,
+                    rect,
+                    state: hdr.state,
+                }),
                 texture: still.texture,
             });
         }
@@ -1191,9 +1249,19 @@ impl Skarn {
             }
             _ => None,
         };
-        let (texture, rect) = match single {
+        // The HDR picture, when a screen in HDR mode with HDR content is in the region: made as
+        // the image is, from the pictures of the screens in HDR mode and the stills of the others.
+        let wants_hdr = stills.iter().any(|(_, still)| still.hdr_content && still.hdr.is_some());
+        let (texture, rect, hdr) = match single {
             // Inside one still: its pixels, nothing rendered (bit-exact).
-            Some(still) => (still.texture.clone(), crop),
+            Some(still) => {
+                let hdr = still.hdr.clone().filter(|_| wants_hdr).map(|hdr| HdrSource {
+                    texture: hdr.texture,
+                    rect: crop,
+                    state: hdr.state,
+                });
+                (still.texture.clone(), crop, hdr)
+            }
             None => {
                 let Some((renderer, _)) = self.backend.primary_renderer_mut() else {
                     return Err(render_failed("there is no GPU to render on"));
@@ -1202,7 +1270,32 @@ impl Skarn {
                     stills.iter().map(|(index, still)| (*index, &still.texture)).collect();
                 let (texture, _sync) =
                     compose::compose(renderer, &grid, grid_outputs, &parts).map_err(render_failed)?;
-                (texture, Rectangle::from_size((grid.size.w, grid.size.h).into()))
+                let rect = Rectangle::from_size((grid.size.w, grid.size.h).into());
+                // In the state of the screen the region is anchored at, when that one is in HDR
+                // mode, else of the first that is.
+                let state = stills
+                    .iter()
+                    .filter(|(index, _)| *index == grid.anchor)
+                    .chain(stills.iter())
+                    .find_map(|(_, still)| still.hdr.as_ref().map(|hdr| hdr.state))
+                    .filter(|_| wants_hdr);
+                let hdr = state.and_then(|state| {
+                    let parts: Vec<compose::Part<'_>> = stills
+                        .iter()
+                        .map(|(index, still)| match &still.hdr {
+                            Some(hdr) => (*index, &hdr.texture, hdr.state.description),
+                            None => (*index, &still.texture, ImageDescription::SDR_SRGB),
+                        })
+                        .collect();
+                    match compose::compose_hdr(renderer, &grid, grid_outputs, &parts, state) {
+                        Ok((texture, _sync)) => Some(HdrSource { texture, rect, state }),
+                        Err(err) => {
+                            warn!("cannot compose the screenshot's HDR picture: {err}");
+                            None
+                        }
+                    }
+                });
+                (texture, rect, hdr)
             }
         };
         Ok(Source {
@@ -1214,6 +1307,7 @@ impl Skarn {
             scale: grid.scale,
             hdr_content,
             taken,
+            hdr,
         })
     }
 
@@ -1266,15 +1360,19 @@ impl Skarn {
             None => (place.area, client),
         };
         // The roll-off's cap is the peak of the display the window is shown on.
-        let peak = self
+        let shown_on = self
             .space
             .outputs_for_element(&place.window)
             .first()
-            .and_then(|output| output_color(&self.backend, output))
-            .map_or(
-                crate::backend::hdr::DEFAULT_MAX_LUMINANCE,
-                crate::backend::hdr::OutputColor::display_peak,
-            );
+            .and_then(|output| output_color(&self.backend, output));
+        let peak = shown_on.map_or(
+            crate::backend::hdr::DEFAULT_MAX_LUMINANCE,
+            crate::backend::hdr::OutputColor::display_peak,
+        );
+        // The HDR picture is the window as that display, in HDR mode, shows it.
+        let hdr_state = shown_on
+            .map(|color| color.state)
+            .filter(|state| self.screenshot.config.hdr && state.is_hdr());
         let still = OutputColorState {
             hdr_to_sdr: self.screenshot.config.hdr_to_sdr(peak),
             ..OutputColorState::SDR
@@ -1322,26 +1420,56 @@ impl Skarn {
             geometry.size,
             geometry.content_scale(),
         );
+        let hdr_content = built.hdr_content();
+        let rect = Rectangle::from_size((geometry.size.w, geometry.size.h).into());
+        let hdr_state = hdr_state
+            .filter(|_| hdr_content && drawn.is_ok() && renderer.offscreen_formats().contains(&Fourcc::Abgr16161616f));
+        let hdr_drawn = hdr_state.and_then(|state| {
+            renderer.set_output_color(state);
+            let drawn = render_scene_into(
+                renderer,
+                &built,
+                cursor,
+                Fourcc::Abgr16161616f,
+                geometry.size,
+                geometry.content_scale(),
+            );
+            match drawn {
+                Ok((texture, sync)) => Some((HdrSource { texture, rect, state }, sync)),
+                Err(err) => {
+                    warn!("cannot render the screenshot's HDR picture: {err}");
+                    None
+                }
+            }
+        });
         renderer.set_output_color(saved);
         let (texture, sync) = drawn.map_err(render_failed)?;
-        let hdr_content = built.hdr_content();
-        self.capture_keep(fence_fd(&sync), &std::rc::Rc::new(built));
+        let built = std::rc::Rc::new(built);
+        self.capture_keep(fence_fd(&sync), &built);
+        let hdr = hdr_drawn.map(|(hdr, sync)| {
+            self.capture_keep(fence_fd(&sync), &built);
+            hdr
+        });
         Ok(Source {
             texture,
-            rect: Rectangle::from_size((geometry.size.w, geometry.size.h).into()),
+            rect,
             opaque: false,
             target: TakenTarget::Window(identifier),
             region: area.to_f64(),
             scale: geometry.scale.x,
             hdr_content,
             taken,
+            hdr,
         })
     }
 
-    /// Strip `index` of screenshot `id` is readable: copied in; once all are, the image goes on.
-    fn screenshot_strip_ready(&mut self, id: ScreenshotId, index: usize) {
+    /// Strip `index` of screenshot `id` (of its HDR picture with `hdr`) is readable: copied in;
+    /// once all of both are, the image goes on. The HDR picture is an extra: when a strip of it
+    /// cannot be read, the screenshot goes on without it.
+    fn screenshot_strip_ready(&mut self, id: ScreenshotId, hdr: bool, index: usize) {
         let Some(Job {
             stage: Stage::Readback(readback),
+            hdr: picture,
             ..
         }) = self.screenshot.jobs.get_mut(&id)
         else {
@@ -1353,10 +1481,20 @@ impl Skarn {
             self.screenshot_fail(id, render_failed("the GPU is gone"));
             return;
         };
-        match readback.strip_ready(&mut device.renderer, index) {
-            Ok(true) => self.screenshot_image_ready(id),
-            Ok(false) => {}
-            Err(err) => self.screenshot_fail(id, render_failed(err)),
+        if hdr {
+            if let Some(Err(err)) = picture
+                .as_mut()
+                .map(|picture| picture.readback.strip_ready(&mut device.renderer, index))
+            {
+                warn!(id = id.0, "cannot read the screenshot's HDR picture back: {err}");
+                *picture = None;
+            }
+        } else if let Err(err) = readback.strip_ready(&mut device.renderer, index) {
+            self.screenshot_fail(id, render_failed(err));
+            return;
+        }
+        if readback.is_complete() && picture.as_ref().map_or(true, |picture| picture.readback.is_complete()) {
+            self.screenshot_image_ready(id);
         }
     }
 
@@ -1378,6 +1516,7 @@ impl Skarn {
             return;
         };
         let image = readback.into_image();
+        let hdr = job.hdr.take().map(|hdr| hdr.readback.into_hdr(hdr.sdr));
         if job.deliveries.memory {
             let pixels = straight_pixels(&image);
             self.screenshot_delivered(id, WorkerOutput::default(), Some(pixels));
@@ -1412,6 +1551,7 @@ impl Skarn {
         let work = worker::Job {
             id,
             image,
+            hdr,
             // The editor's annotations, drawn at the export's resolution: the region's corner
             // is the image's.
             annotations: std::mem::take(&mut job.annotations),
@@ -1469,12 +1609,16 @@ impl Skarn {
             scale: job.scale,
             region: job.region,
             path: output.path,
+            hdr_path: output.hdr_path,
             bytes: output.bytes,
             clipboard: job.clipboard,
             text: output.text,
             hdr_content: job.hdr_content,
             pixels,
         };
+        if let Some(path) = &done.hdr_path {
+            info!(id = id.0, "the screenshot's HDR picture saved as {}", path.display());
+        }
         match (&done.requester, &done.path) {
             (Requester::Bind, Some(path)) => info!(id = id.0, "screenshot saved as {}", path.display()),
             (requester, path) => info!(

@@ -294,6 +294,8 @@ pub struct ScreenshotDone {
     /// What was captured, in the global logical layout (a window: its geometry then).
     pub region: Rectangle<f64, Logical>,
     pub path: Option<PathBuf>,
+    /// The HDR picture saved next to the file (`[screenshot] hdr`).
+    pub hdr_path: Option<PathBuf>,
     /// The size of the PNG written to the file or the fd (0 for OCR without saving).
     pub bytes: u64,
     pub clipboard: Option<ClipboardContent>,
@@ -319,6 +321,7 @@ pub struct ScreenshotTaken {
     pub scale: f64,
     pub region: Rectangle<f64, Logical>,
     pub path: Option<PathBuf>,
+    pub hdr_path: Option<PathBuf>,
     pub bytes: u64,
     pub clipboard: Option<ClipboardContent>,
     pub hdr_content: bool,
@@ -338,6 +341,7 @@ impl ScreenshotDone {
             scale: self.scale,
             region: self.region,
             path: self.path.clone(),
+            hdr_path: self.hdr_path.clone(),
             bytes: self.bytes,
             clipboard: self.clipboard,
             hdr_content: self.hdr_content,
@@ -371,6 +375,7 @@ impl ScreenshotTaken {
                 height: self.region.size.h,
             },
             path: self.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            hdr_path: self.hdr_path.as_ref().map(|path| path.to_string_lossy().into_owned()),
             bytes: self.bytes,
             clipboard: self.clipboard.map(ClipboardContent::to_wire),
             text: None,
@@ -439,6 +444,7 @@ mod tests {
             scale: 1.5,
             region: Rectangle::new((100.0, 100.0).into(), (801.333, 601.333).into()),
             path: Some("/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503.png".into()),
+            hdr_path: Some("/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503-hdr.png".into()),
             bytes: 812_345,
             clipboard: Some(ClipboardContent::Text),
             text: Some("åäö test".into()),
@@ -459,6 +465,7 @@ mod tests {
                 "target": {"region": {"x": 100, "y": 100, "width": 801, "height": 601}},
                 "region": {"x": 100.0, "y": 100.0, "width": 801.333, "height": 601.333},
                 "path": "/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503.png",
+                "hdr_path": "/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503-hdr.png",
                 "bytes": 812345, "clipboard": "text", "text": "åäö test", "hdr_content": true,
                 "requester": {"ipc": {"pid": 4711, "program": "skarn"}}, "time_ms": 81234950u64,
             })

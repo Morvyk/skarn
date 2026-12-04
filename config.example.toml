@@ -1020,6 +1020,14 @@ tone_mapping_knee = 0.90
 # display the screenshot is of; otherwise 100 ... 10000.
 tone_mapping_peak = 0
 
+# Also save an HDR picture. The PNG above is SDR whatever the screen was. With this, a
+# saved screenshot that has HDR content in it, of a screen in HDR mode, gets a second file
+# next to it, "...-hdr.png": the picture as that screen showed it, 16 bits a channel, PQ
+# with BT.2020 primaries (tagged with a cICP chunk, which browsers and HDR-aware viewers
+# read). HDR content is in it at the very values the screen was sent, and what was drawn
+# in the editor is on it too. The clipboard and the PNG itself stay as they are.
+hdr = false
+
 # The saved file's compression: "fast", "balanced" or "high" (smaller, slower).
 # The copied image is always compressed fast.
 png_compression = "balanced"

@@ -1291,6 +1291,7 @@ closes cancels its screenshot.
 | `target` | capture target | what was taken, resolved (a `focused-window` target names the window) |
 | `region` | `{x, y, width, height}`, numbers | the area in the global logical layout (a window's: its geometry then) |
 | `path` | string \| null | the file saved |
+| `hdr_path` | string \| null | the HDR picture saved next to it, with `[screenshot] hdr` and HDR content on a screen in HDR mode: a 16-bit PNG, PQ with BT.2020 primaries (`cICP` 9/16/0/1) |
 | `bytes` | integer | the PNG's size, written to the file or the fd |
 | `clipboard` | `null` \| `"image"` \| `"text"` | what was put on the clipboard |
 | `text` | string \| null | the OCR text, when the user chose OCR (never in the event) |

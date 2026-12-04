@@ -145,6 +145,7 @@ fn job(requester: Requester, stage: Stage) -> Job {
         taken: SystemTime::now(),
         timer: None,
         clipboard: None,
+        hdr: None,
     }
 }
 
@@ -370,6 +371,7 @@ fn the_action_reply_carries_the_screenshot() {
         scale: 1.5,
         region: Rectangle::new((0.0, 0.0).into(), (2560.0, 1440.0).into()),
         path: None,
+        hdr_path: None,
         bytes: 100,
         clipboard: None,
         text: None,

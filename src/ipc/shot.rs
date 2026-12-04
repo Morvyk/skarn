@@ -488,6 +488,7 @@ mod tests {
             scale: 2.0,
             region,
             path: None,
+            hdr_path: None,
             bytes: 0,
             clipboard: None,
             text: Some("secret".into()),

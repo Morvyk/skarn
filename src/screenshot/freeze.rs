@@ -71,6 +71,19 @@ pub(crate) struct Still {
     pub texture: VulkanTexture,
     /// An HDR surface was in the scene.
     pub hdr_content: bool,
+    /// The output as its screen in HDR mode showed it, with `[screenshot] hdr`.
+    pub hdr: Option<HdrStill>,
+}
+
+/// One output as its screen in HDR mode showed it: what a screenshot's HDR picture is made of
+/// (`[screenshot] hdr`). Drawn from the still's scene in the output's own colour state, as the
+/// display copy is, so every pixel of HDR content is the value the screen was sent.
+#[derive(Debug, Clone)]
+pub(crate) struct HdrStill {
+    /// `Abgr16161616f`, PQ with BT.2020 primaries, opaque.
+    pub texture: VulkanTexture,
+    /// The state it was drawn in: the output's.
+    pub state: OutputColorState,
 }
 
 /// One output as the screen showed it, for the frozen screen (03 §5).
@@ -220,6 +233,9 @@ impl Skarn {
             geometry: SourceGeometry,
             still: OutputColorState,
             display: Option<(OutputColorState, Fourcc)>,
+            /// The state of the HDR picture: the output's, when it is in HDR mode and
+            /// `[screenshot] hdr` asks for the picture.
+            hdr: Option<OutputColorState>,
         }
         let offscreen = match self.backend.primary_device() {
             Some(device) => device.renderer.offscreen_formats().to_vec(),
@@ -242,12 +258,16 @@ impl Skarn {
                 Some(color) => display_target(color, &offscreen),
                 None => (OutputColorState::SDR, Fourcc::Abgr8888),
             });
+            let hdr = color
+                .map(|color| color.state)
+                .filter(|state| config.hdr && state.is_hdr() && offscreen.contains(&Fourcc::Abgr16161616f));
             plans.push(Plan {
                 output: output.clone(),
                 area,
                 geometry,
                 still,
                 display,
+                hdr,
             });
         }
 
@@ -309,6 +329,7 @@ impl Skarn {
                     }
                 };
             kept.push((fence_fd(&sync), scene.clone()));
+            let mut hdr = None;
             if let Some((state, fourcc)) = plan.display {
                 let view = if shares(&state, fourcc, hdr_content) {
                     Ok((texture.clone(), ImageDescription::SDR_SRGB))
@@ -322,17 +343,37 @@ impl Skarn {
                     )
                 };
                 match view {
-                    Ok((texture, description)) => frozen_views.push(FrozenView {
-                        name: plan.output.name(),
-                        area: plan.area,
-                        texture,
-                        description,
-                        id: Id::new(),
-                    }),
+                    Ok((texture, description)) => {
+                        // The display copy of a screen in HDR mode is its HDR picture.
+                        if plan.hdr == Some(state) && fourcc == Fourcc::Abgr16161616f {
+                            hdr = Some(HdrStill {
+                                texture: texture.clone(),
+                                state,
+                            });
+                        }
+                        frozen_views.push(FrozenView {
+                            name: plan.output.name(),
+                            area: plan.area,
+                            texture,
+                            description,
+                            id: Id::new(),
+                        })
+                    }
                     Err(err) => {
                         failure = Some(render_failed(err));
                         break;
                     }
+                }
+            }
+            if let (None, Some(state)) = (&hdr, plan.hdr) {
+                renderer.set_output_color(state);
+                match render_scene_into(renderer, &scene, cursor, Fourcc::Abgr16161616f, plan.geometry.size, scale) {
+                    Ok((texture, sync)) => {
+                        kept.push((fence_fd(&sync), scene.clone()));
+                        hdr = Some(HdrStill { texture, state });
+                    }
+                    // The HDR picture is an extra: without it the screenshot is as without the key.
+                    Err(err) => warn!(output = plan.output.name(), "cannot render the screenshot's HDR picture: {err}"),
                 }
             }
             stills.push(Still {
@@ -343,6 +384,7 @@ impl Skarn {
                 size: plan.geometry.size,
                 texture,
                 hdr_content,
+                hdr,
             });
         }
         renderer.set_output_color(saved);

@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use skarn_e2e::image::pq_to_nits;
 use skarn_e2e::testctl::{BTN_LEFT, Press};
 use skarn_e2e::*;
 
@@ -184,6 +185,74 @@ scenario! {
                 assert!(highlight.0 > paper, "the highlight {highlight:?} is not above paper white {paper}");
                 let grey = highlight.0 == highlight.1 && highlight.1 == highlight.2;
                 assert!(grey, "the highlight {highlight:?} is not grey");
+            }
+        }
+        Ok(())
+    }
+}
+
+scenario! {
+    /// SH-5b: with `[screenshot] hdr`, a saved screenshot of HDR content on a screen in HDR mode
+    /// also saves the picture that screen showed: the reply names it (`hdr_path`, the file's
+    /// name with `-hdr`), it is a 16-bit PQ PNG, and the PQ client's window is in it sample for
+    /// sample as the output's framebuffer has it, at the luminances the client asked for (203
+    /// and 1000 cd/m², as near as the client's own buffer has them). The file itself stays 8
+    /// bits. Without the key nothing but the file is saved.
+    fn sh5b_an_hdr_screenshot_also_saves_the_screen_s_picture() -> Result<(), Skip> {
+        gate()?;
+        for hdr in [true, false] {
+            let s = SessionBuilder::new()
+                .no_outputs()
+                .hdr_output("HEADLESS-1", 1920, 1080, 60)
+                .config(&format!("[outputs.HEADLESS-1]\nhdr = \"on\"\n[screenshot]\nhdr = {hdr}\n"))
+                .start()?;
+            let ipc = s.require_ipc()?;
+            let pq = s.spawn(&[
+                "e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000",
+            ]);
+            let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+            assert_eq!(ready["event"], "ready", "{ready}");
+            let window = s.wait_window(|w| w.app_id == "pq" && w.visible);
+            s.park_pointer();
+            s.wait_idle();
+            let shown = s.readback("HEADLESS-1", None);
+            assert_eq!(shown.depth, 16, "the output is in HDR mode");
+            let path = s.dirs().path().join("sh5b.png");
+            let params = serde_json::json!({
+                "target": {"output": "HEADLESS-1"},
+                "save": {"file": path.to_str().expect("a UTF-8 path")},
+            });
+            let reply = ipc.request("screenshot", params).expect("the screenshot");
+            let info = &reply["screenshot"];
+            assert_eq!(info["hdr_content"], true, "{reply}");
+            let file = Image::load(&path).expect("a complete PNG");
+            assert_eq!((file.width, file.height, file.depth), (1920, 1080, 8), "the file is the SDR one");
+            let picture = s.dirs().path().join("sh5b-hdr.png");
+            if !hdr {
+                assert!(info["hdr_path"].is_null(), "{reply}");
+                assert!(!picture.exists(), "an HDR picture nobody asked for");
+                continue;
+            }
+            assert_eq!(info["hdr_path"], picture.to_str().unwrap(), "{reply}");
+            let image = Image::load(&picture).expect("a complete HDR PNG");
+            assert_eq!((image.width, image.height, image.depth), (1920, 1080, 16));
+            let g = window.geometry;
+            let (left, top, width, height) = (g.x as u32 + 4, g.y as u32 + 4, g.width as u32 - 8, g.height as u32 - 8);
+            for y in top..top + height {
+                for x in left..left + width {
+                    let (saved, screen) = (image.samples(x, y), shown.samples(x, y));
+                    assert_eq!(saved, screen, "({x}, {y}): the picture is not what the screen showed");
+                }
+            }
+            // A step of the client's own buffer is 1 % up there at 10 bits and 4 % at 8 (HL-7).
+            let nits = |x: u32, y: u32| image.samples(x, y).map(|sample| pq_to_nits(f64::from(sample) / 65535.0));
+            let paper = nits(g.x as u32 + 40, g.y as u32 + g.height as u32 / 2);
+            let highlight = nits(g.x as u32 + g.width as u32 - 40, g.y as u32 + g.height as u32 / 2);
+            for (shown, asked) in paper.iter().map(|shown| (shown, 203.0)).chain(highlight.iter().map(|shown| (shown, 1000.0))) {
+                assert!(
+                    (shown - asked).abs() <= asked * 0.05,
+                    "the picture has {shown:.1} cd/m² where the client asked for {asked}"
+                );
             }
         }
         Ok(())

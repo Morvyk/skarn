@@ -1992,6 +1992,18 @@ section = "Screenshots"
 advanced = true
 
 [[field]]
+path = ["screenshot", "hdr"]
+kind = "bool"
+page = "Capture & screenshots"
+label = "Also save an HDR picture"
+help = "The PNG is SDR whatever the screen was. With this, a saved screenshot that has HDR content in it, of a screen in HDR mode, gets a second file next to it, \"...-hdr.png\": the picture as that screen showed it, 16 bits a channel, PQ with BT.2020 primaries (tagged with a cICP chunk, which browsers and HDR-aware viewers read). HDR content is in it at the very values the screen was sent, and what was drawn in the editor is on it too. The clipboard and the PNG itself stay as they are."
+sample = "true"
+source = "src/screenshot/config.rs"
+default = "false"
+section = "Screenshots"
+advanced = true
+
+[[field]]
 path = ["screenshot", "colors"]
 kind = "list"
 page = "Capture & screenshots"

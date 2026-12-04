@@ -359,6 +359,9 @@ pub struct ScreenshotConfig {
     /// cd/m²: 0 takes the display's peak; otherwise 100 ..= 10 000 replaces it.
     #[serde(deserialize_with = "peak")]
     pub tone_mapping_peak: f32,
+    /// A saved screenshot with HDR content in it, of a screen in HDR mode, is also saved as an
+    /// HDR picture next to the PNG (`…-hdr.png`: 16 bits, PQ, BT.2020).
+    pub hdr: bool,
     pub png_compression: PngCompression,
     /// The OCR program, looked up on `PATH` when it has no `/`.
     #[serde(deserialize_with = "command")]
@@ -399,6 +402,7 @@ impl Default for ScreenshotConfig {
             tone_mapping: ToneMapping::Rolloff,
             tone_mapping_knee: 0.90,
             tone_mapping_peak: 0.0,
+            hdr: false,
             png_compression: PngCompression::Balanced,
             ocr_command: "tesseract".into(),
             ocr_language: OcrLanguage::default(),
@@ -480,7 +484,7 @@ impl ScreenshotConfig {
         };
         format!(
             "path={} (next: {next}) save={} clipboard={} notify={} copy_saves={} freeze={} cursor={} \
-             tone_mapping={} knee={:.2} peak={peak} png={} ocr={} ({ocr}) -l {} ocr_save={} colors={} \
+             tone_mapping={} knee={:.2} peak={peak} hdr={} png={} ocr={} ({ocr}) -l {} ocr_save={} colors={} \
              widths=[{}] text_sizes=[{}]{font} text_bold={} dim={:.2} window_snap={}",
             self.path,
             self.save,
@@ -491,6 +495,7 @@ impl ScreenshotConfig {
             self.cursor,
             self.tone_mapping.as_str(),
             self.tone_mapping_knee,
+            self.hdr,
             self.png_compression.as_str(),
             self.ocr_command,
             self.ocr_language.as_str(),
@@ -645,6 +650,8 @@ mod tests {
         // Contract A19: Done saves and copies, Copy and OCR save too, and bind screenshots notify.
         assert!(config.save && config.clipboard && config.notify && config.copy_saves && config.ocr_save);
         assert!(config.freeze && !config.cursor && config.text_bold);
+        // The HDR picture is asked for, never made unasked.
+        assert!(!config.hdr);
         assert_eq!(config.tone_mapping, ToneMapping::Rolloff);
         assert_eq!(config.tone_mapping_knee, 0.90);
         assert_eq!(config.tone_mapping_peak, 0.0);
@@ -673,6 +680,7 @@ cursor = true
 tone_mapping = "clip"
 tone_mapping_knee = 0.75
 tone_mapping_peak = 1000
+hdr = true
 png_compression = "high"
 ocr_command = "/usr/local/bin/tesseract"
 ocr_language = "eng+swe"
@@ -694,6 +702,7 @@ window_snap = "client"
         assert_eq!(config.tone_mapping, ToneMapping::Clip);
         assert_eq!(config.tone_mapping_knee, 0.75);
         assert_eq!(config.tone_mapping_peak, 1000.0);
+        assert!(config.hdr);
         assert_eq!(config.png_compression, PngCompression::High);
         assert_eq!(config.ocr_command, "/usr/local/bin/tesseract");
         assert_eq!(config.ocr_language.as_str(), "eng+swe");
@@ -728,6 +737,7 @@ window_snap = "client"
             ("tone_mapping_peak", "50"),
             ("tone_mapping_peak", "20000"),
             ("tone_mapping_peak", "-1"),
+            ("hdr", "\"on\""),
             ("png_compression", "\"best\""),
             ("ocr_command", "\"\""),
             ("ocr_command", "\"  \""),
@@ -820,7 +830,7 @@ window_snap = "client"
         for part in [
             "path=$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png (next: /",
             " save=true clipboard=true notify=true copy_saves=true freeze=true cursor=false",
-            " tone_mapping=rolloff knee=0.90 peak=1015 png=balanced",
+            " tone_mapping=rolloff knee=0.90 peak=1015 hdr=false png=balanced",
             " ocr=/nonexistent/tesseract (not found) -l eng ocr_save=true colors=8",
             " widths=[2, 4, 8] text_sizes=[18, 24, 36] text_bold=true dim=0.45 window_snap=frame",
         ] {
