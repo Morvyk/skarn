@@ -334,7 +334,16 @@ impl LegacyDrmSurface {
     #[instrument(level = "trace", parent = &self.span, skip(self))]
     #[profiling::function]
     pub fn page_flip(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
-        trace!("Queueing Page flip");
+        self.page_flip_with(framebuffer, event, false)
+    }
+
+    // SKARN PATCH: a page flip that does not wait for the vertical blank (tearing).
+    pub fn page_flip_tearing(&self, framebuffer: framebuffer::Handle, event: bool) -> Result<(), Error> {
+        self.page_flip_with(framebuffer, event, true)
+    }
+
+    fn page_flip_with(&self, framebuffer: framebuffer::Handle, event: bool, tearing: bool) -> Result<(), Error> {
+        trace!(tearing, "Queueing Page flip");
 
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
@@ -347,18 +356,16 @@ impl LegacyDrmSurface {
             *dpms = true;
         }
 
-        ControlDevice::page_flip(
-            &*self.fd,
-            self.crtc,
-            framebuffer,
-            if event {
-                PageFlipFlags::EVENT
-            } else {
-                PageFlipFlags::empty()
-            },
-            None,
-        )
-        .map_err(|source| {
+        let mut flags = if event {
+            PageFlipFlags::EVENT
+        } else {
+            PageFlipFlags::empty()
+        };
+        // SKARN PATCH: see page_flip_tearing.
+        if tearing {
+            flags |= PageFlipFlags::ASYNC;
+        }
+        ControlDevice::page_flip(&*self.fd, self.crtc, framebuffer, flags, None).map_err(|source| {
             Error::Access(AccessError {
                 errmsg: "Failed to page flip",
                 dev: self.fd.dev_path(),

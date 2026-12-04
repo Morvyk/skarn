@@ -3050,6 +3050,16 @@ default = "\"off\""
 choices = ["off", "on", "auto"]
 
 [[field]]
+path = ["outputs", "{output}", "tearing"]
+kind = "bool"
+page = "Monitors"
+label = "Allow tearing"
+help = "Lets a fullscreen game that asks for it show each frame at once, from wherever the display's scan is, instead of at the next refresh: less delay, and a visible tear line. Off unless you turn it on. With it on, only a fullscreen window that asks tears; the desktop and windowed programs are shown whole as before. Needs Linux 6.8 or later and a driver with such page flips."
+sample = "false"
+source = "src/config/mod.rs"
+default = "false"
+
+[[field]]
 path = ["outputs", "{output}", "brightness"]
 kind = "number"
 page = "Monitors"

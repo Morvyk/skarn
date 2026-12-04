@@ -475,6 +475,8 @@ pub struct Skarn {
     pub bind_repeat: crate::input::BindRepeat,
     /// ext-idle-notify, idle inhibitors and the IPC's (see [`crate::idle`]).
     pub idle: crate::idle::IdleState,
+    /// wp-tearing-control (see [`crate::tearing`]).
+    pub tearing_control: crate::tearing::TearingControlState,
     /// wlr-gamma-control and the outputs' gamma tables (see [`crate::gamma`]).
     pub gamma: crate::gamma::GammaState,
     /// The night light as it runs (see [`crate::night_light`]).
@@ -591,6 +593,7 @@ impl Skarn {
         // Drawing tablets' tools for the clients that take them ([`crate::tablet`]).
         let tablet = crate::tablet::TabletState::new(&dh);
         let gamma = crate::gamma::GammaState::new(&dh);
+        let tearing_control = crate::tearing::TearingControlState::new(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
 
         // Repeat settings come from the config (defaults until it is loaded and applied through
@@ -699,6 +702,7 @@ impl Skarn {
             touch: Default::default(),
             tablet,
             gamma,
+            tearing_control,
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,

@@ -561,7 +561,19 @@ impl Skarn {
             usable = vrr.usable(),
             "variable refresh rate"
         );
-        let surface = SurfaceData::new(
+        let tearing = crate::backend::surface::Tearing {
+            allowed: config.tearing,
+            supported: crate::tearing::supported(&drm_output),
+            ..Default::default()
+        };
+        if tearing.allowed {
+            info!(
+                output = output_name,
+                supported = tearing.supported,
+                "tearing is allowed for a fullscreen window that asks for it"
+            );
+        }
+        let mut surface = SurfaceData::new(
             output.clone(),
             connector.handle(),
             self.display_handle.clone(),
@@ -573,6 +585,7 @@ impl Skarn {
             color,
             vrr,
         );
+        surface.tearing = tearing;
         self.finish_output_setup(OutputId { node, crtc }, surface, &config);
     }
 

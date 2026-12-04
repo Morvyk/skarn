@@ -323,6 +323,8 @@ pub struct SurfaceData {
     last_scanout_refusal: Option<(pacing::ScanoutRefusal, crate::backend::render_elements::ScanoutFacts)>,
     /// Variable refresh rate mode and state.
     pub vrr: crate::backend::vrr::VrrState,
+    /// Tearing page flips (see [`crate::tearing`]).
+    pub tearing: Tearing,
     /// Whether the output is lit (DPMS, [`crate::power`]).
     pub power: PowerState,
     /// The frame in flight showed the session lock: its generation and whether the output's
@@ -331,6 +333,19 @@ pub struct SurfaceData {
     /// The last locked frame on screen: its generation (0: none yet) and whether the output's
     /// lock surface was in it. What `locked` waits for ([`crate::lock::lock_ready`]).
     lock_presented: (u64, bool),
+}
+
+/// Tearing on one output: whether it may, and what became of the frame in flight.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Tearing {
+    /// `[outputs] tearing`: the output is opted in.
+    pub allowed: bool,
+    /// The driver has page flips that do not wait for the vertical blank (KMS only).
+    pub supported: bool,
+    /// The frames are asked to tear now: a window that wants it is fullscreen on the output.
+    pub wanted: bool,
+    /// The frame in flight was flipped without waiting for the vertical blank.
+    pub tore: bool,
 }
 
 impl SurfaceData {
@@ -383,6 +398,7 @@ impl SurfaceData {
             last_scanout_stats: None,
             last_slow_render: None,
             last_scanout_refusal: None,
+            tearing: Tearing::default(),
             power: PowerState::default(),
             lock_queued: None,
             lock_presented: (0, false),
@@ -801,6 +817,21 @@ fn render_frame(
     let vrr_wake = surface.sink.drm().and_then(|drm_output| {
         crate::backend::vrr::apply(&mut surface.vrr, drm_output, &output.name(), fullscreen, started)
     });
+    // Tearing, only on an output that is opted in and only for a fullscreen window that asks:
+    // the frames from here on may be flipped without waiting for the vertical blank.
+    let tearing = crate::tearing::wanted(
+        surface.tearing.allowed,
+        surface.tearing.supported,
+        crate::shell::fullscreen_window(&output)
+            .and_then(|window| smithay::wayland::seat::WaylandFocus::wl_surface(&window).map(|surface| crate::tearing::surface_hint(&surface))),
+    );
+    if tearing != surface.tearing.wanted {
+        surface.tearing.wanted = tearing;
+        info!(output = output.name(), tearing, "tearing {}", if tearing { "on for the fullscreen window" } else { "off" });
+        if let Some(drm_output) = surface.sink.drm() {
+            drm_output.with_compositor(|compositor| compositor.use_tearing(tearing));
+        }
+    }
     let scale = Scale::from(output.current_scale().fractional_scale());
     let color_state = surface.color.state;
     renderer.set_output_color(color_state);
@@ -1142,6 +1173,12 @@ fn render_frame(
             elements,
         })?;
         stages.queue = queue_started.elapsed();
+        // Whether this one tore: its flip is reported at once, not at the vertical blank.
+        surface.tearing.tore = surface.tearing.wanted
+            && surface
+                .sink
+                .drm()
+                .is_some_and(|drm_output| drm_output.with_compositor(|compositor| compositor.tore()));
         surface.pending_frame = true;
         surface.rates.queued(std::time::Instant::now());
         surface.damage.submitted();
@@ -1703,16 +1740,24 @@ impl Skarn {
             ),
             None => (self.clock.now(), wp_presentation_feedback::Kind::Vsync),
         };
+        // A frame that tore was shown at once, from wherever the scan was: not at a vertical
+        // blank, and its client is told so.
+        let tore = std::mem::take(&mut surface.tearing.tore);
+        let flags = if tore {
+            flags.difference(wp_presentation_feedback::Kind::Vsync)
+        } else {
+            flags
+        };
 
         // Throttle vblanks that arrive implausibly early (seen on some drivers after a modeset).
         // Not with variable refresh rate: a frame is shown when it is committed, at any time after
         // the shortest interval, so how far apart two flips are says nothing of a display that runs
-        // too fast.
+        // too fast. Nor for a frame that tore, whose flip is done as soon as it is asked for.
         let vrr_on = surface
             .sink
             .drm()
             .is_some_and(|drm_output| drm_output.with_compositor(|compositor| compositor.vrr_enabled()));
-        if let Some(last) = surface.last_presentation_time.filter(|_| !vrr_on) {
+        if let Some(last) = surface.last_presentation_time.filter(|_| !vrr_on && !tore) {
             let remaining = frame_duration.saturating_sub(Time::elapsed(&last, presented_at));
             if remaining > frame_duration / 2 {
                 surface.rates.flip(std::time::Instant::now(), frame_duration, true);
@@ -1846,7 +1891,13 @@ impl Skarn {
             .map(|surface| surface.cost.estimate())
             .unwrap_or_default();
         let since_vblank = Time::elapsed(&presented_at, self.clock.now());
-        let repaint_delay = pacing::repaint_delay(frame_duration, cost, since_vblank);
+        // After a frame that tore there is no vertical blank to aim at: the next one is drawn
+        // as soon as there is something to draw.
+        let repaint_delay = if tore {
+            Duration::ZERO
+        } else {
+            pacing::repaint_delay(frame_duration, cost, since_vblank)
+        };
         trace!(?crtc, ?repaint_delay, ?cost, "scheduling repaint after vblank");
         self.schedule_render_after(node, crtc, repaint_delay, next_frame_target, Wake::AfterFlip);
     }

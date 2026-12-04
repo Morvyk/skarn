@@ -896,6 +896,29 @@ impl AtomicDrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
     ) -> Result<(), Error> {
+        self.page_flip_with(planes, event, false)
+    }
+
+    // SKARN PATCH: a page flip that does not wait for the vertical blank (tearing). The
+    // kernel takes one only when nothing but the primary plane's buffer changes, so the
+    // caller passes that plane alone; anything else it refuses with EINVAL and nothing is
+    // applied.
+    #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
+    #[profiling::function]
+    pub fn page_flip_tearing<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+    ) -> Result<(), Error> {
+        self.page_flip_with(planes, event, true)
+    }
+
+    fn page_flip_with<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+        tearing: bool,
+    ) -> Result<(), Error> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
@@ -918,17 +941,19 @@ impl AtomicDrmSurface {
         // .. and without `AtomicCommitFlags::AllowModeset`.
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
-        trace!(?planes, "Queueing page flip: {:?}", req);
+        trace!(?planes, tearing, "Queueing page flip: {:?}", req);
+        let mut flags = if event {
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+        } else {
+            AtomicCommitFlags::NONBLOCK
+        };
+        // SKARN PATCH: see page_flip_tearing.
+        if tearing {
+            flags |= AtomicCommitFlags::PAGE_FLIP_ASYNC;
+        }
         let res = self
             .fd
-            .atomic_commit(
-                if event {
-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
-                } else {
-                    AtomicCommitFlags::NONBLOCK
-                },
-                req.build()?,
-            )
+            .atomic_commit(flags, req.build()?)
             .map_err(|source| {
                 Error::Access(AccessError {
                     errmsg: "Page flip commit failed",

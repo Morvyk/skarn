@@ -806,6 +806,9 @@ impl Skarn {
             color,
             VrrState::new(VrrMode::Off, VrrSupport::NotSupported),
         );
+        // Nothing is scanned out, so nothing can tear: `supported` stays false.
+        let mut surface = surface;
+        surface.tearing.allowed = config.tearing;
         self.finish_output_setup(id, surface, &config);
         self.fixup_window_positions();
         Ok(Some(output))
@@ -840,6 +843,7 @@ impl Skarn {
         let surface = self.backend.devices.get_mut(&node).unwrap().surfaces.get_mut(&crtc).unwrap();
         if changed || surface.color.brightness != config.brightness { surface.sink.reset_buffers(); }
         surface.vrr.mode = config.vrr;
+        surface.tearing.allowed = config.tearing;
         surface.color.apply_config(&config);
         if let Some(token) = surface.color.auto_timer.take() { self.handle.remove(token); }
         let target = surface.color.desired_state();

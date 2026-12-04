@@ -806,6 +806,9 @@ pub struct ConfigureOutput {
     /// `"off"`, `"on"` or `"auto"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrr: Option<String>,
+    /// Whether a fullscreen window that asks for it may tear on the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tearing: Option<bool>,
     /// `"off"`, `"on"` or `"auto"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<String>,

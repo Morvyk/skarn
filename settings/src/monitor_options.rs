@@ -99,6 +99,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         "transform",
         "hdr",
         "vrr",
+        "tearing",
         "brightness",
     ] {
         common.extend(setting(app, &selected, live, key));
@@ -552,6 +553,9 @@ fn setting<'a>(
                     });
                 if last {
                     note = Some("The last lit monitor stays on".into());
+                }
+                if key == "tearing" && live.is_some_and(|o| o.tearing_capable == Some(false)) {
+                    note = Some("The graphics driver cannot do this here".into());
                 }
                 toggler(on)
                     .size(20)

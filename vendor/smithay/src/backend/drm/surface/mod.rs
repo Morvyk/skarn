@@ -449,6 +449,29 @@ impl DrmSurface {
         }
     }
 
+    // SKARN PATCH: tearing page flips.
+    /// [`DrmSurface::page_flip`] without waiting for the vertical blank: the new buffer shows
+    /// from wherever the scanout is, with a tear line there.
+    ///
+    /// The kernel takes such a flip only when nothing but the primary plane's buffer changes
+    /// (same size, format and modifier); `planes` should be that plane alone. Anything else is
+    /// refused (`EINVAL`) with nothing applied, as is every such flip by a driver or kernel
+    /// without them: flip normally then.
+    #[profiling::function]
+    pub fn page_flip_tearing<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+    ) -> Result<(), Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.page_flip_tearing(planes, event),
+            DrmSurfaceInternal::Legacy(surf) => {
+                let fb = ensure_legacy_planes(self, planes)?;
+                surf.page_flip_tearing(fb, event)
+            }
+        }
+    }
+
     /// Returns a set of available planes for this surface
     pub fn planes(&self) -> &Planes {
         &self.planes

@@ -105,6 +105,8 @@ pub struct OutputSettings {
     pub modes: Vec<crate::model::Mode>,
     pub hdr_capable: Option<bool>,
     pub vrr_capable: Option<bool>,
+    /// Whether the driver has page flips that do not wait for the vertical blank.
+    pub tearing_capable: Option<bool>,
     pub edid_max_luminance: Option<f32>,
     pub edid_min_luminance: Option<f32>,
     pub edid_max_fall: Option<f32>,

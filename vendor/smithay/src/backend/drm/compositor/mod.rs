@@ -184,6 +184,8 @@ use super::{
 mod elements;
 mod frame_result;
 // SKARN PATCH: track VRR separately from the surface's requested state.
+// SKARN PATCH: tearing page flips.
+mod tearing;
 mod vrr;
 
 use elements::*;
@@ -760,6 +762,37 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         )
     }
 
+    // SKARN PATCH: whether this frame changes nothing but the primary plane's buffer, which is
+    // what a tearing page flip may carry (see tearing::only_flips_primary).
+    fn only_flips_primary(&self, primary: plane::Handle, previous: &Self) -> bool {
+        tearing::only_flips_primary(self.planes.iter().map(|(handle, state)| tearing::PlaneChange {
+            primary: *handle == primary,
+            changed: !state.skip,
+            same_properties: state.config.is_some()
+                && previous
+                    .plane_state(*handle)
+                    .is_some_and(|other| state.is_compatible(other)),
+        }))
+    }
+
+    // SKARN PATCH: the primary plane alone, without waiting for the vertical blank.
+    #[profiling::function]
+    fn page_flip_tearing(
+        &mut self,
+        surface: &DrmSurface,
+        supports_fencing: bool,
+        event: bool,
+    ) -> Result<(), crate::backend::drm::error::Error> {
+        debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
+        let primary = surface.plane();
+        surface.page_flip_tearing(
+            self.build_planes(surface, supports_fencing, true)
+                .into_iter()
+                .filter(|plane| plane.handle == primary),
+            event,
+        )
+    }
+
     #[profiling::function]
     fn build_planes<'a>(
         &'a mut self,
@@ -1077,6 +1110,8 @@ where
     reset_pending: bool,
     // SKARN PATCH: a property-only change still needs a frame, and NVIDIA needs ready buffers.
     vrr_commit: vrr::VrrCommitState,
+    // SKARN PATCH: tearing page flips.
+    tearing: tearing::Tearing,
     signaled_fence: Option<Arc<OwnedFd>>,
 
     framebuffer_exporter: F,
@@ -1265,6 +1300,7 @@ where
                         reset_pending: true,
                         // SKARN PATCH: both constructors track the last submitted VRR value.
                         vrr_commit: vrr::VrrCommitState::new(surface.vrr_enabled(), is_nvidia),
+                        tearing: tearing::Tearing::default(),
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
@@ -1449,6 +1485,7 @@ where
             reset_pending: true,
             // SKARN PATCH: both constructors track the last submitted VRR value.
             vrr_commit: vrr::VrrCommitState::new(surface.vrr_enabled(), is_nvidia),
+            tearing: tearing::Tearing::default(),
             signaled_fence,
             current_frame,
             pending_frame: None,
@@ -2574,14 +2611,45 @@ where
         // the CPU wait here to NVIDIA's VRR transitions; ordinary frames remain asynchronous.
         self.prepare_vrr_commit(&mut prepared_frame)?;
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
+        // SKARN PATCH: a frame that may tear, and can: asked for, nothing to commit but a new
+        // buffer on the primary plane, and no VRR change on its way (that one is a property).
+        let tear = self.tearing.may_try()
+            && allow_partial_update
+            && !self.surface.commit_pending()
+            && !self.vrr_commit.pending(self.surface.vrr_enabled())
+            && prepared_frame
+                .frame
+                .only_flips_primary(self.surface.plane(), &self.current_frame);
+        self.tearing.begin();
         let flip = if self.surface.commit_pending() {
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            let torn = tear
+                && match prepared_frame
+                    .frame
+                    .page_flip_tearing(&self.surface, self.supports_fencing, true)
+                {
+                    Ok(()) => true,
+                    // Nothing was applied: the frame goes out as any other.
+                    Err(err) => {
+                        if self.tearing.refused() {
+                            info!("tearing page flips are refused, presenting with vsync from now on: {err}");
+                        } else {
+                            debug!("tearing page flip refused, this frame is presented with vsync: {err}");
+                        }
+                        false
+                    }
+                };
+            if torn {
+                self.tearing.torn();
+                Ok(())
+            } else {
+                prepared_frame
+                    .frame
+                    .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            }
         };
 
         let res = self.handle_flip(&prepared_frame, flip);
@@ -2808,6 +2876,32 @@ where
     /// used without a modeset on the attached connectors.
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
         self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+    }
+
+    // SKARN PATCH: tearing page flips.
+    /// Asks for the frames to come to be presented without waiting for the vertical blank
+    /// (tearing), or no longer.
+    ///
+    /// It is a wish for each frame: one that changes anything but the primary plane's buffer
+    /// (a cursor plane that moves, an overlay, a modeset, a VRR switch) is presented as usual,
+    /// and so is every frame once the driver refused several tearing flips in a row, until
+    /// tearing is asked for anew. [`DrmCompositor::tore`] says what happened to the frame submitted last.
+    pub fn use_tearing(&mut self, tearing: bool) {
+        self.tearing.ask(tearing);
+    }
+
+    // SKARN PATCH: tearing page flips.
+    /// Whether the frame submitted last was presented without waiting for the vertical blank.
+    /// Its page-flip event then comes at once, with the time of the flip.
+    pub fn tore(&self) -> bool {
+        self.tearing.tore()
+    }
+
+    // SKARN PATCH: tearing page flips.
+    /// Whether the driver refused tearing page flips so often that none is tried any more,
+    /// until tearing is asked for anew.
+    pub fn tearing_refused(&self) -> bool {
+        self.tearing.gave_up()
     }
 
     /// Set the [`DebugFlags`] to use

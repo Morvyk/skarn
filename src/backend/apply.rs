@@ -252,6 +252,7 @@ pub struct OutputConfigPatch {
     pub max_fall: Option<f32>,
     pub clear: std::collections::BTreeSet<String>,
     pub vrr: Option<VrrMode>,
+    pub tearing: Option<bool>,
 }
 
 impl OutputConfigPatch {
@@ -332,6 +333,7 @@ impl OutputConfigPatch {
             max_luminance: action.max_luminance, min_luminance: action.min_luminance, max_fall: action.max_fall,
             clear: action.clear.iter().cloned().collect(),
             vrr,
+            tearing: action.tearing,
         })
     }
 
@@ -374,6 +376,7 @@ impl OutputConfigPatch {
         take(&mut self.sdr_white, newer.sdr_white);
         take(&mut self.brightness, newer.brightness);
         take(&mut self.vrr, newer.vrr);
+        take(&mut self.tearing, newer.tearing);
     }
 
     /// Writes the keys the patch sets into `config`.
@@ -419,6 +422,9 @@ impl OutputConfigPatch {
         }
         if let Some(vrr) = self.vrr {
             config.vrr = vrr;
+        }
+        if let Some(tearing) = self.tearing {
+            config.tearing = tearing;
         }
     }
 }
@@ -825,6 +831,17 @@ impl Skarn {
             surface.vrr.reset();
         }
 
+        // Tearing (the next frame asks for it, or no longer).
+        if surface.tearing.allowed != config.tearing {
+            info!(
+                output = name,
+                tearing = config.tearing,
+                supported = surface.tearing.supported,
+                "tearing allowed changed (config)"
+            );
+            surface.tearing.allowed = config.tearing;
+        }
+
         // Brightness changes final presentation even when the colour encoding stays the same.
         if surface.color.brightness != config.brightness {
             surface.sink.reset_buffers();
@@ -1049,12 +1066,14 @@ mod tests {
         assert_eq!(effective.scale, Some(1.25));
         assert_eq!(effective.mode.as_deref(), Some("3840x2160@144"));
         assert_eq!(effective.hdr, ColorMode::Hdr);
+        assert!(!effective.tearing, "tearing stays off until it is asked for");
 
         // A second action merges over the first, in the config's spellings.
         let action = ConfigureOutput {
             transform: Some("flipped-90".into()),
             position: Some([-1920, 0]),
             vrr: Some("auto".into()),
+            tearing: Some(true),
             hdr: Some("off".into()),
             sdr_white: Some(250.0),
             enabled: Some(true),
@@ -1068,10 +1087,12 @@ mod tests {
         assert_eq!(effective.transform.as_deref(), Some("flipped-90"));
         assert_eq!(effective.position, Some([-1920, 0]));
         assert_eq!(effective.vrr, VrrMode::Auto);
+        assert!(effective.tearing);
         assert_eq!(effective.hdr, ColorMode::Sdr);
         assert_eq!(effective.sdr_white, 250.0);
         // Other outputs are untouched.
         assert_eq!(overrides.effective(&config, "HDMI-A-1"), config.outputs["*"]);
+        assert!(!overrides.effective(&config, "HDMI-A-1").tearing);
 
         // A refused modeset puts the previous override back.
         overrides.restore("DP-1", previous);

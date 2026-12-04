@@ -611,6 +611,8 @@ output_config! {
     auto_hdr_timeout: f32 = 3.0;
     /// off, on or auto (fullscreen).
     vrr: crate::backend::vrr::VrrMode = crate::backend::vrr::VrrMode::Off;
+    /// Let a fullscreen window that asks for it tear (see [`crate::tearing`]). Off unless asked for.
+    tearing: bool = false;
 }
 
 /// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's

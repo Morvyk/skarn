@@ -100,7 +100,7 @@ fn encode<T: serde::Serialize>(value: T) -> Result<Value, ErrorBody> {
 fn revision(outputs: &[OutputSettings]) -> String {
     let values: Vec<_> = outputs.iter().map(|o| json!({
         "name": o.name, "modes": o.modes, "configuration": o.configuration,
-        "hdr_capable": o.hdr_capable, "vrr_capable": o.vrr_capable,
+        "hdr_capable": o.hdr_capable, "vrr_capable": o.vrr_capable, "tearing_capable": o.tearing_capable,
         "current": o.current.as_ref().map(|c| json!({"mode": c.mode, "logical": c.logical,
             "scale": c.scale, "transform": c.transform, "hdr_policy": c.hdr.mode, "power": c.power}))
     })).collect();
@@ -236,6 +236,7 @@ impl Skarn {
                         .collect(),
                     hdr_capable: Some(spec.hdr && !self.backend.options.disable_hdr),
                     vrr_capable: Some(false),
+                    tearing_capable: Some(false),
                     edid_max_luminance: caps.max_luminance,
                     edid_min_luminance: caps.min_luminance,
                     edid_max_fall: caps.max_fall,
@@ -283,6 +284,7 @@ impl Skarn {
             {
                 entry.hdr_capable = Some(surface.color.hdr_capable);
                 entry.vrr_capable = Some(surface.vrr.supported());
+                entry.tearing_capable = Some(surface.tearing.supported);
                 let caps = surface.color.capabilities;
                 entry.edid_max_luminance = caps.max_luminance;
                 entry.edid_min_luminance = caps.min_luminance;

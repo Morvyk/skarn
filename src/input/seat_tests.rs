@@ -66,6 +66,9 @@ use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
     zwp_tablet_v2::ZwpTabletV2,
 };
+use wayland_protocols::wp::tearing_control::v1::client::{
+    wp_tearing_control_manager_v1::WpTearingControlManagerV1, wp_tearing_control_v1::WpTearingControlV1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ZwpTextInputV3},
@@ -463,6 +466,8 @@ impl wayland_client::Dispatch<XdgSurface, ()> for Seen {
 delegate_noop!(Seen: WlCompositor);
 delegate_noop!(Seen: ZwpTextInputManagerV3);
 delegate_noop!(Seen: ZwpTabletManagerV2);
+delegate_noop!(Seen: WpTearingControlManagerV1);
+delegate_noop!(Seen: WpTearingControlV1);
 delegate_noop!(Seen: ignore ZwpTabletV2);
 
 /// The fingers (`wl_touch`), as an application sees them: `touch.down <finger> <x> <y>` in its
@@ -750,6 +755,41 @@ impl App {
         let seat = manager.get_tablet_seat(&self.globals().seat, &self.qh, ());
         self.sync(harness);
         seat
+    }
+
+    /// A tearing control of `surface` (`wp_tearing_control_v1`), for the tests of tearing; asked
+    /// for at the next [`App::sync`].
+    pub(crate) fn tearing_control(&mut self, surface: &WlSurface) -> WpTearingControlV1 {
+        let name = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, interface, _)| interface == "wp_tearing_control_manager_v1")
+            .expect("wp_tearing_control_manager_v1 is listed")
+            .0;
+        let manager: WpTearingControlManagerV1 = self.registry.bind(name, 1, &self.qh, ());
+        manager.get_tearing_control(surface, &self.qh, ())
+    }
+
+    /// Sends what is queued and says which protocol error the compositor answered with
+    /// (interface and code), if it did: a client that broke a rule is disconnected with one.
+    pub(crate) fn protocol_error(&mut self, harness: &mut Harness) -> Option<(String, u32)> {
+        let syncs = self.seen.syncs;
+        let _callback = self.conn.display().sync(&self.qh, ());
+        for _ in 0..16 {
+            let _ = self.conn.flush();
+            harness.dispatch();
+            if self.queue.blocking_dispatch(&mut self.seen).is_err() {
+                break;
+            }
+            // Answered: nothing was wrong with what was sent.
+            if self.seen.syncs > syncs || self.conn.protocol_error().is_some() {
+                break;
+            }
+        }
+        self.conn
+            .protocol_error()
+            .map(|error| (error.object_interface, error.code))
     }
 
     /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.

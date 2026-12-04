@@ -477,6 +477,16 @@ auto_hdr_timeout = 3.0
 # keeps a steady rate. Booleans (true/false) are accepted as "on"/"off".
 vrr = "off"
 
+# Tearing: lets a fullscreen game that asks for it show each frame at once, from
+# wherever the display's scan is, instead of at the next refresh. Less delay, and a
+# visible tear line across the picture. Off unless you turn it on: nothing ever tears
+# on an output that has not been opted in here, whatever a program asks for. With it
+# on, only a fullscreen window that asks (wp-tearing-control; X11 games that turn
+# vertical sync off ask through XWayland) tears, and only its frames: the desktop,
+# windowed games and everything on other outputs are shown whole as before. Needs
+# Linux 6.8 or later and a driver with such page flips; without them it does nothing.
+tearing = false
+
 # A real example: the HDR monitor on DP-1 switches to HDR automatically when HDR
 # content shows up; everything else keeps the "*" defaults.
 [outputs."DP-1"]

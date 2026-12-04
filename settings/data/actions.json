@@ -998,6 +998,13 @@
         ]
       },
       {
+        "name": "tearing",
+        "kind": "bool",
+        "optional": true,
+        "sample": true,
+        "choices": []
+      },
+      {
         "name": "hdr",
         "kind": "enum",
         "optional": true,
