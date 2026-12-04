@@ -27,6 +27,133 @@ scenario! {
 }
 
 scenario! {
+    /// The night light warms what the display shows and nothing that is captured, and the
+    /// action turns it off and back on over a moment.
+    fn settings_night_light_warms_the_display_only() -> Result<(), Skip> {
+        use std::time::Duration;
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().output("TEST", 1024, 768, 60)
+            .config("[night_light]\nenabled = true\nschedule = \"always\"\ntemperature = 3000\n")
+            .start()?;
+        let _client = s.solid_window("night", [200, 200, 200]);
+        let window = s.wait_window(|w| w.app_id == "night" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let x = window.geometry.x + window.geometry.width / 2;
+        let y = window.geometry.y + window.geometry.height / 2;
+        let shown = || s.readback("TEST", Some(LogicalRect::new(x, y, 1, 1))).pixel(0, 0);
+        // sRGB primaries at 3000 K: red stays, green and blue are multiplied in linear light.
+        let warm = |gain: f64| (((200.0_f64 / 255.0).powf(2.2) * gain).powf(1.0 / 2.2) * 255.0).round() as u8;
+        let night = Rgb(200, warm(0.5071), warm(0.1554));
+        assert!(shown().near(night, 2), "{}", shown().hex());
+        // A capture is of the picture, not of the display.
+        let capture = s.still("TEST");
+        assert!(capture.pixel(x as u32, y as u32).near(Rgb(200, 200, 200), 1));
+
+        // Off by the action, whatever the schedule says; and it stays off.
+        s.ipc().action(serde_json::json!({"night-light": "off"})).unwrap();
+        wait_until("the night light to fade out", Duration::from_secs(10), || shown().near(Rgb(200, 200, 200), 1).then_some(()));
+        s.wait_idle();
+        assert!(shown().near(Rgb(200, 200, 200), 1));
+        // And back.
+        s.ipc().action(serde_json::json!("night-light")).unwrap();
+        wait_until("the night light to fade in", Duration::from_secs(10), || shown().near(night, 2).then_some(()));
+        assert!(s.still("TEST").pixel(x as u32, y as u32).near(Rgb(200, 200, 200), 1));
+        Ok(())
+    }
+}
+
+scenario! {
+    /// On an HDR output the night light warms SDR content, and stops for as long as real HDR
+    /// content is on screen: that content is shown bit for bit as without a night light. Only
+    /// `hdr = true` warms it. Skipped when the headless backend does not give an HDR output.
+    fn settings_night_light_leaves_hdr_content_exact() -> Result<(), Skip> {
+        use std::time::Duration;
+        gate()?;
+        const NIGHT: &str = "[night_light]\nenabled = true\nschedule = \"always\"\ntemperature = 3000\nhdr = false\n";
+        let config = format!("{NIGHT}\n[outputs.TEST]\nhdr = \"on\"\n");
+        let s = SessionBuilder::new().no_outputs().hdr_output("TEST", 1024, 768, 60).config(&config).start()?;
+        let path = s.dirs().path().join("night.png");
+        let at = |x: i32, y: i32| {
+            s.ctl().readback("TEST", &path, Some(LogicalRect::new(x, y, 1, 1)));
+            Image::load(&path).unwrap_or_else(|err| panic!("{err}")).samples(0, 0)
+        };
+        let encoding = s.ctl().readback("TEST", &path, Some(LogicalRect::new(0, 0, 8, 8))).encoding;
+        if encoding != "pq16" {
+            return Err(skarn_e2e::tools::skip(format!("the headless output is {encoding}, not an HDR (PQ) one")));
+        }
+        let turn = |state: &str| s.ipc().action(serde_json::json!({"night-light": state})).unwrap();
+        let settled = |what: &str, x: i32, y: i32, want: &dyn Fn([u16; 3]) -> bool| {
+            wait_until(what, Duration::from_secs(10), || Some(at(x, y)).filter(|px| want(*px)));
+            s.wait_idle();
+            at(x, y)
+        };
+
+        // SDR content alone: warm, and plain without the night light.
+        let _sdr = s.solid_window_with("sdr", [200, 200, 200], &["--size", "300x200"]);
+        let sdr = s.wait_window(|w| w.app_id == "sdr" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let (sx, sy) = (sdr.geometry.x + 20, sdr.geometry.y + 20);
+        let warm = at(sx, sy);
+        assert!(warm[2] < warm[1] && warm[1] < warm[0], "the night light is on: {warm:?}");
+        turn("off");
+        let plain = settled("the night light to fade out", sx, sy, &|px| px[0].abs_diff(px[2]) <= 64);
+        assert!(plain[0].abs_diff(warm[0]) <= 64, "red stays: {plain:?} {warm:?}");
+        assert!(plain[2] > warm[2] + 2000, "{plain:?} {warm:?}");
+        turn("on");
+        assert_eq!(settled("the night light to fade in", sx, sy, &|px| px == warm), warm);
+
+        // Real HDR content next to it: the night light stops on the output.
+        let pq = s.spawn(&["e2e-pq-window", "--app-id", "hdr", "--size", "300x200", "--nits", "400"]);
+        let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let hdr = s.wait_window(|w| w.app_id == "hdr" && w.visible);
+        // Apart, so that each is seen whole.
+        s.ipc().action(serde_json::json!({"move-window": {"id": sdr.id, "x": 40, "y": 60}})).unwrap();
+        s.ipc().action(serde_json::json!({"move-window": {"id": hdr.id, "x": 500, "y": 60}})).unwrap();
+        let sdr = s.wait_window(|w| w.app_id == "sdr" && w.geometry.x == 40);
+        let hdr = s.wait_window(|w| w.app_id == "hdr" && w.geometry.x == 500);
+        s.park_pointer();
+        s.wait_idle();
+        let (sx, sy) = (sdr.geometry.x + 20, sdr.geometry.y + 20);
+        let (hx, hy) = (hdr.geometry.x + 150, hdr.geometry.y + 100);
+        assert_eq!(settled("the night light to stop for HDR content", sx, sy, &|px| px == plain), plain);
+        let exact = at(hx, hy);
+        assert!(exact[0] == exact[1] && exact[1] == exact[2], "the HDR grey is grey: {exact:?}");
+        // (400 cd/m², as near as the client's 8-bit PQ codes come to it.)
+        assert!((image::pq_to_nits(f64::from(exact[0]) / 65535.0) - 400.0).abs() < 15.0, "{exact:?}");
+        // On or off, the HDR content is the same, every bit.
+        turn("off");
+        s.wait_idle();
+        assert_eq!(at(hx, hy), exact);
+        assert_eq!(at(sx, sy), plain);
+        turn("on");
+        s.wait_idle();
+        assert_eq!(at(hx, hy), exact);
+        assert_eq!(at(sx, sy), plain);
+
+        // `hdr = true` warms it like everything else.
+        let file = std::fs::read_to_string(s.config_path()).unwrap();
+        assert!(file.contains("hdr = false"));
+        std::fs::write(s.config_path(), file.replace("hdr = false", "hdr = true")).unwrap();
+        s.ipc().action(serde_json::json!("reload-config")).unwrap();
+        let warmed = settled("the night light over HDR content", hx, hy, &|px| px[2] + 2000 < exact[2]);
+        assert!(warmed[0].abs_diff(exact[0]) <= 64 && warmed[1] < exact[1], "{warmed:?} {exact:?}");
+        assert_eq!(settled("the night light over SDR content again", sx, sy, &|px| px == warm), warm);
+
+        // Back to the default: exact again.
+        std::fs::write(s.config_path(), file).unwrap();
+        s.ipc().action(serde_json::json!("reload-config")).unwrap();
+        assert_eq!(settled("the HDR content to be exact again", hx, hy, &|px| px == exact), exact);
+        // And when the HDR content goes, the night light is back.
+        drop(pq);
+        assert_eq!(settled("the night light to come back", sx, sy, &|px| px == warm), warm);
+        Ok(())
+    }
+}
+
+scenario! {
     /// The server owns the lease: a crashed client restores an existing override, while Keep
     /// alone never persists a trial and a matching confirmed reload finishes it.
     fn settings_output_preview_survives_client_failure() -> Result<(), Skip> {

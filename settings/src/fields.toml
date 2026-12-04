@@ -1559,6 +1559,112 @@ source = "src/switcher.rs"
 advanced = true
 
 [[field]]
+path = ["night_light", "enabled"]
+kind = "bool"
+page = "Monitors"
+label = "Night light"
+help = "A warmer picture after dark: the white of every output moves from daylight (6500 K) to the temperature below when the night begins, and back when it ends. It is the last thing done to an output's picture, so screenshots and screencasts never show it. false: there is no schedule; the night-light action still turns it on and off."
+sample = "true"
+source = "src/night_light.rs"
+default = "false"
+section = "Night light"
+
+[[field]]
+path = ["night_light", "temperature"]
+kind = "integer"
+page = "Monitors"
+label = "Temperature at night (K)"
+help = "The colour temperature at night, 1700 ... 6500 K. Lower is warmer; 6500 is no change. 4000 is mild, 3000 like a warm white lamp."
+sample = "4000"
+source = "src/night_light.rs"
+default = "4000"
+min = 1700
+max = 6500
+section = "Night light"
+
+[[field]]
+path = ["night_light", "schedule"]
+kind = "enum"
+page = "Monitors"
+label = "Night is"
+help = "When it is night: \"times\" is from the two times below; \"sun\" is from sunset until sunrise at the latitude and longitude below (without them, at the coordinates of the panel's weather; without those either, by the times); \"always\" is all day."
+sample = "\"times\""
+source = "src/night_light.rs"
+default = "\"times\""
+choices = ["times", "sun", "always"]
+section = "Night light"
+
+[[field]]
+path = ["night_light", "from"]
+kind = "string"
+page = "Monitors"
+label = "Night begins"
+help = "\"times\": when the night begins, local time as \"HH:MM\"."
+sample = "\"20:00\""
+source = "src/night_light.rs"
+default = "\"20:00\""
+section = "Night light"
+
+[[field]]
+path = ["night_light", "until"]
+kind = "string"
+page = "Monitors"
+label = "Night ends"
+help = "\"times\": when the night ends, local time as \"HH:MM\". Earlier than the beginning means the next morning."
+sample = "\"07:00\""
+source = "src/night_light.rs"
+default = "\"07:00\""
+section = "Night light"
+
+[[field]]
+path = ["night_light", "latitude"]
+kind = "number"
+page = "Monitors"
+label = "Latitude"
+help = "\"sun\": where sunset and sunrise are taken, in degrees, north positive, -90 ... 90. Set with the longitude or not at all."
+sample = "59.33"
+source = "src/night_light.rs"
+min = -90
+max = 90
+section = "Night light"
+
+[[field]]
+path = ["night_light", "longitude"]
+kind = "number"
+page = "Monitors"
+label = "Longitude"
+help = "\"sun\": in degrees, east positive, -180 ... 180. Set with the latitude or not at all."
+sample = "18.07"
+source = "src/night_light.rs"
+min = -180
+max = 180
+section = "Night light"
+
+[[field]]
+path = ["night_light", "transition_minutes"]
+kind = "integer"
+page = "Monitors"
+label = "Transition (minutes)"
+help = "How long day takes to become night once the night has begun, and night to become day before it ends. 0 ... 180 minutes; 0 = at once."
+sample = "30"
+source = "src/night_light.rs"
+default = "30"
+min = 0
+max = 180
+section = "Night light"
+
+[[field]]
+path = ["night_light", "hdr"]
+kind = "bool"
+page = "Monitors"
+label = "Warm HDR content too"
+help = "Real HDR content is left exactly as its metadata says: while an output shows any (an HDR game or film), it has no night light, and gets it back when that content is gone. true warms HDR content like everything else."
+sample = "false"
+source = "src/night_light.rs"
+default = "false"
+section = "Night light"
+
+[[field]]
 path = ["idle", "lock_after"]
 kind = "integer"
 page = "Idle & lock"

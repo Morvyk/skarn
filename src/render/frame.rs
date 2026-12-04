@@ -290,7 +290,8 @@ pub struct VulkanFrame<'frame, 'buffer> {
     foreign: Vec<VulkanTexture>,
     /// The image description of the next draw's source (reset to sRGB SDR after every draw).
     source_color: ImageDescription,
-    presentation_brightness: Option<f32>,
+    /// The final display resolve the next draw is ([`VulkanFrame::set_presentation`]).
+    presentation: Option<(f32, [f32; 3])>,
     /// The rounded rectangle the next draw is clipped to (cleared after every draw).
     corner_clip: Option<CornerClip>,
     /// The map every draw goes through while an animated element draws ([`VulkanFrame::set_xf`]):
@@ -592,7 +593,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             used_textures: Vec::new(),
             foreign: Vec::new(),
             source_color: ImageDescription::SDR_SRGB,
-            presentation_brightness: None,
+            presentation: None,
             corner_clip: None,
             xf: None,
             timestamps,
@@ -605,8 +606,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     /// conversion into the output encoding for the draw about to be recorded.
     fn take_conversion(&mut self) -> Conversion {
         let source = std::mem::replace(&mut self.source_color, ImageDescription::SDR_SRGB);
-        if let Some(brightness) = self.presentation_brightness.take() {
-            return crate::color::math::presentation_brightness(&self.renderer.output_color(), brightness);
+        if let Some((brightness, tint)) = self.presentation.take() {
+            return crate::color::math::presentation(&self.renderer.output_color(), brightness, tint);
         }
         self.renderer.conversion_for(&source)
     }
@@ -1033,7 +1034,13 @@ impl VulkanFrame<'_, '_> {
 
     /// Final display resolve only. The next draw consumes the multiplier.
     pub fn set_presentation_brightness(&mut self, value: f32) {
-        self.presentation_brightness = Some(value);
+        self.set_presentation(value, crate::color::math::NO_TINT);
+    }
+
+    /// Final display resolve only: the next draw is the composed picture, shown `brightness`
+    /// times as bright with its channels multiplied by `tint` ([`crate::color::math::presentation`]).
+    pub fn set_presentation(&mut self, brightness: f32, tint: [f32; 3]) {
+        self.presentation = Some((brightness, tint));
     }
 
     /// The image description the next draw will be tagged with.

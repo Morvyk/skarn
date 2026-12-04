@@ -1,7 +1,9 @@
-//! An upright FP16 composition cache and a single final linear-light display resolve.
-//! The original scene is untouched, so capture consumers never see display dimming.
+//! An upright FP16 composition cache and a single final linear-light display resolve: the
+//! output's `brightness` and the night light's tint ([`super::hdr::Presentation`]).
+//! The original scene is untouched, so capture consumers never see either.
 
 use super::{
+    hdr::Presentation,
     render_elements::{ColorManaged, PhysicalTexture, SkarnRenderElement},
     surface::RenderFailure,
 };
@@ -27,7 +29,7 @@ pub(super) struct Scene {
     size: Size<i32, Physical>,
     scale: f64,
     color: OutputColorState,
-    brightness: f32,
+    presentation: Presentation,
     texture: VulkanTexture,
     tracker: OutputDamageTracker,
     damage: DamageBag<i32, Buffer>,
@@ -41,7 +43,7 @@ pub(super) fn compose(
     output: &Output,
     elements: &[SkarnRenderElement],
     clear: Color32F,
-    brightness: f32,
+    presentation: Presentation,
 ) -> Result<(SkarnRenderElement, RenderElementStates), RenderFailure> {
     let mode = output
         .current_mode()
@@ -60,7 +62,7 @@ pub(super) fn compose(
             size,
             scale,
             color,
-            brightness,
+            presentation,
             texture,
             tracker: OutputDamageTracker::new(size, Scale::from(scale), Transform::Normal),
             damage: DamageBag::new(8),
@@ -95,8 +97,8 @@ pub(super) fn compose(
         );
         scene.drawn = true;
     }
-    if scene.brightness != brightness {
-        scene.brightness = brightness;
+    if scene.presentation != presentation {
+        scene.presentation = presentation;
         scene
             .damage
             .add([Rectangle::from_size((size.w, size.h).into())]);
@@ -112,7 +114,7 @@ pub(super) fn compose(
         true,
     )
     .with_damage(scene.damage.snapshot())
-    .with_brightness(brightness);
+    .with_presentation(presentation);
     Ok((
         SkarnRenderElement::Physical(ColorManaged::passthrough(texture, &color)),
         states,

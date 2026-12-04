@@ -70,6 +70,7 @@ fn reference() -> BTreeMap<String, Value> {
     add::<crate::ipc::IpcConfig>(&mut out, "ipc");
     add::<crate::switcher::SwitcherConfig>(&mut out, "switcher");
     add::<crate::snap::SnapConfig>(&mut out, "snap");
+    add::<crate::night_light::NightLightConfig>(&mut out, "night_light");
     add::<crate::screenshot::ScreenshotConfig>(&mut out, "screenshot");
     add::<crate::power::IdleConfig>(&mut out, "idle");
     add::<crate::lock::LockConfig>(&mut out, "lock");
@@ -194,6 +195,12 @@ fn field_config(field: &skarn_settings::schema::Field, value: &str) -> String {
         prefix.push_str("longitude = 0.0\n");
     }
     if field.id() == "panel.weather.longitude" {
+        prefix.push_str("latitude = 0.0\n");
+    }
+    if field.id() == "night_light.latitude" {
+        prefix.push_str("longitude = 0.0\n");
+    }
+    if field.id() == "night_light.longitude" {
         prefix.push_str("latitude = 0.0\n");
     }
     // The maximum toast time is constrained by the minimum in the same table.

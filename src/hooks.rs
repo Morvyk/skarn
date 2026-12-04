@@ -313,6 +313,7 @@ impl Skarn {
         self.panel_outputs_changed(None);
         self.panel_host_output_added(output);
         self.panel_desk_dirty();
+        self.night_light_output_added();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).

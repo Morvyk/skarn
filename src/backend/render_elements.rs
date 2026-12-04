@@ -328,7 +328,7 @@ impl std::fmt::Debug for SkarnRenderElement {
 /// element variant after `Thumbnail`, and its owner is the screenshot area).
 #[derive(Debug)]
 pub struct PhysicalTexture {
-    brightness: f32,
+    presentation: Option<super::hdr::Presentation>,
     id: Id,
     context_id: ContextId<VulkanTexture>,
     texture: VulkanTexture,
@@ -349,7 +349,7 @@ impl PhysicalTexture {
         opaque: bool,
     ) -> Self {
         PhysicalTexture {
-            brightness: 1.0,
+            presentation: None,
             id,
             context_id,
             texture,
@@ -359,9 +359,9 @@ impl PhysicalTexture {
         }
     }
 
-    /// Apply a final display multiplier, after the entire scene was composed.
-    pub fn with_brightness(mut self, brightness: f32) -> Self {
-        self.brightness = brightness;
+    /// The texture is an entire composed scene, drawn as the output's final display resolve.
+    pub fn with_presentation(mut self, presentation: super::hdr::Presentation) -> Self {
+        self.presentation = Some(presentation).filter(|presentation| !presentation.is_identity());
         self
     }
 
@@ -436,7 +436,9 @@ impl RenderElement<VulkanRenderer> for PhysicalTexture {
             warn!("cannot draw a physical texture of another renderer");
             return Ok(());
         }
-        if self.brightness != 1.0 { frame.set_presentation_brightness(self.brightness); }
+        if let Some(presentation) = self.presentation {
+            frame.set_presentation(presentation.brightness, presentation.tint);
+        }
         frame.render_texture_from_to(&self.texture, src, dst, damage, opaque_regions, Transform::Normal, 1.0)
     }
 

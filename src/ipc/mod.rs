@@ -473,6 +473,7 @@ impl Dispatcher for Skarn {
         }
         features.push("runtime-binds");
         features.push("software-brightness");
+        features.push("night-light");
         features.extend(["configure-output", "output-settings", "output-preview", "identify-outputs"]);
         // The history lives in the panel helper.
         if self.ipc_clipboard_enabled() {
@@ -857,6 +858,7 @@ mod feature_tests {
             "release-binds",
             "runtime-binds",
             "software-brightness",
+            "night-light",
             "configure-output",
             "output-settings",
             "output-preview",

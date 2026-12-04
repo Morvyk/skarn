@@ -308,6 +308,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  screenshot: {}", cfg.screenshot.describe()));
     lines.push(format!("  switcher: {}", cfg.switcher.describe()));
     lines.push(format!("  snap: {}", cfg.snap.describe()));
+    lines.push(format!("  night_light: {}", cfg.night_light.describe(cfg)));
     lines.push(format!("  shadows: {}", cfg.shadows.describe()));
     let panel_effects = &cfg.panel.effects;
     lines.push(format!("  blur: {}", cfg.blur.describe()));
@@ -1058,6 +1059,7 @@ mod tests {
             "screenshot",
             "switcher",
             "snap",
+            "night_light",
             "blur",
             "window_rules",
             "layer_rules",

@@ -563,6 +563,16 @@ fn every_action_parses_in_its_three_forms() {
         &[],
     ));
     add(forms(
+        Action::NightLight { state: Toggle::Toggle },
+        &[r#""night-light""#],
+        &[],
+    ));
+    forms(
+        Action::NightLight { state: Toggle::On },
+        &[r#"{ night-light = "on" }"#, r#"{ night-light = true }"#],
+        &[r#"{"night-light":{"state":"on"}}"#],
+    );
+    add(forms(
         Action::SwitchKeyboardLayout {
             layout: LayoutRef::Next,
         },
@@ -1169,7 +1179,7 @@ fn bindable_pointer_only_and_classes_are_exact() {
     let class_of = |name: &str| match name {
         "exit" | "vt" | "lock" => Class::Session,
         "reload-config" | "spawn" => Class::Exec,
-        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" => {
+        "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" | "night-light" => {
             Class::Output
         }
         "screenshot" | "stop-sharing" | "stop-capture" | "set-window-no-screencast" => Class::Capture,

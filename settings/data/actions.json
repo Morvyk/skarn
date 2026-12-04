@@ -1629,5 +1629,25 @@
         "choices": []
       }
     ]
+  },
+  {
+    "name": "night-light",
+    "label": "Night light",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      }
+    ]
   }
 ]

@@ -1400,6 +1400,12 @@ pub enum Action {
     Brightness {
         change: VolumeChange,
     },
+    /// Turn the night light on or off whatever its schedule says, until the schedule says the
+    /// same again.
+    NightLight {
+        #[serde(default)]
+        state: Toggle,
+    },
 }
 
 fn kill() -> Signal {
@@ -1488,6 +1494,7 @@ impl Action {
         "media",
         "brightness",
         "snap-window",
+        "night-light",
     ];
 
     /// The only alias: the American spelling of `centre-window`.
@@ -1579,6 +1586,7 @@ impl Action {
             Action::Media { .. } => "media",
             Action::Brightness { .. } => "brightness",
             Action::SnapWindow { .. } => "snap-window",
+            Action::NightLight { .. } => "night-light",
         }
     }
 
@@ -1602,7 +1610,7 @@ impl Action {
             | "lower-window" => "id",
             "focus-window-direction" | "switch-window" => "direction",
             "maximize-window" | "fullscreen-window" | "minimize-window" | "set-window-urgent" | "set-output-power"
-            | "inhibit-idle" => "state",
+            | "inhibit-idle" | "night-light" => "state",
             "tag-window" => "tag",
             "set-window-opacity" => "opacity",
             "set-window-blur" | "set-window-no-screencast" | "set-window-always-on-top" | "set-window-pinned" => "state",
@@ -1678,7 +1686,8 @@ impl Action {
             | Action::ConfigureOutput(_)
             | Action::ToggleHdr { .. }
             | Action::InhibitIdle { .. }
-            | Action::Brightness { .. } => Class::Output,
+            | Action::Brightness { .. }
+            | Action::NightLight { .. } => Class::Output,
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }

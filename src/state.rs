@@ -475,6 +475,8 @@ pub struct Skarn {
     pub bind_repeat: crate::input::BindRepeat,
     /// ext-idle-notify, idle inhibitors and the IPC's (see [`crate::idle`]).
     pub idle: crate::idle::IdleState,
+    /// The night light as it runs (see [`crate::night_light`]).
+    pub night_light: crate::night_light::NightLight,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -734,6 +736,7 @@ impl Skarn {
             shortcuts_inhibit,
             bind_repeat: Default::default(),
             idle,
+            night_light: crate::night_light::NightLight::default(),
         })
     }
 

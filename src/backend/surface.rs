@@ -983,7 +983,11 @@ fn render_frame(
     }
 
     lap(&mut stages.parts.rest);
-    let flags = frame_flags(surface.disable_direct_scanout || surface.color.brightness != 1.0, surface.extra_frame_flags, color_state.is_hdr());
+    // The final display resolve: the output's brightness, and the night light unless this frame
+    // shows real HDR content that is to stay exact. With one, nothing is scanned out directly.
+    let presentation = surface.color.presentation(content.hdr_content);
+    let resolved = !presentation.is_identity();
+    let flags = frame_flags(surface.disable_direct_scanout || resolved, surface.extra_frame_flags, color_state.is_hdr());
     stages.elements = started.elapsed();
     let blur_started = std::time::Instant::now();
 
@@ -1020,12 +1024,12 @@ fn render_frame(
         rendered,
         states,
         planes,
-    } = if surface.color.brightness == 1.0 {
+    } = if !resolved {
         surface.brightness_scene = None;
         surface.sink.render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?
     } else {
         let (resolved, states) = super::brightness::compose(
-            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, surface.color.brightness,
+            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation,
         )?;
         let mut frame = surface.sink.render_frame(renderer, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
         // Feedback still belongs to the original surfaces, all composited in the scene.
@@ -1042,8 +1046,7 @@ fn render_frame(
     // planes to refuse it).
     let refusal = match pointer_check {
         Some(mut check) if !planes.cursor_plane && surface.sink.drm().is_some() => {
-            check.planes_allowed = flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
-                && surface.color.brightness == 1.0;
+            check.planes_allowed = flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT) && !resolved;
             Some(pacing::cursor_refusal(&check))
         }
         _ => None,
@@ -1053,7 +1056,7 @@ fn render_frame(
         .then(|| {
             crate::backend::render_elements::scanout_check(
                 &elements,
-                !flags.is_empty() && surface.color.brightness == 1.0,
+                !flags.is_empty() && !resolved,
                 &states,
             )
         })

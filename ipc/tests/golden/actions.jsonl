@@ -91,3 +91,5 @@
 {"brightness":{"change":"40"}}
 {"snap-window":{"target":"left"}}
 {"snap-window":{"target":"top-right","id":"7"}}
+{"night-light":{"state":"toggle"}}
+{"night-light":{"state":"on"}}

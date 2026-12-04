@@ -457,6 +457,34 @@ pub struct PendingColorState {
     pub reason: ColorChangeReason,
 }
 
+/// The final display resolve of one output: what its whole composed picture is multiplied by
+/// in linear light, after everything else and outside every capture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Presentation {
+    /// `brightness` of `[outputs]`.
+    pub brightness: f32,
+    /// The night light's gains on the three channels ([`crate::color::math::white_gains`]).
+    pub tint: [f32; 3],
+}
+
+impl Presentation {
+    /// Whether there is nothing to resolve: the picture goes out as it was composed, and may
+    /// be scanned out directly.
+    pub fn is_identity(&self) -> bool {
+        self.brightness == 1.0 && self.tint == crate::color::math::NO_TINT
+    }
+}
+
+/// The night light on one output ([`crate::night_light`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Night {
+    /// The colour temperature the display's white is brought to, in kelvin.
+    pub kelvin: f32,
+    /// Whether real HDR content is warmed too. Without it the night light is off on the output
+    /// for as long as it shows any, so that such content is exactly what its metadata says.
+    pub over_hdr: bool,
+}
+
 /// Everything colour-related the backend keeps per output.
 pub struct OutputColor {
     /// The configured mode (`hdr = "off" | "on" | "auto"`).
@@ -478,6 +506,8 @@ pub struct OutputColor {
     pub sdr_white: f32,
     /// Presentation only: excluded from colour descriptions and captures.
     pub brightness: f32,
+    /// The night light while it is on; presentation only, as `brightness` is.
+    pub night: Option<Night>,
     /// Curve used to decode SDR content in HDR mode.
     pub sdr_transfer: SdrTransfer,
     /// Saturation of SDR content in HDR mode (1.0: exact); never touches HDR content.
@@ -557,6 +587,7 @@ impl OutputColor {
             display_primaries,
             sdr_white: OutputColorState::DEFAULT_SDR_WHITE,
             brightness: 1.0,
+            night: None,
             sdr_transfer: SdrTransfer::Gamma22,
             sdr_saturation: 1.0,
             max_luminance: None,
@@ -609,6 +640,22 @@ impl OutputColor {
         );
         color.hdr_capable = hdr_capable;
         color
+    }
+
+    /// The output's final display resolve for a frame that shows real HDR content or none
+    /// (`hdr_content`): its brightness, and the night light's tint unless that content is to be
+    /// left exact ([`Night::over_hdr`]).
+    pub fn presentation(&self, hdr_content: bool) -> Presentation {
+        let tint = match self.night {
+            Some(night) if night.over_hdr || !hdr_content => {
+                crate::color::math::white_gains(night.kelvin, &self.state.description.primaries)
+            }
+            _ => crate::color::math::NO_TINT,
+        };
+        Presentation {
+            brightness: self.brightness,
+            tint,
+        }
     }
 
     /// Takes the colour settings of `config` (mode, SDR mapping, metadata overrides, timeout)
@@ -1776,6 +1823,49 @@ mod tests {
         assert!(!color.hdr_capable, "fp16 plane support is required");
         let color = OutputColor::new(&config(ColorMode::Hdr), capable_caps(), None, Some(ConnectorColorProps::fake()), true, true, Fourcc::Argb8888, true);
         assert!(!color.hdr_capable, "SKARN_DISABLE_HDR wins");
+    }
+
+    /// The night light is the one step after composition that could reach real HDR content,
+    /// and by default it does not: an output showing such content is presented as composed.
+    #[test]
+    fn the_night_light_leaves_real_hdr_content_exact() {
+        use crate::color::math::{presentation, white_gains, Conversion, NO_TINT};
+
+        let mut color = capable(ColorMode::Hdr);
+        color.state = color.hdr_state();
+        assert!(color.state.is_hdr());
+        // No night light: nothing to resolve, with or without HDR content.
+        assert!(color.presentation(false).is_identity());
+        assert!(color.presentation(true).is_identity());
+
+        color.night = Some(Night { kelvin: 3000.0, over_hdr: false });
+        // SDR content alone on the HDR display: warmed, in the display's own primaries.
+        let warm = color.presentation(false);
+        assert_eq!(warm.tint, white_gains(3000.0, &color.state.description.primaries));
+        assert!(warm.tint[2] < 0.5 && warm.brightness == 1.0, "{warm:?}");
+        // Real HDR content on screen: the identity, every bit of every pixel as composed (and
+        // so still free to be scanned out directly).
+        let exact = color.presentation(true);
+        assert_eq!(exact, Presentation { brightness: 1.0, tint: NO_TINT });
+        assert!(exact.is_identity());
+        assert_eq!(presentation(&color.state, exact.brightness, exact.tint), Conversion::IDENTITY);
+        // And so at every temperature.
+        for kelvin in [1700.0, 2500.0, 4000.0, 6499.0] {
+            color.night = Some(Night { kelvin, over_hdr: false });
+            assert!(color.presentation(true).is_identity(), "{kelvin}");
+            assert!(!color.presentation(false).is_identity(), "{kelvin}");
+        }
+
+        // Only `hdr = true` warms it.
+        color.night = Some(Night { kelvin: 3000.0, over_hdr: true });
+        assert_eq!(color.presentation(true), warm);
+
+        // The output's own brightness is a control of the whole display, not of SDR content: it
+        // stays, alone.
+        color.night = Some(Night { kelvin: 3000.0, over_hdr: false });
+        color.brightness = 0.5;
+        assert_eq!(color.presentation(true), Presentation { brightness: 0.5, tint: NO_TINT });
+        assert_eq!(color.presentation(false), Presentation { brightness: 0.5, tint: warm.tint });
     }
 
     #[test]

@@ -39,6 +39,7 @@ mod input;
 mod ipc;
 mod layer;
 mod lock;
+mod night_light;
 mod panel;
 mod gestures;
 mod ime;

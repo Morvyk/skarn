@@ -506,7 +506,19 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
 /// once, then encode with the same curve. No gamut conversion or tone mapping.
 /// Captures never use this conversion, nor do client preferred image descriptions.
 pub fn presentation_brightness(output: &OutputColorState, brightness: f32) -> Conversion {
-    if brightness == 1.0 { return Conversion::IDENTITY; }
+    presentation(output, brightness, NO_TINT)
+}
+
+/// No tint: every channel as it is.
+pub const NO_TINT: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// [`presentation_brightness`] with the three channels of the output's own primaries
+/// multiplied by `tint` as well, in the same linear light (the night light,
+/// [`white_gains`]). The identity when there is nothing to multiply by.
+pub fn presentation(output: &OutputColorState, brightness: f32, tint: [f32; 3]) -> Conversion {
+    if brightness == 1.0 && tint == NO_TINT {
+        return Conversion::IDENTITY;
+    }
     let tf = match output.description.transfer {
         TransferFunction::Pq => TfId::Pq,
         TransferFunction::ExtLinear => TfId::Linear,
@@ -516,8 +528,59 @@ pub fn presentation_brightness(output: &OutputColorState, brightness: f32) -> Co
         src_tf: tf,
         dst_tf: tf,
         src_scale: brightness,
+        matrix: [tint[0], 0.0, 0.0, 0.0, tint[1], 0.0, 0.0, 0.0, tint[2]],
         identity: false,
         ..Conversion::IDENTITY
+    }
+}
+
+/// The colour temperature at which nothing is tinted: daylight, the white of every display
+/// Skarn drives.
+pub const NEUTRAL_KELVIN: f32 = 6500.0;
+/// The warmest a display is made: a candle. Below it the locus formula no longer holds.
+pub const MIN_KELVIN: f32 = 1700.0;
+
+/// The CIE xy chromaticity of a black body at `kelvin` (Kim et al.'s cubic fit of the
+/// Planckian locus, good from 1667 K to 25000 K, which the argument is held within).
+pub fn blackbody_xy(kelvin: f32) -> (f32, f32) {
+    let t = f64::from(kelvin.clamp(1667.0, 25000.0));
+    let x = if t <= 4000.0 {
+        -0.266_123_9e9 / (t * t * t) - 0.234_358_9e6 / (t * t) + 0.877_695_6e3 / t + 0.179_910
+    } else {
+        -3.025_846_9e9 / (t * t * t) + 2.107_037_9e6 / (t * t) + 0.222_634_7e3 / t + 0.240_390
+    };
+    let y = if t <= 2222.0 {
+        -1.106_381_4 * x * x * x - 1.348_110_20 * x * x + 2.185_558_32 * x - 0.202_196_83
+    } else if t <= 4000.0 {
+        -0.954_947_6 * x * x * x - 1.374_185_93 * x * x + 2.091_370_15 * x - 0.167_488_67
+    } else {
+        3.081_758_0 * x * x * x - 5.873_386_70 * x * x + 3.751_129_97 * x - 0.370_014_83
+    };
+    (x as f32, y as f32)
+}
+
+/// What the three channels of a display with `primaries` are multiplied by, in linear light,
+/// for its white to be that of a black body at `kelvin` rather than at [`NEUTRAL_KELVIN`]: the
+/// night light's tint. Nothing is ever made brighter (the largest gain is 1), [`NO_TINT`] at
+/// and above the neutral temperature.
+pub fn white_gains(kelvin: f32, primaries: &Primaries) -> [f32; 3] {
+    if !kelvin.is_finite() || kelvin >= NEUTRAL_KELVIN {
+        return NO_TINT;
+    }
+    let Some(from_xyz) = inverse3(&rgb_to_xyz(primaries)) else {
+        return NO_TINT;
+    };
+    let rgb_of = |kelvin: f32| {
+        let (x, y) = blackbody_xy(kelvin);
+        mul_vec(&from_xyz, &[x / y, 1.0, (1.0 - x - y) / y])
+    };
+    let (warm, neutral) = (rgb_of(kelvin.max(MIN_KELVIN)), rgb_of(NEUTRAL_KELVIN));
+    let relative = [0, 1, 2].map(|i| if neutral[i] > 0.0 { (warm[i] / neutral[i]).max(0.0) } else { 0.0 });
+    let most = relative.into_iter().fold(0.0_f32, f32::max);
+    if most > 0.0 && most.is_finite() {
+        relative.map(|gain| gain / most)
+    } else {
+        NO_TINT
     }
 }
 
@@ -919,6 +982,76 @@ mod tests {
                     assert_eq!(translucent[3], value * 0.5);
                 }
             }
+        }
+    }
+
+    /// The night light's tint: gains that make the display's white a black body's at the
+    /// temperature asked for, and that never make anything brighter.
+    #[test]
+    fn the_night_lights_tint_makes_white_a_black_bodys() {
+        // The locus itself, against the published chromaticities.
+        for (kelvin, x, y) in [(2000.0, 0.5267, 0.4133), (3000.0, 0.4369, 0.4041), (4000.0, 0.3805, 0.3768), (6500.0, 0.3135, 0.3237)] {
+            let (got_x, got_y) = blackbody_xy(kelvin);
+            assert!(close(got_x, x, 2e-3) && close(got_y, y, 2e-3), "{kelvin} K: {got_x} {got_y}");
+        }
+        for primaries in [Primaries::SRGB, Primaries::BT2020, Primaries::DISPLAY_P3] {
+            // Daylight and anything colder (or not a temperature at all): nothing.
+            for kelvin in [6500.0, 7000.0, 25000.0, f32::INFINITY, f32::NAN] {
+                assert_eq!(white_gains(kelvin, &primaries), NO_TINT, "{kelvin}");
+            }
+            let mut last = NO_TINT;
+            for kelvin in [6000.0, 5000.0, 4000.0, 3000.0, 2500.0] {
+                let gains = white_gains(kelvin, &primaries);
+                // Red stays; green goes, blue more; and more of both the warmer it is.
+                assert_eq!(gains[0], 1.0, "{kelvin}");
+                assert!(gains[2] > 0.0 && gains[2] < gains[1] && gains[1] < 1.0, "{kelvin}: {gains:?}");
+                assert!(gains[1] < last[1] || last == NO_TINT, "{kelvin}: {gains:?}");
+                assert!(gains[2] < last[2] || last == NO_TINT, "{kelvin}: {gains:?}");
+                last = gains;
+                // What the display shows for white is the black body's colour, as near as its
+                // own white (D65) is to the locus.
+                let xyz = mul_vec(&rgb_to_xyz(&primaries), &gains);
+                let sum = xyz[0] + xyz[1] + xyz[2];
+                let (x, y) = blackbody_xy(kelvin);
+                assert!(close(xyz[0] / sum, x, 6e-3) && close(xyz[1] / sum, y, 6e-3), "{kelvin}: {xyz:?}");
+            }
+            // Under the model's reach it is held at its warmest; a channel a display cannot
+            // take that far stops at nothing rather than going negative.
+            assert_eq!(white_gains(500.0, &primaries), white_gains(MIN_KELVIN, &primaries));
+            assert!(white_gains(MIN_KELVIN, &primaries).iter().all(|gain| (0.0..=1.0).contains(gain)));
+        }
+        // sRGB at 4000 K, worked by hand.
+        let gains = white_gains(4000.0, &Primaries::SRGB);
+        assert!(close(gains[1], 0.692, 2e-3) && close(gains[2], 0.380, 2e-3), "{gains:?}");
+        // The same white on a wider gamut takes less away.
+        let wide = white_gains(4000.0, &Primaries::BT2020);
+        assert!(wide[1] > gains[1] && wide[2] > gains[2], "{wide:?}");
+    }
+
+    /// The final display resolve with a tint: each channel multiplied in linear light, in the
+    /// display's own encoding, with the brightness and without touching alpha.
+    #[test]
+    fn the_night_light_is_a_gain_for_each_channel_in_linear_light() {
+        for state in [OutputColorState::SDR, OutputColorState { sdr_transfer: SdrTransfer::Srgb, ..OutputColorState::SDR }, hdr_output()] {
+            assert_eq!(presentation(&state, 1.0, NO_TINT), Conversion::IDENTITY);
+            let tint = white_gains(3000.0, &state.description.primaries);
+            for brightness in [1.0, 0.5] {
+                let conv = presentation(&state, brightness, tint);
+                assert!(!conv.is_identity());
+                assert_eq!(conv.src_tf, conv.dst_tf);
+                for value in [0.0, 0.1, 0.4, 0.8, 1.0] {
+                    let px = convert_pixel(&conv, [value, value, value, 1.0]);
+                    for channel in 0..3 {
+                        let expected = decode_channel(conv.src_tf, 1.0, value) * brightness * tint[channel];
+                        let actual = decode_channel(conv.dst_tf, 1.0, px[channel]);
+                        assert!((actual - expected).abs() < 1e-4, "{actual} {expected}");
+                    }
+                    assert_eq!(px[3], 1.0);
+                    assert_eq!(convert_pixel(&conv, [value * 0.5; 4])[3], value * 0.5);
+                }
+            }
+            // Without a tint it is the brightness alone, bit for bit.
+            assert_eq!(presentation(&state, 0.5, NO_TINT), presentation_brightness(&state, 0.5));
         }
     }
 

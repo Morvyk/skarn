@@ -93,6 +93,9 @@ pub struct Config {
     pub animations: crate::anim::AnimConfig,
     /// The shadows of the panel's surfaces and of windows (see [`crate::shadows`]).
     pub shadows: crate::shadows::ShadowsConfig,
+    /// The night light (see [`crate::night_light`]).
+    #[serde(deserialize_with = "crate::night_light::checked")]
+    pub night_light: crate::night_light::NightLightConfig,
 }
 
 impl Config {
@@ -1799,6 +1802,7 @@ impl Skarn {
         self.synthetic_set_virtual_devices(config.input.virtual_devices);
         self.ime_set_enabled(config.input.input_method);
         self.shortcuts_inhibit_refresh();
+        self.night_light_apply_config();
     }
 
     /// Applies `[input]` to every pointing device currently attached (a device plugged in

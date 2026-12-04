@@ -231,6 +231,7 @@ from the version. Skarn reports, in this order:
 | `icons` | the icon thread runs: window icon descriptors and `window-icon` |
 | `x11-icons` | besides `icons`, the X11 helper is connected to XWayland, so X11 windows' `_NET_WM_ICON` pixels are read |
 | `software-brightness` | final linear-light display dimming through `[outputs] brightness` and `configure-output brightness`; captures remain undimmed |
+| `night-light` | always: the `night-light` action over `[night_light]`, a warmer display after dark; captures are never tinted, and real HDR content is left exact unless `[night_light] hdr` is true |
 | `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
 | `configure-output` | the backend applies `configure-output`, including headless connectors |
 | `clipboard-history` | the panel is on and `[panel.clipboard] enable` is true: the [clipboard history](#clipboard-history) exists (`clipboard-set` works without it) |
@@ -735,6 +736,7 @@ What these do in detail, and their errors (`no-outputs`, `no-such-output`, `no-s
 | `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*: `[x, y]`, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`brightness`*, *`sdr_transfer`*, *`sdr_saturation`*, *`auto_hdr_timeout`*, *`max_luminance`*, *`min_luminance`*, *`max_fall`*, *`clear`*: nullable key names, *`reset`* = false | output | a runtime override over `[outputs]` in the file's own spellings (`mode = "3840x2160@144"`, `"3840x2160"` or `"max"`; `vrr`/`hdr` = `"off"`, `"on"`, `"auto"`), checked by the config's parsers; `reset` drops it. Only that output is re-applied. The next successful reload clears every override. A bad value or a mode the monitor lacks is `invalid-params` before anything changes; a modeset the driver refuses keeps the previous state and is `io-error`; the last lit output cannot be disabled | `{output}` |
 | `toggle-hdr` | **`output`**: a connector name, or `"*"` for the output **under the pointer** | output | switches HDR on or off until the next reload. Other output references are `unsupported` (`data.feature = "output-references"`) | `{}` |
 | `inhibit-idle` | **`state`** = toggle, *`reason`* | output | holds or releases an idle inhibitor: one per IPC connection, released when it closes; bindings share one (a caffeine toggle), and a binding fired by an IPC `key` holds the connection's | `{}` |
+| `night-light` | **`state`** = toggle | output | turns the night light (`[night_light]`) on or off whatever its schedule says. The schedule takes over again once it says the same: a night light switched off in the evening is back the next one, one switched on in the afternoon follows the schedule from nightfall. With `enabled = false` there is no schedule and the action alone decides. Captures never show the night light | `{}` |
 | `switch-keyboard-layout` | **`layout`** | window | sets the active layout; an unknown name or index is `invalid-params` | `{layout}` |
 | `toggle-shortcuts-inhibit` | – | window | takes the keyboard back from an application that inhibits shortcuts, or gives it back; nothing focused is `no-focused-window` | `{}` |
 
@@ -1092,7 +1094,7 @@ runs with that connection's classes.
 | `read` | `version` and every query but `cursor` (`window-icon` and `config-get` included), `subscribe` to every topic but `cursor`, `pick-window` | the exposure ext-foreign-toplevel-list already gives regular clients |
 | `cursor` | `cursor`, the `cursor` topic | where the user is looking, continuously |
 | `window` | the window (`set-window-opacity` and `set-window-blur` included), workspace and keyboard-layout actions, `toggle-shortcuts-inhibit`, `emit-event` | rearranging the desktop |
-| `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle` | modesets, dark screens, keeping the session awake |
+| `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle`, `brightness`, `night-light` | modesets, dark screens, keeping the session awake, the picture's brightness and warmth |
 | `input` | `pointer-move`, `pointer-move-relative`, `pointer-button`, `pointer-scroll`, `key`, `send-keys`, `type`, `release-input` | driving other applications |
 | `capture` | `screenshot` (method and action), `pick-color`, `stop-sharing`, `stop-capture`, `set-window-no-screencast` | other applications' pixels (lifting a window's "no screen cast" uncovers them) |
 | `binds` | `register-bind`, `unregister-bind` | observing chords |

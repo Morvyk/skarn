@@ -556,6 +556,8 @@ vrr = "auto"
 #                               pointer turns them back on (see [idle])
 #   "inhibit-idle"              keep the session from going idle, or stop (a caffeine
 #                               toggle)
+#   "night-light"               turn the night light on or off until its schedule says
+#                               the same ("on", "off"; see [night_light])
 #   { switch-keyboard-layout = "next" }
 #                               switch between the layouts of keyboard_layout
 #   "screenshot"                the screenshot editor; { screenshot = "focused-output" }
@@ -1062,6 +1064,49 @@ shared_edge_delay_ms = 400
 # How far from an output's corner, along either edge, its corner (a quarter of the
 # output) is. 0 ... 1000 logical pixels; 0 = no quarters by dragging.
 corner_size = 64
+
+
+# ---------------------------------------------------------------------------
+# [night_light]: a warmer picture after dark. The white of every output moves from
+# daylight (6500 K) to `temperature`, slowly, when the night begins, and back when it
+# ends. It is the last thing done to an output's picture: screenshots, screencasts
+# and anything else captured never show it.
+#
+# The night-light action ("night-light", { night-light = "on" }, skarn msg
+# night-light off) turns it on or off whatever the schedule says, until the schedule
+# says the same again: switched off in the evening it is back the next one. With
+# enabled = false there is no schedule and the action alone decides.
+# ---------------------------------------------------------------------------
+[night_light]
+
+# true: follow the schedule below.
+enabled = false
+
+# The colour temperature at night, 1700 ... 6500 K. Lower is warmer; 6500 is no
+# change. 4000 is mild, 3000 like a warm white lamp.
+temperature = 4000
+
+# When it is night:
+#   "times"   from `from` until `until` (local time, "HH:MM"; the night may pass
+#             midnight);
+#   "sun"     from sunset until sunrise at `latitude`, `longitude` (degrees, north and
+#             east positive; both or neither). Without them the coordinates of
+#             [panel.weather] are used, and without those either, the times;
+#   "always"  all day.
+schedule = "times"
+from = "20:00"
+until = "07:00"
+# latitude = 59.33
+# longitude = 18.07
+
+# How long day takes to become night once the night has begun, and night to become
+# day before it ends: 0 ... 180 minutes (0: at once).
+transition_minutes = 30
+
+# Real HDR content is left exactly as its metadata says: while an output shows any
+# (an HDR game or film), it has no night light, and gets it back when that content
+# is gone. true warms HDR content like everything else.
+hdr = false
 
 
 # ---------------------------------------------------------------------------
