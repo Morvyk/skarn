@@ -251,7 +251,8 @@ portal, which has a bus connection anyway, applies it:
 
 * the map is `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP=skarn`,
   `XDG_SESSION_TYPE=wayland`, `XCURSOR_THEME`/`XCURSOR_SIZE` when configured,
-  `CHROME_EXTRA_FLAGS` when `[general] chromium_prefer_qt6` makes one, and `DISPLAY`: empty until
+  `CHROME_EXTRA_FLAGS` when `[general] chromium_prefer_qt6` makes one,
+  `GNOME_DESKTOP_SESSION_ID` under `[general] chromium_keyring`, and `DISPLAY`: empty until
   XWayland is up (so the first map the portal gets may carry it empty, followed by XWayland's
   `:N` as soon as it is ready), and empty for good with `[general] xwayland = false` or once
   XWayland is gone for good. An empty value unsets whatever an earlier session left there;
@@ -679,6 +680,7 @@ Read by Skarn:
 | `SKARN_PORTAL_NO_XDP_RESTART=1` | at exit, do not restart a frontend still running with Skarn's environment |
 | `XDG_CURRENT_DESKTOP` (inherited) | kept for children and the export when one entry is `skarn`, else replaced by `skarn` |
 | `CHROME_EXTRA_FLAGS` (inherited) | handed on; `[general] chromium_prefer_qt6` adds `--qt-version=6` (see the README) |
+| `GNOME_DESKTOP_SESSION_ID` (inherited) | replaced for children and the export under `[general] chromium_keyring`, and put back when that is switched off or Skarn exits |
 | `SKARN_LIBEXECDIR` (**build time**) | the helper directory baked into Skarn and the portal, default `/usr/lib/skarn`; the Makefile sets `$(LIBEXECDIR)/skarn` |
 
 Given by Skarn to the portal: its own environment without `DISPLAY`, the child environment and

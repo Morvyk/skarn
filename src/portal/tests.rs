@@ -1373,6 +1373,7 @@ fn a_reload_sends_what_it_changed_to_every_manager_once() {
         cursor_theme: Some("Adwaita".into()),
         cursor_size: Some(32),
         chromium_prefer_qt6: false,
+        chromium_keyring: false,
         ..GeneralConfig::default()
     };
     harness.state.env.extend(crate::config::cursor_env(&general));

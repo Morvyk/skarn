@@ -78,8 +78,9 @@ panel = true
 # Skarn: switched off while it runs, it only stops later exports, and what went out stays
 # until Skarn exits. Without the export, screen sharing and portal dialogs only work in
 # the session whose portal frontend runs. With xwayland = false, DISPLAY is exported
-# unset. The configured cursor (XCURSOR_THEME, XCURSOR_SIZE) and CHROME_EXTRA_FLAGS (see
-# chromium_prefer_qt6) are exported and put back the same way.
+# unset. The configured cursor (XCURSOR_THEME, XCURSOR_SIZE), CHROME_EXTRA_FLAGS (see
+# chromium_prefer_qt6) and GNOME_DESKTOP_SESSION_ID (see chromium_keyring) are exported
+# and put back the same way.
 export_environment = true
 
 # Make Chromium-based browsers try Qt 6 before Qt 5, by adding --qt-version=6 to
@@ -113,6 +114,45 @@ export_environment = true
 # of every session); `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it.
 chromium_prefer_qt6 = true
 
+# Make Chromium-based browsers and Electron applications (VSCodium, Vesktop, Claude's
+# desktop application and the like) keep their secrets in your keyring: saved passwords,
+# the key their cookies are encrypted with, and the logins of applications that otherwise
+# have you sign in again at every start. Chromium chooses its password store by the
+# desktop it finds itself on. It knows GNOME, KDE and a handful more by name, and on any
+# other, Skarn included, uses none ("basic text"): an Electron application that asks for
+# real encryption is told there is none, and keeps nothing. The usual remedy is
+# --password-store=gnome-libsecret on the command line of every such program, one by one,
+# since Electron applications read no variable for extra switches. So Skarn sets the one
+# thing all of them do read: GNOME_DESKTOP_SESSION_ID, the mark GNOME's sessions used to
+# carry, which Chromium falls back on when XDG_CURRENT_DESKTOP (still "skarn") names no
+# desktop it knows. It then uses the Secret Service (org.freedesktop.secrets), whoever
+# provides it: GNOME Keyring, KWallet 6, KeePassXC. With none installed nothing is gained
+# and nothing lost. What a browser saved before stays readable; what it saves from then on
+# goes to the keyring.
+#
+# Everything Skarn starts gets the variable, and with export_environment so do the
+# programs D-Bus and systemd start. A --password-store on a program's own command line
+# still decides for that program.
+#
+# The variable is a fallback for programs that cannot place a desktop by its name, and
+# Chromium is not the only one to read it, nor the password store all it decides there.
+# Chromium also takes its proxy settings from GNOME's (gsettings org.gnome.system.proxy,
+# no proxy unless you set one) instead of the http_proxy variables, and a Chromium browser
+# whose theme you never chose takes GTK's (its appearance settings choose another).
+# xdg-open and the rest of xdg-utils open through `gio` instead of looking the handler up
+# themselves; both go by the same mimeapps.list. Qt and GTK go by XDG_CURRENT_DESKTOP
+# alone and are not affected. If any of this is in your way set this to false and give the
+# programs you need it for their switch: a browser in its flags file or in
+# CHROME_EXTRA_FLAGS ([general] env), an Electron application in the flags file its
+# launcher reads, if it has one.
+#
+# false (also on reload) takes the variable back: programs Skarn starts inherit what Skarn
+# inherited, and the exported environment gets that value back, or loses the variable. As
+# with chromium_prefer_qt6, a reload only reaches what starts afterwards, and after a
+# crash Skarn's value stays in the systemd user environment until `systemctl --user
+# unset-environment GNOME_DESKTOP_SESSION_ID` or the end of your last session.
+chromium_keyring = true
+
 # The buttons GTK applications draw in their own title bars (GNOME's applications,
 # Firefox with its own title bar, anything on libadwaita). GTK takes them from one GNOME
 # setting, org.gnome.desktop.wm.preferences button-layout, whose default is a close
@@ -139,8 +179,8 @@ gtk_button_layout = "icon:minimize,maximize,close"
 # WAYLAND_DISPLAY, DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland,
 # XDG_SESSION_DESKTOP=skarn, XDG_CURRENT_DESKTOP=skarn (a value Skarn inherited that
 # lists skarn, like "skarn:wlroots", is kept), XCURSOR_THEME / XCURSOR_SIZE when set
-# above and CHROME_EXTRA_FLAGS with --qt-version=6 (see chromium_prefer_qt6). Default:
-# nothing.
+# above, CHROME_EXTRA_FLAGS with --qt-version=6 (see chromium_prefer_qt6) and
+# GNOME_DESKTOP_SESSION_ID (see chromium_keyring). Default: nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 

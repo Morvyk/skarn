@@ -299,6 +299,11 @@ pub struct GeneralConfig {
     /// outside KDE Plasma 6, Chromium otherwise loads its Qt 5 shim first and hands it
     /// `-platform wayland`, which aborts the browser where qt5-wayland is not installed.
     pub chromium_prefer_qt6: bool,
+    /// Set `GNOME_DESKTOP_SESSION_ID` for Skarn's children ([`keyring_mark`]): on a desktop it
+    /// does not know by name, Chromium, and with it every Electron application, otherwise keeps
+    /// its secrets in no keyring at all, and an application that asks for real encryption keeps
+    /// no login.
+    pub chromium_keyring: bool,
     /// Variables for every program Skarn starts, and for the session environment with
     /// `export_environment` ([`child_env`], [`export_env`]): `{ QT_QPA_PLATFORMTHEME = "qt6ct" }`.
     /// A name must be non-empty and hold no `=` or NUL, and may not be one Skarn sets itself
@@ -409,6 +414,7 @@ impl Default for GeneralConfig {
             panel: true,
             export_environment: true,
             chromium_prefer_qt6: true,
+            chromium_keyring: true,
             env: BTreeMap::new(),
             default_binds: true,
             fullscreen_unfocus: FullscreenUnfocus::Lower,
@@ -1454,11 +1460,41 @@ pub fn inherited_chromium_flags() -> Option<&'static str> {
         .as_deref()
 }
 
+/// The variable [`keyring_mark`] sets for Skarn's children under `[general] chromium_keyring`,
+/// and its value: the mark GNOME's sessions carried for years, with the value GNOME gave it.
+///
+/// Chromium, and with it every Electron application, chooses where its secrets go by the desktop
+/// it finds itself on (`base::nix::GetDesktopEnvironment`): `XDG_CURRENT_DESKTOP` first, in
+/// which `skarn` is no desktop it knows, then `DESKTOP_SESSION`, then this variable, whose mere
+/// presence makes the desktop GNOME. On GNOME the store is the Secret Service
+/// (`GNOME_LIBSECRET`: GNOME Keyring, KWallet 6, KeePassXC, whoever owns
+/// `org.freedesktop.secrets`). On a desktop it does not know it is none (`BASIC_TEXT`), where
+/// Electron's `safeStorage` says that no encryption is available, and an application that asks
+/// keeps no login: one signs in again at every start. Both were read off Electron 45
+/// (Chromium 156) running on a headless Skarn: `Selected backend for OSCrypt: BASIC_TEXT`
+/// without the variable, `GNOME_LIBSECRET` with it.
+///
+/// A browser can be told on its command line or in `CHROME_EXTRA_FLAGS`
+/// (`--password-store=gnome-libsecret`). An Electron application reads no variable for switches,
+/// so the desktop is the one thing all of them can be told at once. `XDG_CURRENT_DESKTOP` is not
+/// the place: Qt, GTK, the portal frontend and every `OnlyShowIn=` go by it.
+pub const KEYRING_ENV: &str = "GNOME_DESKTOP_SESSION_ID";
+pub const KEYRING_MARK: &str = "this-is-deprecated";
+
+/// [`KEYRING_ENV`] for Skarn's children under `[general] chromium_keyring` (`enabled`); nothing
+/// when switched off, so that children inherit Skarn's environment untouched. A value Skarn
+/// inherited is not asked for: whoever reads the variable asks whether it is there, and GNOME
+/// only ever set this one.
+pub fn keyring_mark(enabled: bool) -> Option<(&'static str, String)> {
+    enabled.then(|| (KEYRING_ENV, KEYRING_MARK.to_owned()))
+}
+
 /// The environment every child gets ([`Skarn::child_env`]: spawned programs, the portal, and
 /// through the portal the session environment), for `general`, the values Skarn inherited and
 /// the display XWayland serves once it is up: the desktop variables ([`desktop_env`]), the
 /// configured cursor ([`cursor_env`]), `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one,
-/// `DISPLAY`, and last `[general] env` (so a `CHROME_EXTRA_FLAGS` of its own wins).
+/// the keyring's mark ([`keyring_mark`]), `DISPLAY`, and last `[general] env` (so a
+/// `CHROME_EXTRA_FLAGS` or a mark of its own wins).
 /// [`Skarn::child_env`] adds the IPC's variables ([`ipc_env`]).
 pub fn child_env(
     general: &GeneralConfig,
@@ -1471,6 +1507,7 @@ pub fn child_env(
     if let Some(flags) = chromium_flags(inherited_chromium_flags, general.chromium_prefer_qt6) {
         env.push((CHROMIUM_FLAGS_ENV, flags));
     }
+    env.extend(keyring_mark(general.chromium_keyring));
     if let Some(display) = xwayland_display {
         env.push(("DISPLAY", format!(":{display}")));
     }
@@ -1532,6 +1569,22 @@ pub fn export_chromium_flags(supervisor: &mut Supervisor, inherited: Option<&str
         None => return,
     };
     supervisor.update_env([(CHROMIUM_FLAGS_ENV, value.as_str())]);
+}
+
+/// Hands `[general] chromium_keyring` (`enabled`) to the session environment `supervisor`
+/// exports: [`KEYRING_ENV`] with [`KEYRING_MARK`], or, switched off, what Skarn inherited
+/// (`inherited`, [`inherited_var`]; `""`, which unsets the variable, when it inherited none), so
+/// that no mark of Skarn's stays behind. Switched off, a variable not in the exported environment
+/// of this run is left alone, as [`export_chromium_flags`] leaves Chromium's flags. Called with
+/// every config applied, beside it ([`crate::portal::supervisor::apply_env_config`]); an
+/// unchanged value is no change.
+pub fn export_keyring_mark(supervisor: &mut Supervisor, inherited: &dyn Fn(&str) -> Option<String>, enabled: bool) {
+    let value = match keyring_mark(enabled) {
+        Some((_, mark)) => mark,
+        None if supervisor.env_value(KEYRING_ENV).is_some() => inherited(KEYRING_ENV).unwrap_or_default(),
+        None => return,
+    };
+    supervisor.update_env([(KEYRING_ENV, value.as_str())]);
 }
 
 /// The cursor variables [`cursor_env`] sets.
@@ -1660,7 +1713,8 @@ impl Skarn {
     }
 
     /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
-    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, `DISPLAY` when XWayland is
+    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, the keyring's mark for
+    /// Chromium and Electron ([`keyring_mark`]), `DISPLAY` when XWayland is
     /// running, `[general] env`, and the IPC's `SKARN_SOCKET` (while it is on) and `SKARN_EXE`
     /// ([`ipc_env`]).
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
@@ -2217,13 +2271,108 @@ mod tests {
             [
                 ("XCURSOR_SIZE", "32".to_string()),
                 ("CHROME_EXTRA_FLAGS", "--qt-version=6".to_string()),
+                ("GNOME_DESKTOP_SESSION_ID", "this-is-deprecated".to_string()),
                 ("DISPLAY", ":1".to_string())
             ]
         );
         assert_eq!(
             child_env(&off, None, None, Some(0))[3..],
-            [("DISPLAY", ":0".to_string())]
+            [
+                ("GNOME_DESKTOP_SESSION_ID", "this-is-deprecated".to_string()),
+                ("DISPLAY", ":0".to_string())
+            ]
         );
+    }
+
+    #[test]
+    fn children_get_the_keyrings_mark_unless_switched_off() {
+        assert!(Config::default().general.chromium_keyring);
+        assert!(parse("[general]\n").unwrap().general.chromium_keyring);
+        assert!(
+            !parse("[general]\nchromium_keyring = false\n")
+                .unwrap()
+                .general
+                .chromium_keyring
+        );
+        assert!(parse("[general]\nchromium_keyring = \"gnome\"\n").is_err());
+
+        let on = GeneralConfig::default();
+        let off = GeneralConfig {
+            chromium_keyring: false,
+            ..GeneralConfig::default()
+        };
+        let marks = |env: &[(&str, String)]| {
+            env.iter()
+                .filter(|(name, _)| *name == KEYRING_ENV)
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        // The variable Chromium falls back on, with the value GNOME gave it; the desktop's name
+        // stays Skarn's.
+        assert_eq!((KEYRING_ENV, KEYRING_MARK), ("GNOME_DESKTOP_SESSION_ID", "this-is-deprecated"));
+        let env = child_env(&on, None, None, None);
+        assert_eq!(marks(&env), [KEYRING_MARK]);
+        assert_eq!(env[0], ("XDG_CURRENT_DESKTOP", "skarn".to_string()));
+        // Switched off, the variable is not set at all: children inherit Skarn's environment.
+        assert!(marks(&child_env(&off, None, None, Some(1))).is_empty());
+        // It is its own switch: Chromium's flags stay with theirs.
+        assert_eq!(off.chromium_prefer_qt6, on.chromium_prefer_qt6);
+        assert!(child_env(&off, None, None, None)
+            .iter()
+            .any(|(name, _)| *name == "CHROME_EXTRA_FLAGS"));
+        // One of `[general] env` comes after it, and so wins in a child and in the export.
+        let own = parse("[general.env]\nGNOME_DESKTOP_SESSION_ID = \"mine\"\n").unwrap().general;
+        assert_eq!(marks(&child_env(&own, None, None, None)), [KEYRING_MARK, "mine"]);
+    }
+
+    #[test]
+    fn switching_the_keyrings_mark_off_puts_back_what_skarn_inherited() {
+        let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let session = |general: &GeneralConfig| {
+            let mut supervisor = Supervisor::new(general);
+            // What `Skarn::refresh_portal_env` builds at startup.
+            let env = child_env(general, None, None, None);
+            supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+            supervisor.take_env();
+            supervisor
+        };
+        let none = |_: &str| None;
+        let gnome = |name: &str| (name == KEYRING_ENV).then(|| "inherited".to_string());
+
+        // Nothing inherited: off unsets the variable, and on again sets it.
+        let mut supervisor = session(&GeneralConfig::default());
+        assert_eq!(supervisor.env_value(KEYRING_ENV), Some(KEYRING_MARK));
+        export_keyring_mark(&mut supervisor, &none, true);
+        assert!(supervisor.take_env_changes().is_empty(), "unchanged");
+        export_keyring_mark(&mut supervisor, &none, false);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[(KEYRING_ENV, "")]));
+        export_keyring_mark(&mut supervisor, &none, false);
+        assert!(supervisor.take_env_changes().is_empty(), "still off");
+        export_keyring_mark(&mut supervisor, &none, true);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[(KEYRING_ENV, KEYRING_MARK)]));
+
+        // A value Skarn inherited (a session started from GNOME's) comes back as it was.
+        let mut supervisor = session(&GeneralConfig::default());
+        export_keyring_mark(&mut supervisor, &gnome, false);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[(KEYRING_ENV, "inherited")]));
+
+        // Off from the start: nothing of Skarn's to put back, and whatever the shared
+        // environment holds is left alone, until it is switched on.
+        let off = GeneralConfig {
+            chromium_keyring: false,
+            ..GeneralConfig::default()
+        };
+        let mut supervisor = session(&off);
+        export_keyring_mark(&mut supervisor, &gnome, false);
+        assert!(supervisor.take_env_changes().is_empty());
+        assert_eq!(supervisor.env_value(KEYRING_ENV), None);
+        export_keyring_mark(&mut supervisor, &gnome, true);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[(KEYRING_ENV, KEYRING_MARK)]));
     }
 
     #[test]

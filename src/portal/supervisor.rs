@@ -894,7 +894,8 @@ fn portal_process(state: &mut Skarn) -> &mut HelperSupervisor<PortalLink> {
 
 /// Applies the session-environment part of `general` to `supervisor`, with every config
 /// ([`Skarn::apply_config`]): Chromium's extra flags ([`config::export_chromium_flags`], made of
-/// `inherited_chromium_flags`) and the cursor ([`config::export_cursor`], falling back on
+/// `inherited_chromium_flags`), the keyring's mark for Chromium and Electron
+/// ([`config::export_keyring_mark`]) and the cursor ([`config::export_cursor`], falling back on
 /// `inherited_cursor`), then `export_environment` ([`Supervisor::set_export`]). In that order,
 /// since switching the export on hands on the whole environment at once: the flags and the cursor
 /// in it must already be those of `general`, not the `--qt-version=6` or the theme of the config
@@ -916,6 +917,7 @@ pub fn apply_env_config(
     // `[general] env` first: a CHROME_EXTRA_FLAGS it no longer sets is then Chromium's again.
     config::export_env(supervisor, general, &config::inherited_var);
     config::export_chromium_flags(supervisor, inherited_chromium_flags, general.chromium_prefer_qt6);
+    config::export_keyring_mark(supervisor, &config::inherited_var, general.chromium_keyring);
     config::export_cursor(supervisor, general, inherited_cursor);
     if general.export_environment {
         supervisor.update_env(session_env.iter().map(|(name, value)| (*name, value.as_str())));
@@ -939,8 +941,8 @@ impl Skarn {
         }
     }
 
-    /// Applies `[general] chromium_prefer_qt6`, the cursor and `export_environment` to the
-    /// session environment ([`apply_env_config`]).
+    /// Applies `[general] chromium_prefer_qt6`, `chromium_keyring`, the cursor and
+    /// `export_environment` to the session environment ([`apply_env_config`]).
     pub fn apply_env_config(&mut self, general: &GeneralConfig) {
         // Headless Skarn never exports its environment, whatever the config says (04 TD4).
         let headless;
