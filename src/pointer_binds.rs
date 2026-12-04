@@ -367,7 +367,7 @@ impl Skarn {
         };
         // The lock screen, Skarn's dialogs and every grab (a popup menu's, a drag already
         // running, the dialogs' keyboard) keep the pointer.
-        if self.is_locked() || self.ui.is_modal() || self.pointer.is_grabbed() || keyboard.is_grabbed() {
+        if self.is_locked() || self.ui.is_modal() || self.pointer.is_grabbed() || self.keyboard_held() {
             return false;
         }
         let location = self.pointer.current_location();

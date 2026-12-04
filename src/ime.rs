@@ -593,6 +593,34 @@ mod tests {
         app.sync(&mut harness);
         app.events();
 
+        // The input method's grab is no menu's: a click on another window focuses it, and
+        // coming back gives the text field, and the input method, the keyboard again.
+        let other = app.window(&mut harness, 200, 200);
+        let windows: Vec<smithay::desktop::Window> = harness.state.space.elements().cloned().collect();
+        let (first, second) = (windows[0].clone(), windows[1].clone());
+        let _ = other;
+        // Beside the first, which comes back on top with the keyboard.
+        harness.state.map_window(&second, Point::from((1200, 700)), false);
+        harness.state.focus_window(&first, SERIAL_COUNTER.next_serial());
+        ime.sync(&mut harness);
+        app.sync(&mut harness);
+        assert!(keyboard.is_grabbed() && !harness.state.keyboard_held());
+        let centre = |harness: &Harness, window: &smithay::desktop::Window| {
+            let at = harness.state.space.element_location(window).expect("on screen");
+            Point::<f64, Logical>::from((f64::from(at.x) + 5.0, f64::from(at.y) + 5.0))
+        };
+        let at = centre(&harness, &second);
+        harness.state.pointer_motion_absolute(at, 0, InputSource::Physical).expect("no pointer lock");
+        harness.state.pointer_button(0x110, smithay::backend::input::ButtonState::Pressed, 0, InputSource::Physical);
+        harness.state.pointer_button(0x110, smithay::backend::input::ButtonState::Released, 0, InputSource::Physical);
+        assert_eq!(harness.state.focused_window().as_ref(), Some(&second), "the click took the keyboard to it");
+        harness.state.focus_window(&first, SERIAL_COUNTER.next_serial());
+        ime.sync(&mut harness);
+        app.sync(&mut harness);
+        ime.events();
+        app.events();
+        assert!(keyboard.is_grabbed() && !harness.state.keyboard_held());
+
         // The session locks: the next key is not the input method's.
         harness.state.synthetic_lock_changed(true);
         harness.key(KEY_A, Key::Pressed, InputSource::Physical, true);

@@ -1388,7 +1388,9 @@ impl Skarn {
             self.lock_click(location);
             return;
         }
-        if self.pointer.is_grabbed() || keyboard.is_grabbed() {
+        // (A menu's grab, not an input method's, which holds the keyboard for as long as a
+        // text field is active: [`crate::ime`].)
+        if self.pointer.is_grabbed() || self.keyboard_held() {
             return;
         }
 

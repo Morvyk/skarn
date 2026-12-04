@@ -428,7 +428,7 @@ impl Skarn {
             return None;
         }
         let keyboard = self.seat.get_keyboard()?;
-        if self.is_locked() || self.ui.is_modal() || self.pointer.is_grabbed() || keyboard.is_grabbed() {
+        if self.is_locked() || self.ui.is_modal() || self.pointer.is_grabbed() || self.keyboard_held() {
             return None;
         }
         if self.shortcuts_inhibited() {
