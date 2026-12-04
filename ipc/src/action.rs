@@ -858,6 +858,10 @@ pub struct ConfigureOutput {
     /// `clear = ["mirror"]` makes it a screen of its own again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<String>,
+    /// The monitor's ICC profile, a file (an absolute path, or one under `~/`): what SDR content
+    /// is converted to. `clear = ["icc_profile"]` ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_profile: Option<String>,
     /// `"off"`, `"on"` or `"auto"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<String>,

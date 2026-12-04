@@ -3128,6 +3128,16 @@ source = "src/config/mod.rs"
 advanced = true
 
 [[field]]
+path = ["outputs", "{output}", "icc_profile"]
+kind = "path"
+page = "Monitors"
+label = "ICC profile"
+help = "The monitor's own colour profile, a .icc or .icm file from a calibration or from its maker (an absolute path; ~/ and $HOME work). SDR content is then converted to the primaries and tone curve the profile says the monitor has, so colours are shown as they are meant instead of as if the monitor were sRGB. Matrix profiles are read (primaries, white point and tone curves); a curve that is no power curve is replaced by the closest one. Not used while the monitor is in HDR mode, where it is driven by its HDR metadata, and screenshots and recordings stay sRGB. Unset: the monitor is taken for sRGB."
+sample = "\"~/.local/share/icc/monitor.icc\""
+source = "src/config/mod.rs"
+advanced = true
+
+[[field]]
 path = ["outputs", "{output}", "auto_hdr_timeout"]
 kind = "number"
 page = "Monitors"

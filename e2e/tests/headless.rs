@@ -552,6 +552,115 @@ scenario! {
     }
 }
 
+/// The ICC profile of a Display P3 monitor with a power curve of 2.35, as a calibration writes
+/// one: version 2, the three colorants adapted to D50, and a one-entry `curv` per channel.
+fn display_p3_profile() -> Vec<u8> {
+    let fixed = |value: f64| ((value * 65536.0).round() as i32).to_be_bytes();
+    let xyz = |value: [f64; 3]| {
+        let mut tag = b"XYZ \0\0\0\0".to_vec();
+        value.iter().for_each(|v| tag.extend(fixed(*v)));
+        tag
+    };
+    let mut curve = b"curv\0\0\0\0".to_vec();
+    curve.extend(1u32.to_be_bytes());
+    curve.extend(((2.35f64 * 256.0).round() as u16).to_be_bytes());
+    let tags: [(&[u8; 4], Vec<u8>); 6] = [
+        (b"rXYZ", xyz([0.51512, 0.24120, -0.00105])),
+        (b"gXYZ", xyz([0.29198, 0.69225, 0.04189])),
+        (b"bXYZ", xyz([0.15710, 0.06657, 0.78407])),
+        (b"rTRC", curve.clone()),
+        (b"gTRC", curve.clone()),
+        (b"bTRC", curve),
+    ];
+    let mut out = vec![0u8; 128];
+    out[8] = 2;
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    out[36..40].copy_from_slice(b"acsp");
+    out.extend((tags.len() as u32).to_be_bytes());
+    let mut offset = 132 + tags.len() * 12;
+    for (signature, data) in &tags {
+        out.extend(*signature);
+        out.extend((offset as u32).to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tags {
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let size = out.len() as u32;
+    out[0..4].copy_from_slice(&size.to_be_bytes());
+    out
+}
+
+scenario! {
+    /// HL-6f: an ICC profile in a running session: `configure-output` with `icc_profile` makes
+    /// the display show content in the monitor's own primaries and curve (the readback), a
+    /// capture stays sRGB, and clearing it makes the display an sRGB one again. A file that is
+    /// no profile is refused.
+    fn hl6f_an_icc_profile_changes_the_display_and_no_capture() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let _window = s.solid_window_with("profiled", [255, 0, 0], &["--fullscreen"]);
+        s.wait_window(|w| w.app_id == "profiled" && w.visible && w.fullscreen);
+        s.park_pointer();
+        s.wait_idle();
+        let red = Rgb(255, 0, 0);
+        let middle = |image: &Image| image.pixel(image.width / 2, image.height / 2);
+        let before = s.readback("HEADLESS-1", None);
+        assert_eq!(middle(&before), red, "{}", before.describe());
+        let capture = |name: &str| probes::capture_output(&s, "HEADLESS-1", &s.dirs().path().join(name));
+        let captured = capture("before.png");
+        assert!(middle(&captured).near(red, 1), "{}", captured.describe());
+
+        let profile = s.dirs().path().join("monitor.icc");
+        std::fs::write(&profile, display_p3_profile()).expect("the profile is written");
+        s.ipc()
+            .action(json!({ "configure-output": { "output": "HEADLESS-1", "icc_profile": profile } }))
+            .expect("configure-output failed");
+        // sRGB's red is 0.8225, 0.0332 and 0.0171 of a Display P3 monitor's primaries in light;
+        // through a curve of 2.35 the monitor is driven with 235, 60, 45.
+        let own = Rgb(235, 60, 45);
+        let shown = wait_until("the display to show the monitor's own red", PATIENCE, || {
+            s.wait_idle();
+            let shown = s.readback("HEADLESS-1", None);
+            middle(&shown).near(own, 1).then_some(shown)
+        });
+        assert!(
+            shown.fraction(|pixel| pixel.near(own, 1)) > 0.95,
+            "{}",
+            shown.describe()
+        );
+        // A capture is of the content, in sRGB, whatever the monitor is.
+        let during = capture("during.png");
+        let differences = during.differences(&captured, 1, |_, _| false);
+        assert!(differences.is_empty(), "{} pixels of the capture changed with the profile", differences.len());
+
+        // What is no profile is refused and changes nothing.
+        let other = s.dirs().path().join("something-else.icc");
+        std::fs::write(&other, b"nothing of the kind").expect("the file is written");
+        let err = s
+            .ipc()
+            .action(json!({ "configure-output": { "output": "HEADLESS-1", "icc_profile": other } }))
+            .unwrap_err();
+        assert_eq!(err.code(), Some(skarn_ipc::ErrorCode::InvalidParams), "{err:?}");
+        s.wait_idle();
+        assert_eq!(s.readback("HEADLESS-1", None), shown, "a refused profile changed the display");
+
+        // Cleared: an sRGB display again.
+        s.ipc()
+            .action(json!({ "configure-output": { "output": "HEADLESS-1", "clear": ["icc_profile"] } }))
+            .expect("configure-output failed");
+        wait_until("the display to show red as it is", PATIENCE, || {
+            s.wait_idle();
+            (s.readback("HEADLESS-1", None) == before).then_some(())
+        });
+        Ok(())
+    }
+}
+
 /// A readback of `rect` of `output` with the encoding Skarn reports for it.
 fn readback_encoded(s: &Session, output: &str, rect: Option<LogicalRect>) -> (String, Image) {
     let path = s.dirs().path().join(format!("hdr-{}.png", std::process::id()));

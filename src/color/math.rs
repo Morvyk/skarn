@@ -59,9 +59,15 @@ pub enum TfId {
     /// BT.2100 hybrid log-gamma (inverse OETF plus the OOTF; the system gamma travels in
     /// `Conversion::src_power`, see [`hlg_system_gamma`]).
     Hlg = 7,
-    /// Pure power curve with the exponent carried alongside (`Conversion::src_power`).
+    /// Pure power curve with the exponent carried alongside (`Conversion::src_power` for a
+    /// source, `Conversion::dst_power` for the output: a display's own curve, from its ICC
+    /// profile).
     Power = 8,
 }
+
+/// How a power curve of the output travels to the shaders: this plus its exponent, in the slot
+/// of the destination curve's identifier (`shaders/color.glsl`: `DST_POWER_BASE`).
+pub const DST_POWER_BASE: f32 = 100.0;
 
 impl TfId {
     /// The identifier as the shaders receive it (a float push constant).
@@ -158,6 +164,8 @@ pub struct Conversion {
     pub dst_tf: TfId,
     /// Multiplier applied to linear cd/m² before encoding (e.g. `1 / 10000` for PQ).
     pub dst_scale: f32,
+    /// Exponent for a `TfId::Power` output curve (unused otherwise).
+    pub dst_power: f32,
     /// Whether the conversion is a bit-exact passthrough.
     pub identity: bool,
     /// The roll-off applied to the decoded cd/m², before the primaries matrix. `None`
@@ -176,9 +184,19 @@ impl Conversion {
         matrix: IDENTITY3,
         dst_tf: TfId::Identity,
         dst_scale: 1.0,
+        dst_power: 2.2,
         identity: true,
         tone: None,
     };
+
+    /// The output curve as the shaders receive it: its identifier, or for a power curve
+    /// [`DST_POWER_BASE`] plus the exponent.
+    pub fn dst_code(&self) -> f32 {
+        match self.dst_tf {
+            TfId::Power => DST_POWER_BASE + self.dst_power,
+            tf => tf.as_f32(),
+        }
+    }
 
     /// Whether the conversion is a bit-exact passthrough.
     pub fn is_identity(&self) -> bool {
@@ -466,6 +484,7 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
         TransferFunction::Hlg => sane_reference_white(source.luminance.reference_white, Luminance::HLG.reference_white),
         _ => sdr_white,
     };
+    let mut dst_power = Conversion::IDENTITY.dst_power;
     let (dst_tf, dst_scale) = match output.description.transfer {
         TransferFunction::Pq => (TfId::Pq, 1.0 / PQ_PEAK),
         TransferFunction::Hlg => (TfId::Hlg, 1.0 / sane_hlg_peak(output.description.luminance.max)),
@@ -475,7 +494,12 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
         // SDR white alone.
         TransferFunction::ExtLinear => (TfId::Linear, 1.0 / sdr_white),
         TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0 / sdr_peak),
-        other => (TfId::from_transfer(other).0, 1.0 / sdr_peak),
+        // A display that says what its curve is (an ICC profile's): encoded with that curve.
+        other => {
+            let (tf, power) = TfId::from_transfer(other);
+            dst_power = power;
+            (tf, 1.0 / sdr_peak)
+        }
     };
     // The roll-off, only for HDR-tagged sources on an SDR target that asks for it: every SDR
     // source converts exactly as with the clip, and HDR targets have the room to show it all.
@@ -497,6 +521,7 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
         matrix,
         dst_tf,
         dst_scale,
+        dst_power,
         identity: false,
         tone,
     }
@@ -519,14 +544,18 @@ pub fn presentation(output: &OutputColorState, brightness: f32, tint: [f32; 3]) 
     if brightness == 1.0 && tint == NO_TINT {
         return Conversion::IDENTITY;
     }
-    let tf = match output.description.transfer {
-        TransferFunction::Pq => TfId::Pq,
-        TransferFunction::ExtLinear => TfId::Linear,
-        _ => TfId::from_sdr_transfer(output.sdr_transfer),
+    let (tf, power) = match output.description.transfer {
+        TransferFunction::Pq => (TfId::Pq, 1.0),
+        TransferFunction::ExtLinear => (TfId::Linear, 1.0),
+        TransferFunction::Srgb | TransferFunction::ExtSrgb => (TfId::from_sdr_transfer(output.sdr_transfer), 1.0),
+        // The display's own curve (an ICC profile's).
+        other => TfId::from_transfer(other),
     };
     Conversion {
         src_tf: tf,
+        src_power: power,
         dst_tf: tf,
+        dst_power: power,
         src_scale: brightness,
         matrix: [tint[0], 0.0, 0.0, 0.0, tint[1], 0.0, 0.0, 0.0, tint[2]],
         identity: false,
@@ -618,7 +647,7 @@ pub fn convert_pixel(conversion: &Conversion, rgba: [f32; 4]) -> [f32; 4] {
     for v in &mut rgb {
         *v *= conversion.dst_scale;
     }
-    rgb = encode_rgb(conversion.dst_tf, rgb);
+    rgb = encode_rgb(conversion.dst_tf, conversion.dst_power, rgb);
     if has_alpha {
         [rgb[0] * a, rgb[1] * a, rgb[2] * a, a]
     } else {
@@ -787,8 +816,9 @@ pub fn decode_channel(tf: TfId, power: f32, v: f32) -> f32 {
 }
 
 /// Encodes one channel with a shader curve identifier (`shaders/color.glsl`: `encode1`).
-/// Every curve except `Linear` clips to `[0, 1]` first.
-pub fn encode_channel(tf: TfId, v: f32) -> f32 {
+/// Every curve except `Linear` clips to `[0, 1]` first. `power` is the exponent of
+/// `TfId::Power`.
+pub fn encode_channel(tf: TfId, power: f32, v: f32) -> f32 {
     match tf {
         TfId::Identity | TfId::Linear => v,
         TfId::Srgb => srgb_inverse_eotf_ext(v.clamp(0.0, 1.0)),
@@ -797,8 +827,7 @@ pub fn encode_channel(tf: TfId, v: f32) -> f32 {
         TfId::Bt1886 => power_inverse_eotf_ext(v.clamp(0.0, 1.0), 2.4),
         TfId::Pq => pq_inverse_eotf(v),
         TfId::Hlg => hlg_inverse_eotf(v),
-        // Power curves are never an output encoding; treat them as gamma 2.2.
-        TfId::Power => power_inverse_eotf_ext(v.clamp(0.0, 1.0), 2.2),
+        TfId::Power => power_inverse_eotf_ext(v.clamp(0.0, 1.0), sane_power(power)),
     }
 }
 
@@ -821,8 +850,12 @@ pub fn decode_rgb(tf: TfId, power: f32, rgb: [f32; 3]) -> [f32; 3] {
 
 /// Encodes a linear RGB triple (relative to the curve's peak) per channel (`color.glsl`:
 /// `encode`).
-pub fn encode_rgb(tf: TfId, rgb: [f32; 3]) -> [f32; 3] {
-    [encode_channel(tf, rgb[0]), encode_channel(tf, rgb[1]), encode_channel(tf, rgb[2])]
+pub fn encode_rgb(tf: TfId, power: f32, rgb: [f32; 3]) -> [f32; 3] {
+    [
+        encode_channel(tf, power, rgb[0]),
+        encode_channel(tf, power, rgb[1]),
+        encode_channel(tf, power, rgb[2]),
+    ]
 }
 
 // ---- matrices ---------------------------------------------------------------------------

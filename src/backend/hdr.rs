@@ -518,6 +518,13 @@ pub struct OutputColor {
     pub min_luminance: Option<f32>,
     /// Config override of the display's maximum frame-average luminance.
     pub max_fall: Option<f32>,
+    /// The monitor's ICC profile (`icc_profile`): the encoding of its SDR framebuffer. Never
+    /// part of the HDR state.
+    pub profile: Option<crate::color::icc::DisplayProfile>,
+    /// The file `profile` was read from and what that file was then (its length and time of
+    /// change), so a file that is as it was is not read again; kept for one that did not read
+    /// too, which is then not tried again until it changes.
+    profile_source: Option<(String, Option<(u64, std::time::SystemTime)>)>,
     /// `hdr = "auto"`: how long to stay in HDR after the last HDR surface disappeared.
     pub auto_hdr_timeout: Duration,
     /// A requested state waiting for the page flip in flight.
@@ -593,6 +600,8 @@ impl OutputColor {
             max_luminance: None,
             min_luminance: None,
             max_fall: None,
+            profile: None,
+            profile_source: None,
             auto_hdr_timeout: Duration::from_secs(3),
             pending: None,
             auto_timer: None,
@@ -683,6 +692,7 @@ impl OutputColor {
         self.max_luminance = positive(config.max_luminance);
         self.min_luminance = positive(config.min_luminance).or(config.min_luminance.filter(|v| *v == 0.0));
         self.max_fall = positive(config.max_fall);
+        self.apply_profile(config.icc_profile.as_deref());
         self.auto_hdr_timeout = if config.auto_hdr_timeout.is_finite() && config.auto_hdr_timeout >= 0.0 {
             Duration::from_secs_f32(config.auto_hdr_timeout.min(3600.0))
         } else {
@@ -700,10 +710,73 @@ impl OutputColor {
         self.pending.map(|pending| pending.target).unwrap_or(self.state)
     }
 
+    /// Takes the ICC profile `setting` names (`icc_profile`), or none. A file that is as it
+    /// was when it was last read is not read again. One that cannot be used is said once and
+    /// leaves the output without a profile: sRGB, as every monitor without one.
+    fn apply_profile(&mut self, setting: Option<&str>) {
+        let Some(setting) = setting.filter(|setting| !setting.is_empty()) else {
+            self.profile = None;
+            self.profile_source = None;
+            return;
+        };
+        let path = crate::color::icc::path_of(setting);
+        let stamp = path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+        let source = (setting.to_owned(), stamp);
+        if self.profile_source.as_ref() == Some(&source) {
+            return;
+        }
+        self.profile_source = Some(source);
+        self.profile = match path.as_deref().map(crate::color::icc::load) {
+            Some(Ok(profile)) => {
+                info!(
+                    profile = setting,
+                    name = profile.name.as_deref().unwrap_or(""),
+                    primaries = ?profile.primaries,
+                    curve = ?profile.transfer,
+                    curve_error = profile.curve_error,
+                    "ICC profile read"
+                );
+                if profile.curve_error > 0.02 {
+                    warn!(
+                        profile = setting,
+                        curve = ?profile.transfer,
+                        "the profile's tone curve is no power curve: the closest one is used, up to {:.1} % off",
+                        profile.curve_error * 100.0
+                    );
+                }
+                Some(profile)
+            }
+            Some(Err(err)) => {
+                warn!(profile = setting, "icc_profile is not used: {err}");
+                None
+            }
+            None => {
+                warn!(profile = setting, "icc_profile is not used: not an absolute path (or one under ~/)");
+                None
+            }
+        };
+    }
+
+    /// The encoding of the SDR framebuffer: the monitor's own primaries and curve where an ICC
+    /// profile says what they are, sRGB otherwise.
+    fn sdr_description(&self) -> ImageDescription {
+        match &self.profile {
+            Some(profile) => ImageDescription {
+                transfer: profile.transfer,
+                primaries: profile.primaries,
+                ..ImageDescription::SDR_SRGB
+            },
+            None => ImageDescription::SDR_SRGB,
+        }
+    }
+
     /// The SDR state with the configured SDR mapping parameters.
     pub fn sdr_state(&self) -> OutputColorState {
         OutputColorState {
-            description: ImageDescription::SDR_SRGB,
+            description: self.sdr_description(),
             sdr_white: self.sdr_white,
             sdr_transfer: self.sdr_transfer,
             // Kept with the rest of the SDR mapping, and like it read in HDR mode only.
@@ -1868,6 +1941,83 @@ mod tests {
         color.brightness = 0.5;
         assert_eq!(color.presentation(true), Presentation { brightness: 0.5, tint: NO_TINT });
         assert_eq!(color.presentation(false), Presentation { brightness: 0.5, tint: warm.tint });
+    }
+
+    /// The rule for HDR: an ICC profile is the encoding of the SDR framebuffer and no part of
+    /// the HDR state, so nothing shown in HDR mode is converted differently because of it.
+    #[test]
+    fn an_icc_profile_is_the_sdr_encoding_and_no_part_of_the_hdr_state() {
+        use crate::color::{
+            math::{conversion, presentation},
+            TransferFunction,
+        };
+        let path = crate::color::icc::tests::written("hdr-state", &Primaries::DISPLAY_P3, 2.4);
+        let plain = capable(ColorMode::Hdr);
+        let mut cfg = config(ColorMode::Hdr);
+        cfg.icc_profile = Some(path.to_string_lossy().into_owned());
+        let mut profiled = capable(ColorMode::Hdr);
+        profiled.apply_config(&cfg);
+        assert!(profiled.profile.is_some());
+
+        // SDR mode: the monitor's primaries and curve, and SDR as before in everything else.
+        let sdr = profiled.sdr_state();
+        assert_eq!(sdr.description.primaries, Primaries::DISPLAY_P3);
+        assert_eq!(sdr.description.transfer, TransferFunction::Bt1886);
+        assert_eq!(
+            ImageDescription {
+                primaries: Primaries::SRGB,
+                transfer: TransferFunction::Srgb,
+                ..sdr.description
+            },
+            ImageDescription::SDR_SRGB
+        );
+        assert!(!sdr.is_hdr() && !sdr.hdr_display);
+        assert_eq!(
+            OutputColorState {
+                description: ImageDescription::SDR_SRGB,
+                ..sdr
+            },
+            plain.sdr_state()
+        );
+
+        // HDR mode: the very same state, hence the same conversion of every source and the same
+        // final resolve, bit for bit.
+        assert_eq!(profiled.hdr_state(), plain.hdr_state());
+        assert_eq!(profiled.desired_state(), plain.desired_state());
+        let hlg = ImageDescription {
+            transfer: TransferFunction::Hlg,
+            luminance: crate::color::Luminance::HLG,
+            ..ImageDescription::HDR_PQ_BT2020
+        };
+        for source in [
+            ImageDescription::HDR_PQ_BT2020,
+            hlg,
+            ImageDescription::WINDOWS_SCRGB,
+            ImageDescription::SDR_SRGB,
+        ] {
+            assert_eq!(
+                conversion(&source, &profiled.hdr_state()),
+                conversion(&source, &plain.hdr_state()),
+                "{source}"
+            );
+        }
+        assert!(conversion(&ImageDescription::HDR_PQ_BT2020, &profiled.hdr_state()).is_identity());
+        assert_eq!(
+            presentation(&profiled.hdr_state(), 0.5, [1.0, 0.8, 0.6]),
+            presentation(&plain.hdr_state(), 0.5, [1.0, 0.8, 0.6])
+        );
+
+        // The profile ends with the setting, and a file that is none leaves the monitor sRGB.
+        profiled.apply_config(&config(ColorMode::Hdr));
+        assert!(profiled.profile.is_none());
+        assert_eq!(profiled.sdr_state(), plain.sdr_state());
+        std::fs::write(&path, b"nothing of the kind").unwrap();
+        profiled.apply_config(&cfg);
+        assert!(profiled.profile.is_none());
+        assert_eq!(profiled.sdr_state(), plain.sdr_state());
+        cfg.icc_profile = Some("monitor.icc".into());
+        profiled.apply_config(&cfg);
+        assert!(profiled.profile.is_none());
     }
 
     #[test]

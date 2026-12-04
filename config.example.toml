@@ -466,6 +466,15 @@ sdr_transfer = "gamma22"
 # recording.
 sdr_saturation = 1.0
 
+# The monitor's own ICC profile (a .icc or .icm file from a calibration or from its maker;
+# an absolute path, ~/ and $HOME work). SDR content is then converted to the primaries and
+# tone curve the profile says the monitor has, instead of the monitor being taken for sRGB.
+# Matrix profiles are read: primaries, white point and tone curves, a curve that is no
+# power curve being replaced by the closest one. It is not used in HDR mode, where the
+# monitor is driven by its HDR metadata, and screenshots and recordings stay sRGB. Put it
+# under the monitor it belongs to, [outputs."DP-1"], not here under "*".
+# icc_profile = "~/.local/share/icc/monitor.icc"
+
 # Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset:
 # taken from the EDID.
 # max_luminance = 1000

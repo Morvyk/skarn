@@ -19,6 +19,10 @@ const int TF_PQ = 6;
 const int TF_HLG = 7;
 const int TF_POWER = 8;
 
+// A destination curve at or above this is TF_POWER with its exponent added to it
+// (color::math::DST_POWER_BASE): the display's own curve, from its ICC profile.
+const float DST_POWER_BASE = 100.0;
+
 // SMPTE ST 2084.
 const float PQ_M1 = 2610.0 / 16384.0;
 const float PQ_M2 = 2523.0 / 4096.0 * 128.0;
@@ -103,8 +107,8 @@ float decode1(int tf, float v, float p) {
 }
 
 // One channel, linear to encoded; everything but linear clips to [0, 1]
-// (color::math::encode_channel).
-float encode1(int tf, float v) {
+// (color::math::encode_channel). `p` is the exponent of TF_POWER.
+float encode1(int tf, float v, float p) {
     switch (tf) {
         case TF_SRGB: return srgb_inverse_eotf_ext(clamp(v, 0.0, 1.0));
         case TF_GAMMA22: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.2);
@@ -112,7 +116,7 @@ float encode1(int tf, float v) {
         case TF_BT1886: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.4);
         case TF_PQ: return pq_inverse_eotf(v);
         case TF_HLG: return hlg_inverse_eotf(v);
-        case TF_POWER: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.2);
+        case TF_POWER: return pow(clamp(v, 0.0, 1.0), 1.0 / p);
         default: return v; // TF_IDENTITY, TF_LINEAR
     }
 }
@@ -129,8 +133,8 @@ vec3 decode(int tf, vec3 v, float p) {
     return vec3(decode1(tf, v.r, p), decode1(tf, v.g, p), decode1(tf, v.b, p));
 }
 
-vec3 encode(int tf, vec3 v) {
-    return vec3(encode1(tf, v.r), encode1(tf, v.g), encode1(tf, v.b));
+vec3 encode(int tf, vec3 v, float p) {
+    return vec3(encode1(tf, v.r, p), encode1(tf, v.g, p), encode1(tf, v.b, p));
 }
 
 // "White stays white" (color::math::Rolloff): HDR content keeps everything up to `knee` times
@@ -149,7 +153,8 @@ vec3 rolloff_maxrgb(vec3 rgb, float lref, float knee, float s_peak) {
 }
 
 // Converts a premultiplied source pixel to the output encoding (color::math::convert_pixel).
-//   params  = (src_tf, dst_tf, src_scale, dst_scale)
+//   params  = (src_tf, dst_tf, src_scale, dst_scale); a dst_tf of DST_POWER_BASE + p is
+//             TF_POWER with the exponent p
 //   params2 = (src_power, identity flag, clamp flag, roll-off flag)
 //   m0..m2  = rows of the row-major source-to-output primaries matrix; their w carry the
 //             roll-off's (lref, knee, s_peak) and are only read with the roll-off flag set
@@ -163,7 +168,9 @@ vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2)
         return c;
     }
     int src_tf = int(params.x + 0.5);
-    int dst_tf = int(params.y + 0.5);
+    bool dst_power = params.y >= DST_POWER_BASE - 0.5;
+    int dst_tf = dst_power ? TF_POWER : int(params.y + 0.5);
+    float dst_p = dst_power ? params.y - DST_POWER_BASE : 2.2;
     float a = c.a;
     bool has_alpha = a > 0.0;
     vec3 rgb = has_alpha ? c.rgb / a : c.rgb;
@@ -175,7 +182,7 @@ vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2)
         rgb = rolloff_maxrgb(rgb, m0.w, m1.w, m2.w);
     }
     rgb = vec3(dot(m0.xyz, rgb), dot(m1.xyz, rgb), dot(m2.xyz, rgb));
-    rgb = encode(dst_tf, rgb * params.w);
+    rgb = encode(dst_tf, rgb * params.w, dst_p);
     return vec4(has_alpha ? rgb * a : rgb, a);
 }
 

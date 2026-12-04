@@ -10,6 +10,7 @@
 //!
 //! See `docs/HDR.md` for the design.
 
+pub mod icc;
 pub mod math;
 pub mod protocol;
 
@@ -412,6 +413,11 @@ impl OutputColorState {
         }
         if !source.is_sdr_range() {
             return false;
+        }
+        // A display that says what its own curve is (an ICC profile's, not sRGB's): only what
+        // is encoded with that very curve is shown as it is.
+        if !matches!(self.description.transfer, TransferFunction::Srgb | TransferFunction::ExtSrgb) {
+            return source.transfer == self.description.transfer;
         }
         matches!(
             (source.transfer, self.sdr_transfer),

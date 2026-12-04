@@ -140,9 +140,14 @@ pub(crate) fn display_target(color: &OutputColor, offscreen: &[Fourcc]) -> (Outp
     (state, fourcc)
 }
 
-/// Whether the still doubles as the display copy: both would hold the same pixels (SH-7).
+/// Whether the still doubles as the display copy: both would hold the same pixels (SH-7). A
+/// screen with an ICC profile holds its own primaries and curve, not the still's sRGB.
 pub(crate) fn shares(state: &OutputColorState, fourcc: Fourcc, hdr_content: bool) -> bool {
-    !state.is_hdr() && state.sdr_transfer == SdrTransfer::Gamma22 && !hdr_content && fourcc == Fourcc::Abgr8888
+    !state.is_hdr()
+        && state.description.is_passthrough_for(&crate::color::ImageDescription::SDR_SRGB)
+        && state.sdr_transfer == SdrTransfer::Gamma22
+        && !hdr_content
+        && fourcc == Fourcc::Abgr8888
 }
 
 /// Draws `scene` (with the pointer iff `paint_cursors`) whole, into a new offscreen texture of
@@ -404,5 +409,20 @@ mod tests {
         assert!(!shares(&srgb, Fourcc::Abgr8888, false));
         let hdr = OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22);
         assert!(!shares(&hdr, Fourcc::Abgr8888, false));
+        // A screen with an ICC profile holds the monitor's own primaries and curve.
+        for (primaries, transfer) in [
+            (crate::color::Primaries::DISPLAY_P3, crate::color::TransferFunction::Srgb),
+            (crate::color::Primaries::SRGB, crate::color::TransferFunction::Power(2.35)),
+        ] {
+            let profiled = OutputColorState {
+                description: crate::color::ImageDescription {
+                    primaries,
+                    transfer,
+                    ..crate::color::ImageDescription::SDR_SRGB
+                },
+                ..sdr
+            };
+            assert!(!shares(&profiled, Fourcc::Abgr8888, false), "the still is sRGB, the screen is not");
+        }
     }
 }

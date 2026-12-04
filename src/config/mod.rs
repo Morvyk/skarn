@@ -622,6 +622,9 @@ output_config! {
     /// The output whose picture this one shows instead of being a screen of its own (see
     /// [`crate::mirror`]).
     mirror: Option<String> = None;
+    /// The monitor's ICC profile, a file: its own primaries and curve, which SDR content is
+    /// converted to (see [`crate::color::icc`]). Not applied in HDR mode.
+    icc_profile: Option<String> = None;
 }
 
 /// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's

@@ -1090,6 +1090,13 @@
         "max": null
       },
       {
+        "name": "icc_profile",
+        "kind": "string",
+        "optional": true,
+        "sample": "/usr/share/color/icc/monitor.icc",
+        "choices": []
+      },
+      {
         "name": "clear",
         "kind": "toml",
         "optional": true,

@@ -132,6 +132,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "sdr_white",
             "sdr_saturation",
             "sdr_transfer",
+            "icc_profile",
             "auto_hdr_timeout",
             "max_luminance",
             "min_luminance",
@@ -555,6 +556,27 @@ fn setting<'a>(
                     .width(COMPACT - 90.0)
             ]
             .spacing(10)
+            .into()
+        }
+        "icc_profile" => {
+            if live.is_some_and(|entry| entry.current.as_ref().is_some_and(|c| c.hdr.active)) {
+                note = Some("Not used while the monitor is in HDR mode".into());
+            }
+            let target = crate::controls::Target {
+                index,
+                path: field.path.clone(),
+            };
+            row![
+                text_input("None", &value)
+                    .on_input(edit)
+                    .id(format!("field-{}", field.id()))
+                    .width(COMPACT - 100.0),
+                button("Browse…")
+                    .style(button::secondary)
+                    .on_press(Message::Control(crate::controls::Edit::Browse(target)))
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
             .into()
         }
         "brightness" | "sdr_white" | "sdr_saturation" => {

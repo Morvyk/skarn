@@ -490,6 +490,14 @@ pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
                 }
             };
             match selection {
+                // A monitor's setting (its ICC profile) is edited as the monitors page edits.
+                Selection::Field(target) if target.path.first().is_some_and(|key| key == "outputs") => {
+                    return app.update(Message::OutputEdit(
+                        target.path[1].clone(),
+                        target.index,
+                        path.to_string_lossy().into_owned(),
+                    ))
+                }
                 Selection::Field(target) => {
                     return app.update(Message::Control(controls::Edit::Set(
                         target,

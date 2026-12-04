@@ -31,7 +31,8 @@ const BACKDROP_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/backdrop.
 /// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint; the
 ///   shadow pipeline reads `x` as the blur's sigma instead (`y` reserved, 0);
 /// * `color`: premultiplied solid colour (solid and shadow pipelines only);
-/// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
+/// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion; a
+///   power curve of the output travels as `DST_POWER_BASE` plus its exponent in `dst_tf`
 ///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
 /// * `color_params2`: `(src_power, identity flag, clamp flag, roll-off flag)`; with the
 ///   identity flag set the shaders do no colour arithmetic at all, with the clamp flag set they
@@ -97,7 +98,7 @@ impl PushConstants {
     pub fn set_conversion(&mut self, conversion: &Conversion) {
         self.color_params = [
             conversion.src_tf.as_f32(),
-            conversion.dst_tf.as_f32(),
+            conversion.dst_code(),
             conversion.src_scale,
             conversion.dst_scale,
         ];
@@ -188,6 +189,7 @@ mod tests {
             matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
             dst_tf: TfId::Pq,
             dst_scale: 1.0 / 10000.0,
+            dst_power: 2.2,
             identity: false,
             tone: None,
         };
@@ -196,6 +198,15 @@ mod tests {
         assert_eq!(pc.color_params, [2.0, 6.0, 203.0, 1.0 / 10000.0]);
         assert_eq!(pc.color_params2, [2.2, 0.0, 1.0, 0.0]);
         assert_eq!(pc.color_matrix[1], [4.0, 5.0, 6.0, 0.0]);
+        // A power curve of the output: the base plus its exponent where the identifier goes.
+        pc.set_conversion(&Conversion {
+            dst_tf: TfId::Power,
+            dst_power: 2.4,
+            ..conversion
+        });
+        assert_eq!(pc.color_params[1], crate::color::math::DST_POWER_BASE + 2.4);
+        // Every identifier is below the base, so the two cannot be mistaken for each other.
+        assert!(TfId::Power.as_f32() < crate::color::math::DST_POWER_BASE - 1.0);
         // The block ends with the matrix rows: byte offset 144 holds row 0.
         let bytes = pc.as_bytes();
         let row0 = f32::from_ne_bytes([bytes[144], bytes[145], bytes[146], bytes[147]]);
@@ -216,6 +227,7 @@ mod tests {
             matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
             dst_tf: TfId::Gamma22,
             dst_scale: 1.0 / 203.0,
+            dst_power: 2.2,
             identity: false,
             tone: Some(tone),
         };

@@ -254,6 +254,7 @@ pub struct OutputConfigPatch {
     pub vrr: Option<VrrMode>,
     pub tearing: Option<bool>,
     pub mirror: Option<String>,
+    pub icc_profile: Option<String>,
 }
 
 impl OutputConfigPatch {
@@ -307,12 +308,18 @@ impl OutputConfigPatch {
                 return Err(format!("mirror: {mirror} cannot show its own picture"));
             }
         }
+        if let Some(profile) = &action.icc_profile {
+            let path = crate::color::icc::path_of(profile)
+                .ok_or_else(|| r#"icc_profile: expected an absolute path or one under ~/ (clear = ["icc_profile"] ends it)"#.to_owned())?;
+            crate::color::icc::load(&path).map_err(|err| format!("icc_profile: {}: {err}", path.display()))?;
+        }
         for key in &action.clear {
             let set = match key.as_str() {
                 "mode" => action.mode.is_some(), "scale" => action.scale.is_some(), "position" => action.position.is_some(),
                 "transform" => action.transform.is_some(), "max_luminance" => action.max_luminance.is_some(),
                 "min_luminance" => action.min_luminance.is_some(), "max_fall" => action.max_fall.is_some(),
                 "mirror" => action.mirror.is_some(),
+                "icc_profile" => action.icc_profile.is_some(),
                 _ => return Err(format!("{key} cannot be cleared")),
             };
             if set { return Err(format!("{key} cannot be both set and cleared")); }
@@ -345,6 +352,7 @@ impl OutputConfigPatch {
             vrr,
             tearing: action.tearing,
             mirror: action.mirror.clone(),
+            icc_profile: action.icc_profile.clone(),
         })
     }
 
@@ -366,11 +374,12 @@ impl OutputConfigPatch {
                 "transform" => self.transform = None, "max_luminance" => self.max_luminance = None,
                 "min_luminance" => self.min_luminance = None, "max_fall" => self.max_fall = None,
                 "mirror" => self.mirror = None,
+                "icc_profile" => self.icc_profile = None,
                 _ => {},
             }
         }
         self.clear.extend(newer.clear.iter().cloned());
-        for (key, set) in [("mode", newer.mode.is_some()), ("scale", newer.scale.is_some()), ("position", newer.position.is_some()), ("transform", newer.transform.is_some()), ("max_luminance", newer.max_luminance.is_some()), ("min_luminance", newer.min_luminance.is_some()), ("max_fall", newer.max_fall.is_some()), ("mirror", newer.mirror.is_some())] {
+        for (key, set) in [("mode", newer.mode.is_some()), ("scale", newer.scale.is_some()), ("position", newer.position.is_some()), ("transform", newer.transform.is_some()), ("max_luminance", newer.max_luminance.is_some()), ("min_luminance", newer.min_luminance.is_some()), ("max_fall", newer.max_fall.is_some()), ("mirror", newer.mirror.is_some()), ("icc_profile", newer.icc_profile.is_some())] {
             if set { self.clear.remove(key); }
         }
         take(&mut self.sdr_transfer, newer.sdr_transfer);
@@ -390,6 +399,7 @@ impl OutputConfigPatch {
         take(&mut self.vrr, newer.vrr);
         take(&mut self.tearing, newer.tearing);
         take(&mut self.mirror, newer.mirror);
+        take(&mut self.icc_profile, newer.icc_profile);
     }
 
     /// Writes the keys the patch sets into `config`.
@@ -406,6 +416,7 @@ impl OutputConfigPatch {
                 "transform" => config.transform = None, "max_luminance" => config.max_luminance = None,
                 "min_luminance" => config.min_luminance = None, "max_fall" => config.max_fall = None,
                 "mirror" => config.mirror = None,
+                "icc_profile" => config.icc_profile = None,
                 _ => {},
             }
         }
@@ -442,6 +453,9 @@ impl OutputConfigPatch {
         }
         if let Some(mirror) = &self.mirror {
             config.mirror = Some(mirror.clone());
+        }
+        if let Some(profile) = &self.icc_profile {
+            config.icc_profile = Some(profile.clone());
         }
     }
 }
@@ -1290,5 +1304,41 @@ mod settings_patch_tests {
             ConfigureOutput { max_luminance: Some(0.0), ..Default::default() },
             ConfigureOutput { auto_hdr_timeout: Some(f32::NAN), ..Default::default() },
         ] { assert!(OutputConfigPatch::from_action(&action).is_err()); }
+    }
+
+    /// `icc_profile` names a file that is a display profile: set, kept by other changes and
+    /// cleared, and refused before anything changes when the file is none.
+    #[test]
+    fn an_icc_profile_is_set_and_cleared_and_what_is_no_profile_is_refused() {
+        let file = crate::color::icc::tests::written("patch", &crate::color::Primaries::DISPLAY_P3, 2.2);
+        let path = file.to_string_lossy().into_owned();
+        let config = crate::config::parse("").unwrap();
+        let mut overrides = OutputOverrides::default();
+        let set = ConfigureOutput { output: "DP-1".into(), icc_profile: Some(path.clone()), ..Default::default() };
+        overrides.set("DP-1", overrides.next("DP-1", &set).unwrap());
+        assert_eq!(overrides.effective(&config, "DP-1").icc_profile.as_deref(), Some(path.as_str()));
+        let other = ConfigureOutput { output: "DP-1".into(), scale: Some(2.0), ..Default::default() };
+        overrides.set("DP-1", overrides.next("DP-1", &other).unwrap());
+        assert_eq!(overrides.effective(&config, "DP-1").icc_profile.as_deref(), Some(path.as_str()));
+        assert_eq!(overrides.effective(&config, "DP-2").icc_profile, None);
+
+        // Cleared: the file's own too.
+        let with = crate::config::parse(&format!("[outputs.\"DP-1\"]\nicc_profile = \"{path}\"\n")).unwrap();
+        assert_eq!(OutputOverrides::default().effective(&with, "DP-1").icc_profile.as_deref(), Some(path.as_str()));
+        let clear = ConfigureOutput { output: "DP-1".into(), clear: vec!["icc_profile".into()], ..Default::default() };
+        overrides.set("DP-1", overrides.next("DP-1", &clear).unwrap());
+        assert_eq!(overrides.effective(&with, "DP-1").icc_profile, None);
+
+        // No profile: a path that is not absolute, a file that is not there, one that is no
+        // profile, and both set and cleared.
+        let other = file.with_file_name("something-else.icc");
+        std::fs::write(&other, b"nothing of the kind").unwrap();
+        for bad in ["", "monitor.icc", "/nowhere/monitor.icc", &other.to_string_lossy()] {
+            let action = ConfigureOutput { icc_profile: Some(bad.to_owned()), ..Default::default() };
+            let refused = OutputConfigPatch::from_action(&action).unwrap_err();
+            assert!(refused.contains("icc_profile"), "{bad}: {refused}");
+        }
+        let both = ConfigureOutput { icc_profile: Some(path), clear: vec!["icc_profile".into()], ..Default::default() };
+        assert!(OutputConfigPatch::from_action(&both).is_err());
     }
 }
