@@ -77,6 +77,18 @@ pub fn toplevels(session: &Session) -> Vec<Value> {
         .collect()
 }
 
+/// One frame of `output` through wlr-screencopy, without the pointer, written to `path` as it
+/// came (a turned output's as its monitor is wired); `extra` are more arguments of `e2e-probe
+/// screencopy`. With the picture, what else the probe reported: `{dmabuf, damage}`.
+pub fn screencopy(session: &Session, output: &str, path: &Path, extra: &[&str]) -> (Image, Value) {
+    let path_text = path.to_string_lossy();
+    let mut args = vec!["screencopy", "--output", output, "--out", &path_text];
+    args.extend_from_slice(extra);
+    let lines = run(session, &args, crate::PATIENCE);
+    let report = lines.into_iter().find(|line| line.get("dmabuf").is_some()).unwrap_or(Value::Null);
+    (Image::load(path).unwrap_or_else(|err| panic!("{err}")), report)
+}
+
 /// One frame of `output` through ext-image-copy-capture, without the pointer, written to `path`.
 pub fn capture_output(session: &Session, output: &str, path: &Path) -> Image {
     let path_text = path.to_string_lossy();

@@ -95,12 +95,25 @@ pub const VERSION: u32 = 2;
 pub const IDLE_STREAM: Duration = Duration::from_secs(5);
 
 /// What names a stream: frames of one window, for one export manager, with or without the
-/// pointer.
+/// pointer. wlr-screencopy ([`super::screencopy`]) keeps its streams here as well, of outputs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct StreamKey {
-    manager: ObjectId,
-    toplevel: ToplevelId,
-    paint_cursors: bool,
+pub(super) struct StreamKey {
+    pub manager: ObjectId,
+    pub target: StreamTarget,
+    pub paint_cursors: bool,
+}
+
+/// What a stream's frames show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum StreamTarget {
+    /// A window (hyprland-toplevel-export).
+    Toplevel(ToplevelId),
+    /// The output of this name, or the part of it at `(x, y, width, height)` of its captures
+    /// (wlr-screencopy).
+    Output {
+        name: String,
+        crop: Option<(i32, i32, i32, i32)>,
+    },
 }
 
 /// The streams of every export manager.
@@ -139,7 +152,7 @@ pub fn create_global<D: ExportHandler>(dh: &DisplayHandle, policy: &Arc<PolicyCe
 }
 
 /// Whether frames offer dma-bufs: not with `SKARN_EXPORT_NO_DMABUF=1`.
-fn dmabuf_offered() -> bool {
+pub(super) fn dmabuf_offered() -> bool {
     static NO_DMABUF: OnceLock<bool> = OnceLock::new();
     !*NO_DMABUF.get_or_init(|| std::env::var_os("SKARN_EXPORT_NO_DMABUF").is_some_and(|value| value == "1"))
 }
@@ -185,7 +198,7 @@ fn send_constraints(frame: &HyprlandToplevelExportFrameV1, constraints: &Constra
 /// the frame's events told it. A dma-buf of an offered fourcc whose modifier or plane count the
 /// renderer does not take is not (the protocol names no modifiers), nor is a buffer destroyed in
 /// the meantime: those frames fail instead.
-fn is_client_error(mismatch: &Mismatch, constraints: &Constraints) -> bool {
+pub(super) fn is_client_error(mismatch: &Mismatch, constraints: &Constraints) -> bool {
     match mismatch {
         Mismatch::Destroyed | Mismatch::Planes(_) => false,
         Mismatch::DmabufFormat(format) => !constraints
@@ -207,16 +220,17 @@ impl CaptureState {
         })
     }
 
-    /// Opens a session for export frames of `key`'s window, with `constraints`.
+    /// Opens a session for export frames of `key`, which shows `source`, with `constraints`.
     fn add_export_session(
         &mut self,
         key: &StreamKey,
+        source: &CaptureSource,
         client: &Client,
         constraints: Constraints,
         counts_as_sharing: bool,
     ) -> SessionId {
         let id = SessionId(self.next_id());
-        let source = CaptureSource::Toplevel(key.toplevel.clone());
+        let source = source.clone();
         let kind = SessionKind::Image {
             paint_cursors: key.paint_cursors,
         };
@@ -225,11 +239,14 @@ impl CaptureState {
         id
     }
 
-    /// The session a new frame of `key` is drawn on: its stream's, or a throw-away one while the
-    /// stream's last frame is not finished; `None` when the stream was stopped.
-    fn export_session_for(
+    /// The session a new frame of `key`, which shows `source`, is drawn on: its stream's, or a
+    /// throw-away one while the stream's last frame is not finished; `None` when the stream was
+    /// stopped. A stream of another source under the same key (an output that was unplugged
+    /// and came back under its name) is replaced.
+    pub(super) fn export_session_for(
         &mut self,
         key: StreamKey,
+        source: &CaptureSource,
         client: &Client,
         constraints: &Constraints,
         counts_as_sharing: bool,
@@ -240,9 +257,14 @@ impl CaptureState {
             .get(&key)
             .copied()
             .filter(|id| self.sessions.contains_key(id));
+        if let Some(old) = stream.filter(|id| self.sessions[id].source != *source) {
+            debug!(session = old.0, "export stream of a source that is gone replaced");
+            self.remove_export_session(old);
+        }
+        let stream = stream.filter(|id| self.sessions.contains_key(id));
         let Some(stream) = stream else {
-            let id = self.add_export_session(&key, client, constraints.clone(), counts_as_sharing);
-            debug!(session = id.0, window = &*key.toplevel, "toplevel export stream opened");
+            let id = self.add_export_session(&key, source, client, constraints.clone(), counts_as_sharing);
+            debug!(session = id.0, %source, "export stream opened");
             self.export.streams.insert(key, id);
             return Some(id);
         };
@@ -250,12 +272,8 @@ impl CaptureState {
             return None;
         }
         if self.export_busy(stream) {
-            let id = self.add_export_session(&key, client, constraints.clone(), counts_as_sharing);
-            debug!(
-                session = id.0,
-                stream = stream.0,
-                "toplevel export frame while the stream is busy"
-            );
+            let id = self.add_export_session(&key, source, client, constraints.clone(), counts_as_sharing);
+            debug!(session = id.0, stream = stream.0, "export frame while the stream is busy");
             self.export.throwaway.insert(id);
             return Some(id);
         }
@@ -274,6 +292,36 @@ impl CaptureState {
         self.export.last_frame.remove(&session);
         self.export.throwaway.remove(&session);
         self.export.streams.retain(|_, stream| *stream != session);
+    }
+
+    /// The export session `session` got a frame: it is not idle.
+    pub(super) fn export_frame_added(&mut self, session: SessionId) {
+        self.export.last_frame.insert(session, Instant::now());
+    }
+
+    /// The client destroyed the export frame `frame` (or went). As for ext frames: one being
+    /// drawn is thrown away and its damage carried over. A throw-away session goes with its
+    /// frame.
+    pub(super) fn export_frame_destroyed(&mut self, frame: FrameId) {
+        let session = self.frames.get(&frame).map(|record| record.session);
+        self.remove_frame(frame);
+        if let Some(session) = session.filter(|session| self.export.throwaway.contains(session)) {
+            self.remove_export_session(session);
+        }
+    }
+
+    /// The manager object `manager` is gone: every stream of it goes; frames outlive their
+    /// sessions.
+    pub(super) fn export_manager_destroyed(&mut self, manager: &ObjectId) {
+        let owned: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|session| matches!(&session.resource, SessionResource::Export { manager: of, .. } if of == manager))
+            .map(|session| session.id)
+            .collect();
+        for session in owned {
+            self.remove_export_session(session);
+        }
     }
 }
 
@@ -309,12 +357,13 @@ fn open_frame<D: ExportHandler>(
     }
     let counts_as_sharing = state.export_counts_as_sharing();
     let capture = state.capture_state();
+    let source = CaptureSource::Toplevel(identifier.clone());
     let key = StreamKey {
         manager: manager.id(),
-        toplevel: identifier,
+        target: StreamTarget::Toplevel(identifier),
         paint_cursors,
     };
-    let Some(session) = capture.export_session_for(key, client, &constraints, counts_as_sharing) else {
+    let Some(session) = capture.export_session_for(key, &source, client, &constraints, counts_as_sharing) else {
         debug!(client = ?client.id(), "toplevel export on a stopped stream");
         data_init.init(frame, ExportFrameData { id: None }).failed();
         return;
@@ -324,7 +373,7 @@ fn open_frame<D: ExportHandler>(
     send_constraints(&resource, &constraints);
     let added = capture.add_frame(id, FrameRecord::export(Box::new(resource), session, constraints));
     debug_assert!(added, "a stream takes a frame only when it has none unfinished");
-    capture.export.last_frame.insert(session, Instant::now());
+    capture.export_frame_added(session);
 }
 
 /// Answers `copy`: checks the buffer against the frame's constraints and captures the frame.
@@ -375,8 +424,9 @@ fn copy_frame<D: ExportHandler>(
     }
 }
 
-/// The capture pass's part: applies `[capture] indicator_previews` to the running streams, and
-/// removes the streams without a frame for [`IDLE_STREAM`] up to `now` and the throw-away
+/// The capture pass's part: applies `[capture] indicator_previews` to the running streams of
+/// windows (the previews; a wlr-screencopy stream shows an output, which is always sharing),
+/// and removes the streams without a frame for [`IDLE_STREAM`] up to `now` and the throw-away
 /// sessions whose frame ended. Returns at once without export sessions.
 pub fn refresh<D: ExportHandler>(state: &mut D, now: Instant) {
     let counts_as_sharing = state.export_counts_as_sharing();
@@ -385,7 +435,11 @@ pub fn refresh<D: ExportHandler>(state: &mut D, now: Instant) {
         capture.export = ExportState::default();
         return;
     }
-    for session in capture.sessions.values_mut().filter(|session| session.is_export()) {
+    let previews = capture
+        .sessions
+        .values_mut()
+        .filter(|session| session.is_export() && matches!(session.source, CaptureSource::Toplevel(_)));
+    for session in previews {
         if session.counts_as_sharing != counts_as_sharing {
             session.counts_as_sharing = counts_as_sharing;
             if session.is_live() {
@@ -414,7 +468,7 @@ pub fn refresh<D: ExportHandler>(state: &mut D, now: Instant) {
         })
         .collect();
     for session in ended.into_iter().chain(idle) {
-        debug!(session = session.0, "toplevel export session removed");
+        debug!(session = session.0, "export session removed");
         capture.remove_export_session(session);
     }
 }
@@ -477,17 +531,7 @@ impl<D: ExportHandler> Dispatch<HyprlandToplevelExportManagerV1, (), D> for Capt
 
     /// Every stream of the manager goes; frames outlive their sessions.
     fn destroyed(state: &mut D, _client: ClientId, manager: &HyprlandToplevelExportManagerV1, _data: &()) {
-        let capture = state.capture_state();
-        let id = manager.id();
-        let owned: Vec<SessionId> = capture
-            .sessions
-            .values()
-            .filter(|session| matches!(&session.resource, SessionResource::Export { manager, .. } if *manager == id))
-            .map(|session| session.id)
-            .collect();
-        for session in owned {
-            capture.remove_export_session(session);
-        }
+        state.capture_state().export_manager_destroyed(&manager.id());
     }
 }
 
@@ -521,14 +565,8 @@ impl<D: ExportHandler> Dispatch<HyprlandToplevelExportFrameV1, ExportFrameData, 
     /// As for ext frames: one being drawn is thrown away and its damage carried over. A
     /// throw-away session goes with its frame.
     fn destroyed(state: &mut D, _client: ClientId, _frame: &HyprlandToplevelExportFrameV1, data: &ExportFrameData) {
-        let Some(id) = data.id else {
-            return;
-        };
-        let capture = state.capture_state();
-        let session = capture.frames.get(&id).map(|record| record.session);
-        capture.remove_frame(id);
-        if let Some(session) = session.filter(|session| capture.export.throwaway.contains(session)) {
-            capture.remove_export_session(session);
+        if let Some(id) = data.id {
+            state.capture_state().export_frame_destroyed(id);
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Screen capture: the protocols grim-style tools and xdg-desktop-portal-skarn capture outputs
 //! and windows through (ext-foreign-toplevel-list-v1, ext-image-capture-source-v1 and
-//! ext-image-copy-capture-v1), and the window previews of panels (hyprland-toplevel-export-v1,
-//! [`export`]).
+//! ext-image-copy-capture-v1), the window previews of panels (hyprland-toplevel-export-v1,
+//! [`export`]), and the older protocol many tools still speak (wlr-screencopy-unstable-v1,
+//! [`screencopy`]).
 //!
 //! [`CaptureState`] owns all of it. Following the rule every subsystem keeps, it creates its
 //! globals in [`CaptureState::new`] and implements their dispatch in this module, so
@@ -81,6 +82,7 @@ pub mod policy;
 pub mod protocol;
 pub mod render;
 pub mod scene;
+pub mod screencopy;
 pub mod session;
 pub mod shield;
 pub mod source;
@@ -216,6 +218,7 @@ impl CaptureState {
         source::create_globals::<Skarn>(dh, &policy);
         protocol::create_global::<Skarn>(dh, &policy);
         export::create_global::<Skarn>(dh, &policy);
+        screencopy::create_global::<Skarn>(dh, &policy);
         CaptureState {
             policy,
             toplevels,

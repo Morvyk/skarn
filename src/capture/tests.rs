@@ -143,6 +143,8 @@ use crate::{
     toplevel_management::{ForeignToplevelManagementHandler, ForeignToplevelManagementState, FtmRequest, ToplevelView},
 };
 
+mod screencopy;
+
 const MANAGER: &str = "ext_image_copy_capture_manager_v1";
 /// The `dmabuf_device` the fake renderer offers.
 const DEVICE: libc::dev_t = 0xe280;
@@ -226,6 +228,9 @@ impl ExportHandler for TestState {
     }
 }
 crate::delegate_hyprland_export!(TestState);
+
+impl super::screencopy::ScreencopyHandler for TestState {}
+crate::delegate_screencopy!(TestState);
 
 impl ForeignToplevelManagementHandler for TestState {
     fn ftm_state(&mut self) -> &mut ForeignToplevelManagementState {
@@ -410,6 +415,7 @@ impl Harness {
         capture_source::create_globals::<TestState>(&dh, &capture.policy);
         protocol::create_global::<TestState>(&dh, &capture.policy);
         export::create_global::<TestState>(&dh, &capture.policy);
+        super::screencopy::create_global::<TestState>(&dh, &capture.policy);
         let ftm = ForeignToplevelManagementState::new::<TestState>(&dh, |_| true);
 
         // An extra format no session offers, for buffers that do not match.

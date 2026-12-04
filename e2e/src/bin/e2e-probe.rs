@@ -14,6 +14,8 @@
 //!                                                       hyprland-toplevel-export: one frame
 //! e2e-probe capture-output --output NAME --out PATH [--cursor]
 //!                                                       ext-image-copy-capture: one frame
+//! e2e-probe screencopy --output NAME --out PATH [--cursor] [--region X,Y,W,H] [--version N]
+//!                      [--damage]                       wlr-screencopy: one frame, as it comes
 //! e2e-probe clip-set --mime M (--data TEXT | --file PATH) [--mime M2 (--data … | --file …)]…
 //!                                                       wlr-data-control: own the clipboard
 //! e2e-probe clip-get [--mime M] [--out PATH]            wlr-data-control: read the clipboard
@@ -111,6 +113,10 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
@@ -169,6 +175,9 @@ struct Capture {
     ready: bool,
     failed: Option<String>,
     y_invert: bool,
+    /// wlr-screencopy: the frame named a dma-buf format too, and the damage it was told.
+    dmabuf_offered: bool,
+    damage: Vec<[u32; 4]>,
 }
 
 #[derive(Default)]
@@ -275,6 +284,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "idle" => idle(args, &globals, &mut queue, &mut state),
         "export-frame" => export_frame(args, &conn, &globals, &mut queue, &mut state),
         "capture-output" => capture_output(args, &conn, &globals, &mut queue, &mut state),
+        "screencopy" => screencopy(args, &conn, &globals, &mut queue, &mut state),
         "clip-set" => clip_set(args, &conn, &globals, &mut queue, &mut state),
         "clip-get" => clip_get(args, &conn, &globals, &mut queue, &mut state),
         other => Err(format!("unknown command {other:?}")),
@@ -1322,6 +1332,111 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
         }
     }
 }
+
+/// One wlr-screencopy frame of an output, or of `--region` of it (its logical coordinates), as
+/// a client of `--version` (3 unless given) gets it: the picture is written as it came, which
+/// for a turned output is as the monitor is wired. `--damage` asks with `copy_with_damage`,
+/// which waits for the output to show something new.
+fn screencopy(
+    args: &[String],
+    conn: &Connection,
+    globals: &GlobalList,
+    queue: &mut Queue,
+    state: &mut State,
+) -> Result<(), String> {
+    let qh = queue.handle();
+    let out = arg_value(args, "--out").ok_or("screencopy needs --out")?;
+    let name = arg_value(args, "--output").ok_or("screencopy needs --output")?;
+    let version: u32 = arg_value(args, "--version")
+        .map(|text| text.parse().map_err(|_| format!("--version {text}: not a number")))
+        .transpose()?
+        .unwrap_or(3);
+    let region = arg_value(args, "--region")
+        .map(|text| {
+            let numbers: Vec<i32> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            <[i32; 4]>::try_from(numbers).map_err(|_| format!("--region {text}: not X,Y,W,H"))
+        })
+        .transpose()?;
+    let with_damage = wl::has_flag(args, "--damage");
+    if with_damage && version < 2 {
+        return Err("--damage needs --version 2 or newer".into());
+    }
+    let output = state
+        .outputs
+        .iter()
+        .find(|(_, n)| n == name)
+        .map(|(o, _)| o.clone())
+        .ok_or_else(|| format!("no output {name}"))?;
+    state.shm = Some(bind(globals, &qh, 1..=1)?);
+    let manager: ZwlrScreencopyManagerV1 = bind(globals, &qh, version..=version)?;
+    let cursor = i32::from(wl::has_flag(args, "--cursor"));
+    let frame = match region {
+        Some([x, y, width, height]) => manager.capture_output_region(cursor, &output, x, y, width, height, &qh, ()),
+        None => manager.capture_output(cursor, &output, &qh, ()),
+    };
+    wait(conn, queue, state, "the frame's buffer", |s| {
+        s.capture.constraints_done || s.capture.failed.is_some()
+    })?;
+    if let Some(reason) = &state.capture.failed {
+        return Err(format!("the screencopy failed: {reason}"));
+    }
+    let (format, width, height, stride) = state.capture.export_buffer.ok_or("no shm buffer was offered")?;
+    if stride != width * 4 {
+        return Err(format!("a stride of {stride} for a width of {width}"));
+    }
+    let buffer = capture_buffer(state, &qh, width, height, &[format])?;
+    if with_damage {
+        frame.copy_with_damage(&buffer.buffer);
+    } else {
+        frame.copy(&buffer.buffer);
+    }
+    wait(conn, queue, state, "the frame", |s| {
+        s.capture.ready || s.capture.failed.is_some()
+    })?;
+    if let Some(reason) = &state.capture.failed {
+        return Err(format!("the screencopy failed: {reason}"));
+    }
+    emit(json!({ "dmabuf": state.capture.dmabuf_offered, "damage": state.capture.damage }));
+    save(&buffer, out, state.capture.y_invert)
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        frame: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format: WEnum::Value(format),
+                width,
+                height,
+                stride,
+            } => {
+                state.capture.export_buffer = Some((format, width, height, stride));
+                // Before version 3 nothing follows: `buffer` is all a frame is told.
+                state.capture.constraints_done |= frame.version() < 3;
+            }
+            zwlr_screencopy_frame_v1::Event::LinuxDmabuf { .. } => state.capture.dmabuf_offered = true,
+            zwlr_screencopy_frame_v1::Event::BufferDone => state.capture.constraints_done = true,
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                state.capture.y_invert =
+                    matches!(flags, WEnum::Value(f) if f.contains(zwlr_screencopy_frame_v1::Flags::YInvert));
+            }
+            zwlr_screencopy_frame_v1::Event::Damage { x, y, width, height } => {
+                state.capture.damage.push([x, y, width, height]);
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => state.capture.ready = true,
+            zwlr_screencopy_frame_v1::Event::Failed => state.capture.failed = Some("failed".into()),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 
 impl Dispatch<HyprlandToplevelExportFrameV1, ()> for State {
     fn event(

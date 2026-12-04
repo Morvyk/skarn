@@ -371,6 +371,12 @@ impl ScenePipeline {
         self.size
     }
 
+    /// Starts over: the next probe finds everything new, the next frame is drawn whole, and no
+    /// buffer counts as holding a frame.
+    pub fn restart(&mut self) {
+        *self = ScenePipeline::new(self.size, self.scale);
+    }
+
     /// Whether this pipeline draws buffers of `size` at `scale`.
     pub fn fits(&self, size: Size<i32, Physical>, scale: Scale<f64>) -> bool {
         self.size == size && self.scale == scale

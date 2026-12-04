@@ -49,6 +49,7 @@ const GLOBALS: &[&str] = &[
     "ext_output_image_capture_source_manager_v1",
     "ext_foreign_toplevel_image_capture_source_manager_v1",
     "ext_image_copy_capture_manager_v1",
+    "zwlr_screencopy_manager_v1",
     "zxdg_exporter_v2",
     "zxdg_importer_v2",
     "zwp_linux_dmabuf_v1",
@@ -281,6 +282,85 @@ scenario! {
         let corner_readback = readback.crop(0, 0, 96, 96);
         let corner_capture = captured.crop(0, 0, 96, 96);
         assert_ne!(corner_readback, corner_capture, "the readback has no pointer");
+        Ok(())
+    }
+}
+
+scenario! {
+    /// HL-6b: wlr-screencopy gives what ext-image-copy-capture gives: the whole output, a region
+    /// of it (logical coordinates, at the output's scale), to clients of every version, and a
+    /// turned output as its monitor is wired, which clients turn upright themselves.
+    fn hl6b_screencopy_equals_the_capture_whole_in_part_and_turned() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().output("SHOT", 800, 600, 60).start()?;
+        // Not centred, so that a turned or mirrored picture is not the same picture.
+        let _bar = probes::spawn(&s, &["layer", "--output", "SHOT", "--height", "40", "--split", "c02020", "2040c0"]);
+        let _window = s.solid_window("copied", [255, 128, 0]);
+        s.wait_window(|w| w.app_id == "copied" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let dir = s.dirs().path().to_path_buf();
+        let same = |what: &str, got: &Image, want: &Image| {
+            assert_eq!((got.width, got.height), (want.width, want.height), "{what}");
+            let differences = got.differences(want, 1, |_, _| false);
+            assert!(
+                differences.is_empty(),
+                "{what}: {} pixels differ, the first at {:?}\nscreencopy: {}\ncapture: {}",
+                differences.len(),
+                differences.first(),
+                got.describe(),
+                want.describe()
+            );
+        };
+
+        let captured = probes::capture_output(&s, "SHOT", &dir.join("capture.png"));
+        assert_eq!((captured.width, captured.height), (800, 600));
+        let (whole, report) = probes::screencopy(&s, "SHOT", &dir.join("whole.png"), &[]);
+        same("the whole output", &whole, &captured);
+        assert_eq!(report["dmabuf"], true, "a whole, upright output is offered as a dma-buf too");
+        for version in ["1", "2"] {
+            let (old, report) = probes::screencopy(&s, "SHOT", &dir.join("old.png"), &["--version", version]);
+            same(&format!("version {version}"), &old, &captured);
+            assert_eq!(report["dmabuf"], false);
+        }
+        let (part, report) = probes::screencopy(&s, "SHOT", &dir.join("part.png"), &["--region", "300,10,200,150"]);
+        same("a region", &part, &captured.crop(300, 10, 200, 150));
+        assert_eq!(report["dmabuf"], false, "a region is copied on the CPU");
+        // A region that reaches past the output is cut off at its edge.
+        let (edge, _) = probes::screencopy(&s, "SHOT", &dir.join("edge.png"), &["--region", "700,500,400,400"]);
+        same("a region past the edge", &edge, &captured.crop(700, 500, 100, 100));
+
+        // At scale 2 the same logical region is twice the pixels.
+        s.ipc().action(json!({ "configure-output": { "output": "SHOT", "scale": 2.0 } })).unwrap();
+        s.wait_idle();
+        let scaled = probes::capture_output(&s, "SHOT", &dir.join("scaled.png"));
+        let (part, _) = probes::screencopy(&s, "SHOT", &dir.join("scaled-part.png"), &["--region", "100,5,150,100"]);
+        same("a region at scale 2", &part, &scaled.crop(200, 10, 300, 200));
+
+        // Turned by 90 degrees: captures are upright (600 × 800), screencopy is the monitor's
+        // 800 × 600, whose pixel (x, y) is the upright picture's (y, 599 - x).
+        s.ipc().action(json!({ "configure-output": { "output": "SHOT", "scale": 1.0, "transform": "90" } })).unwrap();
+        s.wait_idle();
+        let upright = probes::capture_output(&s, "SHOT", &dir.join("upright.png"));
+        assert_eq!((upright.width, upright.height), (600, 800));
+        let (wired, report) = probes::screencopy(&s, "SHOT", &dir.join("wired.png"), &[]);
+        assert_eq!((wired.width, wired.height), (800, 600));
+        assert_eq!(report["dmabuf"], false, "a turned picture is turned on the CPU");
+        // The upright `width` × `height` picture that `wired` is as the monitor has it.
+        let turned_back = |wired: &Image, width: u32, height: u32| {
+            let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let Rgb(r, g, b) = wired.pixel(height - 1 - y, x);
+                    rgb.extend([r, g, b]);
+                }
+            }
+            Image::from_rgb8(width, height, &rgb)
+        };
+        same("a turned output", &turned_back(&wired, 600, 800), &upright);
+        let (part, _) = probes::screencopy(&s, "SHOT", &dir.join("wired-part.png"), &["--region", "50,20,300,200"]);
+        assert_eq!((part.width, part.height), (200, 300));
+        same("a region of a turned output", &turned_back(&part, 300, 200), &upright.crop(50, 20, 300, 200));
         Ok(())
     }
 }

@@ -72,7 +72,7 @@ use smithay::{
             Client, Resource,
         },
     },
-    utils::{Buffer, Clock, Monotonic, Rectangle, Size},
+    utils::{Buffer, Clock, Monotonic, Rectangle, Size, Transform},
     wayland::{
         dmabuf::get_dmabuf,
         shm::{with_buffer_contents, BufferAccessError, BufferData},
@@ -559,6 +559,47 @@ impl Session {
     }
 }
 
+/// How a frame's buffer differs from its session's captures, which are the whole source,
+/// upright. wlr-screencopy frames have one when they show a part of an output
+/// (`capture_output_region`), or an output that is turned or mirrored: that protocol has no
+/// event for a transform, and its clients take the picture to be as the monitor is wired (they
+/// turn it upright themselves, by the `wl_output`'s transform).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// The buffer size of the source's captures when the frame was made.
+    pub source: Size<i32, Buffer>,
+    /// The part of a capture the frame shows.
+    pub crop: Rectangle<i32, Buffer>,
+    /// How that part is turned on its way into the frame's buffer.
+    pub transform: Transform,
+}
+
+impl Shape {
+    /// The shape of a frame showing `crop` of captures of `source` size, turned by `transform`;
+    /// `None` for a frame that is simply the whole capture, upright.
+    pub fn new(source: Size<i32, Buffer>, crop: Rectangle<i32, Buffer>, transform: Transform) -> Option<Shape> {
+        let plain = crop == Rectangle::from_size(source) && transform == Transform::Normal;
+        (!plain).then_some(Shape {
+            source,
+            crop,
+            transform,
+        })
+    }
+
+    /// The size of the frame's buffer.
+    pub fn buffer_size(&self) -> Size<i32, Buffer> {
+        self.transform.transform_size(self.crop.size)
+    }
+
+    /// Where `rect` of a capture is in the frame's buffer; `None` when the frame shows none of
+    /// it.
+    pub fn place(&self, rect: Rectangle<i32, Buffer>) -> Option<Rectangle<i32, Buffer>> {
+        let part = rect.intersection(self.crop)?;
+        let local = Rectangle::new(part.loc - self.crop.loc, part.size);
+        Some(self.transform.transform_rect_in(local, &self.crop.size))
+    }
+}
+
 /// Where a frame is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameState {
@@ -594,6 +635,8 @@ pub struct FrameRecord {
     /// An export frame's own constraints, sent in its `buffer` events: its buffer is checked
     /// against them rather than its session's, which may change before it is captured.
     pub constraints: Option<Constraints>,
+    /// How its buffer differs from the session's captures (some wlr-screencopy frames).
+    pub shape: Option<Shape>,
 }
 
 impl FrameRecord {
@@ -607,6 +650,12 @@ impl FrameRecord {
         FrameRecord::with(FrameResource::Export(resource), session, Some(constraints))
     }
 
+    /// The frame with `shape`, which its constraints were made for.
+    pub(super) fn shaped(mut self, shape: Option<Shape>) -> Self {
+        self.shape = shape;
+        self
+    }
+
     fn with(resource: FrameResource, session: SessionId, constraints: Option<Constraints>) -> Self {
         FrameRecord {
             resource,
@@ -618,6 +667,7 @@ impl FrameRecord {
             state: FrameState::Building,
             ignore_damage: false,
             constraints,
+            shape: None,
         }
     }
 
@@ -646,6 +696,19 @@ pub struct PendingFrame {
     pub paint_cursors: bool,
     /// The size of its buffer: its session's at the time it was captured.
     pub size: Size<i32, Buffer>,
+    /// How its buffer differs from the session's captures ([`FrameRecord::shape`]).
+    pub shape: Option<Shape>,
+}
+
+impl PendingFrame {
+    /// Whether the frame's buffer is one for captures of `source` size: no longer so when the
+    /// source changed its size after the frame was captured.
+    pub fn fits(&self, source: Size<i32, Buffer>) -> bool {
+        match self.shape {
+            Some(shape) => shape.source == source,
+            None => self.size == source,
+        }
+    }
 }
 
 /// How `capture` went for a frame.
@@ -855,6 +918,7 @@ impl CaptureState {
             damage: record.damage.clone(),
             paint_cursors: matches!(session.kind, SessionKind::Image { paint_cursors: true }),
             size: record.size,
+            shape: record.shape,
         })
     }
 

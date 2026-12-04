@@ -130,7 +130,7 @@ use smithay::{
             Resource,
         },
     },
-    utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
+    utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         compositor::with_states,
         seat::WaylandFocus,
@@ -145,7 +145,7 @@ use super::{
     geometry::SourceGeometry,
     pipeline::{PaintElement, ScenePipeline},
     scene::{self, CaptureBlur, CapturePointer, CaptureScene},
-    session::{CaptureBuffer, CursorSessionId, FrameId, PendingFrame, SessionId, SessionKind},
+    session::{CaptureBuffer, CursorSessionId, FrameId, PendingFrame, SessionId, SessionKind, Shape},
     source::CaptureSource,
     toplevels::ToplevelId,
     views::{SceneView, MIRROR_WAIT},
@@ -194,6 +194,14 @@ impl SessionRender {
             drawn: None,
             shown: None,
         }
+    }
+
+    /// The session's next frame is drawn and delivered whole, even if its source shows what
+    /// the last one did. The staging texture stays: a client that asks for whole frames one
+    /// after the other (wlr-screencopy's `copy`) would have it made anew for each.
+    pub(super) fn restart(&mut self) {
+        self.pipeline.restart();
+        self.drawn = None;
     }
 }
 
@@ -279,12 +287,15 @@ pub struct InFlight {
 enum Target {
     /// Straight into the client's dma-buf, held until the GPU is done with it.
     Dmabuf { _dmabuf: Dmabuf },
-    /// Into the staging texture, then `region` of it read back into `readback`, to be copied
-    /// into the client's shm `buffer`.
+    /// Into the staging texture, then a part of it read back into `readback`, to be copied
+    /// into `region` of the client's shm `buffer`. A frame with a [`Shape`] that turns it has
+    /// its pixels turned on the way: `turn` is the size they were read back at, and the
+    /// transform.
     Shm {
         buffer: WlBuffer,
         region: Rectangle<i32, Buffer>,
         readback: VulkanTextureMapping,
+        turn: Option<(Size<i32, Buffer>, Transform)>,
     },
 }
 
@@ -292,6 +303,8 @@ enum Target {
 enum Failure {
     /// The client's dma-buf cannot be rendered into (a layout the driver refuses).
     Bind(VulkanError),
+    /// A frame with a [`Shape`] came with a dma-buf, which such frames are not offered.
+    Shaped,
     /// Anything else.
     Render(VulkanError),
 }
@@ -425,6 +438,15 @@ impl Skarn {
         });
         for frame in outdated {
             self.capture.mark_stale(frame.session);
+        }
+        // An export frame keeps the constraints it was made with: one made before the output
+        // changed its size has a buffer of the old one, and fails. (The frames of ext sessions
+        // always fit: new constraints failed those that did not.)
+        let (frames, misfits): (Vec<PendingFrame>, Vec<PendingFrame>) =
+            frames.into_iter().partition(|frame| frame.fits(size));
+        for frame in misfits {
+            self.capture.mark_stale(frame.session);
+            self.capture.frame_failed(frame.frame, FailureReason::BufferConstraints);
         }
         if frames.is_empty() && !mirror {
             return;
@@ -596,8 +618,9 @@ impl Skarn {
                 buffer,
                 region,
                 readback,
+                turn,
             } if delivered => match self.backend.devices.get_mut(&entry.node) {
-                Some(device) => copy_into_shm(&mut device.renderer, readback, buffer, *region),
+                Some(device) => copy_into_shm(&mut device.renderer, readback, buffer, *region, *turn),
                 None => Err("the GPU is gone".to_owned()),
             },
             _ => Ok(()),
@@ -1285,8 +1308,11 @@ fn draw_frame(
     let buffer_id = frame.buffer.id();
     let stale = render.pipeline.history.stale(&buffer_id, &client, &new);
     let drawn = match &frame.target {
+        CaptureBuffer::Dmabuf(_) if frame.shape.is_some() => Err(Failure::Shaped),
         CaptureBuffer::Dmabuf(dmabuf) => draw_dmabuf(renderer, render, dmabuf, &elements, clear, stale),
-        CaptureBuffer::Shm(format) => draw_shm(renderer, render, &frame.buffer, *format, &elements, clear, stale),
+        CaptureBuffer::Shm(format) => {
+            draw_shm(renderer, render, &frame.buffer, *format, &elements, clear, stale, frame.shape)
+        }
     };
     match drawn {
         Ok((target, fence)) => {
@@ -1297,7 +1323,10 @@ fn draw_frame(
                 frame: frame.frame,
                 session: frame.session,
                 node: pass.node,
-                damage: new.into_iter().map(as_buffer).collect(),
+                damage: match frame.shape {
+                    Some(shape) => new.into_iter().filter_map(|rect| shape.place(as_buffer(rect))).collect(),
+                    None => new.into_iter().map(as_buffer).collect(),
+                },
                 presented: pass.presented,
                 target,
                 _scene: pass.scene.clone(),
@@ -1312,6 +1341,10 @@ fn draw_frame(
             let reason = match failure {
                 Failure::Bind(err) => {
                     debug!(session = frame.session.0, "cannot render into the capture dma-buf: {err}");
+                    FailureReason::BufferConstraints
+                }
+                Failure::Shaped => {
+                    debug!(session = frame.session.0, "a dma-buf for a part of an output, or a turned one");
                     FailureReason::BufferConstraints
                 }
                 Failure::Render(err) => {
@@ -1357,9 +1390,10 @@ pub(super) fn finish_test_frame(capture: &mut CaptureState, renderer: &mut Vulka
         buffer,
         region,
         readback,
+        turn,
     } = &entry.target
     {
-        copy_into_shm(renderer, readback, buffer, *region).expect("the copy into the shm buffer");
+        copy_into_shm(renderer, readback, buffer, *region, *turn).expect("the copy into the shm buffer");
     }
     capture.frame_ready(entry.frame, &entry.damage, entry.presented);
 }
@@ -1390,7 +1424,9 @@ fn draw_dmabuf(
 }
 
 /// Renders into the session's staging texture and reads back the part of it `buffer` lacks
-/// (`stale`). Returns the target to keep and the fence to wait for.
+/// (`stale`); for a frame with a `shape`, all the frame shows, which fills its buffer. Returns
+/// the target to keep and the fence to wait for.
+#[allow(clippy::too_many_arguments)]
 fn draw_shm(
     renderer: &mut VulkanRenderer,
     render: &mut SessionRender,
@@ -1399,6 +1435,7 @@ fn draw_shm(
     elements: &[PaintElement<'_>],
     clear: Color32F,
     stale: Vec<Rectangle<i32, Physical>>,
+    shape: Option<Shape>,
 ) -> Result<(Target, Option<OwnedFd>), Failure> {
     let Some((fourcc, read_as)) = shm_fourccs(format) else {
         return Err(Failure::Render(VulkanError::UnsupportedShmFormat(format)));
@@ -1429,18 +1466,30 @@ fn draw_shm(
             .map_err(Failure::Render)?;
     }
     staging.current = true;
-    let region = stale
-        .into_iter()
-        .reduce(Rectangle::merge)
-        .map_or_else(|| Rectangle::from_size(texture_size), as_buffer);
+    // What is read back, where it goes in the buffer, and how it is turned on the way.
+    let (read, region, turn) = match shape {
+        Some(shape) => (
+            shape.crop,
+            Rectangle::from_size(shape.buffer_size()),
+            (shape.transform != Transform::Normal).then_some((shape.crop.size, shape.transform)),
+        ),
+        None => {
+            let region = stale
+                .into_iter()
+                .reduce(Rectangle::merge)
+                .map_or_else(|| Rectangle::from_size(texture_size), as_buffer);
+            (region, region, None)
+        }
+    };
     let PendingReadback { mapping, fence } = renderer
-        .copy_texture_async(&staging.texture, region, read_as)
+        .copy_texture_async(&staging.texture, read, read_as)
         .map_err(Failure::Render)?;
     render.staging = Some(staging);
     let target = Target::Shm {
         buffer: buffer.clone(),
         region,
         readback: mapping,
+        turn,
     };
     Ok((target, fence))
 }
@@ -1471,15 +1520,25 @@ pub(crate) fn fence_fd(sync: &SyncPoint) -> Option<OwnedFd> {
     fd
 }
 
-/// Copies `region` of the capture read back into `readback` into the shm `buffer`.
+/// Copies the capture read back into `readback` to `region` of the shm `buffer`, turned first
+/// when `turn` says how ([`Target::Shm`]).
 fn copy_into_shm(
     renderer: &mut VulkanRenderer,
     readback: &VulkanTextureMapping,
     buffer: &WlBuffer,
     region: Rectangle<i32, Buffer>,
+    turn: Option<(Size<i32, Buffer>, Transform)>,
 ) -> Result<(), String> {
     // The fence was readable (or there was none): this does not wait.
     let pixels = renderer.map_texture(readback).map_err(|err| err.to_string())?;
+    let turned;
+    let pixels = match turn {
+        Some((size, transform)) => {
+            turned = turn_pixels(pixels, size, transform).ok_or("the readback is smaller than the frame")?;
+            &turned[..]
+        }
+        None => pixels,
+    };
     let copied = with_buffer_contents_mut(buffer, |ptr, len, data| {
         // SAFETY: `with_buffer_contents_mut` maps the pool for the duration of the closure and
         // guarantees `ptr` points to `len` writable bytes; the slice does not outlive it.
@@ -1517,6 +1576,33 @@ fn copy_rows(pool: &mut [u8], data: &BufferData, region: Rectangle<i32, Buffer>,
         pool[start..start + row].copy_from_slice(source);
     }
     true
+}
+
+/// The tightly packed, top-down rows of `pixels` (4 bytes per pixel, `size` of them) turned by
+/// `transform`: each pixel goes where [`Transform::transform_rect_in`] puts it, so an upright
+/// picture of an output comes out as the monitor is wired. `None` when `pixels` is too short.
+fn turn_pixels(pixels: &[u8], size: Size<i32, Buffer>, transform: Transform) -> Option<Vec<u8>> {
+    let (w, h) = (usize::try_from(size.w).ok()?, usize::try_from(size.h).ok()?);
+    let pixels = pixels.get(..w * h * 4)?;
+    let turned_width = transform.transform_size(size).w as usize;
+    let mut turned = vec![0; pixels.len()];
+    for (y, row) in pixels.chunks_exact(w.max(1) * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let (to_x, to_y) = match transform {
+                Transform::Normal => (x, y),
+                Transform::_90 => (h - 1 - y, x),
+                Transform::_180 => (w - 1 - x, h - 1 - y),
+                Transform::_270 => (y, w - 1 - x),
+                Transform::Flipped => (w - 1 - x, y),
+                Transform::Flipped90 => (h - 1 - y, w - 1 - x),
+                Transform::Flipped180 => (x, h - 1 - y),
+                Transform::Flipped270 => (y, x),
+            };
+            let at = (to_y * turned_width + to_x) * 4;
+            turned[at..at + 4].copy_from_slice(pixel);
+        }
+    }
+    Some(turned)
 }
 
 /// A rectangle of an upright capture in buffer coordinates, as the trackers see it.
@@ -1576,6 +1662,38 @@ mod tests {
         // Nothing else was touched.
         let touched: usize = pool.iter().filter(|byte| **byte != 0).count();
         assert_eq!(touched, 16);
+    }
+
+    /// Turned pixels are where [`Transform::transform_rect_in`] puts them, for every transform.
+    #[test]
+    fn pixels_are_turned_as_the_transform_places_them() {
+        let size: Size<i32, Buffer> = (5, 3).into();
+        // Every pixel holds its own upright position.
+        let pixels: Vec<u8> = (0..3).flat_map(|y| (0..5).flat_map(move |x| [x, y, 7, 9])).collect();
+        let transforms = [
+            Transform::Normal,
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ];
+        for transform in transforms {
+            let turned = turn_pixels(&pixels, size, transform).expect("all the pixels are there");
+            assert_eq!(turned.len(), pixels.len());
+            let width = transform.transform_size(size).w;
+            for y in 0..3 {
+                for x in 0..5 {
+                    let to = transform.transform_rect_in(rect(x, y, 1, 1), &size).loc;
+                    let at = ((to.y * width + to.x) * 4) as usize;
+                    assert_eq!(turned[at..at + 4], [x as u8, y as u8, 7, 9], "{transform:?}: pixel ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(turn_pixels(&pixels[4..], size, Transform::_90), None, "a readback that is too short");
+        assert_eq!(turn_pixels(&[], (0, 0).into(), Transform::_90), Some(Vec::new()));
     }
 
     #[test]
