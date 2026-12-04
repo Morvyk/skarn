@@ -1120,6 +1120,28 @@ hdr = false
 
 
 # ---------------------------------------------------------------------------
+# [lid]: a laptop's lid.
+#
+# Skarn does not put the machine to sleep when the lid closes: logind does
+# (HandleLidSwitch in /etc/systemd/logind.conf; as shipped it suspends unless another
+# monitor is connected), and Skarn locks before the machine sleeps ([lock]
+# lock_on_sleep).
+# ---------------------------------------------------------------------------
+[lid]
+# While the lid is closed and another monitor is on, the laptop's own screen is switched
+# off, as enabled = false in [outputs] does it: its windows and workspaces move to the
+# other monitors and nothing opens behind the lid. It comes back when the lid opens, and
+# when the last other monitor is unplugged or switched off in the configuration. false:
+# the laptop's screen stays as it is, lid or no lid.
+disable_internal = true
+
+# An action when the lid closes and one when it opens: anything a key binding can run,
+# written as in [binds]. Unset: nothing.
+# on_close = "lock"
+# on_open = { spawn = "notify-send 'Lid opened'" }
+
+
+# ---------------------------------------------------------------------------
 # [idle]: what turns outputs that are off back on. Outputs go off with the
 # set-output-power action ({ set-output-power = "off" }, "on", "toggle"; skarn msg
 # set-output-power off) or an idle daemon's wlr-output-power request (wlopm,

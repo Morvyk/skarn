@@ -71,6 +71,7 @@ fn reference() -> BTreeMap<String, Value> {
     add::<crate::switcher::SwitcherConfig>(&mut out, "switcher");
     add::<crate::snap::SnapConfig>(&mut out, "snap");
     add::<crate::night_light::NightLightConfig>(&mut out, "night_light");
+    add::<crate::lid::LidConfig>(&mut out, "lid");
     add::<crate::screenshot::ScreenshotConfig>(&mut out, "screenshot");
     add::<crate::power::IdleConfig>(&mut out, "idle");
     add::<crate::lock::LockConfig>(&mut out, "lock");

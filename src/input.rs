@@ -67,7 +67,8 @@ use smithay::{
     backend::{
         input::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, InputTime, KeyState,
-            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState,
+            SwitchToggleEvent,
         },
         renderer::utils::with_renderer_surface_state,
     },
@@ -668,6 +669,10 @@ impl Skarn {
             InputEvent::TabletToolAxis { event } => self.on_tablet_axis::<B>(event),
             InputEvent::TabletToolTip { event } => self.on_tablet_tip::<B>(event),
             InputEvent::TabletToolButton { event } => self.on_tablet_button::<B>(event),
+            // The laptop lid ([`crate::lid`]); a tablet-mode switch is nobody's yet.
+            InputEvent::SwitchToggle { event } if event.switch() == Some(Switch::Lid) => {
+                self.lid_switch(event.state() == SwitchState::On);
+            }
             _ => {}
         }
         // What the dialogs' grabs left to do, now that the seat is free.

@@ -350,7 +350,8 @@ impl Skarn {
     /// mode, position, scale, transform and HDR mode are applied.
     pub(crate) fn connector_connected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
         let output_name = output_name(&connector);
-        let config = self.output_config(&output_name);
+        // With the closed lid's say ([`crate::lid`]).
+        let config = self.output_config_live(&output_name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };

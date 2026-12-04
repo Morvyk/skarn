@@ -4195,6 +4195,39 @@ source = "src/workspace/config.rs"
 default = "false"
 
 [[field]]
+path = ["lid", "disable_internal"]
+kind = "bool"
+page = "General"
+label = "Laptop screen off while the lid is closed"
+help = "While the lid is closed and another monitor is on, the laptop's own screen is switched off: its windows and workspaces move to the other monitors and nothing opens behind the lid. It comes back when the lid opens, and when the last other monitor goes. Off: the laptop's screen stays as it is."
+sample = "true"
+source = "src/lid.rs"
+default = "true"
+section = "Laptop lid"
+
+[[field]]
+path = ["lid", "on_close"]
+kind = "union"
+page = "General"
+label = "When the lid closes"
+help = "An action run when the lid closes: anything a key binding can run, written as in [binds] (\"lock\", { spawn = \"...\" }). Unset: nothing. Putting the machine to sleep is logind's doing (HandleLidSwitch in logind.conf); Skarn locks before it sleeps ([lock] lock_on_sleep)."
+sample = "\"lock\""
+source = "src/lid.rs"
+section = "Laptop lid"
+advanced = true
+
+[[field]]
+path = ["lid", "on_open"]
+kind = "union"
+page = "General"
+label = "When the lid opens"
+help = "An action run when the lid opens: anything a key binding can run, written as in [binds]. Unset: nothing."
+sample = "{ spawn = \"notify-send 'Lid opened'\" }"
+source = "src/lid.rs"
+section = "Laptop lid"
+advanced = true
+
+[[field]]
 path = ["snap", "enabled"]
 kind = "bool"
 page = "General"

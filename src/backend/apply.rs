@@ -536,6 +536,9 @@ impl Skarn {
             let names: Vec<_> = headless.connectors.iter().map(|spec| spec.name.clone()).collect();
             for name in names { if let Err(err) = self.apply_headless_output_config(&name) { warn!(output = name, "config: {err}"); } }
         }
+        // Each output above was decided as the others stood then: now that all are, once more
+        // for the laptop's own screen (`[lid] disable_internal`, or another monitor's `enabled`).
+        self.lid_refresh();
         self.outputs_reconfigured();
         self.refresh_covering_all();
     }
@@ -725,7 +728,8 @@ impl Skarn {
         crtc: crtc::Handle,
     ) -> Result<(), String> {
         let name = output_name(connector);
-        let config = self.output_config(&name);
+        // With the closed lid's say ([`crate::lid`]).
+        let config = self.output_config_live(&name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return Ok(());
         };

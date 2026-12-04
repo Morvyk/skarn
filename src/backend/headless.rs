@@ -697,7 +697,7 @@ impl Skarn {
         if exists {
             return Err(HeadlessOutputError::Exists(name));
         }
-        let config = self.output_config(&name);
+        let config = self.output_config_live(&name);
         if !config.enabled {
             info!(output = name, "headless output disabled by the configuration");
             return Ok(None);
@@ -820,7 +820,7 @@ impl Skarn {
         let headless = self.backend.headless.as_ref().ok_or("not headless")?;
         let node = headless.render_node;
         let spec = headless.connectors.iter().find(|spec| spec.name == name).cloned().ok_or("no such headless connector")?;
-        let config = self.output_config(name);
+        let config = self.output_config_live(name);
         let output = self.backend.devices.get(&node).and_then(|device| device.surfaces.iter().find(|(_, surface)| surface.output.name() == name).map(|(crtc, surface)| (*crtc, surface.output.clone())));
         if !config.enabled {
             if output.is_some() { self.disable_headless_output(name).map_err(|e| format!("{e:?}"))?; }

@@ -481,6 +481,8 @@ pub struct Skarn {
     pub gamma: crate::gamma::GammaState,
     /// The night light as it runs (see [`crate::night_light`]).
     pub night_light: crate::night_light::NightLight,
+    /// The laptop lid (see [`crate::lid`]).
+    pub lid: crate::lid::Lid,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -745,6 +747,7 @@ impl Skarn {
             bind_repeat: Default::default(),
             idle,
             night_light: crate::night_light::NightLight::default(),
+            lid: crate::lid::Lid::default(),
         })
     }
 

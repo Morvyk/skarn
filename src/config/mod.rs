@@ -96,6 +96,9 @@ pub struct Config {
     /// The night light (see [`crate::night_light`]).
     #[serde(deserialize_with = "crate::night_light::checked")]
     pub night_light: crate::night_light::NightLightConfig,
+    /// The laptop lid (see [`crate::lid`]).
+    #[serde(deserialize_with = "crate::lid::checked")]
+    pub lid: crate::lid::LidConfig,
 }
 
 impl Config {

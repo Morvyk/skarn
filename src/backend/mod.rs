@@ -41,7 +41,7 @@ use std::{
     collections::HashMap,
     error::Error,
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicI32, Ordering},
 };
 
@@ -575,9 +575,14 @@ fn init_udev(
                     state.reapply_output_color(node);
                     state.gamma_reapply(node);
                 }
+                // The lid may have moved while the session did not have the switch.
+                state.lid_sync(crate::lid::read_acpi(Path::new(crate::lid::ACPI_LIDS)));
             }
         })
         .map_err(|err| err.error)?;
+
+    // A session started behind a closed lid (a docked laptop): no event tells of it.
+    state.lid_sync(crate::lid::read_acpi(Path::new(crate::lid::ACPI_LIDS)));
 
     // GPUs: the primary one first (it is the only one used right now).
     let primary_node = state.backend.primary_node;
