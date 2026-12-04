@@ -57,6 +57,8 @@ mod shortcuts_inhibit;
 mod state;
 mod switcher;
 mod synthetic;
+mod tablet;
+mod touch;
 mod toplevel_management;
 mod ui;
 mod window;

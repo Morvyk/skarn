@@ -20,10 +20,15 @@
 //!
 //! `scroll_factor` is the one setting libinput has no part in: Skarn multiplies what the device
 //! scrolls by it ([`scaled_scroll`]).
+//!
+//! Touchscreens and drawing tablets move no pointer of their own: they say where on themselves
+//! a finger or a pen is. `[input.touchscreen]` and `[input.tablet]` say which output that is
+//! ([`mapped_output`]) and the little libinput has for them ([`absolute_settings`]); a device's
+//! own table says it for that device.
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use smithay::reexports::input::{
-    ClickMethod as LibinputClick, Device as InputDevice, DeviceConfigResult, DragLockState,
+    ClickMethod as LibinputClick, Device as InputDevice, DeviceCapability, DeviceConfigResult, DragLockState,
     ScrollMethod as LibinputScroll, SendEventsMode, TapButtonMap as LibinputTapMap,
 };
 use tracing::{debug, warn};
@@ -222,8 +227,8 @@ impl Default for TouchpadConfig {
 
 /// `[input.devices."<name>"]`: one device's own settings. Every key is optional; one left out
 /// is what `[input]` or `[input.touchpad]` says. The touchpad keys do nothing on a device that
-/// is not one.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+/// is not one, and `output` only on a touchscreen or a tablet.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
     pub events: Option<DeviceEvents>,
@@ -242,6 +247,122 @@ pub struct DeviceConfig {
     pub tap_button_map: Option<TapButtonMap>,
     pub disable_while_typing: Option<bool>,
     pub click_method: Option<ClickMethod>,
+    /// The output a touchscreen or a tablet is laid over ([`mapped_output`]).
+    pub output: Option<String>,
+}
+
+/// `[input.touchscreen]`: every touchscreen's settings.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TouchscreenConfig {
+    /// Whether touchscreens are listened to.
+    pub enabled: bool,
+    /// The output touches land on; unset: the built-in panel, else the first output.
+    pub output: Option<String>,
+}
+
+impl Default for TouchscreenConfig {
+    fn default() -> Self {
+        TouchscreenConfig {
+            enabled: true,
+            output: None,
+        }
+    }
+}
+
+/// `[input.tablet]`: every drawing tablet's settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TabletConfig {
+    /// The output the tablet's surface is laid over; unset: the first output.
+    pub output: Option<String>,
+    /// The tablet turned half round, its buttons on the other side.
+    pub left_handed: bool,
+}
+
+/// A device that says where on itself something is, and so is laid over an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbsoluteKind {
+    Touchscreen,
+    Tablet,
+}
+
+/// What libinput is told about a touchscreen or a tablet: whether it is listened to, and for a
+/// tablet which way round it lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbsoluteSettings {
+    pub events: DeviceEvents,
+    pub left_handed: bool,
+}
+
+/// The settings of the touchscreen or tablet called `name`: its kind's table, then its own.
+pub fn absolute_settings(input: &InputConfig, name: &str, kind: AbsoluteKind) -> AbsoluteSettings {
+    let (events, left_handed) = match kind {
+        AbsoluteKind::Touchscreen if input.touchscreen.enabled => (DeviceEvents::Enabled, false),
+        AbsoluteKind::Touchscreen => (DeviceEvents::Disabled, false),
+        AbsoluteKind::Tablet => (DeviceEvents::Enabled, input.tablet.left_handed),
+    };
+    let own = input.devices.get(name);
+    AbsoluteSettings {
+        events: own.and_then(|own| own.events).unwrap_or(events),
+        left_handed: own.and_then(|own| own.left_handed).unwrap_or(left_handed),
+    }
+}
+
+/// Whether `device` is a drawing tablet or a touchscreen, and which.
+pub fn absolute_kind(device: &InputDevice) -> Option<AbsoluteKind> {
+    if device.has_capability(DeviceCapability::TabletTool) {
+        Some(AbsoluteKind::Tablet)
+    } else if device.has_capability(DeviceCapability::Touch) {
+        Some(AbsoluteKind::Touchscreen)
+    } else {
+        None
+    }
+}
+
+/// Hands `settings` to a touchscreen or a tablet.
+pub fn apply_absolute_settings(device: &mut InputDevice, settings: AbsoluteSettings) {
+    let name = device.name().into_owned();
+    // A touchscreen has no "while a mouse is plugged in".
+    let mode = match settings.events.libinput() {
+        mode if device.config_send_events_modes().contains(mode) => mode,
+        _ => SendEventsMode::ENABLED,
+    };
+    if let Err(err) = device.config_send_events_set_mode(mode) {
+        warn!(device = %name, "cannot set whether the device is listened to: {err:?}");
+    }
+    if device.config_left_handed_is_available() {
+        if let Err(err) = device.config_left_handed_set(settings.left_handed) {
+            warn!(device = %name, "cannot turn the tablet round: {err:?}");
+        }
+    }
+}
+
+/// Which of `outputs` (their connector names, the first one first) the touchscreen or tablet
+/// called `name` is laid over: the one its own table names, else the one its kind's table
+/// names, else for a touchscreen the built-in panel it is most likely glued to, else the first.
+/// A name that is no output's (unplugged, mistyped) is passed over. `None` without outputs.
+pub fn mapped_output<'a>(input: &InputConfig, name: &str, kind: AbsoluteKind, outputs: &[&'a str]) -> Option<&'a str> {
+    let present = |wanted: Option<&String>| {
+        wanted.and_then(|wanted| outputs.iter().copied().find(|output| *output == wanted.as_str()))
+    };
+    let of_kind = match kind {
+        AbsoluteKind::Touchscreen => input.touchscreen.output.as_ref(),
+        AbsoluteKind::Tablet => input.tablet.output.as_ref(),
+    };
+    present(input.devices.get(name).and_then(|own| own.output.as_ref()))
+        .or_else(|| present(of_kind))
+        .or_else(|| {
+            (kind == AbsoluteKind::Touchscreen)
+                .then(|| outputs.iter().copied().find(|output| is_built_in(output)))
+                .flatten()
+        })
+        .or_else(|| outputs.first().copied())
+}
+
+/// Whether the connector called `output` is a laptop's or a tablet's own panel.
+pub fn is_built_in(output: &str) -> bool {
+    ["eDP-", "LVDS-", "DSI-"].iter().any(|prefix| output.starts_with(prefix))
 }
 
 /// What a touchpad is told on top of what every pointing device is.
@@ -482,6 +603,72 @@ mod tests {
 
     fn input(toml: &str) -> InputConfig {
         crate::config::parse(toml).unwrap().input
+    }
+
+    #[test]
+    fn a_touchscreen_or_tablet_is_laid_over_the_output_its_tables_name() {
+        use AbsoluteKind::{Tablet, Touchscreen};
+        let outputs = ["DP-1", "eDP-1", "HDMI-A-1"];
+        // Nothing said: a touchscreen is the built-in panel's, a tablet the first output's.
+        let config = InputConfig::default();
+        assert_eq!(mapped_output(&config, "Screen", Touchscreen, &outputs), Some("eDP-1"));
+        assert_eq!(mapped_output(&config, "Pen", Tablet, &outputs), Some("DP-1"));
+        // A desktop's touch monitor: no built-in panel, the first.
+        assert_eq!(mapped_output(&config, "Screen", Touchscreen, &["DP-1", "DP-2"]), Some("DP-1"));
+        assert_eq!(mapped_output(&config, "Screen", Touchscreen, &[]), None);
+
+        // The kind's table, and over it the device's own.
+        let config = input(
+            r#"
+            [input.touchscreen]
+            output = "HDMI-A-1"
+            [input.tablet]
+            output = "eDP-1"
+            [input.devices."Second Pen"]
+            output = "HDMI-A-1"
+            "#,
+        );
+        assert_eq!(mapped_output(&config, "Screen", Touchscreen, &outputs), Some("HDMI-A-1"));
+        assert_eq!(mapped_output(&config, "Pen", Tablet, &outputs), Some("eDP-1"));
+        assert_eq!(mapped_output(&config, "Second Pen", Tablet, &outputs), Some("HDMI-A-1"));
+        // An output that is not there (unplugged) is passed over, down to the default.
+        assert_eq!(mapped_output(&config, "Second Pen", Tablet, &["DP-1", "eDP-1"]), Some("eDP-1"));
+        assert_eq!(mapped_output(&config, "Second Pen", Tablet, &["DP-1", "DP-2"]), Some("DP-1"));
+        assert_eq!(mapped_output(&config, "Screen", Touchscreen, &["DP-1", "eDP-1"]), Some("eDP-1"));
+
+        assert!(is_built_in("eDP-1") && is_built_in("LVDS-1") && is_built_in("DSI-1"));
+        assert!(!is_built_in("DP-1") && !is_built_in("HDMI-A-1"));
+    }
+
+    #[test]
+    fn what_libinput_is_told_about_touchscreens_and_tablets() {
+        use AbsoluteKind::{Tablet, Touchscreen};
+        let config = InputConfig::default();
+        let on = AbsoluteSettings {
+            events: DeviceEvents::Enabled,
+            left_handed: false,
+        };
+        assert_eq!(absolute_settings(&config, "Screen", Touchscreen), on);
+        assert_eq!(absolute_settings(&config, "Pen", Tablet), on);
+
+        let config = input(
+            r#"
+            [input.touchscreen]
+            enabled = false
+            [input.tablet]
+            left_handed = true
+            [input.devices."Kiosk Screen"]
+            events = "enabled"
+            [input.devices."Right Pen"]
+            left_handed = false
+            "#,
+        );
+        assert_eq!(absolute_settings(&config, "Screen", Touchscreen).events, DeviceEvents::Disabled);
+        assert_eq!(absolute_settings(&config, "Kiosk Screen", Touchscreen).events, DeviceEvents::Enabled);
+        assert!(absolute_settings(&config, "Pen", Tablet).left_handed);
+        assert!(!absolute_settings(&config, "Right Pen", Tablet).left_handed);
+        // A touchscreen is not turned round by the tablets' setting.
+        assert!(!absolute_settings(&config, "Screen", Touchscreen).left_handed);
     }
 
     #[test]

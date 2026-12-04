@@ -36,6 +36,7 @@ const GLOBALS: &[&str] = &[
     "zwp_pointer_gestures_v1",
     "zwp_text_input_manager_v3",
     "zwp_input_method_manager_v2",
+    "zwp_tablet_manager_v2",
     "zwp_pointer_constraints_v1",
     "zwp_primary_selection_device_manager_v1",
     "ext_data_control_manager_v1",

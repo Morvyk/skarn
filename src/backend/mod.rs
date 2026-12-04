@@ -139,6 +139,8 @@ pub struct Backend {
     pub keyboards: Vec<smithay::reexports::input::Device>,
     /// Pointing devices, so `[input]` can be re-applied when the config is reloaded.
     pub pointers: Vec<smithay::reexports::input::Device>,
+    /// Touchscreens and drawing tablets, for the same.
+    pub absolutes: Vec<smithay::reexports::input::Device>,
     /// Environment switches.
     pub options: Options,
     /// The headless backend's own state; `None` on KMS.
@@ -299,6 +301,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
         pointers: Vec::new(),
+        absolutes: Vec::new(),
         options,
         headless: None,
         output_overrides: Default::default(),
@@ -481,6 +484,18 @@ fn init_udev(
                         }
                         state.backend.pointers.push(device.clone());
                     }
+                    // A touchscreen or a drawing tablet ([`crate::touch`], [`crate::tablet`]).
+                    if let Some(kind) = crate::config::devices::absolute_kind(device) {
+                        let settings = crate::config::devices::absolute_settings(&state.config.input, &device.name(), kind);
+                        crate::config::devices::apply_absolute_settings(device, settings);
+                        state.backend.absolutes.push(device.clone());
+                        match kind {
+                            crate::config::devices::AbsoluteKind::Touchscreen => state.touch_set_present(true),
+                            crate::config::devices::AbsoluteKind::Tablet => {
+                                state.tablet_added(&smithay::input::tablet::TabletDescriptor::from(&*device));
+                            }
+                        }
+                    }
                     state.ipc.touch(skarn_ipc::Topic::Input);
                 }
                 InputEvent::DeviceRemoved { device } => {
@@ -489,6 +504,23 @@ fn init_udev(
                     info!(name = %device.name(), "input device removed");
                     state.backend.keyboards.retain(|keyboard| keyboard != device);
                     state.backend.pointers.retain(|pointer| pointer != device);
+                    if let Some(kind) = crate::config::devices::absolute_kind(device) {
+                        use crate::config::devices::{absolute_kind, AbsoluteKind};
+                        state.backend.absolutes.retain(|absolute| absolute != device);
+                        match kind {
+                            AbsoluteKind::Touchscreen => {
+                                let left = state
+                                    .backend
+                                    .absolutes
+                                    .iter()
+                                    .any(|other| absolute_kind(other) == Some(AbsoluteKind::Touchscreen));
+                                state.touch_set_present(left);
+                            }
+                            AbsoluteKind::Tablet => {
+                                state.tablet_removed(&smithay::input::tablet::TabletDescriptor::from(&*device));
+                            }
+                        }
+                    }
                     state.ipc.touch(skarn_ipc::Topic::Input);
                 }
                 _ => {}

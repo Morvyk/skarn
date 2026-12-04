@@ -269,6 +269,11 @@ impl ShellHost {
             .collect()
     }
 
+    /// Whether a press anywhere outside them closes some popup: a menu is open.
+    pub(crate) fn closes_on_outside_press(&self) -> bool {
+        !self.chains_outside(None).is_empty()
+    }
+
     /// Whether a drag is running.
     pub fn dragging(&self) -> bool {
         self.input.drag.is_some()
@@ -784,6 +789,10 @@ impl Skarn {
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         if self.panel.host.dragging() {
+            return None;
+        }
+        // Nor while a pen is the client's as a tablet tool ([`crate::tablet`]).
+        if self.tablet.over_client() {
             return None;
         }
         self.surface_under(location)

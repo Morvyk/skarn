@@ -56,8 +56,15 @@ use wayland_client::{
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
+        wl_touch::{self, WlTouch},
     },
     Connection, EventQueue, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::tablet::zv2::client::{
+    zwp_tablet_manager_v2::ZwpTabletManagerV2,
+    zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+    zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+    zwp_tablet_v2::ZwpTabletV2,
 };
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
@@ -167,6 +174,7 @@ impl Harness {
             cursor: Cursor::fallback(),
             keyboards: Vec::new(),
             pointers: Vec::new(),
+            absolutes: Vec::new(),
             options: Options::default(),
             headless: None,
             output_overrides: Default::default(),
@@ -454,6 +462,91 @@ impl wayland_client::Dispatch<XdgSurface, ()> for Seen {
 
 delegate_noop!(Seen: WlCompositor);
 delegate_noop!(Seen: ZwpTextInputManagerV3);
+delegate_noop!(Seen: ZwpTabletManagerV2);
+delegate_noop!(Seen: ignore ZwpTabletV2);
+
+/// The fingers (`wl_touch`), as an application sees them: `touch.down <finger> <x> <y>` in its
+/// surface's coordinates, and so on. The serial of a finger's going down is kept as a click's is.
+impl wayland_client::Dispatch<WlTouch, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _touch: &WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            wl_touch::Event::Down { serial, id, x, y, .. } => {
+                seen.serial = serial;
+                format!("touch.down {id} {x} {y}")
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => format!("touch.motion {id} {x} {y}"),
+            wl_touch::Event::Up { id, .. } => format!("touch.up {id}"),
+            wl_touch::Event::Frame => "touch.frame".to_owned(),
+            wl_touch::Event::Cancel => "touch.cancel".to_owned(),
+            _ => return,
+        };
+        seen.events.push(event);
+    }
+}
+
+/// The tablets of the seat: a tablet or a tool that appears is written down (`tablet.added`,
+/// `tool.added`).
+impl wayland_client::Dispatch<ZwpTabletSeatV2, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _seat: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { .. } => seen.events.push("tablet.added".into()),
+            zwp_tablet_seat_v2::Event::ToolAdded { .. } => seen.events.push("tool.added".into()),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(Seen, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+    ]);
+}
+
+/// A tablet tool's events, as an application that takes tablets sees them (`tool.…`).
+impl wayland_client::Dispatch<ZwpTabletToolV2, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _tool: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            zwp_tablet_tool_v2::Event::ProximityIn { surface, .. } => {
+                format!("tool.proximity_in {}", surface.id().protocol_id())
+            }
+            zwp_tablet_tool_v2::Event::ProximityOut => "tool.proximity_out".to_owned(),
+            zwp_tablet_tool_v2::Event::Down { .. } => "tool.down".to_owned(),
+            zwp_tablet_tool_v2::Event::Up => "tool.up".to_owned(),
+            zwp_tablet_tool_v2::Event::Motion { x, y } => format!("tool.motion {x} {y}"),
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => format!("tool.pressure {pressure}"),
+            zwp_tablet_tool_v2::Event::Button { button, state, .. } => {
+                let state = match state {
+                    WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed) => "pressed",
+                    _ => "released",
+                };
+                format!("tool.button {button} {state}")
+            }
+            zwp_tablet_tool_v2::Event::Frame { .. } => "tool.frame".to_owned(),
+            _ => return,
+        };
+        seen.events.push(event);
+    }
+}
 
 /// A text field's events (`zwp_text_input_v3`), as an application with an input method sees
 /// them.
@@ -534,6 +627,13 @@ impl Toplevel {
     /// Sets the application id; takes effect at the next [`App::sync`].
     pub(crate) fn set_app_id(&self, app_id: &str) {
         self._toplevel.set_app_id(app_id.into());
+    }
+
+    /// Asks to be moved (`xdg_toplevel.move`) as a client does from its header bar, with the
+    /// serial of the last press it got (a button's or a finger's); takes effect at the next
+    /// [`App::sync`].
+    pub(crate) fn start_move(&self, app: &App) {
+        self._toplevel._move(&app.globals().seat, app.seen.serial);
     }
 }
 
@@ -625,6 +725,31 @@ impl App {
         let text_input = manager.get_text_input(&self.globals().seat, &self.qh, ());
         self.sync(harness);
         text_input
+    }
+
+    /// The client takes the seat's fingers (`wl_touch`), for the tests of the touchscreens: the
+    /// seat must have them ([`Skarn::touch_set_present`]). Their events are written down with
+    /// the others (`touch.…`).
+    pub(crate) fn touch(&mut self, harness: &mut Harness) -> WlTouch {
+        let touch = self.globals().seat.get_touch(&self.qh, ());
+        self.sync(harness);
+        touch
+    }
+
+    /// The client takes tablets (`zwp_tablet_manager_v2`), for the tests of the drawing
+    /// tablets; what their tools do is written down with the other events (`tool.…`).
+    pub(crate) fn tablets(&mut self, harness: &mut Harness) -> ZwpTabletSeatV2 {
+        let name = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, interface, _)| interface == "zwp_tablet_manager_v2")
+            .expect("zwp_tablet_manager_v2 is listed")
+            .0;
+        let manager: ZwpTabletManagerV2 = self.registry.bind(name, 1, &self.qh, ());
+        let seat = manager.get_tablet_seat(&self.globals().seat, &self.qh, ());
+        self.sync(harness);
+        seat
     }
 
     /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.

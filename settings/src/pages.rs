@@ -951,7 +951,7 @@ mod tests {
         app.pages.device_name = " ELAN0676:00 04F3:3195 Touchpad ".into();
         click(&mut app, "Add a device");
         let targets = device_targets(&app);
-        assert_eq!(targets.len(), 14);
+        assert_eq!(targets.len(), 15);
         assert!(targets.iter().all(|t| t.path[2] == "ELAN0676:00 04F3:3195 Touchpad"));
         let natural = targets
             .into_iter()

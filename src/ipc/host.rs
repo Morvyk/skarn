@@ -786,7 +786,7 @@ impl Skarn {
     pub(crate) fn ipc_input_devices(&self) -> Vec<InputDevice> {
         use smithay::reexports::input::DeviceCapability;
         let mut devices: Vec<InputDevice> = Vec::new();
-        for device in self.backend.keyboards.iter().chain(&self.backend.pointers) {
+        for device in self.backend.keyboards.iter().chain(&self.backend.pointers).chain(&self.backend.absolutes) {
             let sysname = device.sysname().to_owned();
             if devices.iter().any(|seen| seen.sysname == sysname) {
                 continue;

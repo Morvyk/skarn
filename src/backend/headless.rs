@@ -415,6 +415,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
         pointers: Vec::new(),
+        absolutes: Vec::new(),
         options: options_env,
         headless: Some(HeadlessState {
             connectors: Vec::new(),

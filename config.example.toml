@@ -347,12 +347,41 @@ events = "enabled"
 swipe_distance = 120.0
 
 # ---------------------------------------------------------------------------
-# [input.devices."<name>"]: one device's own settings, over [input] (a mouse) or
-# [input.touchpad] (a touchpad). The name is libinput's, letter for letter, as
-# `skarn msg input-devices` prints it. Every key is optional: events, accel_profile,
-# accel_speed, natural_scroll, left_handed, middle_emulation, scroll_method and
-# scroll_factor, and for a touchpad tap, tap_drag, drag_lock, tap_button_map,
-# disable_while_typing and click_method, each as in the tables above.
+# [input.touchscreen]: touchscreens. A finger on an application is the application's
+# (wl_touch, and every finger that joins it, so two can pinch); a finger on the panel,
+# a title bar, a border or the bare desktop is the pointer with its left button held,
+# so windows are dragged and menus picked from by hand. No cursor is drawn after a
+# finger pointed, until a mouse moves. Applied on reload.
+# ---------------------------------------------------------------------------
+[input.touchscreen]
+# false: touchscreens are not listened to.
+enabled = true
+# The output the touches land on, by its connector name. Unset: the built-in panel
+# (eDP, LVDS, DSI) if there is one, else the first output. The touches turn with the
+# output when it is rotated.
+# output = "eDP-1"
+
+# ---------------------------------------------------------------------------
+# [input.tablet]: drawing tablets. The pointer goes where the pen is. An application
+# that takes tablets (GTK, Qt, Krita, X11 applications) gets the pen as a pen, with
+# pressure, tilt and its buttons; everywhere else the pen is the pointer: its tip the
+# left button, its lower button the right, its upper the middle. Applied on reload.
+# ---------------------------------------------------------------------------
+[input.tablet]
+# The output the tablet's surface is laid over, corner to corner, by its connector
+# name. Unset: the first output.
+# output = "DP-1"
+# The tablet turned half round, its buttons on the other side, for the left hand.
+left_handed = false
+
+# ---------------------------------------------------------------------------
+# [input.devices."<name>"]: one device's own settings, over [input] (a mouse),
+# [input.touchpad] (a touchpad), [input.touchscreen] or [input.tablet]. The name is
+# libinput's, letter for letter, as `skarn msg input-devices` prints it. Every key is
+# optional: events, accel_profile, accel_speed, natural_scroll, left_handed,
+# middle_emulation, scroll_method and scroll_factor, for a touchpad tap, tap_drag,
+# drag_lock, tap_button_map, disable_while_typing and click_method, each as in the
+# tables above, and for a touchscreen or a tablet output (and events, left_handed).
 # ---------------------------------------------------------------------------
 # [input.devices."Logitech G309"]
 # accel_speed = -0.3
@@ -361,6 +390,9 @@ swipe_distance = 120.0
 # [input.devices."ELAN0676:00 04F3:3195 Touchpad"]
 # natural_scroll = true
 # events = "disabled-on-external-mouse"
+#
+# [input.devices."Wacom Intuos Pro M Pen"]
+# output = "DP-2"
 
 
 # ---------------------------------------------------------------------------

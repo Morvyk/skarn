@@ -500,6 +500,48 @@ section = "Touchpad"
 advanced = true
 
 [[field]]
+path = ["input", "touchscreen", "enabled"]
+kind = "bool"
+page = "Input"
+label = "Touchscreen"
+help = "Whether touchscreens are listened to. A finger on an application is the application's; a finger on the panel, a title bar or the desktop is the pointer with its left button held."
+sample = "true"
+source = "src/config/devices.rs"
+default = "true"
+section = "Touchscreen"
+
+[[field]]
+path = ["input", "touchscreen", "output"]
+kind = "string"
+page = "Input"
+label = "Touchscreen's output"
+help = "The output the touches land on, by its connector name. Unset: the built-in panel (eDP, LVDS, DSI) if there is one, else the first output. The touches turn with the output when it is rotated."
+sample = "\"eDP-1\""
+source = "src/config/devices.rs"
+section = "Touchscreen"
+
+[[field]]
+path = ["input", "tablet", "output"]
+kind = "string"
+page = "Input"
+label = "Tablet's output"
+help = "The output a drawing tablet's surface is laid over, corner to corner, by its connector name. Unset: the first output."
+sample = "\"DP-1\""
+source = "src/config/devices.rs"
+section = "Drawing tablet"
+
+[[field]]
+path = ["input", "tablet", "left_handed"]
+kind = "bool"
+page = "Input"
+label = "Left-handed tablet"
+help = "The tablet turned half round, its buttons on the other side, for the left hand."
+sample = "false"
+source = "src/config/devices.rs"
+default = "false"
+section = "Drawing tablet"
+
+[[field]]
 path = ["input", "devices", "{device}", "events"]
 kind = "enum"
 page = "Input"
@@ -646,6 +688,16 @@ help = "What a press means (touchpads). For this device alone, in place of what 
 sample = "\"clickfinger\""
 source = "src/config/devices.rs"
 choices = ["button-areas", "clickfinger"]
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "output"]
+kind = "string"
+page = "Input"
+label = "Output"
+help = "The output this touchscreen or tablet is laid over, by its connector name. For this device alone, in place of what [input.touchscreen] or [input.tablet] says. Reset removes the override."
+sample = "\"DP-2\""
+source = "src/config/devices.rs"
 section = "One device"
 
 [[field]]

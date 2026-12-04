@@ -381,6 +381,10 @@ pub struct Skarn {
     pub on_top_any: bool,
     /// The seat's input method ([`crate::ime`]).
     pub ime: crate::ime::ImeState,
+    /// The fingers on touchscreens ([`crate::touch`]).
+    pub touch: crate::touch::TouchState,
+    /// Drawing tablets and their tools ([`crate::tablet`]).
+    pub tablet: crate::tablet::TabletState,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -580,6 +584,8 @@ impl Skarn {
         // Swipes, pinches and holds of a touchpad for the client under the pointer ([`crate::gestures`]).
         smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
+        // Drawing tablets' tools for the clients that take them ([`crate::tablet`]).
+        let tablet = crate::tablet::TabletState::new(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
 
         // Repeat settings come from the config (defaults until it is loaded and applied through
@@ -685,6 +691,8 @@ impl Skarn {
             gestures: Default::default(),
             on_top_any: false,
             ime: Default::default(),
+            touch: Default::default(),
+            tablet,
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
@@ -770,6 +778,8 @@ impl Skarn {
             .or(self.shell_cursor)
             .or(self.decoration_cursor)
         {
+            // A finger points without one ([`crate::touch`]).
+            _ if self.touch.hides_cursor => CursorImageStatus::Hidden,
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor.clone(),
         };
@@ -972,7 +982,7 @@ impl Skarn {
     pub fn warp_pointer(&mut self, location: Point<f64, Logical>) {
         let location = self.clamp_to_outputs(location);
         let pointer = self.pointer.clone();
-        let under = self.surface_under(location);
+        let under = self.pointer_focus_under(location);
         let over_surface = under.is_some();
         let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
         let motion = smithay::input::pointer::MotionEvent {
@@ -1597,6 +1607,21 @@ impl WaylandDndGrabHandler for Skarn {
                     source.cancel();
                     return;
                 };
+                // The icon is drawn at the pointer, which goes where the finger is and with it
+                // ([`Skarn::touch_motion`]); a finger has no hotspot.
+                if let Some(icon) = self.dnd_icon.as_mut() {
+                    icon.offset = Point::default();
+                }
+                let pointer = self.pointer.clone();
+                if !pointer.is_grabbed() {
+                    let motion = smithay::input::pointer::MotionEvent {
+                        location: start_data.location,
+                        serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                        time: smithay::backend::input::InputTime::from_millis(self.clock.now().as_millis()),
+                    };
+                    pointer.motion(self, None, &motion);
+                    pointer.frame(self);
+                }
                 touch.set_grab(self, DnDGrab::new_touch(&dh, start_data, source, seat), serial);
             }
         }
@@ -1649,11 +1674,7 @@ impl DndGrabHandler for Skarn {
 
 crate::dispatch::delegate_relative_pointer!(Skarn);
 crate::dispatch::delegate_pointer_gestures!(Skarn);
-// `wp_cursor_shape_v1` also serves tablet tools; Skarn has no tablet support, so the
-// tablet side of the handler is the default (ignored).
-impl smithay::input::tablet::TabletSeatHandler for Skarn {
-    type ToolFocus = WlSurface;
-}
+// (`wp_cursor_shape_v1` also serves tablet tools: [`crate::tablet`].)
 crate::dispatch::delegate_cursor_shape!(Skarn);
 
 impl PointerConstraintsHandler for Skarn {

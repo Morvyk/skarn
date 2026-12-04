@@ -154,6 +154,10 @@ pub struct InputConfig {
     pub scroll_factor: f64,
     /// `[input.touchpad]`: what touchpads get instead of the keys above.
     pub touchpad: devices::TouchpadConfig,
+    /// `[input.touchscreen]`: touchscreens ([`crate::touch`]).
+    pub touchscreen: devices::TouchscreenConfig,
+    /// `[input.tablet]`: drawing tablets ([`crate::tablet`]).
+    pub tablet: devices::TabletConfig,
     /// `[input.devices."<name>"]`: one device's own settings, by its libinput name.
     pub devices: BTreeMap<String, devices::DeviceConfig>,
     /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
@@ -182,6 +186,8 @@ impl Default for InputConfig {
             scroll_method: None,
             scroll_factor: 1.0,
             touchpad: devices::TouchpadConfig::default(),
+            touchscreen: devices::TouchscreenConfig::default(),
+            tablet: devices::TabletConfig::default(),
             devices: BTreeMap::new(),
             virtual_devices: true,
             input_method: true,
@@ -1805,6 +1811,12 @@ impl Skarn {
             touchpads += usize::from(settings.touchpad.is_some());
             if settings.scroll_factor != 1.0 {
                 self.scroll_factors.insert(device.name().into_owned(), settings.scroll_factor);
+            }
+        }
+        for device in self.backend.absolutes.iter_mut() {
+            if let Some(kind) = devices::absolute_kind(device) {
+                let settings = devices::absolute_settings(config, &device.name(), kind);
+                devices::apply_absolute_settings(device, settings);
             }
         }
         info!(

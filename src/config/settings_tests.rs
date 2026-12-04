@@ -55,6 +55,10 @@ fn reference() -> BTreeMap<String, Value> {
     add::<InputConfig>(&mut out, "input");
     out.remove("input.touchpad");
     add::<devices::TouchpadConfig>(&mut out, "input.touchpad");
+    out.remove("input.touchscreen");
+    add::<devices::TouchscreenConfig>(&mut out, "input.touchscreen");
+    out.remove("input.tablet");
+    add::<devices::TabletConfig>(&mut out, "input.tablet");
     out.remove("input.devices");
     add::<devices::DeviceConfig>(&mut out, "input.devices.{device}");
     add::<OutputConfig>(&mut out, "outputs.{output}");

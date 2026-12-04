@@ -291,6 +291,13 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         cfg.input.devices.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
     ));
     lines.push(format!(
+        "  touchscreen: enabled={} output={}; tablet: output={} left_handed={}",
+        cfg.input.touchscreen.enabled,
+        cfg.input.touchscreen.output.as_deref().unwrap_or("(the built-in panel)"),
+        cfg.input.tablet.output.as_deref().unwrap_or("(the first)"),
+        cfg.input.tablet.left_handed
+    ));
+    lines.push(format!(
         "  capture: clients={} indicator={} indicator_previews={}",
         cfg.capture.clients.as_str(),
         cfg.capture.indicator,

@@ -705,6 +705,8 @@ impl Skarn {
             }
             focus => focus,
         };
+        // The fingers that are down are no longer anyone's ([`crate::touch`]).
+        self.touch_cancel_all();
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis();
         let pointer = self.pointer.clone();

@@ -657,7 +657,17 @@ impl Skarn {
             InputEvent::GesturePinchEnd { event } => self.on_gesture_pinch_end::<B>(event),
             InputEvent::GestureHoldBegin { event } => self.on_gesture_hold_begin::<B>(event),
             InputEvent::GestureHoldEnd { event } => self.on_gesture_hold_end::<B>(event),
-            // Touch and tablets are not supported in this milestone.
+            // A touchscreen's fingers ([`crate::touch`]).
+            InputEvent::TouchDown { event } => self.on_touch_down::<B>(event),
+            InputEvent::TouchMotion { event } => self.on_touch_motion::<B>(event),
+            InputEvent::TouchUp { event } => self.on_touch_up::<B>(event),
+            InputEvent::TouchCancel { event } => self.on_touch_cancel::<B>(event),
+            InputEvent::TouchFrame { .. } => self.touch_frame(),
+            // A drawing tablet's tools ([`crate::tablet`]).
+            InputEvent::TabletToolProximity { event } => self.on_tablet_proximity::<B>(event),
+            InputEvent::TabletToolAxis { event } => self.on_tablet_axis::<B>(event),
+            InputEvent::TabletToolTip { event } => self.on_tablet_tip::<B>(event),
+            InputEvent::TabletToolButton { event } => self.on_tablet_button::<B>(event),
             _ => {}
         }
         // What the dialogs' grabs left to do, now that the seat is free.
@@ -989,6 +999,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;
         }
+        self.pointer_taken_back();
         self.panel_before_pointer(source);
         self.deliver_motion_relative(delta, delta_unaccel, time_usec);
         self.finish_seat_input();
@@ -1102,6 +1113,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return Ok(());
         }
+        self.pointer_taken_back();
         self.panel_before_pointer(source);
         let location = self.clamp_to_outputs(location);
         let moved = self.move_pointer_to(location, time_msec);
@@ -1118,6 +1130,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;
         }
+        self.pointer_taken_back();
         self.panel_before_pointer(source);
         let location = self.clamp_to_layout(location);
         if self.move_pointer_to(location, time_msec).is_err() {
@@ -1129,7 +1142,7 @@ impl Skarn {
     /// Moves the pointer to `location`, already clamped: the pointer focus follows, a client's
     /// constraint is activated when the pointer enters its region, the decorations' hover
     /// updates.
-    fn move_pointer_to(&mut self, location: Point<f64, Logical>, time: u32) -> Result<(), PointerLocked> {
+    pub(crate) fn move_pointer_to(&mut self, location: Point<f64, Logical>, time: u32) -> Result<(), PointerLocked> {
         crate::backend::pacing::count_pointer_motion();
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
@@ -1285,6 +1298,7 @@ impl Skarn {
     }
 
     fn on_pointer_button<B: InputBackend>(&mut self, event: B::PointerButtonEvent) {
+        self.pointer_taken_back();
         self.pointer_button(
             event.button_code(),
             event.state(),
@@ -1379,7 +1393,7 @@ impl Skarn {
 
     /// Focuses and raises the window under `location` (or clears the focus when clicking the
     /// background), unless a grab is active.
-    fn update_keyboard_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
+    pub(crate) fn update_keyboard_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -1519,7 +1533,7 @@ impl Skarn {
     /// Whether pointer input from `source` goes on to the seat, and for physical input the user
     /// activity it is ([`Skarn::on_user_activity`]). A synthetic press, motion or scroll is
     /// dropped while one of Skarn's dialogs is up (see the [module docs](self)).
-    fn pointer_input_allowed(&mut self, source: InputSource, kind: ActivityKind) -> bool {
+    pub(crate) fn pointer_input_allowed(&mut self, source: InputSource, kind: ActivityKind) -> bool {
         match source {
             InputSource::Physical => {
                 self.on_user_activity(kind);
@@ -1535,7 +1549,7 @@ impl Skarn {
 
     /// What every seat function ends with: what the dialogs' grabs left to do, now that the seat
     /// is free.
-    fn finish_seat_input(&mut self) {
+    pub(crate) fn finish_seat_input(&mut self) {
         if self.ui.has_commands() {
             self.ui_apply();
         }

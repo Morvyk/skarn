@@ -1965,7 +1965,10 @@ impl XdgShellHandler for Skarn {
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
             return;
         };
-        let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial) else {
+        // (A click's serial, or a finger's that then goes on as the pointer: [`crate::touch`].)
+        let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial)
+            .or_else(|| self.touch_grab_start(surface.wl_surface(), serial))
+        else {
             return;
         };
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
@@ -2008,7 +2011,9 @@ impl XdgShellHandler for Skarn {
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
             return;
         };
-        let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial) else {
+        let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial)
+            .or_else(|| self.touch_grab_start(surface.wl_surface(), serial))
+        else {
             return;
         };
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
