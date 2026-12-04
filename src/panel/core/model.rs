@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use skarn_panel_proto::{
     common::DomainSet,
     panel::{
-        App, AppId, AudioDefaults, AudioDevice, AudioNode, BtAdapter, BtAdapterId, BtDevice, BtDeviceId, BtPrompt,
-        BtStatus, ClipEntry, ClipId, DeviceId, Domain, Event, Favourites, ItemId, NetDevice, NetDeviceId, NetPrompt,
+        App, AppId, AudioDefaults, AudioDevice, AudioNode, Batteries, BtAdapter, BtAdapterId, BtDevice, BtDeviceId,
+        BtPrompt, BtStatus, ClipEntry, ClipId, DeviceId, Domain, Event, Favourites, ItemId, NetDevice, NetDeviceId, NetPrompt,
         NetRow, NetRowId, NetStatus, NodeId, NotifId, Notification, Object, ObjectRef, Player, PlayerId, PowerCaps,
         Prefs, PromptId, Stats, TrayItem, WallpaperFolder, WallpaperId, WallpaperItem, Weather,
     },
@@ -54,10 +54,11 @@ pub enum ObjectKey {
     BtAdapter(BtAdapterId),
     BtDevice(BtDeviceId),
     BtPrompt(PromptId),
+    Batteries,
 }
 
 /// How many kinds of object there are ([`ObjectKey::kind`]).
-const KINDS: usize = 23;
+const KINDS: usize = 24;
 
 impl ObjectKey {
     /// The key of `object`.
@@ -86,6 +87,7 @@ impl ObjectKey {
             Object::BtAdapter(adapter) => ObjectKey::BtAdapter(adapter.id),
             Object::BtDevice(device) => ObjectKey::BtDevice(device.id),
             Object::BtPrompt(prompt) => ObjectKey::BtPrompt(prompt.id),
+            Object::Batteries(_) => ObjectKey::Batteries,
         }
     }
 
@@ -135,6 +137,7 @@ impl ObjectKey {
             ObjectKey::BtAdapter(_) => 20,
             ObjectKey::BtDevice(_) => 21,
             ObjectKey::BtPrompt(_) => 22,
+            ObjectKey::Batteries => 23,
         }
     }
 }
@@ -214,7 +217,7 @@ pub struct Applied {
 /// `Done`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PanelModel {
-    domains: [Replica; 14],
+    domains: [Replica; Domain::ALL.len()],
     /// Objects per [`ObjectKey::kind`], for the bounds.
     counts: [usize; KINDS],
     staged: Vec<Staged>,
@@ -293,6 +296,8 @@ impl PanelModel {
     listed!(bt_adapters, bt_adapter, Bluetooth, BtAdapter, BtAdapterId, BtAdapter);
     listed!(bt_devices, bt_device, Bluetooth, BtDevice, BtDeviceId, BtDevice);
     listed!(bt_prompts, bt_prompt, Bluetooth, BtPrompt, PromptId, BtPrompt);
+    // Every device with a battery, for the control centre.
+    singleton!(batteries, Batteries, Batteries, Batteries);
 
     /// Stages `op` for the next `Done`.
     pub fn stage(&mut self, op: Staged) -> Result<(), ModelError> {

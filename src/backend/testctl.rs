@@ -1933,6 +1933,7 @@ fn service_name(service: Service) -> &'static str {
         Service::Polkit => "polkit-agent",
         Service::Network => "network-manager",
         Service::Bluetooth => "bluez",
+        Service::Batteries => "upower",
     }
 }
 
@@ -1994,6 +1995,7 @@ fn domain_name(domain: Domain) -> &'static str {
         Domain::Power => "power",
         Domain::Network => "network",
         Domain::Bluetooth => "bluetooth",
+        Domain::Batteries => "batteries",
     }
 }
 

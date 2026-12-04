@@ -1203,9 +1203,31 @@ pub fn power_caps() -> skarn_panel_proto::panel::PowerCaps {
     }
 }
 
+/// The fixture's batteries, in the helper's order: the machine's own being charged, a keyboard,
+/// a mouse that is low (`neutral`), a headset nearly empty (`negative`) and a controller that
+/// gives no name.
+pub fn batteries() -> skarn_panel_proto::panel::Batteries {
+    use skarn_panel_proto::panel::{Batteries, Battery, BatteryKind};
+    let battery = |name: &str, kind, percent, charging| Battery {
+        name: name.to_owned(),
+        kind,
+        percent,
+        charging,
+    };
+    Batteries {
+        devices: vec![
+            battery("", BatteryKind::System, 87, true),
+            battery("Keychron K2", BatteryKind::Keyboard, 90, false),
+            battery("Logitech G309", BatteryKind::Mouse, 18, false),
+            battery("WH-1000XM5", BatteryKind::Headset, 8, false),
+            battery("", BatteryKind::Controller, 64, false),
+        ],
+    }
+}
+
 /// `model` with the control centre's domains added, as later `Done`s add them (kept out of
 /// [`model`], whose players domain is CMP.6's own): the weather, the stats, the two players with
-/// their positions sampled at `mono`, and what logind allows.
+/// their positions sampled at `mono`, what logind allows, and the batteries.
 pub fn with_control_centre(model: &mut PanelModel, mono: Duration) {
     let mut stage = |op| model.stage(op).expect("the fixture stays within the bounds");
     stage(Staged::Snapshot(Domain::Weather));
@@ -1213,6 +1235,8 @@ pub fn with_control_centre(model: &mut PanelModel, mono: Duration) {
     stage(Staged::Snapshot(Domain::Stats));
     stage(Staged::Upsert(Object::Stats(stats())));
     stage(Staged::Upsert(Object::PowerCaps(power_caps())));
+    stage(Staged::Snapshot(Domain::Batteries));
+    stage(Staged::Upsert(Object::Batteries(batteries())));
     for player in players(mono) {
         stage(Staged::Upsert(Object::Player(player)));
     }

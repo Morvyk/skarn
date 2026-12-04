@@ -450,6 +450,45 @@ pub fn loop_name(status: Option<skarn_panel_proto::panel::LoopStatus>) -> &'stat
     }
 }
 
+/// What a device with a battery is, for one that gives no name of its own.
+pub fn battery_kind(kind: skarn_panel_proto::panel::BatteryKind) -> &'static str {
+    use skarn_panel_proto::panel::BatteryKind;
+    match kind {
+        BatteryKind::System => "Battery",
+        BatteryKind::Ups => "UPS",
+        BatteryKind::Mouse => "Mouse",
+        BatteryKind::Keyboard => "Keyboard",
+        BatteryKind::Touchpad => "Touchpad",
+        BatteryKind::Pen => "Pen",
+        BatteryKind::Controller => "Controller",
+        BatteryKind::Headset => "Headset",
+        BatteryKind::Speaker => "Speaker",
+        BatteryKind::Phone => "Phone",
+        BatteryKind::Tablet => "Tablet",
+        BatteryKind::Computer => "Computer",
+        BatteryKind::Other => "Device",
+    }
+}
+
+/// One of several devices that give no name: "Battery 2".
+pub fn battery_numbered(kind: &str, nth: usize) -> String {
+    format!("{kind} {nth}")
+}
+
+/// A battery's charge: "25%".
+pub fn battery_percent(percent: u8) -> String {
+    format!("{percent}%")
+}
+
+/// What a row of the batteries says to an anchor: "Logitech G309 25%", "Battery 87% charging".
+pub fn battery_line(name: &str, percent: u8, charging: bool) -> String {
+    if charging {
+        format!("{name} {percent}% charging")
+    } else {
+        format!("{name} {percent}%")
+    }
+}
+
 /// A dial's percentage, whole: "45%".
 pub fn dial_percent(percent: f32) -> String {
     format!("{}%", percent.round().max(0.0) as u32)

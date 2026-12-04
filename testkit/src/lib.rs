@@ -38,6 +38,7 @@ pub mod pipewire;
 pub mod polkit;
 mod service;
 pub mod sni;
+pub mod upower;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,7 @@ pub use notify::NotifyClient;
 pub use pipewire::{PrivatePipeWire, TestStream};
 pub use polkit::{AgentRegistration, BeginHandle, FakePolkit, Identity, Outcome};
 pub use sni::{FakeSniItem, SniIcon, SniOptions, SniRegistration};
+pub use upower::{FakeUPower, UPowerDevice};
 
 /// How long anything waits before the test fails.
 pub const PATIENCE: Duration = Duration::from_secs(10);

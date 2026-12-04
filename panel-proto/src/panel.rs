@@ -171,6 +171,7 @@ pub enum Object {
     BtAdapter(BtAdapter),
     BtDevice(BtDevice),
     BtPrompt(BtPrompt),
+    Batteries(Batteries),
 }
 
 impl Object {
@@ -191,6 +192,7 @@ impl Object {
             Object::PowerCaps(_) => Domain::Power,
             Object::NetStatus(_) | Object::NetDevice(_) | Object::NetRow(_) | Object::NetPrompt(_) => Domain::Network,
             Object::BtStatus(_) | Object::BtAdapter(_) | Object::BtDevice(_) | Object::BtPrompt(_) => Domain::Bluetooth,
+            Object::Batteries(_) => Domain::Batteries,
         }
     }
 
@@ -219,7 +221,8 @@ impl Object {
             | Object::WallpaperFolder(_)
             | Object::PowerCaps(_)
             | Object::NetStatus(_)
-            | Object::BtStatus(_) => None,
+            | Object::BtStatus(_)
+            | Object::Batteries(_) => None,
         }
     }
 }
@@ -1295,6 +1298,52 @@ pub enum Can {
     Na,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Batteries (UPower)
+// ---------------------------------------------------------------------------------------------
+
+/// What a battery is in: its icon, and its name when the device gives none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BatteryKind {
+    /// The machine's own battery (a laptop's).
+    System,
+    /// An uninterruptible power supply.
+    Ups,
+    Mouse,
+    Keyboard,
+    Touchpad,
+    Pen,
+    /// A game controller.
+    Controller,
+    /// A headset or headphones.
+    Headset,
+    Speaker,
+    Phone,
+    Tablet,
+    /// Another computer (a paired laptop).
+    Computer,
+    Other,
+}
+
+/// One device with a battery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Battery {
+    /// What the device calls itself ("Logitech G309"). Empty when it says nothing, and for the
+    /// machine's own battery, whose model is a part number: Skarn then names it by its kind.
+    pub name: String,
+    pub kind: BatteryKind,
+    /// 0 to 100.
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// Every device with a battery, in the order they are listed: the machine's own first, then by
+/// name. A singleton: the list is short and changes rarely, so it is replaced whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batteries {
+    pub devices: Vec<Battery>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PowerAction {
     Suspend,
@@ -1865,6 +1914,7 @@ impl Validate for Object {
             Object::BtAdapter(adapter) => adapter.validate(),
             Object::BtDevice(device) => device.validate(),
             Object::BtPrompt(prompt) => prompt.validate(),
+            Object::Batteries(batteries) => batteries.validate(),
             Object::Player(player) => player.validate(),
             Object::Stats(stats) => stats.validate(),
             Object::Weather(weather) => weather.validate(),
@@ -2282,6 +2332,22 @@ impl Validate for AudioDevice {
             text("profile description", &profile.description, bounds::STRING)?;
         }
         Ok(())
+    }
+}
+
+impl Validate for Battery {
+    fn validate(&self) -> Result<(), BoundError> {
+        text("battery name", &self.name, bounds::STRING)?;
+        if self.percent > 100 {
+            return Err(BoundError::OutOfRange { what: "battery percent" });
+        }
+        Ok(())
+    }
+}
+
+impl Validate for Batteries {
+    fn validate(&self) -> Result<(), BoundError> {
+        each("batteries", &self.devices, bounds::BATTERIES)
     }
 }
 
@@ -2713,6 +2779,22 @@ pub(crate) mod samples {
             }),
             Object::BtDevice(bt_device()),
             Object::BtPrompt(bt_prompt()),
+            Object::Batteries(Batteries {
+                devices: vec![
+                    Battery {
+                        name: String::new(),
+                        kind: BatteryKind::System,
+                        percent: 87,
+                        charging: true,
+                    },
+                    Battery {
+                        name: "Logitech G309".into(),
+                        kind: BatteryKind::Mouse,
+                        percent: 25,
+                        charging: false,
+                    },
+                ],
+            }),
         ]
     }
 
@@ -3596,7 +3678,7 @@ mod tests {
         assert_eq!(max(&Object::Player(samples::player())), 32);
         assert_eq!(max(&Object::AudioNode(samples::audio_node())), 512);
         let singletons = counts.iter().filter(|(_, max)| max.is_none()).count();
-        assert_eq!(singletons, 9, "{counts:?}");
+        assert_eq!(singletons, 10, "{counts:?}");
         let by_kind = [
             (Domain::Tray, 64),
             (Domain::Clipboard, 1000),
@@ -4157,6 +4239,21 @@ mod tests {
             device.battery = Some(n as u8);
             Object::BtDevice(device)
         });
+        // The batteries: how many, each one's name and its percentage.
+        let listed = |battery: Battery, count: usize| {
+            Object::Batteries(Batteries {
+                devices: vec![battery; count],
+            })
+        };
+        let one = Battery {
+            name: "Mouse".into(),
+            kind: BatteryKind::Mouse,
+            percent: 50,
+            charging: false,
+        };
+        bound("batteries", bounds::BATTERIES, |n| listed(one.clone(), n));
+        bound("battery name", bounds::STRING, |n| listed(Battery { name: s(n), ..one.clone() }, 1));
+        bound("battery percent", 100, |n| listed(Battery { percent: n as u8, ..one.clone() }, 1));
         bound("device name", bounds::STRING, |n| {
             let mut device = samples::bt_device();
             device.name = s(n);
@@ -4237,6 +4334,7 @@ mod tests {
         "03140105736b61726e1130303a41413a42423a43433a44443a4545046863693001010100",
         "031503011141413a42423a43433a44443a45453a30310550686f6e65010101000001017b015011010100",
         "031607030550686f6e6500063031323334350137",
+        "031702000057010d4c6f6769746563682047333039021900",
         "04000161",
         "040101",
         "040202",

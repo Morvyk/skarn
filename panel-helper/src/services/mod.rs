@@ -26,6 +26,7 @@ pub mod stats;
 pub mod clipboard;
 pub mod bluetooth;
 pub mod network;
+pub mod batteries;
 
 /// What the network and Bluetooth services share: the daemon's object cache and presence, and
 /// rfkill (05 §2.1).
@@ -93,6 +94,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         wallpapers::spec(),
         network::spec(),
         bluetooth::spec(),
+        batteries::spec(),
     ]
 }
 

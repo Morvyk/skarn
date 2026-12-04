@@ -82,6 +82,7 @@ fn key(object: &Object) -> Key {
         Object::BtAdapter(adapter) => Key::Ref(ObjectRef::BtAdapter(adapter.id)),
         Object::BtDevice(device) => Key::Ref(ObjectRef::BtDevice(device.id)),
         Object::BtPrompt(prompt) => Key::Ref(ObjectRef::BtPrompt(prompt.id)),
+        Object::Batteries(_) => Key::Singleton("batteries"),
     }
 }
 

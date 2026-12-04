@@ -155,6 +155,101 @@ fn the_button_opens_the_popup_watched_and_the_cards_show_the_helpers_data() {
     assert!(h.state.panel.ui.popup.is_none());
 }
 
+/// The batteries' card is there while the helper lists a device and gone when it lists none,
+/// the popup is taller by it, and a row says the device's name and percentage. All of it live,
+/// with the popup open.
+#[test]
+fn the_batteries_are_listed_while_there_are_any_and_the_popup_grows_with_them() {
+    use skarn_panel_proto::panel::{Batteries, Battery, BatteryKind};
+
+    use crate::panel::control_centre;
+
+    let Some(mut h) = PanelHarness::with(Options {
+        outputs: vec![TestOutput::new(OUT, (1280, 1100), 1.0)],
+        ..Options::default()
+    }) else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the batteries");
+    feed(&mut h, None);
+    h.click("control-centre");
+    // The popup's own anchor (the button on the bar has the same key and is far shorter).
+    let popup = |h: &mut PanelHarness| {
+        let anchors = h.anchors().into_iter().filter(|(_, anchor)| anchor.key == "control-centre");
+        anchors.map(|(_, anchor)| anchor.rect).max_by_key(|rect| rect.size.h).expect("the popup is open")
+    };
+    let height = |h: &mut PanelHarness| popup(h).size.h;
+    let rows = |h: &mut PanelHarness| -> Vec<String> {
+        let mut rows: Vec<(String, String)> = h
+            .anchors()
+            .into_iter()
+            .filter(|(_, anchor)| anchor.key.starts_with("control-centre:battery:"))
+            .map(|(_, anchor)| (anchor.key, anchor.label.unwrap_or_default()))
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, label)| label).collect()
+    };
+    let list = |h: &mut PanelHarness, batteries: Option<Batteries>| {
+        let count = batteries.as_ref().map(|batteries| batteries.devices.len());
+        h.helper.snapshot(Domain::Batteries, batteries.map(Object::Batteries));
+        h.helper.done();
+        h.turn_until("the batteries", |state| {
+            state.panel.core.model.domain(Domain::Batteries).synced
+                && state.panel.core.model.batteries().map(|batteries| batteries.devices.len()) == count
+        });
+        h.turn();
+    };
+
+    // Nothing listed yet (and then an empty list): the popup as it always was.
+    assert_eq!(height(&mut h), control_centre::HEIGHT);
+    assert_eq!(rows(&mut h), Vec::<String>::new());
+    list(&mut h, Some(Batteries::default()));
+    assert_eq!(height(&mut h), control_centre::HEIGHT);
+
+    // The fixture's five devices: a row each, and the popup taller by their card.
+    list(&mut h, Some(fixtures::batteries()));
+    assert_eq!(
+        rows(&mut h),
+        [
+            "Battery 87% charging",
+            "Keychron K2 90%",
+            "Logitech G309 18%",
+            "WH-1000XM5 8%",
+            "Controller 64%",
+        ]
+    );
+    assert_eq!(height(&mut h), control_centre::height(5));
+    assert_eq!(control_centre::height(5), control_centre::HEIGHT + 10 + control_centre::batteries::height(5));
+    // The rows are inside the popup, one under the other, as wide as its cards.
+    let card = popup(&mut h);
+    let row = |h: &mut PanelHarness, n: usize| h.anchor(&format!("control-centre:battery:{n}")).1.rect;
+    let (first, last) = (row(&mut h, 0), row(&mut h, 4));
+    assert!(first.loc.y > card.loc.y + control_centre::HEIGHT - 12, "{first:?} is under the monitor's card");
+    assert_eq!(last.loc.y - first.loc.y, 4 * control_centre::batteries::ROW);
+    assert!(last.loc.y + last.size.h <= card.loc.y + card.size.h, "{last:?} in {card:?}");
+    assert!(first.loc.x >= card.loc.x && first.loc.x + first.size.w <= card.loc.x + card.size.w);
+
+    // The mouse charges up and the others go: one row, a shorter popup.
+    list(
+        &mut h,
+        Some(Batteries {
+            devices: vec![Battery {
+                name: "Logitech G309".into(),
+                kind: BatteryKind::Mouse,
+                percent: 19,
+                charging: true,
+            }],
+        }),
+    );
+    assert_eq!(rows(&mut h), ["Logitech G309 19% charging"]);
+    assert_eq!(height(&mut h), control_centre::height(1));
+
+    // UPower goes (the domain is emptied): no card.
+    list(&mut h, None);
+    assert_eq!(rows(&mut h), Vec::<String>::new());
+    assert_eq!(height(&mut h), control_centre::HEIGHT);
+}
+
 #[test]
 fn the_transport_reaches_the_player_and_a_tab_picks_another() {
     let Some(mut h) = harness() else {

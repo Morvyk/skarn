@@ -3100,9 +3100,9 @@ pub(crate) fn preview_control_centre(
         ui::{kit::image::ImageLimit, preview::sealed_image},
     };
 
-    // Taller than the fixture's output, so that the popup shows whole.
+    // Taller than the fixture's output, so that the popup shows whole, its batteries included.
     let tall = PreviewOutput::new(
-        (output.size.w, (800.0 * output.scale).round() as i32).into(),
+        (output.size.w, (1000.0 * output.scale).round() as i32).into(),
         output.scale,
         output.color.is_hdr(),
     );
@@ -3224,7 +3224,10 @@ pub(crate) fn preview_control_centre(
                 .iter()
                 .any(|anchor| anchor.key == "control-centre" && anchor.rect == button && anchor.state.open)
             && card.size.w == control_centre::WIDTH
-            && card.size.h == control_centre::HEIGHT
+            && card.size.h == control_centre::height(fixtures::batteries().devices.len())
+            && label("control-centre:battery:0").as_deref() == Some("Battery 87% charging")
+            && label("control-centre:battery:2").as_deref() == Some("Logitech G309 18%")
+            && label("control-centre:battery:4").as_deref() == Some("Controller 64%")
             && card.loc.y + card.size.h + 5 == button.loc.y
             && power.size.w == clock_card::POWER_SIZE
             && power.loc.x + power.size.w + 8 + 12 == card.loc.x + card.size.w

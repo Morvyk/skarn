@@ -51,6 +51,8 @@ pub enum Service {
     // skarn-panel-helper, appended by the Network and Bluetooth widgets
     Network,
     Bluetooth,
+    // skarn-panel-helper, appended by the control centre's batteries
+    Batteries,
 }
 
 /// Where a service stands.
@@ -133,11 +135,12 @@ pub enum Domain {
     Power,
     Network,
     Bluetooth,
+    Batteries,
 }
 
 impl Domain {
     /// Every domain, in wire order.
-    pub const ALL: [Domain; 14] = [
+    pub const ALL: [Domain; 15] = [
         Domain::Apps,
         Domain::Favourites,
         Domain::Tray,
@@ -152,6 +155,7 @@ impl Domain {
         Domain::Power,
         Domain::Network,
         Domain::Bluetooth,
+        Domain::Batteries,
     ];
 
     /// This domain's bit in a [`DomainSet`].
@@ -178,6 +182,7 @@ bitflags! {
         const POWER = 1 << 11;
         const NETWORK = 1 << 12;
         const BLUETOOTH = 1 << 13;
+        const BATTERIES = 1 << 14;
     }
 }
 
@@ -309,6 +314,8 @@ pub mod bounds {
     /// Bluetooth adapters and devices.
     pub const BT_ADAPTERS: usize = 8;
     pub const BT_DEVICES: usize = 256;
+    /// The devices with a battery the Batteries domain lists.
+    pub const BATTERIES: usize = 32;
     /// An SSID, in bytes (802.11).
     pub const SSID: usize = 32;
     /// The addresses and the DNS servers of one active connection.
@@ -641,6 +648,8 @@ mod tests {
         assert_eq!(&encode(&Domain::Power).unwrap()[..], &[11]);
         assert_eq!(&encode(&Domain::Bluetooth).unwrap()[..], &[13]);
         assert_eq!(&encode(&Service::Bluetooth).unwrap()[..], &[18]);
+        assert_eq!(&encode(&Service::Batteries).unwrap()[..], &[19]);
+        assert_eq!(&encode(&Domain::Batteries).unwrap()[..], &[14]);
         assert_eq!(&encode(&Unavailable::NotRunning).unwrap()[..], &[10]);
         assert_eq!(&encode(&IconRef::Image(ImageId([1; 16]))).unwrap()[..3], &[2, 1, 1]);
         assert_eq!(&encode(&ReqId(300)).unwrap()[..], &[0xac, 0x02]);
@@ -655,6 +664,7 @@ mod tests {
         assert_eq!(all, DomainSet::all());
         assert_eq!(Domain::Weather.set(), DomainSet::WEATHER);
         assert_eq!(Domain::Bluetooth.set(), DomainSet::BLUETOOTH);
+        assert_eq!(Domain::Batteries.set(), DomainSet::BATTERIES);
     }
 
     #[test]

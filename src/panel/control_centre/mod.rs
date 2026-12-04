@@ -1,13 +1,15 @@
 //! The control centre (03 §6.8, UX §8, C20): the button on the bar and its popup, one card each for
 //! the clock ([`clock_card`]), the weather ([`weather`]), the media players ([`media`]) and the
-//! system monitor ([`monitor`]), 560 wide and 707 tall (clamped to the room above the bar, where it
-//! scrolls). The power button of its clock card opens the power grid ([`super::power_grid`]), which
-//! this component provides too.
+//! system monitor ([`monitor`]), and one for the devices with a battery ([`batteries`]) while
+//! there are any. 560 wide and 707 tall, taller by the batteries' card (clamped to the room
+//! above the bar, where it scrolls). The power button of its clock card opens the power grid
+//! ([`super::power_grid`]), which this component provides too.
 //!
 //! ```text
 //! ┌ clock card 536×160 ───────────────────────────────[⏻]┐
 //! ├ weather card 536×240 (a bundled SVG behind it) ───────┤
 //! ├ media 263×263 ──────────┬ monitor 263×263 ────────────┤
+//! ├ batteries 536 × a row per device (none: no card) ─────┤
 //! └─────────────────────────┴───────────────────────────────┘
 //! ```
 //!
@@ -35,7 +37,7 @@ use std::{
 
 use skarn_panel_proto::{
     common::DomainSet,
-    panel::{MprisCmd, PlayerId, PowerCaps, Req, Service, Stats, WatchSet, Weather},
+    panel::{Battery, MprisCmd, PlayerId, PowerCaps, Req, Service, Stats, WatchSet, Weather},
 };
 use smithay::utils::{Logical, Size};
 
@@ -67,6 +69,7 @@ use crate::ui::{
     Activation,
 };
 
+pub mod batteries;
 pub mod clock_card;
 pub mod media;
 pub mod monitor;
@@ -76,14 +79,24 @@ pub mod weather;
 
 use self::{media::PlayerView, monitor::Dial};
 
-/// The popup's width, the margin round its cards, the gap between them and its height (03
-/// §6.8.1): 12 + 160 + 10 + 240 + 10 + 263 + 12.
+/// The popup's width, the margin round its cards, the gap between them and its height without
+/// the batteries' card (03 §6.8.1): 12 + 160 + 10 + 240 + 10 + 263 + 12. [`height`] is the height
+/// with it.
 pub const WIDTH: i32 = 560;
 const MARGIN: i32 = 12;
 const CARD_GAP: i32 = 10;
 pub const INNER: i32 = WIDTH - 2 * MARGIN;
 pub const CLOCK_H: i32 = 160;
 pub const HEIGHT: i32 = MARGIN + CLOCK_H + CARD_GAP + weather::CARD_H + CARD_GAP + media::CARD + MARGIN;
+
+/// The popup's height with `batteries` devices listed: [`HEIGHT`], and the batteries' card with
+/// its gap below the media and monitor cards when there is one.
+pub fn height(batteries: usize) -> i32 {
+    match batteries::height(batteries) {
+        0 => HEIGHT,
+        card => HEIGHT + CARD_GAP + card,
+    }
+}
 
 /// The button's widget and its glyph (`nf-md-tune`).
 pub const CONTROL_CENTRE: WidgetId = widget_id("bar/control-centre");
@@ -101,6 +114,8 @@ pub struct Views {
     pub stats: Option<Stats>,
     /// The players in tab order ([`media::ordered`]).
     pub players: Vec<PlayerView>,
+    /// The devices with a battery, in the helper's order.
+    pub batteries: Vec<Battery>,
 }
 
 impl Views {
@@ -109,12 +124,13 @@ impl Views {
             weather: model.weather().cloned(),
             stats: model.stats().cloned(),
             players: media::views(model),
+            batteries: model.batteries().map(|batteries| batteries.devices.clone()).unwrap_or_default(),
         }
     }
 
     /// Whether `changed` holds a domain the cards draw.
     fn drawn_in(changed: DomainSet) -> bool {
-        changed.intersects(DomainSet::WEATHER | DomainSet::STATS | DomainSet::PLAYERS)
+        changed.intersects(DomainSet::WEATHER | DomainSet::STATS | DomainSet::PLAYERS | DomainSet::BATTERIES)
     }
 }
 
@@ -320,7 +336,7 @@ impl PanelPopup for ControlCentrePopup {
     }
 
     fn size(&self, _cx: &Cx<'_>, _lcx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
-        (WIDTH, HEIGHT).into()
+        (WIDTH, height(self.views.batteries.len())).into()
     }
 
     fn layout(&self, cx: &Cx<'_>, size: Size<i32, Logical>, lcx: &mut LayoutCx<'_, '_>) -> Frame {
@@ -373,13 +389,17 @@ impl PanelPopup for ControlCentrePopup {
                 rect(x + media::CARD + CARD_GAP, y, monitor::CARD, monitor::CARD),
                 self.views.stats.as_ref(),
             );
+            y += media::CARD + CARD_GAP;
+            let listed = &self.views.batteries;
+            batteries::draw(&mut d, rect(x, y, INNER, batteries::height(listed.len())), listed);
         };
-        if size.h >= HEIGHT {
+        let wanted = height(self.views.batteries.len());
+        if size.h >= wanted {
             content(&mut frame, 0);
         } else {
             // Shorter than the cards need: the whole card scrolls.
             let viewport = frame.bounds();
-            scroll_view(&mut frame, &ctx, SCROLL, viewport, HEIGHT, content);
+            scroll_view(&mut frame, &ctx, SCROLL, viewport, wanted, content);
         }
         frame
     }
@@ -651,6 +671,14 @@ impl PanelPopup for ControlCentrePopup {
             };
             anchors
                 .push(AnchorSpec::widget(format!("control-centre:dial:{}", dial.name()), dial.widget()).label(label));
+        }
+        // The batteries.
+        let listed = &self.views.batteries;
+        for (n, (battery, name)) in listed.iter().zip(batteries::names(listed)).enumerate() {
+            anchors.push(
+                AnchorSpec::widget(format!("control-centre:battery:{n}"), batteries::row_id(n))
+                    .label(strings::battery_line(&name, battery.percent, battery.charging)),
+            );
         }
         anchors
     }

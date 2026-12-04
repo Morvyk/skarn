@@ -38,7 +38,8 @@ Contents: [Requirements](#requirements-and-installing) · [Enabling it](#enablin
   is the fallback); `pam` 1.4 or newer (`pam_start_confdir`). Optional: `libqalculate` (`qalc`) for
   the launcher's calculator (a built-in engine answers without it), `xdg-utils` (`xdg-open`) for web
   searches and links, `curl` for the weather and the exchange rates, NVIDIA's NVML (in the driver) for
-  the GPU dials, `xdg-terminal-exec` for applications that need a terminal.
+  the GPU dials, `xdg-terminal-exec` for applications that need a terminal, `upower` for the control
+  centre's batteries.
 * **The helpers**, `skarn-panel-helper` and `skarn-auth`, found like the portal: the path in
   `SKARN_PANEL_HELPER` / `SKARN_AUTH_HELPER`, else next to Skarn's own executable (`target/<profile>/`
   in a source tree: `cargo run` builds them, `cargo build --release` alone does not, use
@@ -471,7 +472,21 @@ The button opens a 560-px card:
 * the **media** card: one tab per MPRIS player (playing ones first), the cover art blurred behind,
   a seek slider, shuffle, back, play/pause, forward and loop;
 * the **system monitor**: four dials, CPU and RAM on the left, GPU and VRAM on the right (NVIDIA
-  through NVML, AMD through sysfs; "No GPU" otherwise). It samples only while it is open.
+  through NVML, AMD through sysfs; "No GPU" otherwise). It samples only while it is open;
+* the **batteries**: one row for every device that has one, with its icon, its name, a bar and the
+  percentage. The machine's own battery comes first ("Battery"), then a UPS, then the others by
+  name: wireless mice and keyboards, headsets, game controllers, a phone. The bar turns orange at
+  20 % and red at 10 %; a battery being charged has a bolt and keeps the accent colour. A device
+  that gives no name is called by what it is ("Mouse", "Controller"). The card is only there while
+  a device is listed, and the popup is taller by it.
+
+The batteries come from **UPower** (`org.freedesktop.UPower` on the system bus), which gathers
+them from the kernel (laptop batteries, HID and Logitech HID++ devices, controllers) and from BlueZ
+(Bluetooth devices that report one). The helper follows UPower's signals and polls nothing, so a
+percentage moves when UPower says so. A wireless device that is asleep or switched off is not
+listed until it is back: UPower drops it meanwhile. Like NetworkManager and bluetoothd, UPower is
+used when it is running and never started by the panel; without it (or without the `upower`
+package) there is simply no batteries card.
 
 While the card is open its ring moves in half-pixel steps, so the output renders about 20 frames a
 second, each painting the ring's 126x126 pixels and nothing else; closed, nothing runs. Opening or
@@ -913,7 +928,8 @@ to: holding the descriptor is the privilege. Their environment has no `WAYLAND_D
 
 * the session bus: the notification server (markup turned into plain styled spans), the tray watcher
   and host with the D-Bus menus, MPRIS players and their cover art, the desktop-application
-  activation; the system bus: logind (power, the sleep inhibitor, lock requests);
+  activation; the system bus: logind (power, the sleep inhibitor, lock requests) and UPower (the
+  batteries);
 * PipeWire (nodes, devices, profiles, defaults) on its own thread;
 * the applications catalogue and the favourites, the calculator (`qalc` or a built-in engine),
   `/proc` and NVML and sysfs for the dials, the weather and the exchange rates (one `curl` process each);
