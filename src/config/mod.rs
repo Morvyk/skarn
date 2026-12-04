@@ -17,6 +17,7 @@
 //!
 //! See `config.example.toml` and `docs/HDR.md`.
 
+pub mod devices;
 pub mod keyboard;
 pub mod lint;
 pub mod watch;
@@ -129,16 +130,32 @@ impl Default for CaptureConfig {
     }
 }
 
-/// `[input]`: how libinput treats pointing devices, who may add virtual ones, and whether the
-/// keyboard focus follows the pointer.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+/// `[input]`: how libinput treats pointing devices ([`devices`]), who may add virtual ones, and
+/// whether the keyboard focus follows the pointer.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
-    /// Pointer acceleration profile.
+    /// Pointer acceleration profile, of mice and whatever else is no touchpad.
     pub accel_profile: PointerAccel,
     /// Pointer speed from -1 (slowest) to 1 (fastest); 0 is the device's own rate, which
     /// with the flat profile means one device unit gives one pixel of motion.
     pub accel_speed: f64,
+    /// The content follows the wheel, as it follows the fingers on a phone.
+    pub natural_scroll: bool,
+    /// The left and right buttons swapped.
+    pub left_handed: bool,
+    /// Left and right pressed together are the middle button; unset: the device's default
+    /// (on for a mouse without one).
+    pub middle_emulation: Option<bool>,
+    /// How a device scrolls besides its wheel; unset: the device's default.
+    pub scroll_method: Option<devices::ScrollMethod>,
+    /// What a device scrolls is multiplied by this.
+    #[serde(deserialize_with = "devices::checked_factor")]
+    pub scroll_factor: f64,
+    /// `[input.touchpad]`: what touchpads get instead of the keys above.
+    pub touchpad: devices::TouchpadConfig,
+    /// `[input.devices."<name>"]`: one device's own settings, by its libinput name.
+    pub devices: BTreeMap<String, devices::DeviceConfig>,
     /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
     /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
     pub virtual_devices: bool,
@@ -156,6 +173,13 @@ impl Default for InputConfig {
         InputConfig {
             accel_profile: PointerAccel::default(),
             accel_speed: 0.0,
+            natural_scroll: false,
+            left_handed: false,
+            middle_emulation: None,
+            scroll_method: None,
+            scroll_factor: 1.0,
+            touchpad: devices::TouchpadConfig::default(),
+            devices: BTreeMap::new(),
             virtual_devices: true,
             shortcuts_inhibit: true,
             focus_follows_mouse: false,
@@ -199,38 +223,17 @@ impl InputConfig {
     /// The speed clamped to the range libinput accepts; anything outside it (or a NaN from a
     /// malformed file) is rejected by `config_accel_set_speed`.
     pub fn speed(&self) -> f64 {
-        if self.accel_speed.is_finite() {
-            self.accel_speed.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        }
+        devices::speed(self.accel_speed)
     }
 }
 
-/// Applies `[input]` to one libinput device.
-///
-/// Devices without a configurable acceleration (a touchscreen, a tablet with absolute
-/// coordinates) are left alone, and so is a profile the device does not offer: libinput would
-/// only return an error, and the device keeps working with its default.
-pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
-    if !device.config_accel_is_available() {
-        return;
-    }
-    let profile = config.accel_profile.profile();
-    if device.config_accel_profiles().contains(&profile) {
-        if let Err(err) = device.config_accel_set_profile(profile) {
-            warn!(device = %device.name(), "cannot set the pointer acceleration profile: {err:?}");
-        }
-    } else {
-        debug!(
-            device = %device.name(),
-            profile = config.accel_profile.as_str(),
-            "the device has no such acceleration profile"
-        );
-    }
-    if let Err(err) = device.config_accel_set_speed(config.speed()) {
-        warn!(device = %device.name(), "cannot set the pointer speed: {err:?}");
-    }
+/// Applies `[input]` to one libinput device: its settings under `config`
+/// ([`devices::device_settings`]) handed to libinput ([`devices::apply_device_settings`]).
+/// Returns them, for the one libinput takes no part in (`scroll_factor`).
+pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) -> devices::DeviceSettings {
+    let settings = devices::device_settings(config, &device.name(), devices::is_touchpad(device));
+    devices::apply_device_settings(device, &settings);
+    settings
 }
 
 /// What happens to a fullscreen window when another window of its output takes the focus
@@ -1788,15 +1791,29 @@ impl Skarn {
     /// Applies `[input]` to every pointing device currently attached (a device plugged in
     /// later is configured when it appears, see `crate::backend`).
     pub fn apply_pointer_config(&mut self, config: &InputConfig) {
+        self.scroll_factors.clear();
+        let mut touchpads = 0;
         for device in self.backend.pointers.iter_mut() {
-            apply_device_config(device, config);
+            let settings = apply_device_config(device, config);
+            touchpads += usize::from(settings.touchpad.is_some());
+            if settings.scroll_factor != 1.0 {
+                self.scroll_factors.insert(device.name().into_owned(), settings.scroll_factor);
+            }
         }
         info!(
             profile = config.accel_profile.as_str(),
             speed = config.speed(),
             devices = self.backend.pointers.len(),
-            "pointer acceleration applied"
+            touchpads,
+            own = config.devices.len(),
+            "pointing devices configured"
         );
+    }
+
+    /// What the device called `name` scrolls is multiplied by (`scroll_factor`); 1 for a device
+    /// Skarn did not configure (a virtual pointer, a script's scroll).
+    pub fn scroll_factor(&self, name: &str) -> f64 {
+        self.scroll_factors.get(name).copied().unwrap_or(1.0)
     }
 
     /// Compiles and installs the keymap for `[general] keyboard_layout` and friends (the
@@ -2519,15 +2536,18 @@ mod tests {
             .general;
         let without = parse("[general.env]\nSKARN_TEST_KEPT = \"k\"\n").unwrap().general;
         let mut supervisor = Supervisor::new(&with);
-        // What `Skarn::refresh_portal_env` builds at startup: the variables are exported.
+        // What `Skarn::refresh_portal_env` builds at startup: the variables are exported. Only
+        // this test's own are kept: `export_env` goes by every name any `[general] env` of this
+        // process has had, and the tests beside this one set names Skarn exports itself.
         let env = child_env(&with, None, None, None);
-        supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+        let own = env.iter().filter(|(name, _)| name.starts_with("SKARN_TEST_"));
+        supervisor.update_env(own.map(|(name, value)| (*name, value.as_str())));
         assert_eq!(supervisor.env_value("SKARN_TEST_EXPORTED"), Some("on"));
         supervisor.take_env();
 
         // Still configured: nothing to put back.
         export_env(&mut supervisor, &with, &|_| None);
-        assert!(supervisor.take_env_changes().is_empty());
+        assert_eq!(supervisor.take_env_changes(), pairs(&[]));
         // Removed: back to what Skarn inherited, or unset.
         export_env(&mut supervisor, &without, &|name| (name == "SKARN_TEST_EXPORTED").then(|| "old".into()));
         assert_eq!(supervisor.take_env_changes(), pairs(&[("SKARN_TEST_EXPORTED", "old")]));

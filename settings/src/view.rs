@@ -138,6 +138,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         if !app.model.search.trim().is_empty() {
             for target in crate::pages::workspace_targets(app)
                 .into_iter()
+                .chain(crate::pages::device_targets(app))
                 .filter(|target| target.field().matches(&app.model.search))
             {
                 content = content.push(crate::controls::view(app, target));

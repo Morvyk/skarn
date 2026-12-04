@@ -252,6 +252,22 @@ accel_profile = "flat"
 # Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is
 # the only value that leaves flat motion truly 1:1.
 accel_speed = 0.0
+# The content follows the wheel, as it follows the fingers on a phone, instead of the view
+# following it. For mice; touchpads have their own in [input.touchpad].
+natural_scroll = false
+# Swap the left and right buttons of mice.
+left_handed = false
+# Pressing the left and right buttons together is a middle click. Unset: the device's own
+# default, which is on for a mouse that has no middle button.
+# middle_emulation = true
+# How a device scrolls besides its wheel: "on-button-down" scrolls by moving it while its
+# middle button is held, which is what a trackpoint or a trackball wants; "none" leaves
+# the wheel alone to scroll; "two-finger" and "edge" are a touchpad's. Unset: the device's
+# own default.
+# scroll_method = "on-button-down"
+# What a mouse scrolls is multiplied by this: 0.5 halves every notch of the wheel, 2
+# doubles it. 0.05 ... 20.
+scroll_factor = 1.0
 
 # Let unsandboxed programs create virtual keyboards and pointers (wtype, wlrctl,
 # wayvnc, lan-mouse, fcitx5). Never offered to Flatpak apps. Their input never
@@ -270,6 +286,69 @@ shortcuts_inhibit = true
 # a launcher or one of Skarn's dialogs has the keyboard, or the session is locked. A
 # click still raises. false: click to focus.
 focus_follows_mouse = false
+
+# ---------------------------------------------------------------------------
+# [input.touchpad]: what touchpads get in place of [input]'s pointer settings. A
+# touchpad is a device libinput can tap on; a mouse, a trackball or a trackpoint goes
+# by [input]. Applied on reload, to every touchpad there is and each one plugged in.
+# ---------------------------------------------------------------------------
+[input.touchpad]
+# A tap on the touchpad is a click: with one finger the left button, with two the right,
+# with three the middle (see tap_button_map).
+tap = true
+# A tap followed at once by a touch that stays down drags, as if the button were held.
+tap_drag = true
+# A drag begun by tapping goes on after the finger lifts, long enough to put it down again
+# elsewhere on the touchpad; another tap ends it.
+drag_lock = false
+# The buttons of taps with one, two and three fingers: "lrm" is left, right, middle; "lmr"
+# is left, middle, right.
+tap_button_map = "lrm"
+# The content follows the fingers, as on a phone, instead of the view following them.
+natural_scroll = false
+# Ignore the touchpad while keys are being typed and for a moment after, so that a palm
+# resting on it neither moves the pointer nor clicks.
+disable_while_typing = true
+# How the touchpad scrolls: "two-finger", "edge" (one finger along the right or the bottom
+# edge), "on-button-down" or "none". Unset: the device's own default, two fingers on
+# anything recent.
+# scroll_method = "two-finger"
+# What pressing a touchpad that has no separate buttons means: with "button-areas" where
+# the finger is decides (the bottom right corner is the right button), with "clickfinger"
+# how many fingers are down does (two: right, three: middle). Unset: the device's own
+# default.
+# click_method = "clickfinger"
+# Pressing the left and right buttons together is a middle click. Unset: the device's own
+# default.
+# middle_emulation = true
+# Swap the touchpad's left and right buttons.
+left_handed = false
+# Acceleration of touchpads: "adaptive" (the faster the finger, the further the pointer,
+# which is how touchpads are made to be used) or "flat".
+accel_profile = "adaptive"
+# Pointer speed of touchpads, -1 (slowest) to 1 (fastest).
+accel_speed = 0.0
+# What a touchpad scrolls is multiplied by this: 0.5 halves it, 2 doubles it. 0.05 ... 20.
+scroll_factor = 1.0
+# Whether touchpads are listened to: "enabled"; "disabled" ignores them;
+# "disabled-on-external-mouse" ignores them while a mouse is plugged in.
+events = "enabled"
+
+# ---------------------------------------------------------------------------
+# [input.devices."<name>"]: one device's own settings, over [input] (a mouse) or
+# [input.touchpad] (a touchpad). The name is libinput's, letter for letter, as
+# `skarn msg input-devices` prints it. Every key is optional: events, accel_profile,
+# accel_speed, natural_scroll, left_handed, middle_emulation, scroll_method and
+# scroll_factor, and for a touchpad tap, tap_drag, drag_lock, tap_button_map,
+# disable_while_typing and click_method, each as in the tables above.
+# ---------------------------------------------------------------------------
+# [input.devices."Logitech G309"]
+# accel_speed = -0.3
+# scroll_factor = 1.5
+#
+# [input.devices."ELAN0676:00 04F3:3195 Touchpad"]
+# natural_scroll = true
+# events = "disabled-on-external-mouse"
 
 
 # ---------------------------------------------------------------------------

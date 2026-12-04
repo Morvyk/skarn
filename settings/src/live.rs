@@ -31,6 +31,8 @@ pub struct Snapshot {
     pub outputs: OutputSettingsReply,
     pub pointer_output: Option<String>,
     pub binds: Vec<skarn_ipc::model::Bind>,
+    /// The names of the devices that move the pointer, for `[input.devices]`.
+    pub pointing_devices: Vec<String>,
 }
 
 impl Connection {
@@ -74,8 +76,24 @@ impl Connection {
             outputs,
             pointer_output: cursor.and_then(|c| c.output),
             binds: self.call(&BindsParams::default())?.binds,
+            pointing_devices: pointing_devices(
+                self.call(&skarn_ipc::request::InputDevicesParams {})
+                    .map(|reply| reply.devices)
+                    .unwrap_or_default(),
+            ),
         })
     }
+}
+
+/// The names `[input.devices]` can be keyed by: of what moves the pointer, each once, sorted.
+pub fn pointing_devices(devices: Vec<skarn_ipc::model::InputDevice>) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = devices
+        .into_iter()
+        .filter(|device| device.capabilities.iter().any(|c| c == "pointer"))
+        .map(|device| device.name)
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.into_iter().collect()
 }
 
 pub fn connect(options: &Options) -> Result<(Connection, Snapshot), String> {

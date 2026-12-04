@@ -265,6 +265,376 @@ choices = ["adaptive", "flat"]
 section = "Mouse and touchpad"
 
 [[field]]
+path = ["input", "natural_scroll"]
+kind = "bool"
+page = "Input"
+label = "Natural scrolling"
+help = "The content follows the wheel, as it follows the fingers on a phone, instead of the view following it. For mice; touchpads have their own in [input.touchpad]."
+sample = "true"
+source = "src/config/devices.rs"
+default = "false"
+section = "Mouse and touchpad"
+
+[[field]]
+path = ["input", "left_handed"]
+kind = "bool"
+page = "Input"
+label = "Left-handed buttons"
+help = "Swap the left and right buttons of mice."
+sample = "true"
+source = "src/config/devices.rs"
+default = "false"
+section = "Mouse and touchpad"
+
+[[field]]
+path = ["input", "middle_emulation"]
+kind = "bool"
+page = "Input"
+label = "Middle click by both buttons"
+help = "Pressing the left and right buttons together is a middle click. Unset: the device's own default, which is on for a mouse that has no middle button."
+sample = "true"
+source = "src/config/devices.rs"
+section = "Mouse and touchpad"
+advanced = true
+
+[[field]]
+path = ["input", "scroll_method"]
+kind = "enum"
+page = "Input"
+label = "Scrolling without a wheel"
+help = "How a device scrolls besides its wheel: \"on-button-down\" scrolls by moving it while its middle button is held, which is what a trackpoint or a trackball wants; \"none\" leaves the wheel alone to scroll; \"two-finger\" and \"edge\" are a touchpad's. Unset: the device's own default."
+sample = "\"on-button-down\""
+source = "src/config/devices.rs"
+choices = ["two-finger", "edge", "on-button-down", "none"]
+section = "Mouse and touchpad"
+advanced = true
+
+[[field]]
+path = ["input", "scroll_factor"]
+kind = "number"
+page = "Input"
+label = "Scroll speed"
+help = "What a mouse scrolls is multiplied by this: 0.5 halves every notch of the wheel, 2 doubles it. 0.05 ... 20."
+sample = "1.0"
+source = "src/config/devices.rs"
+default = "1.0"
+min = 0.05
+max = 20
+section = "Mouse and touchpad"
+
+[[field]]
+path = ["input", "touchpad", "tap"]
+kind = "bool"
+page = "Input"
+label = "Tap to click"
+help = "A tap on the touchpad is a click: with one finger the left button, with two the right, with three the middle (see tap_button_map)."
+sample = "true"
+source = "src/config/devices.rs"
+default = "true"
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "tap_drag"]
+kind = "bool"
+page = "Input"
+label = "Tap and drag"
+help = "A tap followed at once by a touch that stays down drags, as if the button were held."
+sample = "true"
+source = "src/config/devices.rs"
+default = "true"
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "drag_lock"]
+kind = "bool"
+page = "Input"
+label = "Drag lock"
+help = "A drag begun by tapping goes on after the finger lifts, long enough to put it down again elsewhere on the touchpad; another tap ends it."
+sample = "true"
+source = "src/config/devices.rs"
+default = "false"
+section = "Touchpad"
+advanced = true
+
+[[field]]
+path = ["input", "touchpad", "tap_button_map"]
+kind = "enum"
+page = "Input"
+label = "Buttons of taps"
+help = "The buttons of taps with one, two and three fingers: \"lrm\" is left, right, middle; \"lmr\" is left, middle, right."
+sample = "\"lrm\""
+source = "src/config/devices.rs"
+default = "\"lrm\""
+choices = ["lrm", "lmr"]
+section = "Touchpad"
+advanced = true
+
+[[field]]
+path = ["input", "touchpad", "natural_scroll"]
+kind = "bool"
+page = "Input"
+label = "Natural scrolling"
+help = "The content follows the fingers, as on a phone, instead of the view following them."
+sample = "true"
+source = "src/config/devices.rs"
+default = "false"
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "disable_while_typing"]
+kind = "bool"
+page = "Input"
+label = "Off while typing"
+help = "Ignore the touchpad while keys are being typed and for a moment after, so that a palm resting on it neither moves the pointer nor clicks."
+sample = "true"
+source = "src/config/devices.rs"
+default = "true"
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "scroll_method"]
+kind = "enum"
+page = "Input"
+label = "Scrolling"
+help = "How the touchpad scrolls: \"two-finger\", \"edge\" (one finger along the right or the bottom edge), \"on-button-down\" or \"none\". Unset: the device's own default, two fingers on anything recent."
+sample = "\"two-finger\""
+source = "src/config/devices.rs"
+choices = ["two-finger", "edge", "on-button-down", "none"]
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "click_method"]
+kind = "enum"
+page = "Input"
+label = "Clicking"
+help = "What pressing a touchpad that has no separate buttons means: with \"button-areas\" where the finger is decides (the bottom right corner is the right button), with \"clickfinger\" how many fingers are down does (two: right, three: middle). Unset: the device's own default."
+sample = "\"clickfinger\""
+source = "src/config/devices.rs"
+choices = ["button-areas", "clickfinger"]
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "middle_emulation"]
+kind = "bool"
+page = "Input"
+label = "Middle click by both buttons"
+help = "Pressing the left and right buttons together is a middle click. Unset: the device's own default."
+sample = "true"
+source = "src/config/devices.rs"
+section = "Touchpad"
+advanced = true
+
+[[field]]
+path = ["input", "touchpad", "left_handed"]
+kind = "bool"
+page = "Input"
+label = "Left-handed buttons"
+help = "Swap the touchpad's left and right buttons."
+sample = "true"
+source = "src/config/devices.rs"
+default = "false"
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "accel_profile"]
+kind = "enum"
+page = "Input"
+label = "Acceleration"
+help = "Acceleration of touchpads: \"adaptive\" (the faster the finger, the further the pointer, which is how touchpads are made to be used) or \"flat\"."
+sample = "\"adaptive\""
+source = "src/config/devices.rs"
+default = "\"adaptive\""
+choices = ["adaptive", "flat"]
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "accel_speed"]
+kind = "number"
+page = "Input"
+label = "Pointer speed"
+help = "Pointer speed of touchpads, -1 (slowest) to 1 (fastest)."
+sample = "0.0"
+source = "src/config/devices.rs"
+default = "0.0"
+min = -1
+max = 1
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "scroll_factor"]
+kind = "number"
+page = "Input"
+label = "Scroll speed"
+help = "What a touchpad scrolls is multiplied by this: 0.5 halves it, 2 doubles it. 0.05 ... 20."
+sample = "1.0"
+source = "src/config/devices.rs"
+default = "1.0"
+min = 0.05
+max = 20
+section = "Touchpad"
+
+[[field]]
+path = ["input", "touchpad", "events"]
+kind = "enum"
+page = "Input"
+label = "Touchpad on or off"
+help = "Whether touchpads are listened to: \"enabled\"; \"disabled\" ignores them; \"disabled-on-external-mouse\" ignores them while a mouse is plugged in."
+sample = "\"enabled\""
+source = "src/config/devices.rs"
+default = "\"enabled\""
+choices = ["enabled", "disabled", "disabled-on-external-mouse"]
+section = "Touchpad"
+
+[[field]]
+path = ["input", "devices", "{device}", "events"]
+kind = "enum"
+page = "Input"
+label = "Device on or off"
+help = "Whether the device is listened to. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "\"disabled\""
+source = "src/config/devices.rs"
+choices = ["enabled", "disabled", "disabled-on-external-mouse"]
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "accel_profile"]
+kind = "enum"
+page = "Input"
+label = "Acceleration"
+help = "The acceleration profile. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "\"flat\""
+source = "src/config/devices.rs"
+choices = ["adaptive", "flat"]
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "accel_speed"]
+kind = "number"
+page = "Input"
+label = "Pointer speed"
+help = "The pointer speed, -1 ... 1. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "0.0"
+source = "src/config/devices.rs"
+min = -1
+max = 1
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "natural_scroll"]
+kind = "bool"
+page = "Input"
+label = "Natural scrolling"
+help = "The content follows the wheel or the fingers. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "left_handed"]
+kind = "bool"
+page = "Input"
+label = "Left-handed buttons"
+help = "The left and right buttons swapped. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "middle_emulation"]
+kind = "bool"
+page = "Input"
+label = "Middle click by both buttons"
+help = "Left and right together are a middle click. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "scroll_method"]
+kind = "enum"
+page = "Input"
+label = "Scrolling"
+help = "How it scrolls besides a wheel. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "\"on-button-down\""
+source = "src/config/devices.rs"
+choices = ["two-finger", "edge", "on-button-down", "none"]
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "scroll_factor"]
+kind = "number"
+page = "Input"
+label = "Scroll speed"
+help = "What it scrolls is multiplied by this, 0.05 ... 20. For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "1.0"
+source = "src/config/devices.rs"
+min = 0.05
+max = 20
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "tap"]
+kind = "bool"
+page = "Input"
+label = "Tap to click"
+help = "A tap is a click (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "tap_drag"]
+kind = "bool"
+page = "Input"
+label = "Tap and drag"
+help = "A tap and a touch that stays down drags (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "drag_lock"]
+kind = "bool"
+page = "Input"
+label = "Drag lock"
+help = "A drag by tap goes on after the finger lifts (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "true"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "tap_button_map"]
+kind = "enum"
+page = "Input"
+label = "Buttons of taps"
+help = "The buttons of two and three finger taps (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "\"lmr\""
+source = "src/config/devices.rs"
+choices = ["lrm", "lmr"]
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "disable_while_typing"]
+kind = "bool"
+page = "Input"
+label = "Off while typing"
+help = "Ignored while keys are typed (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "false"
+source = "src/config/devices.rs"
+section = "One device"
+
+[[field]]
+path = ["input", "devices", "{device}", "click_method"]
+kind = "enum"
+page = "Input"
+label = "Clicking"
+help = "What a press means (touchpads). For this device alone, in place of what [input] or [input.touchpad] says. Reset removes the override."
+sample = "\"clickfinger\""
+source = "src/config/devices.rs"
+choices = ["button-areas", "clickfinger"]
+section = "One device"
+
+[[field]]
 path = ["input", "focus_follows_mouse"]
 kind = "bool"
 page = "Input"

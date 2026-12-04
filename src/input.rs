@@ -1443,6 +1443,12 @@ impl Skarn {
             .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
         let horizontal_v120 = event.amount_v120(Axis::Horizontal);
         let vertical_v120 = event.amount_v120(Axis::Vertical);
+        // The device's `scroll_factor` ([`crate::config::devices`]).
+        let factor = self.scroll_factor(&smithay::backend::input::Device::name(&event.device()));
+        let (horizontal_amount, horizontal_v120) =
+            crate::config::devices::scaled_scroll(horizontal_amount, horizontal_v120, factor);
+        let (vertical_amount, vertical_v120) =
+            crate::config::devices::scaled_scroll(vertical_amount, vertical_v120, factor);
 
         let mut frame = AxisFrame::new(event.time()).source(event.source());
         if horizontal_amount != 0.0 {

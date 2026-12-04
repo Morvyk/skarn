@@ -471,7 +471,10 @@ fn init_udev(
                         state.backend.keyboards.push(device.clone());
                     }
                     if device.has_capability(DeviceCapability::Pointer.into()) {
-                        crate::config::apply_device_config(device, &state.config.input);
+                        let settings = crate::config::apply_device_config(device, &state.config.input);
+                        if settings.scroll_factor != 1.0 {
+                            state.scroll_factors.insert(device.name().into_owned(), settings.scroll_factor);
+                        }
                         state.backend.pointers.push(device.clone());
                     }
                     state.ipc.touch(skarn_ipc::Topic::Input);

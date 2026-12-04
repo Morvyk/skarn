@@ -29,6 +29,7 @@ pub struct State {
     pub now: chrono::DateTime<chrono::Local>,
     pub icon_theme: String,
     pub workspace_name: String,
+    pub device_name: String,
     pub weather_query: String,
     pub weather_results: Vec<choices::Place>,
     pub weather_busy: bool,
@@ -55,6 +56,7 @@ impl Default for State {
             now: chrono::Local::now(),
             icon_theme: String::new(),
             workspace_name: String::new(),
+            device_name: String::new(),
             weather_query: String::new(),
             weather_results: vec![],
             weather_busy: false,
@@ -82,6 +84,9 @@ pub enum Edit {
     WorkspaceName(String),
     WorkspaceAdd,
     WorkspaceRemove(String),
+    DeviceName(String),
+    DeviceAdd,
+    DeviceRemove(String),
     WeatherQuery(String),
     WeatherSearch,
     WeatherFound(Result<Vec<choices::Place>, String>),
@@ -292,6 +297,39 @@ pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
                 app.report = error;
             }
             let prefix = format!("workspaces.rules.{name}.");
+            app.model.drafts.retain(|id, _| !id.starts_with(&prefix));
+        }
+        Edit::DeviceName(value) => app.pages.device_name = value,
+        Edit::DeviceAdd => {
+            let name = app.pages.device_name.trim().to_owned();
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                app.report = "Give the device's name as `skarn msg input-devices` prints it".into();
+                return Task::none();
+            }
+            let path = key_path(&["input", "devices", &name]);
+            if app.model.document.value(&path).is_some() {
+                app.report = "That device already has its own settings".into();
+                return Task::none();
+            }
+            if let Err(error) = app.model.transaction(|doc| {
+                doc.edit_item(&path, |item| {
+                    *item = toml_edit::Item::Table(toml_edit::Table::new());
+                    Ok(())
+                })
+            }) {
+                app.report = error;
+            } else {
+                app.pages.device_name.clear();
+            }
+        }
+        Edit::DeviceRemove(name) => {
+            if let Err(error) = app
+                .model
+                .transaction(|doc| doc.set(&key_path(&["input", "devices", &name]), None))
+            {
+                app.report = error;
+            }
+            let prefix = format!("input.devices.{name}.");
             app.model.drafts.retain(|id, _| !id.starts_with(&prefix));
         }
         Edit::WeatherQuery(value) => app.pages.weather_query = value,
@@ -562,37 +600,40 @@ fn light_colour(name: &str) -> Option<&'static str> {
     })
 }
 
-pub fn workspace_targets(app: &App) -> Vec<Target> {
+/// The fields of every table under `table` that the draft has, with the name of each in place
+/// of `slot`: `[workspaces.rules.<name>]`, `[input.devices."<name>"]`.
+fn slot_targets(app: &App, table: &[&str], slot: &str) -> Vec<Target> {
     let mut result = vec![];
     if let Some(table) = app
         .model
         .document
-        .value(&key_path(&["workspaces", "rules"]))
+        .value(&key_path(table))
         .and_then(|i| i.as_table_like())
     {
         for (name, _) in table.iter() {
             for (index, field) in schema::fields()
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.path.iter().any(|p| p == "{workspace}"))
+                .filter(|(_, f)| f.path.iter().any(|p| p == slot))
             {
                 let mut target = Target::at(index);
                 target.path = field
                     .path
                     .iter()
-                    .map(|p| {
-                        if p == "{workspace}" {
-                            name.to_owned()
-                        } else {
-                            p.clone()
-                        }
-                    })
+                    .map(|p| if p == slot { name.to_owned() } else { p.clone() })
                     .collect();
                 result.push(target);
             }
         }
     }
     result
+}
+pub fn workspace_targets(app: &App) -> Vec<Target> {
+    slot_targets(app, &["workspaces", "rules"], "{workspace}")
+}
+/// The settings of each device that has a table of its own (`[input.devices."<name>"]`).
+pub fn device_targets(app: &App) -> Vec<Target> {
+    slot_targets(app, &["input", "devices"], "{device}")
 }
 pub fn extra<'a>(app: &'a App) -> Element<'a, Message> {
     let mut body = column![].spacing(16);
@@ -657,6 +698,60 @@ pub fn extra<'a>(app: &'a App) -> Element<'a, Message> {
                 ));
             }
             body = body.extend(crate::style::section(Some("Weather location"), rows));
+        }
+        "Input" => {
+            body = body.push(crate::style::heading("One device")).push(crate::style::subtle(
+                "A device with settings of its own, in place of those above. Its name is \
+                 libinput's, letter for letter.",
+            ));
+            let targets = device_targets(app);
+            let mut names: Vec<String> = targets.iter().map(|t| t.path[2].clone()).collect();
+            names.dedup();
+            for name in &names {
+                let rows = targets
+                    .iter()
+                    .filter(|t| &t.path[2] == name)
+                    .map(|t| controls::view(app, t.clone()))
+                    .collect();
+                body = body.push(
+                    column![
+                        row![
+                            text(name.clone()).size(16).width(Fill),
+                            button("Remove")
+                                .style(button::text)
+                                .on_press(msg(Edit::DeviceRemove(name.clone())))
+                        ]
+                        .align_y(iced::Alignment::Center),
+                        crate::style::group(rows)
+                    ]
+                    .spacing(6),
+                );
+            }
+            // The devices the session has that are not listed yet, to pick instead of typing.
+            let connected: Vec<String> = app
+                .live
+                .as_ref()
+                .map(|live| live.pointing_devices.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|device| !names.contains(device))
+                .collect();
+            let mut add = row![text_input("Device name", &app.pages.device_name)
+                .id("device-name")
+                .on_input(|v| msg(Edit::DeviceName(v)))
+                .on_submit(msg(Edit::DeviceAdd))
+                .width(260)]
+            .spacing(8);
+            if !connected.is_empty() {
+                add = add.push(
+                    pick_list(connected, None::<String>, |name| msg(Edit::DeviceName(name)))
+                        .placeholder("Connected devices")
+                        .width(controls::COMPACT),
+                );
+            }
+            body = body.push(add.push(
+                button("Add a device").style(button::secondary).on_press(msg(Edit::DeviceAdd)),
+            ));
         }
         "Workspaces" => {
             body = body.push(crate::style::heading("Workspace rules"));
@@ -849,6 +944,26 @@ mod tests {
                 .as_str(),
             Some("DP.1")
         );
+        // A device's own table is added by name, edited, and taken away again whole.
+        app.model.page = "Input".into();
+        click(&mut app, "Add a device");
+        assert!(device_targets(&app).is_empty(), "{}", app.report);
+        app.pages.device_name = " ELAN0676:00 04F3:3195 Touchpad ".into();
+        click(&mut app, "Add a device");
+        let targets = device_targets(&app);
+        assert_eq!(targets.len(), 14);
+        assert!(targets.iter().all(|t| t.path[2] == "ELAN0676:00 04F3:3195 Touchpad"));
+        let natural = targets
+            .into_iter()
+            .find(|t| t.path.last().unwrap() == "natural_scroll")
+            .unwrap();
+        let _ = app.update(Message::Control(controls::Edit::Set(natural, "true".into())));
+        commit_drafts(&mut app).unwrap();
+        let own = key_path(&["input", "devices", "ELAN0676:00 04F3:3195 Touchpad", "natural_scroll"]);
+        assert_eq!(app.model.document.value(&own).unwrap().as_bool(), Some(true));
+        click(&mut app, "Remove");
+        assert!(device_targets(&app).is_empty());
+        assert!(app.model.document.value(&own).is_none());
         app.model.page = "Advanced".into();
         let before = app.model.document.text();
         click(&mut app, "Reset everything…");

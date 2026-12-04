@@ -53,6 +53,10 @@ fn reference() -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     add::<GeneralConfig>(&mut out, "general");
     add::<InputConfig>(&mut out, "input");
+    out.remove("input.touchpad");
+    add::<devices::TouchpadConfig>(&mut out, "input.touchpad");
+    out.remove("input.devices");
+    add::<devices::DeviceConfig>(&mut out, "input.devices.{device}");
     add::<OutputConfig>(&mut out, "outputs.{output}");
     add::<CaptureConfig>(&mut out, "capture");
     add::<crate::decor::DecorationsConfig>(&mut out, "decorations");

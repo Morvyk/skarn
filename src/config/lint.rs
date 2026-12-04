@@ -268,12 +268,26 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         super::keyboard::settings(&cfg.general).describe()
     ));
     lines.push(format!(
-        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
+        "  input: accel_profile={} accel_speed={} natural_scroll={} left_handed={} scroll_factor={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
         cfg.input.accel_profile.as_str(),
         cfg.input.speed(),
+        cfg.input.natural_scroll,
+        cfg.input.left_handed,
+        super::devices::scroll_factor(cfg.input.scroll_factor),
         cfg.input.virtual_devices,
         cfg.input.shortcuts_inhibit,
         cfg.input.focus_follows_mouse
+    ));
+    let touchpad = &cfg.input.touchpad;
+    lines.push(format!(
+        "  touchpad: tap={} natural_scroll={} disable_while_typing={} accel_profile={} accel_speed={} scroll_factor={}; devices with their own settings: [{}]",
+        touchpad.tap,
+        touchpad.natural_scroll,
+        touchpad.disable_while_typing,
+        touchpad.accel_profile.as_str(),
+        super::devices::speed(touchpad.accel_speed),
+        super::devices::scroll_factor(touchpad.scroll_factor),
+        cfg.input.devices.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
     ));
     lines.push(format!(
         "  capture: clients={} indicator={} indicator_previews={}",

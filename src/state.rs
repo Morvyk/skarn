@@ -396,6 +396,9 @@ pub struct Skarn {
     /// not show, the ones they open later included: `set-window-no-screencast` with `app`, which
     /// is what the panel's menu of an opened app sends ([`crate::capture::shield`]).
     pub no_screencast_apps: std::collections::BTreeSet<String>,
+    /// The `scroll_factor` of each pointing device that has one other than 1, by the device's
+    /// name ([`Skarn::apply_pointer_config`], [`Skarn::scroll_factor`]).
+    pub scroll_factors: std::collections::BTreeMap<String, f64>,
     /// Skarn's own panel (see [`crate::panel`]); nothing of it runs while `[general] panel` is
     /// false.
     pub panel: crate::panel::Panel,
@@ -676,6 +679,7 @@ impl Skarn {
             portal,
             gtk_button_layout: None,
             no_screencast_apps: Default::default(),
+            scroll_factors: Default::default(),
             panel: crate::panel::Panel::default(),
             ui: Ui::default(),
             foreign,
