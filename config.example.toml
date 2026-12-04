@@ -333,6 +333,10 @@ scroll_factor = 1.0
 # Whether touchpads are listened to: "enabled"; "disabled" ignores them;
 # "disabled-on-external-mouse" ignores them while a mouse is plugged in.
 events = "enabled"
+# How far three or four fingers travel before a swipe bound in [binds] (Swipe3Left)
+# runs its action, in libinput's units of pointer motion: a hand's width across most
+# touchpads is a few hundred. 20 ... 2000.
+swipe_distance = 120.0
 
 # ---------------------------------------------------------------------------
 # [input.devices."<name>"]: one device's own settings, over [input] (a mouse) or
@@ -575,6 +579,18 @@ vrr = "auto"
 # the release. Nothing happens over a panel or the wallpaper, on a fullscreen window
 # (or a maximized one, for a resize), while the session is locked or while one of
 # Skarn's dialogs is up.
+#
+# The wheel and the touchpad: two more kinds of chord, which take any action a key
+# does (but not the two above).
+#   "Super+WheelUp", WheelDown, WheelLeft, WheelRight: a notch of the wheel with the
+#     modifiers held (at least one). Every notch runs the action; no flags.
+#   "Swipe3Left", Swipe3Right, Swipe3Up, Swipe3Down, and the same with 4: three or
+#     four fingers moved together across a touchpad, with or without modifiers. The
+#     action runs when they have travelled [input.touchpad] swipe_distance; with
+#     repeat = true again for each further distance, without it once per direction
+#     until the fingers turn back or lift.
+# A swipe with as many fingers as any binding has is Skarn's in every direction; all
+# other swipes, and pinches and holds, go to the application under the pointer.
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
@@ -606,7 +622,12 @@ vrr = "auto"
 "Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+MouseLeft" = "move-window-interactive"
 "Super+MouseRight" = "resize-window-interactive"
+"Swipe3Left" = { focus-workspace = "r+1" }
+"Swipe3Right" = { focus-workspace = "r-1" }
 # More you may want (none is bound by default):
+# "Super+WheelDown" = { focus-workspace = "r+1" }
+# "Super+WheelUp" = { focus-workspace = "r-1" }
+# "Swipe4Up" = "toggle-fullscreen"
 # "Super+Return" = { spawn = "${TERMINAL:-kitty}" }
 # "Super+Q" = "close-window"
 # "Super+F" = "toggle-fullscreen"

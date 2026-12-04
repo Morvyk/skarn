@@ -386,6 +386,11 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
         lines.push(format!("  bind {chord} -> {} ({origin})", bind.action.name()));
     }
+    for bind in crate::gestures::compile_trigger_binds(cfg) {
+        let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
+        let repeat = if bind.repeat { " repeat" } else { "" };
+        lines.push(format!("  bind {chord} -> {}{repeat} ({origin})", bind.action));
+    }
     let switcher_notes = crate::switcher::notes(cfg);
     for note in notes(cfg)
         .into_iter()

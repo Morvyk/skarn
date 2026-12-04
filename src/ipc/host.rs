@@ -872,6 +872,15 @@ impl Skarn {
                 source: BindSource::Config, action: Some(action.clone()), value: Some(skarn_ipc::bind::BindValue::action(action)), default_value,
                 on: Some(skarn_ipc::model::BindOn::Press), ..Bind::default() }
         });
+        // Wheel and swipe bindings ([`crate::gestures`]), listed as the pointer bindings are.
+        let trigger = self.trigger_binds.iter().map(|bind| {
+            let chord = bind.chord.describe();
+            let default_value = crate::config::default_bind_table().iter().find(|(name, _)| crate::gestures::parse_trigger_chord(name).is_some_and(|c| c == Ok(bind.chord))).map(|(_, value)| value.clone());
+            let flags = skarn_ipc::bind::BindFlags { repeat: bind.repeat, ..Default::default() };
+            Bind { id: format!("config:{chord}"), description: chord.clone(), chord, origin: bind.origin.as_str().into(),
+                source: BindSource::Config, action: Some(bind.action.clone()), value: Some(skarn_ipc::bind::BindValue::Bind { action: bind.action.clone(), flags }), default_value,
+                on: Some(skarn_ipc::model::BindOn::Press), ..Bind::default() }
+        });
         let disabled = self.config.binds.iter().filter(|(_, value)| **value == skarn_ipc::bind::BindValue::Unbind).map(|(name, unbind)| {
             let (chord, default_value) = match crate::config::parse_chord(name) {
                 Ok(chord) => (chord.canonical(), defaults(&chord).map(|bind| value(&bind))),
@@ -903,7 +912,7 @@ impl Skarn {
                 ..Bind::default()
             }
         });
-        config.chain(pointer).chain(client).chain(portal).chain(switcher).chain(disabled).collect()
+        config.chain(pointer).chain(trigger).chain(client).chain(portal).chain(switcher).chain(disabled).collect()
     }
 
     /// The config file's state (02 §7.9).

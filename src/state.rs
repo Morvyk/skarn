@@ -372,6 +372,11 @@ pub struct Skarn {
     /// Pointer bindings (`Super` + drag) compiled from the configuration: Skarn's defaults until
     /// the config file is applied ([`crate::pointer_binds`]).
     pub pointer_binds: Vec<crate::pointer_binds::PointerBind>,
+    /// Wheel and swipe bindings (`Super+WheelUp`, `Swipe3Left`), compiled like those
+    /// ([`crate::gestures`]).
+    pub trigger_binds: Vec<crate::gestures::TriggerBind>,
+    /// What the wheel and the swipe in progress have got to towards a binding.
+    pub gestures: crate::gestures::GestureTracks,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -568,6 +573,8 @@ impl Skarn {
         let security_context_state =
             SecurityContextState::new::<Self, _>(&dh, |client| may_create_security_contexts(client_role(client)));
         RelativePointerManagerState::new::<Self>(&dh);
+        // Swipes, pinches and holds of a touchpad for the client under the pointer ([`crate::gestures`]).
+        smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
 
@@ -670,6 +677,8 @@ impl Skarn {
             switcher_binds: Vec::new(),
             snap: crate::snap::SnapState::default(),
             pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
+            trigger_binds: crate::gestures::compile_trigger_binds(&Config::default()),
+            gestures: Default::default(),
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
@@ -1633,6 +1642,7 @@ impl DndGrabHandler for Skarn {
 }
 
 crate::dispatch::delegate_relative_pointer!(Skarn);
+crate::dispatch::delegate_pointer_gestures!(Skarn);
 // `wp_cursor_shape_v1` also serves tablet tools; Skarn has no tablet support, so the
 // tablet side of the handler is the default (ignored).
 impl smithay::input::tablet::TabletSeatHandler for Skarn {

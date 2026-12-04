@@ -1759,9 +1759,11 @@ impl Skarn {
     pub fn apply_input_config(&mut self, config: &Config) {
         (self.binds, self.switcher_binds) = compile_all_binds(config);
         self.pointer_binds = crate::pointer_binds::compile_pointer_binds(config);
+        self.trigger_binds = crate::gestures::compile_trigger_binds(config);
         info!(
             binds = self.binds.len() + self.switcher_binds.len(),
             pointer_binds = self.pointer_binds.len(),
+            trigger_binds = self.trigger_binds.len(),
             "key bindings applied"
         );
         // Skarn's own bindings win: an application's global shortcut on a chord they use now is

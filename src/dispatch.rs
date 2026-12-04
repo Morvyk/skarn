@@ -190,6 +190,25 @@ macro_rules! delegate_relative_pointer {
     };
 }
 
+macro_rules! delegate_pointer_gestures {
+    ($state:ty) => {
+        const _: () = {
+            use ::smithay::reexports::wayland_protocols::wp::pointer_gestures::zv1::server::{
+                zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1,
+                zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
+            };
+            use ::smithay::wayland::{pointer_gestures as g, GlobalData};
+            $crate::dispatch::forward_global_dispatch!($state: [ZwpPointerGesturesV1: GlobalData]);
+            $crate::dispatch::forward_dispatch!($state: [
+                ZwpPointerGesturesV1: GlobalData,
+                ZwpPointerGestureSwipeV1: g::PointerGestureUserData<$state>,
+                ZwpPointerGesturePinchV1: g::PointerGestureUserData<$state>,
+                ZwpPointerGestureHoldV1: g::PointerGestureUserData<$state>,
+            ]);
+        };
+    };
+}
+
 macro_rules! delegate_cursor_shape {
     ($state:ty) => {
         const _: () = {
@@ -550,7 +569,7 @@ pub(crate) use {
     delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
     delegate_fifo, delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_idle_notify, delegate_keyboard_shortcuts_inhibit, delegate_layer_shell, delegate_output,
-    delegate_pointer_constraints, delegate_presentation, delegate_relative_pointer, delegate_seat,
+    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation, delegate_relative_pointer, delegate_seat,
     delegate_security_context, delegate_selection_managers, delegate_session_lock, delegate_shm,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration,
     delegate_xdg_shell, delegate_xwayland_shell, forward_dispatch, forward_global_dispatch,

@@ -40,6 +40,7 @@ mod ipc;
 mod layer;
 mod lock;
 mod panel;
+mod gestures;
 mod pointer_binds;
 mod portal;
 mod priority;

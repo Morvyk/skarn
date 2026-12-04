@@ -88,6 +88,11 @@ pub fn canonical(text: &str) -> Result<String, String> {
             return Err("Mouse chords need a modifier".into());
         }
         button.to_string()
+    } else if let Some((trigger, wheel)) = trigger(key) {
+        if wheel && !flags.iter().any(|v| *v) {
+            return Err("Wheel chords need a modifier".into());
+        }
+        trigger
     } else {
         let mut sym = xkb::keysym_from_name(key, xkb::KEYSYM_CASE_INSENSITIVE);
         if sym == xkb::Keysym::NoSymbol {
@@ -109,6 +114,24 @@ pub fn canonical(text: &str) -> Result<String, String> {
         .collect();
     parts.push(name);
     Ok(parts.join("+"))
+}
+
+/// A wheel's notch (`WheelUp`) or a swipe of three or four fingers (`Swipe3Left`), as the
+/// compositor spells it, and whether it is a wheel's: the chords that are neither keys nor
+/// buttons.
+fn trigger(key: &str) -> Option<(String, bool)> {
+    let lower = key.to_ascii_lowercase();
+    let direction = |rest: &str| {
+        ["Left", "Right", "Up", "Down"]
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(rest))
+    };
+    if let Some(rest) = lower.strip_prefix("wheel") {
+        return direction(rest).map(|direction| (format!("Wheel{direction}"), true));
+    }
+    let rest = lower.strip_prefix("swipe")?;
+    let fingers = rest.chars().next().filter(|c| matches!(c, '3' | '4'))?;
+    direction(&rest[1..]).map(|direction| (format!("Swipe{fingers}{direction}"), false))
 }
 
 fn configured_bool(doc: &Document, table: &str, key: &str, default: bool) -> bool {
@@ -636,6 +659,12 @@ mod tests {
             assert_eq!(canonical(input).unwrap(), expected);
         }
         assert!(canonical("MouseLeft").is_err());
+        // A wheel's notch and a swipe are chords too; only the wheel needs a modifier.
+        assert_eq!(canonical("ctrl+super+wheelup").unwrap(), "Super+Ctrl+WheelUp");
+        assert_eq!(canonical("swipe3left").unwrap(), "Swipe3Left");
+        assert_eq!(canonical("Shift+SWIPE4DOWN").unwrap(), "Shift+Swipe4Down");
+        assert!(canonical("WheelDown").is_err());
+        assert!(canonical("Swipe5Left").is_err());
         assert!(canonical("Caps+L").is_err());
         let doc = Document::parse("[general]\npanel = true\n").unwrap();
         let live = vec![Bind {

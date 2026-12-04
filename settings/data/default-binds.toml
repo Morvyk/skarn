@@ -28,3 +28,5 @@
 "Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+MouseLeft" = "move-window-interactive"
 "Super+MouseRight" = "resize-window-interactive"
+"Swipe3Left" = { focus-workspace = "r+1" }
+"Swipe3Right" = { focus-workspace = "r-1" }

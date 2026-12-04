@@ -647,7 +647,17 @@ impl Skarn {
             InputEvent::PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<B>(event),
             InputEvent::PointerButton { event } => self.on_pointer_button::<B>(event),
             InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
-            // Touch, tablets and gestures are not supported in this milestone.
+            // A touchpad's gestures: the applications', but for the swipes that are bound
+            // ([`crate::gestures`]).
+            InputEvent::GestureSwipeBegin { event } => self.on_gesture_swipe_begin::<B>(event),
+            InputEvent::GestureSwipeUpdate { event } => self.on_gesture_swipe_update::<B>(event),
+            InputEvent::GestureSwipeEnd { event } => self.on_gesture_swipe_end::<B>(event),
+            InputEvent::GesturePinchBegin { event } => self.on_gesture_pinch_begin::<B>(event),
+            InputEvent::GesturePinchUpdate { event } => self.on_gesture_pinch_update::<B>(event),
+            InputEvent::GesturePinchEnd { event } => self.on_gesture_pinch_end::<B>(event),
+            InputEvent::GestureHoldBegin { event } => self.on_gesture_hold_begin::<B>(event),
+            InputEvent::GestureHoldEnd { event } => self.on_gesture_hold_end::<B>(event),
+            // Touch and tablets are not supported in this milestone.
             _ => {}
         }
         // What the dialogs' grabs left to do, now that the seat is free.
@@ -866,7 +876,7 @@ impl Skarn {
     /// Runs the action of a binding pressed from `source`. A bind on nothing focused is normal, so
     /// its errors are only for debugging. A synthetic key's bind runs with its IPC connection's
     /// classes, not a bind's (`ActionOrigin::SyntheticBind`).
-    fn run_bind(&mut self, action: &Action, source: InputSource) {
+    pub(crate) fn run_bind(&mut self, action: &Action, source: InputSource) {
         let ctx = self.bind_context(source);
         if let ActionStart::Done(Err(err)) = self.run_action(action, &ctx) {
             debug!(action = action.name(), origin = %ctx.origin, "key binding: {err}");
@@ -1443,6 +1453,14 @@ impl Skarn {
             .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
         let horizontal_v120 = event.amount_v120(Axis::Horizontal);
         let vertical_v120 = event.amount_v120(Axis::Vertical);
+        // A wheel binding's (`Super+WheelUp`, [`crate::gestures`]): Skarn's, and no client's.
+        if self.wheel_bind_turn(
+            (horizontal_amount, horizontal_v120),
+            (vertical_amount, vertical_v120),
+            Event::time(&event).millis(),
+        ) {
+            return;
+        }
         // The device's `scroll_factor` ([`crate::config::devices`]).
         let factor = self.scroll_factor(&smithay::backend::input::Device::name(&event.device()));
         let (horizontal_amount, horizontal_v120) =

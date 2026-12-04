@@ -156,7 +156,7 @@ pub struct PointerBind {
 }
 
 /// The modifiers and the key of a chord, split as [`crate::config::parse_chord`] splits them.
-fn split_chord(chord: &str) -> (&str, &str) {
+pub(crate) fn split_chord(chord: &str) -> (&str, &str) {
     let trimmed = chord.trim();
     // `Super++` binds the `+` key: never a button.
     if trimmed.ends_with("++") || trimmed == "+" {
@@ -169,9 +169,10 @@ fn split_chord(chord: &str) -> (&str, &str) {
 }
 
 /// Whether `chord` names a mouse button as its key, which makes it a pointer chord whether or
-/// not the rest of it is right.
+/// not the rest of it is right, or a wheel's notch or a swipe ([`crate::gestures`]): whether it
+/// is no key chord, that is, which is what the key bindings ask before they parse one.
 pub fn is_pointer_chord(chord: &str) -> bool {
-    button_named(split_chord(chord).1).is_some()
+    button_named(split_chord(chord).1).is_some() || crate::gestures::is_trigger_chord(chord)
 }
 
 /// Parses a pointer chord (`"Super+MouseLeft"`): `None` when `chord`'s key is not a mouse button
@@ -218,6 +219,10 @@ pub enum BindProblem {
 /// without bind flags (a button neither repeats nor fires while locked), and those two actions go
 /// on pointer chords only. Key chords are otherwise left to [`crate::config::compile_binds`].
 pub fn check_bind(chord: &str, value: &BindValue) -> Result<(), BindProblem> {
+    // A wheel's notch or a swipe has rules of its own.
+    if let Some(checked) = crate::gestures::check_trigger_bind(chord, value) {
+        return checked;
+    }
     match parse_pointer_chord(chord) {
         Some(Err(err)) => Err(BindProblem::Chord(err)),
         Some(Ok(_)) => match value {

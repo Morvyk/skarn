@@ -1013,6 +1013,11 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
         };
         expected.insert(format!("Super+Shift+{n}"), BindValue::action(moved));
     }
+    // Three fingers push the workspaces along: to the left brings the one to the right.
+    for (chord, delta) in [("Swipe3Left", 1), ("Swipe3Right", -1)] {
+        let workspace = WorkspaceRef::Relative { delta, scope: RelScope::Numbers };
+        expected.insert(chord.to_owned(), focus(workspace));
+    }
     for (chord, value) in &example {
         assert_eq!(expected.get(chord.as_str()), Some(value), "{chord}");
     }

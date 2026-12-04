@@ -486,6 +486,20 @@ choices = ["enabled", "disabled", "disabled-on-external-mouse"]
 section = "Touchpad"
 
 [[field]]
+path = ["input", "touchpad", "swipe_distance"]
+kind = "number"
+page = "Input"
+label = "Swipe distance"
+help = "How far three or four fingers travel before a swipe bound under Keyboard shortcuts (Swipe3Left) runs its action, in libinput's units of pointer motion. 20 ... 2000."
+sample = "120.0"
+source = "src/config/devices.rs"
+default = "120.0"
+min = 20
+max = 2000
+section = "Touchpad"
+advanced = true
+
+[[field]]
 path = ["input", "devices", "{device}", "events"]
 kind = "enum"
 page = "Input"

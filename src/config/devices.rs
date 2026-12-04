@@ -56,6 +56,11 @@ fn checked_factor_or_unset<'de, D: Deserializer<'de>>(deserializer: D) -> Result
 
 /// `accel_speed` of the tables here, which is an error outside -1 ... 1. (`[input] accel_speed`
 /// is older than they are and brings a number outside it back instead, which it keeps doing.)
+/// `[input.touchpad] swipe_distance`, which is an error outside its range.
+fn checked_swipe_distance<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    within(f64::deserialize(deserializer)?, "swipe_distance", crate::gestures::SWIPE_DISTANCE_RANGE)
+}
+
 fn checked_speed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     within(f64::deserialize(deserializer)?, "accel_speed", (-1.0, 1.0))
 }
@@ -187,6 +192,10 @@ pub struct TouchpadConfig {
     /// What it scrolls is multiplied by this.
     #[serde(deserialize_with = "checked_factor")]
     pub scroll_factor: f64,
+    /// How far three or four fingers travel, in libinput's units of pointer motion, before a
+    /// swipe bound in `[binds]` runs its action ([`crate::gestures`]).
+    #[serde(deserialize_with = "checked_swipe_distance")]
+    pub swipe_distance: f64,
 }
 
 impl Default for TouchpadConfig {
@@ -206,6 +215,7 @@ impl Default for TouchpadConfig {
             middle_emulation: None,
             left_handed: false,
             scroll_factor: 1.0,
+            swipe_distance: 120.0,
         }
     }
 }
