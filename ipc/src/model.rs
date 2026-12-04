@@ -119,6 +119,9 @@ pub struct Window {
     pub idle_inhibiting: bool,
     /// At least one capture session has this window as its source.
     pub captured: bool,
+    /// Screen captures show it black: `set-window-no-screencast` or the window menu marked it,
+    /// or a window it is a dialog of.
+    pub no_screencast: bool,
     /// Tags set with `tag-window` (sorted, unique).
     pub tags: Vec<String>,
     pub icon: WindowIcon,

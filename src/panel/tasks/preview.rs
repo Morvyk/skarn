@@ -67,7 +67,7 @@ use crate::{
             ReplyTarget,
         },
         desk::{DeskView, TaskWindow},
-        host::{AnchorSpec, AnchorState, KeyboardMode, MouseButton, WallWants},
+        host::{AnchorSpec, AnchorState, KeyboardMode, MouseButton, Veil, WallWants},
         strings,
         theme::{PanelText, PanelTheme},
     },
@@ -390,6 +390,26 @@ fn slider_of(volume: f32, max: f32) -> f32 {
         (volume / max).clamp(0.0, 1.0)
     } else {
         0.0
+    }
+}
+
+/// What screen captures must not show of the preview of `group`: the blocks of its windows
+/// marked "no screen cast", which is their titles (a capture has no pictures of a preview at
+/// all). When every window of the app is marked, the whole card, which takes the app's stream
+/// names and its players' titles with it.
+pub fn veil_of(group: &TaskGroup) -> Veil {
+    let marked: Vec<WidgetId> = group
+        .windows
+        .iter()
+        .filter(|window| window.no_screencast)
+        .map(|window| window_widget(&window.id))
+        .collect();
+    if marked.is_empty() {
+        Veil::None
+    } else if marked.len() == group.windows.len() {
+        Veil::All
+    } else {
+        Veil::Widgets(marked)
     }
 }
 
@@ -970,6 +990,10 @@ impl PanelPopup for TaskPreview {
             seconds: playing,
             at_unix_ms: None,
         }
+    }
+
+    fn veil(&self, cx: &Cx<'_>) -> Veil {
+        self.group(cx.desk).map_or(Veil::None, |group| veil_of(&group))
     }
 
     fn anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {

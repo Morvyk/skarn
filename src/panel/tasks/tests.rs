@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use skarn_ipc::{
-    action::{Action, Signal},
+    action::{Action, Signal, Toggle},
     model::{Window, WindowIcon, Workspace},
 };
 use skarn_panel_proto::panel::{AppId, IconRef};
@@ -219,6 +219,33 @@ fn pinned_apps_come_first_and_start_when_not_running() {
     assert_eq!(labels(&menu::model(&all[1], all[1].pinned.as_ref()))[3], "Unpin from panel");
 }
 
+/// A capture shows black where the preview shows a window marked "no screen cast": that
+/// window's block, or the whole card once every window of the app is marked.
+#[test]
+fn the_preview_veils_the_blocks_of_marked_windows() {
+    use crate::panel::{
+        host::Veil,
+        tasks::preview::{veil_of, window_widget},
+    };
+
+    let desk = fixtures::desk();
+    let all = groups(&desk, &next_order(&[], &desk));
+    let firefox = &all[0];
+    assert_eq!(firefox.windows.len(), 2);
+    assert_eq!(veil_of(firefox), Veil::None);
+    let mut one = firefox.clone();
+    one.windows[1].no_screencast = true;
+    assert_eq!(veil_of(&one), Veil::Widgets(vec![window_widget(&one.windows[1].id)]));
+    let mut both = one.clone();
+    both.windows[0].no_screencast = true;
+    assert_eq!(veil_of(&both), Veil::All);
+    // An app with one window: marked, the whole card.
+    let mut single = all[3].clone();
+    assert_eq!(single.windows.len(), 1);
+    single.windows[0].no_screencast = true;
+    assert_eq!(veil_of(&single), Veil::All);
+}
+
 #[test]
 fn menu_entries_with_and_without_actions() {
     let desk = fixtures::desk();
@@ -237,6 +264,7 @@ fn menu_entries_with_and_without_actions() {
             "New window",
             "Pin to panel",
             "--",
+            "No screen cast",
             "Close all windows",
             "Force kill"
         ]
@@ -265,7 +293,41 @@ fn menu_entries_with_and_without_actions() {
     }
     assert!(entry(&stranger, &apps).is_none());
     let model = menu::model(&stranger, None);
-    assert_eq!(labels(&model), ["Close window", "Force kill"]);
+    assert_eq!(labels(&model), ["No screen cast", "Close window", "Force kill"]);
+
+    // The tick: off until every window of the app is marked, and it asks for the application
+    // (`app`), once for each application id the group's windows have.
+    let tick = |group: &TaskGroup| menu::model(group, None).item(NO_SCREENCAST).cloned().expect("the tick");
+    assert_eq!(tick(&all[0]).kind, MenuKind::Check(false));
+    let on = intents(&all[0], Some(firefox), NO_SCREENCAST);
+    assert_eq!(
+        on,
+        [Intent::Action(Action::SetWindowNoScreencast {
+            state: Toggle::On,
+            id: Some(all[0].windows[0].id.clone()),
+            app: true,
+        })]
+    );
+    let mut some = all[0].clone();
+    some.windows[0].no_screencast = true;
+    assert_eq!(tick(&some).kind, MenuKind::Check(false), "one of two is not the app");
+    assert!(matches!(
+        intents(&some, Some(firefox), NO_SCREENCAST)[..],
+        [Intent::Action(Action::SetWindowNoScreencast { state: Toggle::On, .. })]
+    ));
+    let mut every = some.clone();
+    for window in &mut every.windows {
+        window.no_screencast = true;
+    }
+    assert_eq!(tick(&every).kind, MenuKind::Check(true));
+    assert!(matches!(
+        intents(&every, Some(firefox), NO_SCREENCAST)[..],
+        [Intent::Action(Action::SetWindowNoScreencast {
+            state: Toggle::Off,
+            app: true,
+            ..
+        })]
+    ));
     assert!(intents(&stranger, None, NEW_WINDOW).is_empty());
 
     // The entry Skarn matched for the icon wins; else the StartupWMClass, ignoring case.

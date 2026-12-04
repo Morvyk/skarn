@@ -382,6 +382,7 @@ impl Skarn {
                 modal: transient.is_some_and(|(_, modal)| modal),
                 idle_inhibiting: win::inhibits_idle(window),
                 captured: self.capture.is_captured(info.identifier),
+                no_screencast: win::shielded(window),
                 tags: data.tags(),
                 icon: data.icon(),
                 effects: self.ipc_window_effects(window),

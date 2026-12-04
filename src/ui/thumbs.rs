@@ -109,12 +109,19 @@ pub struct ThumbSet {
     thumbs: HashMap<ThumbKey, Thumb>,
     /// How many times a second its thumbnails are drawn at most.
     max_fps: u32,
+    /// Whether a window marked "no screen cast" is black in its thumbnails
+    /// ([`ThumbnailSpec::shield`]).
+    shield: bool,
 }
 
-/// The picker's: [`PICKER_FPS`].
+/// The picker's: [`PICKER_FPS`], and what it offers to share is shown as it would be sent, so a
+/// window marked "no screen cast" is black in it.
 impl Default for ThumbSet {
     fn default() -> Self {
-        ThumbSet::with_fps(PICKER_FPS)
+        ThumbSet {
+            shield: true,
+            ..ThumbSet::with_fps(PICKER_FPS)
+        }
     }
 }
 
@@ -137,6 +144,7 @@ impl ThumbSet {
         ThumbSet {
             thumbs: HashMap::new(),
             max_fps,
+            shield: false,
         }
     }
 
@@ -182,6 +190,7 @@ impl ThumbSet {
                 max_size: slot.size,
                 max_fps: self.max_fps,
                 paint_cursor: false,
+                shield: self.shield,
             });
             let thumb = Thumb {
                 id,

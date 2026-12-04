@@ -562,6 +562,83 @@ scenario! {
     }
 }
 
+/// The part of `image` (an output's pixels, at `scale`) that the logical `rect` covers.
+fn crop_logical(image: &Image, rect: LogicalRect, scale: f64) -> Image {
+    let px = |v: i32| (f64::from(v) * scale).round() as u32;
+    image.crop(px(rect.x), px(rect.y), px(rect.width), px(rect.height))
+}
+
+scenario! {
+    /// `set-window-no-screencast`: a capture of the output (ext-image-copy-capture, what screen
+    /// sharing and recorders use) has opaque black where the marked window is, the window beside
+    /// it as it is, and the screen itself goes on showing both. Lifting the mark brings the
+    /// window back; with `app` a window the application opens afterwards is black from its first
+    /// capture.
+    fn hl9_no_screencast_blacks_a_window_out_of_captures_and_not_off_the_screen() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let _secret = s.solid_window_with("secret", [200, 40, 40], &["--size", "400x300"]);
+        let secret = s.wait_window(|w| w.app_id == "secret" && w.visible);
+        let _plain = s.solid_window_with("plain", [40, 40, 200], &["--size", "300x200"]);
+        let plain = s.wait_window(|w| w.app_id == "plain" && w.visible);
+        // Side by side, so that neither covers the other.
+        let place = |id: &str, x: i32, y: i32| {
+            s.ipc().action(json!({ "move-window": { "id": id, "x": x, "y": y } })).expect("move-window failed");
+            s.wait_window(|w| w.id == id && w.geometry.x == x && w.geometry.y == y)
+        };
+        let secret = place(&secret.id, 100, 100);
+        let plain = place(&plain.id, 700, 100);
+        let outputs = s.ipc().outputs();
+        let out = output(&outputs, "HEADLESS-1");
+        s.park_pointer();
+        s.wait_idle();
+        let shot = |name: &str| probes::capture_output(&s, "HEADLESS-1", &s.dirs().path().join(name));
+        let of = |image: &Image, window: &Window| crop_logical(image, inside(window, out, 6), out.scale);
+        let (red, blue, black) = (Rgb(200, 40, 40), Rgb(40, 40, 200), Rgb(0, 0, 0));
+        let mark = |arguments: serde_json::Value| {
+            s.ipc().action(json!({ "set-window-no-screencast": arguments })).expect("set-window-no-screencast failed")
+        };
+
+        // Unmarked: the capture shows both.
+        assert!(!secret.no_screencast);
+        let before = shot("before.png");
+        assert!(of(&before, &secret).all_near(red, 1), "{}", of(&before, &secret).describe());
+        assert!(of(&before, &plain).all_near(blue, 1), "{}", of(&before, &plain).describe());
+
+        // Marked (the action toggles by default): black in the capture, shown on the screen.
+        mark(json!({ "id": secret.id }));
+        s.wait_window(|w| w.id == secret.id && w.no_screencast);
+        s.wait_idle();
+        let marked = shot("marked.png");
+        assert!(of(&marked, &secret).all_near(black, 0), "{}", of(&marked, &secret).describe());
+        assert!(of(&marked, &plain).all_near(blue, 1), "{}", of(&marked, &plain).describe());
+        let screen = s.readback("HEADLESS-1", Some(inside(&secret, out, 6)));
+        assert!(screen.all_near(red, 1), "the screen shows {}", screen.describe());
+        assert!(!s.ipc().windows().iter().any(|w| w.id == plain.id && w.no_screencast));
+
+        // Lifted: the capture shows it again.
+        mark(json!({ "id": secret.id, "state": "off" }));
+        s.wait_window(|w| w.id == secret.id && !w.no_screencast);
+        s.wait_idle();
+        let lifted = shot("lifted.png");
+        assert!(of(&lifted, &secret).all_near(red, 1), "{}", of(&lifted, &secret).describe());
+
+        // The whole application: a window it opens afterwards is marked before anyone asks.
+        mark(json!({ "id": secret.id, "state": "on", "app": true }));
+        let _second = s.solid_window_with("secret", [200, 200, 40], &["--size", "200x150"]);
+        let second = s.wait_window(|w| w.app_id == "secret" && w.id != secret.id && w.visible && w.no_screencast);
+        let second = place(&second.id, 100, 520);
+        s.wait_idle();
+        let app = shot("app.png");
+        assert!(of(&app, &secret).all_near(black, 0), "{}", of(&app, &secret).describe());
+        assert!(of(&app, &second).all_near(black, 0), "{}", of(&app, &second).describe());
+        assert!(of(&app, &plain).all_near(blue, 1), "{}", of(&app, &plain).describe());
+        let screen = s.readback("HEADLESS-1", Some(inside(&second, out, 6)));
+        assert!(screen.all_near(Rgb(200, 200, 40), 1), "the screen shows {}", screen.describe());
+        Ok(())
+    }
+}
+
 scenario! {
     /// HL-7 with `hdr = "auto"`: the output is SDR until a PQ client shows, HDR while it does, and
     /// SDR again `auto_hdr_timeout` after it went; an output without `,hdr` stays SDR.

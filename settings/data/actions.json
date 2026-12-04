@@ -629,6 +629,40 @@
     ]
   },
   {
+    "name": "set-window-no-screencast",
+    "label": "Set window no screencast",
+    "seed": {
+      "state": "toggle"
+    },
+    "fields": [
+      {
+        "name": "state",
+        "kind": "enum",
+        "optional": false,
+        "sample": "toggle",
+        "choices": [
+          "on",
+          "off",
+          "toggle"
+        ]
+      },
+      {
+        "name": "id",
+        "kind": "string",
+        "optional": true,
+        "sample": "",
+        "choices": []
+      },
+      {
+        "name": "app",
+        "kind": "bool",
+        "optional": true,
+        "sample": false,
+        "choices": []
+      }
+    ]
+  },
+  {
     "name": "move-window-to-workspace",
     "label": "Move window to workspace",
     "seed": {

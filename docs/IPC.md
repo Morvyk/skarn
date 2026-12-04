@@ -405,6 +405,7 @@ A window is an xdg toplevel or a managed X11 window: exactly the set the topleve
 | `modal` | bool | a modal dialog |
 | `idle_inhibiting` | bool | an idle inhibitor on one of its surfaces is in effect |
 | `captured` | bool | a capture session that counts as sharing (a screencast, a window capture) has it as its source |
+| `no_screencast` | bool | screen captures show it opaque black: it was marked (`set-window-no-screencast`, the window menus), or a window it is a dialog of was |
 | `tags` | [string] | set with `tag-window`, sorted |
 | `icon` | [WindowIcon](#window-icons) | where its icon comes from |
 | `effects` | [Effects](#effects) | its opacity, blur and the window rules behind them |
@@ -692,6 +693,7 @@ lists the [`ActionReply`](#the-reply) fields the action fills; `{}` is an empty 
 | `tag-window` | **`tag`**: 1–64 bytes, *`state`* = toggle, *`id`* | window | adds or removes a tag (at most 32 per window) | `{window}` |
 | `set-window-opacity` | **`opacity`**: 0.1 to 1.0, or `"reset"`, *`id`* | window | sets the window's opacity over its rules', all three variants (focused, inactive, fullscreen), until `"reset"` or until it closes; it survives a reload | `{window}` |
 | `set-window-blur` | **`state`**: `on`, `off`, `client`, `toggle` or `reset`, *`id`* | window | sets the blur behind the window over its rules': `on` and `off` force it, `client` only where the client asks, `toggle` flips what is shown now, `reset` returns to the rules; same lifetime as `set-window-opacity` | `{window}` |
+| `set-window-no-screencast` | **`state`** = toggle, *`id`*, *`app`* = false | capture | keeps the window out of screen captures (`on`) or lets it back in: while it is on, every capture (a screen cast, a recording, a capture-protocol screenshot, another panel's window preview) has opaque black where the window, its popups and its dialogs are, and where the panel shows its hover preview or its application's notifications. The display is unchanged, and so is Skarn's own screenshot tool. Until it is switched off or the window closes. With `app`, every window that has the window's application id, the ones the application opens later included, until `app` switches it off again (what the panel's menu of an opened app does); `toggle` then goes by the application | `{window}` |
 | `move-window-to-workspace` | **`workspace`**, *`id`*, *`follow`* = true | window | moves the window (and its dialogs) to a workspace, made if needed; with `follow` the workspace is shown and the window focused | `{window, workspace, output}` |
 | `move-window-to-output` | **`output`**, *`id`*, *`follow`* = true | window | moves the window to that output's active workspace; with `follow` it is focused there | `{window, workspace, output}` |
 | `snap-window` | **`target`**: `"left"`, `"right"`, `"up"`, `"down"`, `"maximize"`, `"top-left"`, `"top-right"`, `"bottom-left"`, `"bottom-right"`, `"restore"`; *`id`* | window | snaps the window to a part of its output's work area, as dragging it to an edge does (`[snap]`, docs/WORKSPACES.md). `"left"`/`"right"`: that half; from the other half, back where it was; from its own half, to the opposite half of the output on that side (nothing without one). `"up"`: maximize, or a half's top quarter (a bottom quarter's half). `"down"`: back where it was from maximized, or a half's bottom quarter (a top quarter's half); nothing for a window that is neither. A zone by name snaps there; `"restore"` gives a snapped or maximized window back its geometry. A fullscreen window is left alone | `{window}` |
@@ -1088,7 +1090,7 @@ runs with that connection's classes.
 | `window` | the window (`set-window-opacity` and `set-window-blur` included), workspace and keyboard-layout actions, `toggle-shortcuts-inhibit`, `emit-event` | rearranging the desktop |
 | `output` | `focus-output`, `set-output-power`, `configure-output`, `toggle-hdr`, `inhibit-idle` | modesets, dark screens, keeping the session awake |
 | `input` | `pointer-move`, `pointer-move-relative`, `pointer-button`, `pointer-scroll`, `key`, `send-keys`, `type`, `release-input` | driving other applications |
-| `capture` | `screenshot` (method and action), `pick-color`, `stop-sharing`, `stop-capture` | other applications' pixels |
+| `capture` | `screenshot` (method and action), `pick-color`, `stop-sharing`, `stop-capture`, `set-window-no-screencast` | other applications' pixels (lifting a window's "no screen cast" uncovers them) |
 | `binds` | `register-bind`, `unregister-bind` | observing chords |
 | `exec` | `spawn`, `reload-config` | running programs |
 | `session` | `exit`, `vt` | ending or leaving the session |

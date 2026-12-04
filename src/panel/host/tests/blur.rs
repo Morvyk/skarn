@@ -116,6 +116,7 @@ fn list(world: &mut World, now: Duration) -> (Vec<SkarnRenderElement>, OutputCon
         None,
         Some(&mut blur),
         None,
+        false,
     );
     (list, content)
 }

@@ -392,6 +392,10 @@ pub struct Skarn {
     /// The `[general] gtk_button_layout` last applied (see [`crate::gtk`]); `None` before the
     /// first.
     pub gtk_button_layout: Option<String>,
+    /// The applications (their application ids, lower case) whose windows screen captures must
+    /// not show, the ones they open later included: `set-window-no-screencast` with `app`, which
+    /// is what the panel's menu of an opened app sends ([`crate::capture::shield`]).
+    pub no_screencast_apps: std::collections::BTreeSet<String>,
     /// Skarn's own panel (see [`crate::panel`]); nothing of it runs while `[general] panel` is
     /// false.
     pub panel: crate::panel::Panel,
@@ -671,6 +675,7 @@ impl Skarn {
             capture,
             portal,
             gtk_button_layout: None,
+            no_screencast_apps: Default::default(),
             panel: crate::panel::Panel::default(),
             ui: Ui::default(),
             foreign,

@@ -56,7 +56,7 @@ use smithay::{
     utils::{Logical, Physical, Point, Rectangle, Scale},
 };
 
-use super::{Band, Drawn, OutputView, ShadowStyle, ShellHost, ShellId, ShellSource, SurfaceEffects};
+use super::{Band, Drawn, OutputView, ShadowStyle, ShellHost, ShellId, ShellSource, SurfaceEffects, Veil};
 use crate::{
     backend::render_elements::SkarnRenderElement,
     color::OutputColorState,
@@ -331,6 +331,33 @@ impl ShellScene<'_> {
             self.stats.rasters += 1;
         }
         if capture {
+            // What the capture must not show of it (a shielded window's notification, its hover
+            // preview): opaque black over the surface's own elements, where the card is now.
+            let veiled: Vec<crate::ui::kit::Rect> = match source.veil(id) {
+                Veil::None => Vec::new(),
+                Veil::All => vec![laid.frame.bounds()],
+                Veil::Widgets(widgets) => widgets
+                    .into_iter()
+                    .filter_map(|widget| super::anchors::widget_in(&laid.frame, widget))
+                    .collect(),
+            };
+            if !veiled.is_empty() {
+                let moved = step.map_or((0.0, 0.0), |step| (f64::from(step.offset.0), f64::from(step.offset.1)));
+                let at = rect.loc
+                    + Point::from(((moved.0 + f64::from(slide.0)).round() as i32, (moved.1 + f64::from(slide.1)).round() as i32));
+                while surface.veils.len() < veiled.len() {
+                    surface.veils.push(smithay::backend::renderer::element::Id::new());
+                }
+                let mut black: Vec<SkarnRenderElement> = veiled
+                    .iter()
+                    .zip(&surface.veils)
+                    .map(|(part, id)| {
+                        crate::capture::shield::black(id.clone(), physical_rect(at, *part, scale), output_color)
+                    })
+                    .collect();
+                black.append(&mut elements);
+                elements = black;
+            }
             return elements;
         }
         // Only a later instant: one that passed would lay the surface out on every frame.

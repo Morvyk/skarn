@@ -535,6 +535,43 @@ shows a "Sharing your screen" pill in the top-right corner of every output; the 
 action (`Super+Shift+Escape`) ends every capture at once. Window previews do not count as sharing
 unless `[capture] indicator_previews = true`.
 
+### Keeping a window out of captures ("No screen cast")
+
+A window can be marked so that **screen captures show opaque black in its place while your own
+screen shows it as ever**: for a password manager, a chat or a mail client while you share or
+record the screen.
+
+* **From the panel**: right click an opened app and tick **No screen cast**. That is the whole
+  application: every window it has, and every window it opens later, until you untick it.
+* **From a titlebar**: right click it and tick **No screen cast**: that one window.
+* **From the IPC or a key**: `skarn msg set-window-no-screencast` toggles the focused window
+  (`on`, `off`, `toggle`, an `id`; `app = true` for its whole application). In `[binds]`:
+  `"Super+Shift+N" = "set-window-no-screencast"`. `skarn msg windows` says `no_screencast`.
+
+What is black in a capture:
+
+* the window, all of its frame (the titlebar too: the title is its own words), with its menus,
+  tooltips and other popups, and its dialogs (a file chooser, a prompt), however deep;
+* a capture of the window itself, another panel's preview of it, and its picture in the share
+  dialog (which shows what would be sent);
+* in the panel: its block in the hover preview of its app, and the notifications of its
+  application, as toasts and in the history. A notification is its application's when its
+  sender is the window's process or a child of it, or when it names the window's application id
+  as its desktop entry or its name.
+
+Black, not transparent: what the window covers stays covered, so a capture never shows more than
+the screen does. It applies to every capture a program can get: an output or all outputs through
+ext-image-copy-capture and through the portal's screen cast (what browsers, OBS and Discord
+use), and capture-protocol screenshot tools such as grim. It does **not** apply to Skarn's own
+screenshot tool (`Print`, `skarn msg screenshot`): that is your own act on your own screen, and
+you see the result before it goes anywhere.
+
+The mark lasts until it is lifted or the window closes; an application marked from the panel is
+remembered until it is unticked or Skarn exits. Lifting a mark from the IPC needs the `capture`
+class, since it uncovers the window's pixels. The window switcher and Skarn's own dialogs are in
+no capture in the first place. Not covered: the menus of an X11 application that draws them from
+another process than its window's (X11 gives nothing but the process to tell whose a menu is).
+
 ## The portal
 
 Browsers, OBS, Flatpak applications and most toolkits share the screen, take screenshots, bind

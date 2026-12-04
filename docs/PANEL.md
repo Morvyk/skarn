@@ -260,7 +260,10 @@ wheel over the pills moves to the previous or next one without wrapping; an urge
 One cell per application (its windows grouped), in the order they appeared, with an accent bar
 under the focused one and a dot per extra window. Left click focuses the application (again: the
 next window); middle click closes; right click opens a menu of its desktop actions, "New window",
-"Pin to panel" (or "Unpin from panel"), "Close window" (or "Close all windows") and "Force kill".
+"Pin to panel" (or "Unpin from panel"), a "No screen cast" tick, "Close window" (or "Close all
+windows") and "Force kill". "No screen cast" keeps every window of the app, the ones it opens later
+included, out of screen captures: black there, as ever on your screen (`docs/GUIDE.md`, "Keeping a
+window out of captures").
 More cells than fit end in a `…` cell whose popup holds the rest.
 
 **Pinned apps** come first, in the order they were pinned, whether they run or not. A running pinned
@@ -563,8 +566,10 @@ lock screen shows the same picture, blurred. The picker is captured like any pop
 
 A right click on a window's titlebar opens its menu at the pointer: Minimize, Maximize (Restore
 while maximized), Fullscreen (Leave fullscreen), Move to workspace (1 to 9, the window's own
-marked), Move to monitor (with more than one, the window's own marked), Close and Force kill
-(disabled for a window without a pid). Applications that draw their own titlebar (GTK, libadwaita)
+marked), Move to monitor (with more than one, the window's own marked), a "No screen cast" tick
+(screen captures show this window black, your screen shows it as ever; the menu of an opened app
+on the bar has the same tick for the whole application), Close and Force kill (disabled for a
+window without a pid). Applications that draw their own titlebar (GTK, libadwaita)
 open the same menu from a right click on their header bar (`xdg_toplevel.show_window_menu`). A row
 shows the key bound to its action (`Alt+F4`, `Super+F11` by default). Every row acts on the window
 the menu was opened for, through the IPC's window actions. With the panel off there is no menu.

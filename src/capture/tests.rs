@@ -3009,6 +3009,7 @@ fn a_preview_or_a_thumbnail_keeps_a_hidden_window_captured() {
         max_size: (320, 180).into(),
         max_fps: 30,
         paint_cursor: false,
+        shield: false,
     });
     assert!(
         harness.state.capture.is_window_captured(EXPORTED),

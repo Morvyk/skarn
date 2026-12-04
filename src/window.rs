@@ -456,6 +456,8 @@ pub struct WindowFacts {
     last_focused: Cell<Option<Duration>>,
     inhibits_idle: Cell<bool>,
     x11_urgency_hint: Cell<bool>,
+    no_screencast: Cell<bool>,
+    shield_id: std::cell::OnceCell<smithay::backend::renderer::element::Id>,
 }
 
 impl WindowFacts {
@@ -551,6 +553,84 @@ pub fn set_urgent(window: &Window, urgent: bool) -> bool {
 #[allow(dead_code)] // Read by the IPC (IPC.4) and the workspaces' urgency (WM.6, WM.12).
 pub fn is_urgent(window: &Window) -> bool {
     with_facts(window, WindowFacts::is_urgent)
+}
+
+/// Marks `window` as not to be shown by screen captures, or lifts that; `true` when that changed
+/// it. The caller reports a change with `on_window_changed(window, WindowChange::NO_SCREENCAST)`.
+/// Sources: the IPC's `set-window-no-screencast` and the window menu. It lasts until it is
+/// lifted or the window closes.
+///
+/// What it means is [`shielded`]'s: every screen capture (a screen cast, a recording, a
+/// capture-protocol screenshot, another panel's window preview) has opaque black where the
+/// window, its popups and its dialogs are, and the panel's own pictures of it (its hover preview,
+/// its application's notifications) are black there too. The display shows everything as ever,
+/// and so does Skarn's own screenshot tool, which is the user's own act on their own screen.
+pub fn set_no_screencast(window: &Window, on: bool) -> bool {
+    with_facts(window, |facts| facts.no_screencast.replace(on) != on)
+}
+
+/// Whether `window` itself is marked ([`set_no_screencast`]); [`shielded`] is what captures ask.
+pub fn no_screencast(window: &Window) -> bool {
+    with_facts(window, |facts| facts.no_screencast.get())
+}
+
+/// How far up a chain of dialogs [`shielded`] looks: xdg-shell refuses a loop, and nothing real
+/// nests deeper.
+const SHIELD_DEPTH: usize = 32;
+
+/// Whether screen captures must not show `window`: it is marked ([`set_no_screencast`]), or a
+/// window it is a dialog of is, however far up. A dialog is its window's own content (a file
+/// chooser shows the folder, a prompt the account), so the mark covers the whole family below
+/// the marked window; a sibling window of the same application is its own window and is not.
+pub fn shielded(window: &Window) -> bool {
+    let mut current = window.clone();
+    for _ in 0..SHIELD_DEPTH {
+        if no_screencast(&current) {
+            return true;
+        }
+        match transient_parent_window(&current) {
+            Some(parent) if parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The windows of `stack` that screen captures show black: the [`shielded`] ones, and the
+/// override-redirect windows (menus, tooltips, drag icons) of the process of a shielded X11
+/// window. A Wayland window's popups are its own and go with it; an X11 application draws its
+/// menus as separate windows that say nothing but their process, which is all there is to go by
+/// (as for `capture::scene::companions`).
+pub fn shielded_windows(stack: &[Window]) -> Vec<Window> {
+    let shielded: Vec<&Window> = stack.iter().filter(|window| self::shielded(window)).collect();
+    if shielded.is_empty() {
+        return Vec::new();
+    }
+    let pids: Vec<u32> = shielded
+        .iter()
+        .filter_map(|window| window.x11_surface().and_then(|surface| surface.pid()))
+        .collect();
+    stack
+        .iter()
+        .filter(|window| {
+            shielded.contains(window)
+                || window.x11_surface().is_some_and(|surface| {
+                    surface.is_override_redirect() && surface.pid().is_some_and(|pid| pids.contains(&pid))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The element id of the black rectangle captures draw in `window`'s place: one for the window's
+/// life, so that a capture which keeps showing the rectangle where it was damages nothing.
+pub fn shield_id(window: &Window) -> smithay::backend::renderer::element::Id {
+    with_facts(window, |facts| {
+        facts
+            .shield_id
+            .get_or_init(smithay::backend::renderer::element::Id::new)
+            .clone()
+    })
 }
 
 /// Records that `window` became the active window at `now` (clock time): it gets a fresh

@@ -287,6 +287,8 @@ impl Skarn {
                     context: &mut context,
                     config: self.effects.blur(),
                 }),
+                // The user's own screenshot of their own screen: nothing is shielded.
+                false,
             ));
             if blurring {
                 scene.track(&mut context, now);

@@ -56,6 +56,8 @@ bitflags::bitflags! {
         const PARENT = 1 << 7;
         /// Its icon's pixels outside a commit (an X11 window's `_NET_WM_ICON`).
         const ICON = 1 << 8;
+        /// Whether screen captures show it ([`crate::window::set_no_screencast`]).
+        const NO_SCREENCAST = 1 << 9;
     }
 }
 
@@ -138,6 +140,9 @@ impl Skarn {
     /// changes of windows they have not seen opened.
     pub fn on_window_opened(&mut self, window: &Window) {
         self.anim_window_opened(window);
+        // Before the IPC lists it: a window of an application marked "no screen cast" is marked
+        // from its first frame.
+        self.shield_window_of_marked_app(window);
         self.ipc_window_opened(window);
         self.ftm.mark_dirty();
         self.panel_desk_dirty();
@@ -162,6 +167,10 @@ impl Skarn {
     pub fn on_window_changed(&mut self, window: &Window, change: WindowChange) {
         if change.intersects(WindowChange::TITLE | WindowChange::APP_ID) {
             self.capture.toplevels_changed();
+        }
+        // It may have become a window of an application marked "no screen cast".
+        if change.contains(WindowChange::APP_ID) {
+            self.shield_window_of_marked_app(window);
         }
         if change.contains(WindowChange::ICON) {
             self.window_icon_changed(window);
@@ -450,7 +459,7 @@ mod tests {
     #[test]
     fn window_change_bits_are_distinct() {
         let all: Vec<WindowChange> = WindowChange::all().iter().collect();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         for (index, change) in all.iter().enumerate() {
             assert_eq!(change.bits().count_ones(), 1, "{change:?} is one bit");
             for other in &all[index + 1..] {

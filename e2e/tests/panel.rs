@@ -1903,6 +1903,73 @@ mod test7 {
     }
 
     scenario! {
+        /// The toast of an application whose window is marked "no screen cast" is on the screen
+        /// as ever and opaque black in a capture, all of its card; the toast of another
+        /// application is captured as it is. The mark is set after both came: what counts is
+        /// the windows as they are when the capture is drawn.
+        fn pn_14_the_toast_of_a_marked_application_is_black_in_a_capture() -> Result<(), Skip> {
+            gate()?;
+            let s = builder().start()?;
+            let client = notifier(&s);
+            park(&s);
+            let _window = s.solid_window_with("fixture-app", [60, 90, 120], &["--size", "300x200"]);
+            let window = s.wait_window(|w| w.app_id == "fixture-app" && w.visible);
+            // Critical ones stay until they are dismissed, so both are there for the captures.
+            let critical = ("urgency", hint(2u8));
+            let entry = [("desktop-entry", hint("fixture-app")), critical.clone()];
+            let private = send(&client, "fixture", "Private", "Words for one pair of eyes", &entry);
+            let public = send(&client, "other", "Public", "Words for everyone", &[critical]);
+            let settled = |id: u32| {
+                let key = format!("toast:{id}");
+                let card = || layout(&s).toasts.into_iter().find(|t| t.kind.as_deref() == Some(key.as_str()));
+                wait_until("the toast to settle", PATIENCE, || {
+                    let first = card()?;
+                    std::thread::sleep(Duration::from_millis(250));
+                    let then = card()?;
+                    (first.rect == then.rect).then_some(then.rect)
+                })
+            };
+            // The second pushed the first up: the first is read once both have settled.
+            let public_card = settled(public);
+            let private_card = settled(private);
+            s.wait_idle();
+            let capture = |name: &str| probes::capture_output(&s, OUTPUT, &s.dirs().path().join(name));
+            let of = |image: &Image, rect: LogicalRect| {
+                image.crop(rect.x as u32, rect.y as u32, rect.width as u32, rect.height as u32)
+            };
+            let black = Rgb(0, 0, 0);
+
+            // Nothing marked: the capture shows both cards.
+            let before = capture("toasts-before.png");
+            assert!(!of(&before, private_card).all_near(black, 0), "{}", of(&before, private_card).describe());
+            assert!(!of(&before, public_card).all_near(black, 0), "{}", of(&before, public_card).describe());
+
+            // The application's window is marked: its card is black in the capture, all of it,
+            // the other card is still shown, and the screen shows both.
+            s.ipc()
+                .action(json!({ "set-window-no-screencast": { "id": window.id, "state": "on" } }))
+                .expect("set-window-no-screencast failed");
+            s.wait_window(|w| w.id == window.id && w.no_screencast);
+            s.wait_idle();
+            let marked = capture("toasts-marked.png");
+            assert!(of(&marked, private_card).all_near(black, 0), "{}", of(&marked, private_card).describe());
+            assert!(!of(&marked, public_card).all_near(black, 0), "{}", of(&marked, public_card).describe());
+            let screen = s.readback(OUTPUT, Some(private_card));
+            assert!(!screen.all_near(black, 0), "the screen shows {}", screen.describe());
+
+            // Lifted: the capture shows the card again.
+            s.ipc()
+                .action(json!({ "set-window-no-screencast": { "id": window.id, "state": "off" } }))
+                .expect("set-window-no-screencast failed");
+            s.wait_window(|w| w.id == window.id && !w.no_screencast);
+            s.wait_idle();
+            let lifted = capture("toasts-lifted.png");
+            assert!(!of(&lifted, private_card).all_near(black, 0), "{}", of(&lifted, private_card).describe());
+            Ok(())
+        }
+    }
+
+    scenario! {
         /// PN-15: a toast under the pointer stays past its reading time (6 s), and goes within its
         /// remaining time plus a second once the pointer leaves.
         fn pn_15_a_toast_under_the_pointer_stays() -> Result<(), Skip> {

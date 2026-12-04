@@ -388,6 +388,17 @@ impl Skarn {
             Action::SetWindowBlur { state, id } => {
                 ActionStart::Done(self.set_window_blur_action(*state, id.as_deref()))
             }
+            Action::SetWindowNoScreencast { state, id, app } => ActionStart::Done(
+                self.target_window(id.as_deref(), "set-window-no-screencast")
+                    .map(|window| {
+                        if *app {
+                            self.set_app_no_screencast(&window, *state);
+                        } else {
+                            self.set_window_no_screencast(&window, state.apply(win::no_screencast(&window)));
+                        }
+                        self.reply_window(&window)
+                    }),
+            ),
 
             // Workspaces and the focused output (01 §4.1, `crate::workspace::actions`).
             Action::MoveWindowToWorkspace { .. }
@@ -1391,6 +1402,7 @@ mod tests {
             (r#"{"tag-window":"work"}"#, Class::Window),
             (r#"{"set-window-opacity":0.8}"#, Class::Window),
             (r#"{"set-window-blur":"toggle"}"#, Class::Window),
+            ("set-window-no-screencast", Class::Capture),
             (r#"{"switch-keyboard-layout":"next"}"#, Class::Window),
             (r#"{"stop-capture":3}"#, Class::Capture),
         ] {

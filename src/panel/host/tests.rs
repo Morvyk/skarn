@@ -156,6 +156,8 @@ pub(crate) struct TestSource {
     pub next: RefCell<BTreeMap<ShellId, Duration>>,
     /// The owner's states of the anchors, by key (`open`, `stale`, …).
     pub marks: RefCell<BTreeMap<String, AnchorState>>,
+    /// What screen captures must not show of each surface.
+    pub veils: RefCell<BTreeMap<ShellId, Veil>>,
 }
 
 impl TestSource {
@@ -344,6 +346,10 @@ pub(crate) struct Shared(pub Rc<TestSource>);
 impl ShellSource for Shared {
     fn size(&self, id: ShellId, cx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
         self.0.size(id, cx)
+    }
+
+    fn veil(&self, id: ShellId) -> Veil {
+        self.0.veils.borrow().get(&id).cloned().unwrap_or_default()
     }
 
     fn layout(&self, id: ShellId, size: Size<i32, Logical>, cx: &mut LayoutCx<'_, '_>) -> Frame {
@@ -1168,6 +1174,89 @@ fn a_capture_holds_the_bands_the_display_shows_but_no_secure_band() {
     assert_eq!(geometry.iter().filter(|rect| **rect == (0, 0, 640, 480)).count(), 1);
     // The display's frame counts are the display's: the capture recorded nothing.
     assert!(state.panel.host.frames[HEADLESS].current.is_empty());
+}
+
+/// What a source veils ([`Veil`]: a notification or a preview of a window marked "no screen
+/// cast") is opaque black in a capture's list, in front of the surface's own elements and exactly
+/// where the card or the widget is; the display's list has nothing of it.
+#[test]
+fn a_capture_paints_what_the_source_veils_black_and_the_display_does_not() {
+    use crate::backend::render_elements::SkarnRenderElement;
+
+    let Some((mut harness, output, source)) = rendering() else {
+        return;
+    };
+    pump_until(&mut harness, "a frame with the panel", |state| frames(state) > 0);
+    let now: Duration = harness.state.clock.now().into();
+    let card = harness
+        .state
+        .panel
+        .host
+        .open(SurfaceSpec::new(Band::Toast, HEADLESS, Place::Fixed((100, 50).into())), now);
+    source.set(card, TestSurface::Controls);
+    // The list as a capture or as the display builds it: each element's rectangle, and whether
+    // it is a solid fill, front to back.
+    let list = |harness: &mut Harness, capture: bool| -> Vec<((i32, i32, i32, i32), bool)> {
+        let scale = smithay::utils::Scale::from(1.0);
+        let sdr = crate::color::OutputColorState::SDR;
+        let id = output.user_data().get::<OutputId>().copied().unwrap();
+        let state = &mut harness.state;
+        let now: Duration = state.clock.now().into();
+        let device = state.backend.devices.get_mut(&id.node).unwrap();
+        let mut shell = state.panel.scene(now, capture);
+        if let Some(shell) = shell.as_mut() {
+            shell.begin(&output, &mut device.renderer, &mut state.decorations);
+        }
+        let (elements, _, _) = crate::backend::render_elements::output_elements_at(
+            &output,
+            &state.space,
+            &mut state.decorations,
+            Vec::new(),
+            &mut device.renderer,
+            &sdr,
+            scale,
+            shell.as_mut(),
+        );
+        elements
+            .iter()
+            .map(|element| {
+                let rect = element.geometry(scale);
+                (
+                    (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+                    matches!(element, SkarnRenderElement::Solid(_)),
+                )
+            })
+            .collect()
+    };
+    let whole = (100, 50, 300, 200);
+    let plain = controls_rect(PLAIN);
+    let widget = (100 + plain.loc.x, 50 + plain.loc.y, plain.size.w, plain.size.h);
+
+    // Nothing veiled: a capture's list is the display's.
+    let shown = list(&mut harness, false);
+    let captured = list(&mut harness, true);
+    assert_eq!(captured, shown);
+
+    // The whole card: one solid rectangle more, the card's, in front of everything of it.
+    source.veils.borrow_mut().insert(card, Veil::All);
+    let veiled = list(&mut harness, true);
+    assert_eq!(veiled.len(), captured.len() + 1);
+    assert_eq!(veiled[0], (whole, true));
+    assert_eq!(veiled[1..], captured[..], "the surface's own elements are behind it, unchanged");
+    assert_eq!(list(&mut harness, false), shown, "the display shows the card");
+
+    // One widget, where the frame draws it; a widget the frame does not draw veils nothing.
+    let nowhere = widget_id("test/controls/nowhere");
+    source.veils.borrow_mut().insert(card, Veil::Widgets(vec![PLAIN, nowhere]));
+    let veiled = list(&mut harness, true);
+    assert_eq!(veiled.len(), captured.len() + 1);
+    assert_eq!(veiled[0], (widget, true));
+    assert_eq!(veiled[1..], captured[..]);
+
+    // Lifted: the capture shows it again.
+    source.veils.borrow_mut().clear();
+    assert_eq!(list(&mut harness, true), captured);
+    assert_eq!(list(&mut harness, false), shown);
 }
 
 /*

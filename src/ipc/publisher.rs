@@ -178,7 +178,7 @@ macro_rules! fields {
 fields!(Window; id, created_seq, title, app_id, initial_title, initial_app_id, pid, pid_source, program,
     xwayland, x11, sandbox, workspace, output, geometry, frame, min_size, max_size, stack, focused, focus_seq,
     last_focused_ms, minimized, maximized, fullscreen, urgent, visible, floating, decorations, transient_for,
-    modal, idle_inhibiting, captured, tags, icon, effects);
+    modal, idle_inhibiting, captured, no_screencast, tags, icon, effects);
 fields!(Workspace; id, number, name, label, special, output, home_output, active, focused, urgent, persistent,
     windows, has_fullscreen, last_window);
 fields!(Output; name, description, make, model, serial, pnp_id, physical_size_mm, logical, scale, transform,

@@ -122,7 +122,7 @@ pub struct Anchor {
 /// Where widget `widget` is in `frame` (card-local), if it is drawn: the union of its hit
 /// rectangles, which are already cut to their scroll view, else (a label that takes no pointer)
 /// of its primitives, each cut to its clip; cut to the card either way.
-fn widget_in(frame: &Frame, widget: WidgetId) -> Option<Rect> {
+pub(super) fn widget_in(frame: &Frame, widget: WidgetId) -> Option<Rect> {
     let hits = frame
         .hits
         .iter()

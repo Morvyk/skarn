@@ -446,6 +446,11 @@ pub struct ThumbnailSpec {
     pub max_fps: u32,
     /// Whether the pointer shows in it where it is over the source.
     pub paint_cursor: bool,
+    /// Whether a window marked "no screen cast" is black in it ([`super::shield`]): the share
+    /// dialog's thumbnails, which show what would be sent. The hover previews and the window
+    /// switcher are the user's own view of their windows and show them. An output's thumbnail is
+    /// drawn from its mirror, which is a capture and has such windows black either way.
+    pub shield: bool,
 }
 
 /// A thumbnail's image, as [`CaptureState::thumbnail_view`](super::CaptureState::thumbnail_view)
@@ -721,6 +726,8 @@ pub(crate) struct ThumbnailWork<P> {
     /// How the source is drawn into the view.
     pub geometry: SourceGeometry,
     pub paint_cursor: bool,
+    /// [`ThumbnailSpec::shield`].
+    pub shield: bool,
     pub place: P,
 }
 
@@ -951,6 +958,7 @@ impl Thumbnails {
                     sizes,
                     geometry,
                     paint_cursor: thumbnail.spec.paint_cursor,
+                    shield: thumbnail.spec.shield,
                     place: state.place,
                 }),
                 Due::At(at) => schedule.wake = Some(schedule.wake.map_or(at, |wake| wake.min(at))),
@@ -1106,6 +1114,7 @@ impl Skarn {
             sizes,
             geometry,
             paint_cursor,
+            shield,
             place,
         } in work
         {
@@ -1147,8 +1156,12 @@ impl Skarn {
                         Vec::new()
                     };
                     let painted = painted.filter(|_| place.on_screen());
-                    let scene =
-                        scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, painted);
+                    // The share dialog offers what would be sent: black for a shielded window.
+                    let scene = if shield && crate::window::shielded(&place.window) {
+                        scene::shielded_window_scene()
+                    } else {
+                        scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, painted)
+                    };
                     (scene, true)
                 }
             };
@@ -1235,6 +1248,7 @@ impl Skarn {
                 max_size: DEBUG_THUMBNAIL_SIZE.into(),
                 max_fps: MAX_THUMBNAIL_FPS,
                 paint_cursor: false,
+                shield: false,
             };
             let id = self.capture.thumbnail_create(spec);
             self.capture.thumbnails.debug.push((source, id));
@@ -1704,6 +1718,7 @@ mod tests {
             max_size: physical(384, 216),
             max_fps: MAX_THUMBNAIL_FPS,
             paint_cursor: false,
+            shield: false,
         }
     }
 

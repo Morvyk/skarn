@@ -6,7 +6,9 @@
 //!   fullscreen**), a separator;
 //! * **Move to workspace**, a submenu of workspaces 1 to 9 with the window's own marked, and
 //!   **Move to monitor**, a submenu of the outputs with the window's marked, when there is more
-//!   than one; a separator;
+//!   than one; **No screen cast**, ticked while screen captures show the window black
+//!   (`set-window-no-screencast`: this window and its dialogs; the panel's menu of an opened app
+//!   has the same tick for the whole application); a separator;
 //! * **Close**, and **Force kill** in the danger colour, disabled when the window has no pid.
 //!
 //! A row shows the chord bound to its action, when one is ([`Shortcuts`]). Every row is an IPC
@@ -49,6 +51,7 @@ pub const CLOSE: u32 = 6;
 pub const FORCE_KILL: u32 = 7;
 const SEPARATOR_STATE: u32 = 8;
 const SEPARATOR_CLOSE: u32 = 9;
+pub const NO_SCREENCAST: u32 = 10;
 /// Workspace `n` is `WORKSPACES + n`.
 pub const WORKSPACES: u32 = 100;
 /// The `n`th output of the desk's list is `OUTPUTS + n`.
@@ -135,6 +138,10 @@ pub fn model(window: &Window, desk: &DeskView, shortcuts: &Shortcuts) -> MenuMod
             Some(MenuModel::new(outputs, 0)),
         ));
     }
+    items.push(MenuItem {
+        kind: MenuKind::Check(window.no_screencast),
+        ..MenuItem::new(NO_SCREENCAST, strings::WINDOW_NO_SCREENCAST)
+    });
     items.push(MenuItem::separator(SEPARATOR_CLOSE));
     items.push(with_shortcut(MenuItem::new(CLOSE, strings::WINDOW_CLOSE), &shortcuts.close));
     items.push(MenuItem {
@@ -177,6 +184,11 @@ pub fn intents(id: &str, path: &[u32], desk: &DeskView) -> Vec<Intent> {
                 follow: true,
             }
         }
+        [NO_SCREENCAST] => Action::SetWindowNoScreencast {
+            state: Toggle::Toggle,
+            id,
+            app: false,
+        },
         [CLOSE] => Action::CloseWindow { id },
         [FORCE_KILL] => Action::KillWindow {
             id,
@@ -347,6 +359,27 @@ mod tests {
     }
 
     #[test]
+    fn the_no_screencast_row_is_a_tick_that_toggles_this_window() {
+        let shortcuts = Shortcuts::default();
+        let mut marked = window(false, false, Some(42));
+        let plain = model(&marked, &desk(&["DP-1"]), &shortcuts);
+        let row = |model: &MenuModel| model.items.iter().find(|item| item.id == NO_SCREENCAST).cloned().unwrap();
+        assert_eq!(row(&plain).kind, MenuKind::Check(false));
+        assert_eq!(row(&plain).label, "No screen cast");
+        marked.no_screencast = true;
+        assert_eq!(row(&model(&marked, &desk(&["DP-1"]), &shortcuts)).kind, MenuKind::Check(true));
+        // This window, not its application: the panel's menu of an opened app does that.
+        assert_eq!(
+            intents("w1", &[NO_SCREENCAST], &desk(&["DP-1"])),
+            [Intent::Action(Action::SetWindowNoScreencast {
+                state: Toggle::Toggle,
+                id: Some("w1".into()),
+                app: false,
+            })]
+        );
+    }
+
+    #[test]
     fn the_rows_follow_the_windows_state() {
         let shortcuts = Shortcuts {
             fullscreen: Some("Super+F11".into()),
@@ -356,7 +389,17 @@ mod tests {
         let model = model(&window(false, false, Some(42)), &desk(&["DP-1"]), &shortcuts);
         assert_eq!(
             labels(&model),
-            ["Minimize", "Maximize", "Fullscreen", "", "Move to workspace", "", "Close", "Force kill"]
+            [
+                "Minimize",
+                "Maximize",
+                "Fullscreen",
+                "",
+                "Move to workspace",
+                "No screen cast",
+                "",
+                "Close",
+                "Force kill"
+            ]
         );
         let row = |id| model.items.iter().find(|item| item.id == id).unwrap();
         assert_eq!(row(FULLSCREEN).shortcut.as_deref(), Some("Super+F11"));
@@ -385,6 +428,7 @@ mod tests {
                 "",
                 "Move to workspace",
                 "Move to monitor",
+                "No screen cast",
                 "",
                 "Close",
                 "Force kill"

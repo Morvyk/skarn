@@ -973,6 +973,8 @@ pub fn output_elements(
         Some(marks),
         blur,
         anim,
+        // The display shows every window.
+        false,
     )
 }
 
@@ -1123,13 +1125,17 @@ pub fn output_elements_except(
     shell: Option<&mut ShellScene<'_>>,
     marks: Option<&mut Vec<Mark>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None, None)
+    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None, None, false)
 }
 
 /// [`output_elements_except`] with the blur: every window and layer surface that is blurred has its
 /// backdrop placed behind its own elements (contract §4.7), and a fullscreen or locked output's
 /// list has none (there is nothing behind what it shows). `blur` is the display's; captures pass
 /// `None` until they have a context of their own.
+///
+/// `shield`: the list is a screen capture's, in which the windows marked "no screen cast" are
+/// opaque black rectangles ([`crate::capture::shield`]); the display's and the screenshot tool's
+/// lists draw every window.
 #[allow(clippy::too_many_arguments)]
 pub fn output_elements_with(
     output: &Output,
@@ -1144,9 +1150,16 @@ pub fn output_elements_with(
     mut marks: Option<&mut Vec<Mark>>,
     mut blur: Option<&mut BlurScene<'_>>,
     anim: Option<&AnimScene<'_>>,
+    shield: bool,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+    // The windows this list shows black, if it is a capture's and any is marked.
+    let shielded: Vec<Window> = if shield {
+        crate::window::shielded_windows(&space.elements().cloned().collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
     // The pointer leads the list; the overlays after it are the first group ([`crate::backend::padding`]).
     let custom_len = elements.len();
     let pointer_len = elements.iter().take_while(|element| element.kind() == Kind::Cursor).count();
@@ -1207,6 +1220,17 @@ pub fn output_elements_with(
             let stack: Vec<Window> = space.elements().cloned().collect();
             let dialogs = crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
             for dialog in dialogs.iter().rev().filter(|dialog| !is_hidden(dialog, hidden)) {
+                if shielded.contains(dialog) {
+                    elements.extend(crate::capture::shield::shield_elements(
+                        dialog,
+                        space,
+                        decorations,
+                        output_geometry,
+                        scale,
+                        output_color,
+                    ));
+                    continue;
+                }
                 elements.extend(framed_window_elements(
                     dialog,
                     space,
@@ -1220,7 +1244,8 @@ pub fn output_elements_with(
                 ));
             }
         }
-        if is_hidden(&window, hidden) {
+        // A hidden one leaves its black background; a shielded one is that black, all of it.
+        if is_hidden(&window, hidden) || shielded.contains(&window) {
             return (elements, CLEAR_COLOR_FULLSCREEN, content);
         }
         let mut descriptions = SurfaceDescriptions::default();
@@ -1304,6 +1329,20 @@ pub fn output_elements_with(
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
     let mut groups: Vec<(Window, Vec<SkarnRenderElement>)> = Vec::new();
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
+        if shielded.contains(window) {
+            let group = crate::capture::shield::shield_elements(
+                window,
+                space,
+                decorations,
+                output_geometry,
+                scale,
+                output_color,
+            );
+            if !group.is_empty() {
+                groups.push((window.clone(), group));
+            }
+            continue;
+        }
         let group = framed_window_elements_blurred(
             window,
             space,

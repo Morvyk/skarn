@@ -1,22 +1,24 @@
 //! The task menu (03 §6.4.4): what a right click on an opened app offers, 240 px wide, above
 //! its cell. In order: the desktop entry's own actions (`[Desktop Action …]`, each with its icon
 //! or the app's), **New window** (the entry launched again) and **Pin to panel** (or **Unpin from
-//! panel**) while the app has an entry, a separator after them, **Close window** or **Close all
+//! panel**) while the app has an entry, a separator after them, **No screen cast** (ticked while
+//! screen captures show every window of the app black: `set-window-no-screencast` with `app`,
+//! which also covers the windows the app opens later), **Close window** or **Close all
 //! windows**, and **Force kill** in the danger colour, disabled when no window has a pid; a
-//! pinned app that is not running has neither of the last two. The kit's menu does the keys
+//! pinned app that is not running has none of the last three. The kit's menu does the keys
 //! (↑/↓, Enter, Esc). Pinning is the component's to do ([`super::Tasks`]).
 //!
 //! The app's desktop entry is the one Skarn matched for its titlebar icon (`icon.desktop_id`),
 //! else the catalogue's entry whose id or `StartupWMClass` is the app id, ignoring case
 //! (03 §6.4.1). [`model`] and [`intents`] are pure, so the entries are tested without a menu.
 
-use skarn_ipc::action::{Action, Signal};
+use skarn_ipc::action::{Action, Signal, Toggle};
 use skarn_panel_proto::panel::{App, AppId, IconRef};
 
 use super::TaskGroup;
 use crate::{
     panel::{component::Intent, core::images, strings},
-    ui::kit::widgets::menu::{MenuIcon, MenuItem, MenuModel},
+    ui::kit::widgets::menu::{MenuIcon, MenuItem, MenuKind, MenuModel},
 };
 
 /// The menu's width (UX §3.2).
@@ -29,6 +31,8 @@ pub const FORCE_KILL: u32 = 3;
 const SEPARATOR: u32 = 4;
 /// **Pin to panel** / **Unpin from panel**.
 pub const PIN: u32 = 5;
+/// **No screen cast**, a tick.
+pub const NO_SCREENCAST: u32 = 6;
 pub const ACTIONS: u32 = 100;
 
 /// A desktop action of an app, as the menu shows and launches it.
@@ -123,6 +127,10 @@ pub fn model(group: &TaskGroup, entry: Option<&TaskApp>) -> MenuModel {
         }
     }
     if !group.windows.is_empty() {
+        items.push(MenuItem {
+            kind: MenuKind::Check(no_screencast(group)),
+            ..MenuItem::new(NO_SCREENCAST, strings::WINDOW_NO_SCREENCAST)
+        });
         items.push(MenuItem::new(CLOSE, strings::task_close(group.windows.len())));
         items.push(MenuItem {
             danger: true,
@@ -133,9 +141,41 @@ pub fn model(group: &TaskGroup, entry: Option<&TaskApp>) -> MenuModel {
     MenuModel::new(items, MENU_WIDTH)
 }
 
+/// Whether screen captures show none of `group`'s windows: the menu's tick.
+pub fn no_screencast(group: &TaskGroup) -> bool {
+    !group.windows.is_empty() && group.windows.iter().all(|window| window.no_screencast)
+}
+
 /// What choosing item `item` of the menu of `group` (entry `entry`) asks for.
 pub fn intents(group: &TaskGroup, entry: Option<&TaskApp>, item: u32) -> Vec<Intent> {
     match item {
+        // The whole application, the windows it opens later included: on unless every window is
+        // marked already. A group is one application, but its windows may carry several
+        // application ids (a desktop entry's class matches more than one): one action for each.
+        NO_SCREENCAST => {
+            let state = if no_screencast(group) { Toggle::Off } else { Toggle::On };
+            let mut apps: Vec<&str> = Vec::new();
+            group
+                .windows
+                .iter()
+                .filter(|window| {
+                    let app = window.app_id.as_str();
+                    let first = !apps.iter().any(|seen| seen.eq_ignore_ascii_case(app));
+                    if first {
+                        apps.push(app);
+                    }
+                    // Windows without an application id are each their own.
+                    first || app.trim().is_empty()
+                })
+                .map(|window| {
+                    Intent::Action(Action::SetWindowNoScreencast {
+                        state,
+                        id: Some(window.id.clone()),
+                        app: true,
+                    })
+                })
+                .collect()
+        }
         NEW_WINDOW => entry
             .map(|entry| Intent::Launch {
                 app: entry.id.clone(),

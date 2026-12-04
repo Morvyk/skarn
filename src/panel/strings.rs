@@ -158,6 +158,9 @@ pub const WINDOW_LEAVE_FULLSCREEN: &str = "Leave fullscreen";
 pub const WINDOW_MOVE_TO_WORKSPACE: &str = "Move to workspace";
 pub const WINDOW_MOVE_TO_OUTPUT: &str = "Move to monitor";
 pub const WINDOW_CLOSE: &str = "Close";
+/// The tick of the window menu and of the task menu: screen captures show the window (the task
+/// menu: every window of the app) black.
+pub const WINDOW_NO_SCREENCAST: &str = "No screen cast";
 
 /// A row of the window menu's workspace submenu.
 pub fn window_workspace(n: u32) -> String {

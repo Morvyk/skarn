@@ -375,12 +375,33 @@ pub trait ShellSource {
         WallWants::default()
     }
 
+    /// What of surface `id` screen captures must not show ([`Veil`]): the notifications and the
+    /// hover preview of a window marked "no screen cast" ([`crate::capture::shield`]). Asked by a
+    /// capture's list only, each time it paints the surface; the display shows everything.
+    fn veil(&self, _id: ShellId) -> Veil {
+        Veil::None
+    }
+
     /// The anchors of surface `id` (A13, 04 §2.2): its widgets and itself by their stable keys,
     /// with the text they show and the states only the owner knows. Asked when a test reads
     /// them, never while painting.
     fn anchors(&self, _id: ShellId) -> Vec<AnchorSpec> {
         Vec::new()
     }
+}
+
+/// The parts of a shell surface that a screen capture paints opaque black instead of what they
+/// show ([`ShellSource::veil`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Veil {
+    /// Nothing: the capture shows the surface as the display does.
+    #[default]
+    None,
+    /// The whole card (a toast of a shielded window's application).
+    All,
+    /// These widgets, each where the surface's frame draws it (a card of the notification
+    /// history, a tile of the hover preview). One the frame does not draw veils nothing.
+    Widgets(Vec<WidgetId>),
 }
 
 /// The source while no component fills the surfaces: every card empty, so the host draws only
@@ -547,6 +568,9 @@ struct Surface {
     /// The owner of its blur backdrop: stable for the surface's life, so the backdrop keeps its
     /// element, its damage and its cached picture from frame to frame.
     backdrop: Id,
+    /// The owners of the black rectangles captures paint over it ([`Veil`]), by their order: as
+    /// stable as the backdrop's, so a capture that keeps showing one damages nothing.
+    veils: Vec<Id>,
 }
 
 /// What the effects rules give one panel surface (contract §6.3): the stored result of
@@ -739,6 +763,7 @@ impl ShellHost {
                 alive: Arc::new(AtomicBool::new(true)),
                 fx: None,
                 backdrop: Id::new(),
+                veils: Vec::new(),
             },
         );
         self.resolve(id);

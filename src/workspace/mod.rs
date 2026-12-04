@@ -629,6 +629,7 @@ mod hidden_tests {
             max_size: (320, 180).into(),
             max_fps: 30,
             paint_cursor: false,
+            shield: false,
         });
         assert!(harness.state.window_is_captured(&window));
         harness.state.capture_refresh();

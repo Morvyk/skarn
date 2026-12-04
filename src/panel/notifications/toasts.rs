@@ -36,7 +36,9 @@ use crate::{
         component::{Intent, PanelActivation, PopupId, UiSurface, World},
         config::PanelPosition,
         core::model::PanelModel,
-        host::{AnchorSpec, Band, Dismiss, Place, ShadowStyle, ShellHost, ShellId, SurfaceSpec, ToastStack, WallWants},
+        host::{
+            AnchorSpec, Band, Dismiss, Place, ShadowStyle, ShellHost, ShellId, SurfaceSpec, ToastStack, Veil, WallWants,
+        },
     },
     state::Skarn,
     ui::kit::{
@@ -361,6 +363,15 @@ impl Toasts {
         self.of_surface(id)
             .map(|toast| toast.card.anchors("toast", true, world.wall.unix_ms, self.stale))
             .unwrap_or_default()
+    }
+
+    /// What screen captures must not show of toast surface `id`: all of it when its notification
+    /// comes from a window marked "no screen cast" ([`Card::veiled`]).
+    pub fn veil(&self, id: ShellId, world: &World) -> Veil {
+        match self.of_surface(id) {
+            Some(toast) if toast.card.veiled(&world.desk) => Veil::All,
+            _ => Veil::None,
+        }
     }
 
     /// Where the toasts go on an output of `bounds` with the bar's strip `bar` (output-local),

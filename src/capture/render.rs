@@ -464,6 +464,8 @@ impl Skarn {
                 context: &mut blur.context,
                 config: self.effects.blur(),
             }),
+            // What a client captures: the windows marked "no screen cast" are black.
+            true,
         );
         // Before any probe: they see the backdrops' damage.
         if let Some(blur) = blur.as_mut() {
@@ -778,7 +780,11 @@ impl Skarn {
                 .map(|(_, _, scene)| scene.clone());
             let scene = built.unwrap_or_else(|| {
                 let pointer = place.on_screen().then_some(&pointer);
-                let scene = scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, pointer);
+                let scene = if crate::window::shielded(&place.window) {
+                    scene::shielded_window_scene()
+                } else {
+                    scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, pointer)
+                };
                 let scene = Rc::new(scene);
                 scenes.push((place.window.clone(), geometry, scene.clone()));
                 scene

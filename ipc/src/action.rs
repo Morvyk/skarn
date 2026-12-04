@@ -1179,6 +1179,20 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<WindowId>,
     },
+    /// Keep a window out of screen captures, or let it back in (`toggle` by default). While it
+    /// is on, every capture has opaque black where the window, its popups and its dialogs are,
+    /// and where the panel shows its preview or its application's notifications; the display is
+    /// unchanged. It lasts until it is switched off or the window closes. With `app` it is every
+    /// window of the window's application (those with its application id), the ones it opens
+    /// later included, until it is switched off with `app` again.
+    SetWindowNoScreencast {
+        #[serde(default)]
+        state: Toggle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        app: bool,
+    },
     /// Move a window to a workspace; with `follow` (the default) the workspace and the window are
     /// focused too.
     MoveWindowToWorkspace {
@@ -1420,6 +1434,7 @@ impl Action {
         "tag-window",
         "set-window-opacity",
         "set-window-blur",
+        "set-window-no-screencast",
         "move-window-to-workspace",
         "move-window-to-output",
         "focus-workspace",
@@ -1508,6 +1523,7 @@ impl Action {
             Action::TagWindow { .. } => "tag-window",
             Action::SetWindowOpacity { .. } => "set-window-opacity",
             Action::SetWindowBlur { .. } => "set-window-blur",
+            Action::SetWindowNoScreencast { .. } => "set-window-no-screencast",
             Action::MoveWindowToWorkspace { .. } => "move-window-to-workspace",
             Action::MoveWindowToOutput { .. } => "move-window-to-output",
             Action::FocusWorkspace { .. } => "focus-workspace",
@@ -1567,7 +1583,7 @@ impl Action {
             | "inhibit-idle" => "state",
             "tag-window" => "tag",
             "set-window-opacity" => "opacity",
-            "set-window-blur" => "state",
+            "set-window-blur" | "set-window-no-screencast" => "state",
             "move-window-to-workspace" | "focus-workspace" => "workspace",
             "move-window-to-output" | "move-workspace-to-output" | "focus-output" | "toggle-hdr" => "output",
             "toggle-special-workspace" | "rename-workspace" => "name",
@@ -1647,7 +1663,11 @@ impl Action {
             | Action::SendKeys { .. }
             | Action::Type { .. }
             | Action::ReleaseInput {} => Class::Input,
-            Action::Screenshot(_) | Action::StopSharing {} | Action::StopCapture { .. } => Class::Capture,
+            // What a capture shows of a window: lifting it uncovers the window's pixels.
+            Action::Screenshot(_)
+            | Action::StopSharing {}
+            | Action::StopCapture { .. }
+            | Action::SetWindowNoScreencast { .. } => Class::Capture,
         }
     }
 

@@ -1947,7 +1947,7 @@ pub(crate) fn preview_task_menu(
         &format!("{name}: the menu above its cell"),
         at.loc.y + at.size.h == cell.loc.y - 5
             && at.size.w >= tasks::menu::MENU_WIDTH
-            && labels == ["New Tab", "New window", "Pin to panel", "", "Close all windows", "Force kill"],
+            && labels == ["New Tab", "New window", "Pin to panel", "", "No screen cast", "Close all windows", "Force kill"],
         format!("menu {at:?}, cell {cell:?}, {labels:?}"),
     );
     let pixels = read(renderer, &target, output.fourcc())?;

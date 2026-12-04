@@ -37,7 +37,7 @@ use super::{
     config::PanelConfig,
     core::{model::PanelModel, ControlKey, ControlValue, PanelEvent, ReplyTarget, SecretOutbox},
     desk::DeskView,
-    host::{AnchorSpec, KeyboardMode, Place, ShellHost, ShellId, ShellSource, WallWants},
+    host::{AnchorSpec, KeyboardMode, Place, ShellHost, ShellId, ShellSource, Veil, WallWants},
     lock_screen::LockScreen,
     notifications::toasts::Toasts,
     strings,
@@ -414,6 +414,12 @@ pub trait PanelPopup {
     /// Its frame at `size`.
     fn layout(&self, cx: &Cx<'_>, size: Size<i32, Logical>, lcx: &mut LayoutCx<'_, '_>) -> Frame;
 
+    /// What of it screen captures must not show ([`Veil`], [`crate::capture::shield`]): the parts
+    /// that show a window marked "no screen cast" or what its application sent.
+    fn veil(&self, _cx: &Cx<'_>) -> Veil {
+        Veil::None
+    }
+
     /// The user did `how` to its `widget`.
     fn activate(&mut self, _cx: &Cx<'_>, _widget: WidgetId, _how: PanelActivation) -> Vec<Intent> {
         Vec::new()
@@ -780,6 +786,17 @@ impl ShellSource for PanelUi {
         capture: &'a crate::capture::CaptureState,
     ) -> Option<crate::ui::kit::paint::ThumbImage<'a>> {
         self.task_preview.picture(key, capture)
+    }
+
+    fn veil(&self, id: ShellId) -> Veil {
+        match self.surfaces.get(&id) {
+            Some(UiSurface::Toast) => self.toasts.veil(id, &self.world),
+            Some(UiSurface::Popup) => match self.popup_of(id) {
+                Some(open) => open.popup.veil(&self.world.cx(&open.output, None)),
+                None => Veil::None,
+            },
+            _ => Veil::None,
+        }
     }
 
     fn revision(&self, id: ShellId) -> u64 {

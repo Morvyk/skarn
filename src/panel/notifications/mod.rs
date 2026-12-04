@@ -41,7 +41,7 @@ use super::{
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
     core::{images, model::PanelModel, ReplyTarget},
     desk::DeskView,
-    host::{AnchorSpec, AnchorState, MouseButton, WallWants},
+    host::{AnchorSpec, AnchorState, MouseButton, Veil, WallWants},
     strings,
     theme::{PanelText, PanelTheme},
 };
@@ -112,11 +112,24 @@ pub enum CardIcon {
     Image(ImageKey),
 }
 
+/// Who sent a notification, as far as [`Card::veiled`] goes by it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardSender {
+    /// The sender's process and its ancestors' (the helper reads them; unforgeable).
+    pub pids: Vec<u32>,
+    /// Its desktop entry, when it named one.
+    pub desktop_entry: Option<String>,
+    /// The application name it gave, as it gave it.
+    pub app_name: String,
+}
+
 /// A notification as its card shows it (see the module documentation).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: NotifId,
     pub app_name: String,
+    /// Who sent it, for [`Card::veiled`].
+    pub sender: CardSender,
     pub icon: CardIcon,
     pub summary: Arc<RichText>,
     pub body: Arc<RichText>,
@@ -145,6 +158,11 @@ impl Card {
         Card {
             id: notification.id,
             app_name,
+            sender: CardSender {
+                pids: notification.sender_pids.clone(),
+                desktop_entry: notification.desktop_entry.as_ref().map(|entry| entry.0.clone()),
+                app_name: notification.app_name.trim().to_owned(),
+            },
             icon: card_icon(notification, model, desk),
             summary: Arc::new(RichText::plain(notification.summary.clone())),
             body: Arc::new(RichText::from(&notification.body)),
@@ -157,6 +175,21 @@ impl Card {
             received_unix_ms: notification.received_unix_ms,
             transient: notification.transient,
         }
+    }
+
+    /// Whether screen captures must not show it ([`crate::capture::shield`]): it comes from a
+    /// window marked "no screen cast". By the sender's process first, which is that window's or
+    /// a parent of it (as [`card_icon`] finds a notification's window), then by the application:
+    /// a desktop entry or an application name that is the window's application id, whatever the
+    /// case. Asked when a capture paints the card, against the windows as they are then: a mark
+    /// set after the notification came still covers it, and one lifted uncovers it.
+    pub fn veiled(&self, desk: &DeskView) -> bool {
+        let same = |app_id: &str, name: &str| !name.is_empty() && app_id.eq_ignore_ascii_case(name);
+        desk.windows.iter().filter(|window| window.no_screencast).any(|window| {
+            window.pid.is_some_and(|pid| self.sender.pids.contains(&pid))
+                || self.sender.desktop_entry.as_deref().is_some_and(|entry| same(&window.app_id, entry))
+                || same(&window.app_id, &self.sender.app_name)
+        })
     }
 
     /// Its widgets (the same in the history and in a toast: each is its own surface).
@@ -877,6 +910,22 @@ const DND_ON: WidgetId = widget_id("notifications/dnd/on");
 const CLEAR: WidgetId = widget_id("notifications/clear");
 const TITLE: WidgetId = widget_id("notifications/title");
 
+/// What screen captures must not show of the history: the cards that come from a window marked
+/// "no screen cast" ([`Card::veiled`]), each where it is drawn (one scrolled out of view veils
+/// nothing).
+pub fn history_veil(cards: &[Arc<Card>], desk: &DeskView) -> Veil {
+    let veiled: Vec<WidgetId> = cards
+        .iter()
+        .filter(|card| card.veiled(desk))
+        .map(|card| card.card_widget())
+        .collect();
+    if veiled.is_empty() {
+        Veil::None
+    } else {
+        Veil::Widgets(veiled)
+    }
+}
+
 /// The history popup (03 §6.6.3): the header with Do Not Disturb and Clear, then the cards,
 /// newest first, scrolling past 640 px.
 #[derive(Debug)]
@@ -1132,6 +1181,10 @@ impl PanelPopup for HistoryPopup {
         changed
     }
 
+    fn veil(&self, cx: &Cx<'_>) -> Veil {
+        history_veil(&self.cards, cx.desk)
+    }
+
     fn anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
         let mut anchors = vec![AnchorSpec::surface("notifications")];
         anchors.push(
@@ -1256,6 +1309,68 @@ mod tests {
         assert!(matches!(card_icon(&n, &model, &desk), CardIcon::Image(_)));
         n.app_icon = IconRef::None;
         assert_eq!(name_of(&card_icon(&n, &model, &desk)), Some("dialog-information"));
+    }
+
+    /// A notification is veiled in captures by a window marked "no screen cast" that sent it:
+    /// by the sender's process (or a parent of it), by its desktop entry, or by the name it
+    /// gave, against the windows as they are when the capture asks.
+    #[test]
+    fn a_notification_is_veiled_by_the_marked_window_that_sent_it() {
+        let model = fixtures::model();
+        let mut desk = fixtures::desk();
+        let card = |pids: &[u32], entry: Option<&str>, name: &str, desk: &DeskView| {
+            let mut n = note(1, name, "s", 1000);
+            n.sender_pids = pids.to_vec();
+            n.desktop_entry = entry.map(|entry| AppId(entry.into()));
+            Card::new(&n, &model, desk)
+        };
+        // The fixture's first window, a known process and application.
+        desk.windows[0].pid = Some(4242);
+        desk.windows[0].app_id = "org.example.Mail".into();
+        let by_pid = card(&[4242], None, "", &desk);
+        let by_parent = card(&[9000, 4242, 1], None, "", &desk);
+        let by_entry = card(&[77], Some("org.example.mail"), "", &desk);
+        let by_name = card(&[77], None, "ORG.EXAMPLE.MAIL", &desk);
+        let other = card(&[77], Some("org.example.Other"), "Other", &desk);
+        let nameless = card(&[], None, "  ", &desk);
+        let all = [&by_pid, &by_parent, &by_entry, &by_name, &other, &nameless];
+
+        // Nothing is marked: nothing is veiled.
+        assert!(all.iter().all(|card| !card.veiled(&desk)));
+        // Another window is: still nothing of this application.
+        desk.windows[1].no_screencast = true;
+        assert!(all.iter().all(|card| !card.veiled(&desk)), "{:?}", desk.windows[1].app_id);
+        desk.windows[1].no_screencast = false;
+
+        // The mail window is marked after the notifications came: they are veiled from then on.
+        desk.windows[0].no_screencast = true;
+        for (card, veiled) in all.iter().zip([true, true, true, true, false, false]) {
+            assert_eq!(card.veiled(&desk), veiled, "{:?}", card.sender);
+        }
+        // A window without an application id is not "the application of a nameless sender".
+        desk.windows[0].app_id = String::new();
+        desk.windows[0].pid = None;
+        assert!(!nameless.veiled(&desk) && !by_entry.veiled(&desk));
+        desk.windows[0].app_id = "org.example.Mail".into();
+        desk.windows[0].pid = Some(4242);
+
+        // The history veils exactly those cards, by their widgets; lifted, none.
+        let cards: Vec<Arc<Card>> = [&by_pid, &other, &by_entry]
+            .into_iter()
+            .enumerate()
+            .map(|(n, card)| {
+                Arc::new(Card {
+                    id: NotifId(n as u32 + 1),
+                    ..(*card).clone()
+                })
+            })
+            .collect();
+        assert_eq!(
+            history_veil(&cards, &desk),
+            Veil::Widgets(vec![cards[0].card_widget(), cards[2].card_widget()])
+        );
+        desk.windows[0].no_screencast = false;
+        assert_eq!(history_veil(&cards, &desk), Veil::None);
     }
 
     #[test]

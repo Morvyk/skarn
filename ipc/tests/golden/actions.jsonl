@@ -34,6 +34,8 @@
 {"set-window-opacity":{"opacity":"reset","id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv"}}
 {"set-window-blur":{"state":"toggle"}}
 {"set-window-blur":{"state":"reset","id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv"}}
+{"set-window-no-screencast":{"state":"toggle"}}
+{"set-window-no-screencast":{"state":"on","id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv","app":true}}
 {"move-window-to-workspace":{"workspace":"special:magic","follow":true}}
 {"move-window-to-workspace":{"workspace":4,"id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv","follow":false}}
 {"move-window-to-output":{"output":"left","follow":true}}

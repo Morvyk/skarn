@@ -934,6 +934,7 @@ fn changed_fields_names_every_field() {
         modal: true,
         idle_inhibiting: true,
         captured: true,
+        no_screencast: true,
         tags: vec!["x".into()],
         icon: WindowIcon {
             source: IconSourceKind::X11,

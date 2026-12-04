@@ -82,6 +82,7 @@ pub mod protocol;
 pub mod render;
 pub mod scene;
 pub mod session;
+pub mod shield;
 pub mod source;
 pub mod toplevels;
 pub mod views;

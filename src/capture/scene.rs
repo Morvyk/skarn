@@ -188,6 +188,8 @@ pub(crate) struct CaptureBlur<'a> {
 /// pass `None`. `shell` is the panel's part (`Panel::scene` for a capture), `None` while it has
 /// no surface. `blur` puts the backdrops of the blurred surfaces in the list, as the display has
 /// them; `None` draws them without blur (a device that cannot, `[blur] enabled = false`).
+/// `shield` makes the windows marked "no screen cast" black ([`super::shield`]): every capture
+/// a client can get passes it, the screenshot tool does not.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn output_scene(
     renderer: &mut VulkanRenderer,
@@ -200,6 +202,7 @@ pub(crate) fn output_scene(
     hidden: Option<Hidden<'_>>,
     mut shell: Option<&mut ShellScene<'_>>,
     blur: Option<CaptureBlur<'_>>,
+    shield: bool,
 ) -> CaptureScene {
     if let Some(shell) = shell.as_mut() {
         shell.begin(output, renderer, decorations);
@@ -254,6 +257,7 @@ pub(crate) fn output_scene(
         None,
         blur_scene.as_mut(),
         None,
+        shield,
     );
     CaptureScene {
         hdr_content: content.hdr_content,
@@ -312,6 +316,21 @@ pub(crate) fn window_scene(
         pointer_len,
         textures: Vec::new(),
         clear: Color32F::TRANSPARENT,
+    }
+}
+
+/// What a capture of a window marked "no screen cast" shows ([`super::shield`]): opaque black,
+/// all of the buffer, whatever the window draws. For the captures a client can get of the window
+/// itself (a session with it as its source, another panel's preview) and the share dialog's
+/// thumbnail of it; the screenshot tool draws [`window_scene`].
+pub(crate) fn shielded_window_scene() -> CaptureScene {
+    CaptureScene {
+        hdr_content: false,
+        xray_start: 0,
+        elements: Vec::new(),
+        pointer_len: 0,
+        textures: Vec::new(),
+        clear: super::shield::SHIELD,
     }
 }
 

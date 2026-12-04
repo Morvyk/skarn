@@ -351,6 +351,30 @@ fn every_action_parses_in_its_three_forms() {
         );
     }
     add(forms(
+        Action::SetWindowNoScreencast {
+            state: Toggle::Toggle,
+            id: None,
+            app: false,
+        },
+        &[
+            r#""set-window-no-screencast""#,
+            r#"{ set-window-no-screencast = "toggle" }"#,
+            r#"{ set-window-no-screencast = { state = "toggle" } }"#,
+        ],
+        &[r#"{"set-window-no-screencast":{}}"#],
+    ));
+    forms(
+        Action::SetWindowNoScreencast {
+            state: Toggle::On,
+            id: window.clone(),
+            app: true,
+        },
+        &[&format!(
+            r#"{{ set-window-no-screencast = {{ state = "on", id = "{W}", app = true }} }}"#
+        )],
+        &[&format!(r#"{{"set-window-no-screencast":{{"state":true,"id":"{W}","app":true}}}}"#)],
+    );
+    add(forms(
         Action::MoveWindowToWorkspace {
             workspace: WorkspaceRef::Number(4),
             id: None,
@@ -1119,7 +1143,7 @@ fn bindable_pointer_only_and_classes_are_exact() {
         "focus-output" | "set-output-power" | "configure-output" | "toggle-hdr" | "inhibit-idle" | "brightness" => {
             Class::Output
         }
-        "screenshot" | "stop-sharing" | "stop-capture" => Class::Capture,
+        "screenshot" | "stop-sharing" | "stop-capture" | "set-window-no-screencast" => Class::Capture,
         name if ipc_only.contains(&name) => Class::Input,
         _ => Class::Window,
     };

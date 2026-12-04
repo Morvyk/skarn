@@ -17,7 +17,7 @@ use smithay::{
 
 use super::{
     context::{BlurContext, Executed, Tracked},
-    render_tests::{settle, window_sized, world_at, TestSocket, BLUE, GREEN, RED},
+    render_tests::{pump_for, settle, window_sized, world_at, TestSocket, BLUE, GREEN, RED},
     window::BlurRequest,
 };
 use crate::{
@@ -83,6 +83,7 @@ fn capture(harness: &mut Harness, output: &Output, mut context: Option<&mut Blur
             context,
             config,
         }),
+        true,
     );
     let now = Instant::now();
     let mut tracked = Tracked::default();
@@ -306,4 +307,276 @@ fn a_screenshot_still_shows_the_blur_as_the_screen_does() {
         assert!(worst_seen <= 2.0 / 255.0, "{:.2}/255 off the display", worst_seen * 255.0);
     }
     world.app.sync(&mut world.harness);
+}
+
+// ---- windows marked "no screen cast" (`capture::shield`) -----------------------------------
+
+/// Red and blue windows side by side on the 320 × 240 output, nothing blurred.
+struct Pair {
+    harness: Harness,
+    output: Output,
+    socket: TestSocket,
+    app: App,
+    red: Window,
+    blue: Window,
+    red_toplevel: crate::input::seat_tests::Toplevel,
+    blue_toplevel: crate::input::seat_tests::Toplevel,
+}
+
+fn pair() -> Option<Pair> {
+    let (mut harness, output) = world_at(false, 1.0)?;
+    let socket = TestSocket::connect(&mut harness, "shield-pixels");
+    let mut app = harness.connect();
+    let (red, red_toplevel) = window_sized(&mut harness, &mut app, RED, (12, 66), (120, 96));
+    let (blue, blue_toplevel) = window_sized(&mut harness, &mut app, BLUE, (138, 66), (120, 96));
+    settle(&mut harness, &output, &mut app);
+    harness.state.capture_refresh();
+    Some(Pair {
+        harness,
+        output,
+        socket,
+        app,
+        red,
+        blue,
+        red_toplevel,
+        blue_toplevel,
+    })
+}
+
+const BLACK: [u8; 3] = [0, 0, 0];
+
+/// Lets the compositor turn for a moment, as its loop does (the capture pass keeps the window
+/// list the IPC names windows by), without waiting for a frame.
+fn quiet(harness: &mut Harness) {
+    pump_for(harness, Duration::from_millis(40));
+    harness.state.capture_refresh();
+}
+
+/// Every pixel of `rect` in `shot` (the part of it on the 320 × 240 output), when they are all
+/// one colour.
+fn all_of(shot: &Shot, rect: Rectangle<i32, smithay::utils::Logical>) -> Option<[u8; 3]> {
+    let rect = rect.intersection(Rectangle::from_size((320, 240).into())).expect("on the output");
+    let first = shot.at(rect.loc.x, rect.loc.y);
+    for y in rect.loc.y..rect.loc.y + rect.size.h {
+        for x in rect.loc.x..rect.loc.x + rect.size.w {
+            if shot.at(x, y) != first {
+                return None;
+            }
+        }
+    }
+    Some(first)
+}
+
+/// The mark makes the window opaque black in an output's capture, all of its frame and nothing
+/// else, while the display and Skarn's own screenshot go on showing it; lifting it brings the
+/// window back.
+#[test]
+fn a_window_marked_no_screencast_is_black_in_a_capture_and_nowhere_else() {
+    let Some(mut pair) = pair() else {
+        return;
+    };
+    let (in_red, in_blue, desktop) = ((72, 114), (198, 114), (160, 20));
+    let before = capture(&mut pair.harness, &pair.output, None, false);
+    assert_eq!(before.at(in_red.0, in_red.1), [255, 0, 0]);
+    assert_eq!(before.at(in_blue.0, in_blue.1), [0, 0, 255]);
+
+    assert!(!crate::window::shielded(&pair.red));
+    assert!(pair.harness.state.set_window_no_screencast(&pair.red, true));
+    assert!(!pair.harness.state.set_window_no_screencast(&pair.red, true), "it was marked already");
+    assert!(crate::window::shielded(&pair.red) && !crate::window::shielded(&pair.blue));
+    // Nothing on the display changes with the mark, so no frame comes to wait for.
+    quiet(&mut pair.harness);
+
+    // The capture: black over the whole frame (its rounded corners included), the neighbour
+    // and the desktop as they were, to the pixel next to the frame.
+    let state = &pair.harness.state;
+    let rects = crate::capture::shield::shield_rects(&pair.red, &state.space, &state.decorations).expect("mapped");
+    let geometry = state.space.element_geometry(&pair.red).expect("mapped");
+    assert_eq!(rects.len(), 1, "a window without popups is one rectangle");
+    assert!(rects[0].contains_rect(geometry), "{:?} covers {geometry:?}", rects[0]);
+    let shielded = capture(&mut pair.harness, &pair.output, None, false);
+    assert_eq!(all_of(&shielded, rects[0]), Some(BLACK));
+    assert_eq!(shielded.at(in_blue.0, in_blue.1), [0, 0, 255]);
+    assert_eq!(shielded.at(desktop.0, desktop.1), before.at(desktop.0, desktop.1));
+    let (left, right) = (rects[0].loc.x - 1, rects[0].loc.x + rects[0].size.w);
+    assert_eq!(shielded.at(left, in_red.1), before.at(left, in_red.1));
+    assert_eq!(shielded.at(right, in_red.1), before.at(right, in_red.1));
+
+    // The display shows the window as ever.
+    let display = pair.socket.readback(&mut pair.harness);
+    let shown = display.at(Point::from(in_red));
+    assert!(shown[0] > 0.95 && shown[1] < 0.05 && shown[2] < 0.05, "the display shows {shown:?}");
+
+    // So does Skarn's own screenshot: the user's own act on their own screen.
+    let output = pair.output.clone();
+    let frozen = pair
+        .harness
+        .state
+        .screenshot_render_stills(&[output], false, true, None)
+        .expect("the stills render");
+    let node = pair.harness.state.backend.primary_node;
+    let renderer = &mut pair.harness.state.backend.devices.get_mut(&node).expect("a device").renderer;
+    let still = &frozen.stills[0].texture;
+    let size = still.size();
+    let mapping = renderer
+        .copy_texture(still, Rectangle::from_size(size), Fourcc::Abgr8888)
+        .expect("a readback");
+    let bytes = renderer.map_texture(&mapping).expect("mapped").to_vec();
+    let i = (in_red.1 as usize * size.w as usize + in_red.0 as usize) * 4;
+    assert_eq!(&bytes[i..i + 3], &[255, 0, 0], "the screenshot shows the window");
+
+    // A capture of the window itself, and the share dialog's picture of it: black, all of it.
+    let own = scene::shielded_window_scene();
+    assert!(own.elements(true).is_empty());
+    assert_eq!(own.clear(), crate::capture::shield::SHIELD);
+
+    // Lifted: the capture shows it again.
+    assert!(pair.harness.state.set_window_no_screencast(&pair.red, false));
+    quiet(&mut pair.harness);
+    let after = capture(&mut pair.harness, &pair.output, None, false);
+    assert_eq!(after.at(in_red.0, in_red.1), [255, 0, 0]);
+    pair.app.sync(&mut pair.harness);
+}
+
+/// What a marked window shows beyond itself is black too: a popup of it, and a window that is
+/// a dialog of it (which is not marked itself, and comes back when the mark is lifted).
+#[test]
+fn the_popups_and_the_dialogs_of_a_marked_window_are_black_with_it() {
+    use crate::window::{Transient, TransientKind};
+
+    let Some(mut pair) = pair() else {
+        return;
+    };
+    // A menu of the red window, drawn green, and the blue window made a dialog of the red one.
+    let menu = pair.app.menu(&mut pair.harness, &pair.red_toplevel);
+    pair.app.draw_menu(&mut pair.harness, &menu, GREEN);
+    settle(&mut pair.harness, &pair.output, &mut pair.app);
+    let before = capture(&mut pair.harness, &pair.output, None, false);
+    let state = &pair.harness.state;
+    let red = state.space.element_geometry(&pair.red).expect("mapped");
+    let in_menu = (red.loc.x + 20, red.loc.y + 20);
+    let in_blue = (198, 114);
+    assert_eq!(before.at(in_menu.0, in_menu.1), [0, 255, 0], "the menu shows before the mark");
+
+    crate::window::set_transient(
+        &pair.blue,
+        Some(Transient {
+            parent: pair.red.clone(),
+            modal: false,
+            kind: TransientKind::Toplevel,
+        }),
+    );
+    assert!(pair.harness.state.set_window_no_screencast(&pair.red, true));
+    quiet(&mut pair.harness);
+    assert!(crate::window::shielded(&pair.blue), "a dialog of a marked window");
+    assert!(!crate::window::no_screencast(&pair.blue), "which is not marked itself");
+    let stack: Vec<Window> = pair.harness.state.space.elements().cloned().collect();
+    assert_eq!(crate::window::shielded_windows(&stack).len(), 2);
+
+    // Two rectangles for the red window: its frame, and its menu.
+    let state = &pair.harness.state;
+    let rects = crate::capture::shield::shield_rects(&pair.red, &state.space, &state.decorations).expect("mapped");
+    assert_eq!(rects.len(), 2, "{rects:?}");
+    assert_eq!(rects[1].size, (100, 60).into(), "the menu's geometry");
+    let shielded = capture(&mut pair.harness, &pair.output, None, false);
+    assert_eq!(shielded.at(in_menu.0, in_menu.1), BLACK, "the menu is not in the capture");
+    assert_eq!(all_of(&shielded, rects[0]), Some(BLACK));
+    assert_eq!(all_of(&shielded, rects[1]), Some(BLACK));
+    assert_eq!(shielded.at(in_blue.0, in_blue.1), BLACK, "nor is the dialog");
+
+    // The dialog becomes a window of its own again: it shows, the red one stays black.
+    crate::window::set_transient(&pair.blue, None);
+    assert!(!crate::window::shielded(&pair.blue));
+    let loose = capture(&mut pair.harness, &pair.output, None, false);
+    assert_eq!(loose.at(in_blue.0, in_blue.1), [0, 0, 255]);
+    assert_eq!(loose.at(in_menu.0, in_menu.1), BLACK);
+    pair.app.sync(&mut pair.harness);
+}
+
+/// The action, as the IPC and the menus send it: one window by default, and with `app` every
+/// window of the application, the ones it opens afterwards included, until `app` lifts it.
+#[test]
+fn the_action_marks_a_window_or_its_whole_application() {
+    use skarn_ipc::action::{Action, Toggle};
+
+    use crate::ipc::actions::{ActionContext, ActionStart};
+
+    let Some(mut pair) = pair() else {
+        return;
+    };
+    let id = |harness: &Harness, window: &Window| harness.state.ipc_window_id(window).expect("listed");
+    let run = |harness: &mut Harness, state: Toggle, window: Option<&Window>, app: bool| {
+        let action = Action::SetWindowNoScreencast {
+            state,
+            id: window.map(|window| id(harness, window)),
+            app,
+        };
+        match harness.state.run_action(&action, &ActionContext::bind()) {
+            ActionStart::Done(result) => result.expect("the action runs"),
+            ActionStart::Pending(_) => panic!("the action does not wait"),
+        }
+    };
+    let listed = |harness: &Harness, window: &Window| {
+        let id = id(harness, window);
+        let windows = harness.state.ipc_windows();
+        windows.iter().find(|listed| listed.id == id).expect("listed").no_screencast
+    };
+
+    // One window: toggled on, off, and set.
+    let reply = run(&mut pair.harness, Toggle::Toggle, Some(&pair.red), false);
+    assert_eq!(reply.window, Some(id(&pair.harness, &pair.red)));
+    assert!(listed(&pair.harness, &pair.red) && !listed(&pair.harness, &pair.blue));
+    run(&mut pair.harness, Toggle::Toggle, Some(&pair.red), false);
+    assert!(!listed(&pair.harness, &pair.red));
+    run(&mut pair.harness, Toggle::Off, Some(&pair.red), false);
+    assert!(!listed(&pair.harness, &pair.red));
+    assert!(pair.harness.state.no_screencast_apps.is_empty(), "one window is no application");
+
+    // The application: both windows are a mail client's, whatever the case of the id.
+    pair.red_toplevel.set_app_id("org.example.Mail");
+    pair.blue_toplevel.set_app_id("org.example.mail");
+    pair.app.sync(&mut pair.harness);
+    quiet(&mut pair.harness);
+    let app_id = crate::window::app_id(&pair.red);
+    assert_eq!(app_id, "org.example.Mail");
+    run(&mut pair.harness, Toggle::Toggle, Some(&pair.red), true);
+    assert!(listed(&pair.harness, &pair.red) && listed(&pair.harness, &pair.blue));
+    assert!(pair.harness.state.no_screencast_apps.contains(&app_id.to_lowercase()));
+
+    // A window it opens later is marked as it is listed, before it has ever been captured.
+    // (Its compose window: a toplevel of its own, no dialog of anything.)
+    let (green, green_toplevel) = window_sized(&mut pair.harness, &mut pair.app, GREEN, (60, 20), (80, 40));
+    assert!(!crate::window::no_screencast(&green), "it has no application id yet");
+    green_toplevel.set_app_id("org.example.Mail");
+    pair.app.sync(&mut pair.harness);
+    quiet(&mut pair.harness);
+    assert!(crate::window::no_screencast(&green), "a new window of a marked application");
+    assert!(listed(&pair.harness, &green));
+    let shot = capture(&mut pair.harness, &pair.output, None, false);
+    let geometry = pair.harness.state.space.element_geometry(&green).expect("mapped");
+    assert_eq!(all_of(&shot, geometry), Some(BLACK));
+
+    // One window let back in by itself; the application stays marked, so `toggle` with `app`
+    // lifts it for all of them and forgets the application.
+    run(&mut pair.harness, Toggle::Off, Some(&pair.blue), false);
+    assert!(!listed(&pair.harness, &pair.blue) && listed(&pair.harness, &pair.red));
+    run(&mut pair.harness, Toggle::Toggle, Some(&pair.blue), true);
+    for window in [&pair.red, &pair.blue, &green] {
+        assert!(!listed(&pair.harness, window));
+    }
+    assert!(pair.harness.state.no_screencast_apps.is_empty());
+    let (later, later_toplevel) = window_sized(&mut pair.harness, &mut pair.app, GREEN, (200, 180), (60, 40));
+    later_toplevel.set_app_id("org.example.Mail");
+    pair.app.sync(&mut pair.harness);
+    quiet(&mut pair.harness);
+    assert!(!crate::window::no_screencast(&later), "the application was forgotten");
+
+    // It needs the capture class: a peer that may only arrange windows cannot lift a mark.
+    let action = Action::SetWindowNoScreencast {
+        state: Toggle::Off,
+        id: None,
+        app: false,
+    };
+    assert_eq!(action.class(), skarn_ipc::Class::Capture);
+    pair.app.sync(&mut pair.harness);
 }
