@@ -734,7 +734,7 @@ impl Skarn {
             self.panel.host.press(&hit, code, false);
             return false;
         }
-        let keyboard_grabbed = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.is_grabbed());
+        let keyboard_grabbed = self.keyboard_held();
         if self.pointer.is_grabbed() || keyboard_grabbed {
             self.panel_end_grabs_for_press();
         }

@@ -110,6 +110,22 @@ impl InputMethodHandle {
         keyboard.grab.is_some()
     }
 
+    /// SKARN PATCH (addition): gives the keyboard back to an input method that holds a grab
+    /// object while nothing has the keyboard grabbed: after a menu's grab ended, or after the
+    /// compositor took the keyboard for a while. Returns whether the grab was set.
+    pub fn restore_keyboard_grab<D: SeatHandler + 'static>(
+        &self,
+        keyboard: &KeyboardHandle<D>,
+        state: &mut D,
+    ) -> bool {
+        if keyboard.is_grabbed() || !self.keyboard_grabbed() {
+            return false;
+        }
+        let grab = self.inner.lock().unwrap().keyboard_grab.clone();
+        keyboard.set_grab(state, grab, SERIAL_COUNTER.next_serial());
+        true
+    }
+
     pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
         &self,
         state: &mut D,
@@ -310,11 +326,17 @@ where
             }
             zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
                 let input_method = self.handle.inner.lock().unwrap();
-                self.keyboard_handle.set_grab(
-                    state,
-                    input_method.keyboard_grab.clone(),
-                    SERIAL_COUNTER.next_serial(),
-                );
+                // SKARN PATCH: a keyboard that something else has grabbed (a menu, the
+                // compositor's own dialogs) is left to it. Upstream replaces that grab. The
+                // compositor hands the keyboard over once it is free
+                // (`InputMethodHandle::restore_keyboard_grab`).
+                if !self.keyboard_handle.is_grabbed() {
+                    self.keyboard_handle.set_grab(
+                        state,
+                        input_method.keyboard_grab.clone(),
+                        SERIAL_COUNTER.next_serial(),
+                    );
+                }
                 let instance = data_init.init(
                     keyboard,
                     InputMethodKeyboardUserData {

@@ -379,6 +379,8 @@ pub struct Skarn {
     pub gestures: crate::gestures::GestureTracks,
     /// Some window may be kept on top ([`crate::placement`]): the stack is looked at each turn.
     pub on_top_any: bool,
+    /// The seat's input method ([`crate::ime`]).
+    pub ime: crate::ime::ImeState,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -682,6 +684,7 @@ impl Skarn {
             trigger_binds: crate::gestures::compile_trigger_binds(&Config::default()),
             gestures: Default::default(),
             on_top_any: false,
+            ime: Default::default(),
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
@@ -909,14 +912,14 @@ impl Skarn {
         match keyboard.current_focus() {
             Some(focus) if !focus.alive() => self.refocus_topmost(serial()),
             Some(KeyboardFocusTarget::Window(window))
-                if !keyboard.is_grabbed() && self.modal_dialog(&window).is_some() =>
+                if !self.keyboard_held() && self.modal_dialog(&window).is_some() =>
             {
                 self.focus_window(&window, serial())
             }
             // A menu of a bar that does not take the keyboard (`none`) was closed: Smithay handed
             // the keyboard back to the bar, the root of the grab, which must not have it.
             Some(KeyboardFocusTarget::Layer(layer))
-                if !keyboard.is_grabbed() && !layer.can_receive_keyboard_focus() =>
+                if !self.keyboard_held() && !layer.can_receive_keyboard_focus() =>
             {
                 self.focus_back_from_layer(serial())
             }

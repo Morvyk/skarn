@@ -59,6 +59,10 @@ use wayland_client::{
     },
     Connection, EventQueue, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ZwpTextInputV3},
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup::{self, XdgPopup},
     xdg_positioner::XdgPositioner,
@@ -449,6 +453,30 @@ impl wayland_client::Dispatch<XdgSurface, ()> for Seen {
 }
 
 delegate_noop!(Seen: WlCompositor);
+delegate_noop!(Seen: ZwpTextInputManagerV3);
+
+/// A text field's events (`zwp_text_input_v3`), as an application with an input method sees
+/// them.
+impl wayland_client::Dispatch<ZwpTextInputV3, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _text_input: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            zwp_text_input_v3::Event::Enter { .. } => "text.enter".to_owned(),
+            zwp_text_input_v3::Event::Leave { .. } => "text.leave".to_owned(),
+            zwp_text_input_v3::Event::CommitString { text } => format!("text.commit {}", text.unwrap_or_default()),
+            zwp_text_input_v3::Event::PreeditString { text, .. } => format!("text.preedit {}", text.unwrap_or_default()),
+            zwp_text_input_v3::Event::Done { .. } => "text.done".to_owned(),
+            _ => return,
+        };
+        seen.events.push(event);
+    }
+}
 delegate_noop!(Seen: ignore WlSurface);
 delegate_noop!(Seen: ignore WlSeat);
 delegate_noop!(Seen: ignore WlShm);
@@ -581,6 +609,22 @@ impl App {
 
     fn globals(&self) -> &Globals {
         self.globals.as_ref().expect("the globals are bound")
+    }
+
+    /// A text field of the client (`zwp_text_input_v3`), for the tests of the input methods;
+    /// its events are written down with the others (`text.…`).
+    pub(crate) fn text_input(&mut self, harness: &mut Harness) -> ZwpTextInputV3 {
+        let name = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, interface, _)| interface == "zwp_text_input_manager_v3")
+            .expect("zwp_text_input_manager_v3 is listed")
+            .0;
+        let manager: ZwpTextInputManagerV3 = self.registry.bind(name, 1, &self.qh, ());
+        let text_input = manager.get_text_input(&self.globals().seat, &self.qh, ());
+        self.sync(harness);
+        text_input
     }
 
     /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.

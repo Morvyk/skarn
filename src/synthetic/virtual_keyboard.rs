@@ -80,6 +80,11 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for Skarn {
         if !state.virtual_keyboard_admit(id, &request) {
             return;
         }
+        // The input method hands a key on: it is the seat's own key coming back, and goes to
+        // the application past the input method's grab ([`crate::ime`]).
+        if !typist && state.ime_forward(client, &request) {
+            return;
+        }
         <VirtualKeyboardUserData as Dispatch2<ZwpVirtualKeyboardV1, Skarn>>::request(
             data, state, client, vk, request, dh, init,
         );

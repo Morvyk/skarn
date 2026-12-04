@@ -101,7 +101,16 @@ impl<D: SeatHandler> fmt::Debug for InputMethodKeyboardUserData<D> {
 impl<D: SeatHandler + 'static> Dispatch2<ZwpInputMethodKeyboardGrabV2, D> for InputMethodKeyboardUserData<D> {
     fn destroyed(&self, state: &mut D, _client: ClientId, _object: &ZwpInputMethodKeyboardGrabV2) {
         self.handle.inner.lock().unwrap().grab = None;
-        self.keyboard_handle.unset_grab(state);
+        // SKARN PATCH: only the input method's own grab ends with its object. Upstream unsets
+        // whatever grab holds the keyboard, which may be a menu's or the compositor's own by the
+        // time the input method lets go.
+        let own = self
+            .keyboard_handle
+            .with_grab(|_, grab| grab.is::<InputMethodKeyboardGrab>())
+            .unwrap_or(false);
+        if own {
+            self.keyboard_handle.unset_grab(state);
+        }
     }
 
     fn request(

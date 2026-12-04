@@ -41,6 +41,7 @@ mod layer;
 mod lock;
 mod panel;
 mod gestures;
+mod ime;
 mod placement;
 mod pointer_binds;
 mod portal;

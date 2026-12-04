@@ -700,6 +700,9 @@ impl Skarn {
     ) {
         // A virtual keyboard's keymap may be on the seat: these keys are the configured one's.
         self.synthetic_restore_keymap();
+        // An input method has the keyboard only when it may ([`crate::ime`]): checked before
+        // the key, so that none reaches it on the lock screen.
+        self.ime_refresh();
         if source == InputSource::Physical {
             self.on_user_activity(ActivityKind::Key);
         } else if key_state == KeyState::Pressed && self.ui.is_modal() {

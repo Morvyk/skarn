@@ -684,6 +684,18 @@ section = "Mouse and touchpad"
 advanced = true
 
 [[field]]
+path = ["input", "input_method"]
+kind = "bool"
+page = "Input"
+label = "Input methods"
+help = "Input methods (fcitx5, ibus) for languages a keyboard does not type directly: applications get text-input-v3, and an unsandboxed input method may take the keyboard while a text field is active. It types what it does not use on a virtual keyboard, so leave virtual input devices on with it. It never has the keyboard on the lock screen or in Skarn's own dialogs. Applied on reload."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+section = "Keyboard"
+advanced = true
+
+[[field]]
 path = ["decorations", "accent"]
 kind = "color"
 page = "Appearance"

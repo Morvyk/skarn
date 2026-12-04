@@ -274,6 +274,14 @@ scroll_factor = 1.0
 # reaches Skarn's own dialogs or the lock screen. Applied on reload.
 virtual_devices = true
 
+# Input methods (fcitx5, ibus) for languages a keyboard does not type directly, and
+# for emoji and compose pickers: applications get text-input-v3, and an unsandboxed
+# input method may take the keyboard while a text field is active (input-method-v2).
+# The input method types what it does not use on a virtual keyboard, so leave
+# virtual_devices on with it. It never has the keyboard on the lock screen or in
+# Skarn's own dialogs. Applied on reload.
+input_method = true
+
 # Let the focused application inhibit Skarn's shortcuts (a virtual machine, a
 # remote desktop): its keys then go to it, except VT switches, bindings marked
 # when-inhibited = true and "toggle-shortcuts-inhibit" (Super+Escape by default),

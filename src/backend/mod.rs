@@ -372,6 +372,8 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         state.workspace_refresh();
         // What stays on top is above whatever this turn raised ([`crate::placement`]).
         state.on_top_refresh();
+        // The input method has the keyboard when it may, and only then ([`crate::ime`]).
+        state.ime_refresh();
         // Before the focus is looked at: an unlock asked for, a locker that died, the keyboard
         // back on a lock surface.
         state.lock_refresh();

@@ -159,6 +159,9 @@ pub struct InputConfig {
     /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
     /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
     pub virtual_devices: bool,
+    /// zwp_text_input_v3 for applications and zwp_input_method_v2 for an unsandboxed input
+    /// method (fcitx5, ibus) ([`crate::ime`]). Applied on reload: the globals appear or go.
+    pub input_method: bool,
     /// Honour `zwp_keyboard_shortcuts_inhibitor_v1` (a virtual machine, a remote desktop): while
     /// the focused surface holds one, Skarn's binds other than `when-inhibited` ones go to it
     /// ([`crate::shortcuts_inhibit`]). Applied on reload.
@@ -181,6 +184,7 @@ impl Default for InputConfig {
             touchpad: devices::TouchpadConfig::default(),
             devices: BTreeMap::new(),
             virtual_devices: true,
+            input_method: true,
             shortcuts_inhibit: true,
             focus_follows_mouse: false,
         }
@@ -1787,6 +1791,7 @@ impl Skarn {
         self.apply_cursor_config(general);
         self.apply_pointer_config(&config.input);
         self.synthetic_set_virtual_devices(config.input.virtual_devices);
+        self.ime_set_enabled(config.input.input_method);
         self.shortcuts_inhibit_refresh();
     }
 

@@ -1935,7 +1935,9 @@ impl XdgShellHandler for Skarn {
             }
         };
         if let Some(keyboard) = seat.get_keyboard() {
-            if keyboard.is_grabbed()
+            // (An input method's grab is no menu's: the menu takes the keyboard from it, and
+            // the input method has it back when the menu is gone, [`crate::ime`].)
+            if self.keyboard_held()
                 && !(keyboard.has_grab(serial) || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
             {
                 debug!(?serial, "popup grab refused: another grab has the keyboard");

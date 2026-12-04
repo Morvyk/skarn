@@ -268,13 +268,14 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         super::keyboard::settings(&cfg.general).describe()
     ));
     lines.push(format!(
-        "  input: accel_profile={} accel_speed={} natural_scroll={} left_handed={} scroll_factor={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
+        "  input: accel_profile={} accel_speed={} natural_scroll={} left_handed={} scroll_factor={} virtual_devices={} input_method={} shortcuts_inhibit={} focus_follows_mouse={}",
         cfg.input.accel_profile.as_str(),
         cfg.input.speed(),
         cfg.input.natural_scroll,
         cfg.input.left_handed,
         super::devices::scroll_factor(cfg.input.scroll_factor),
         cfg.input.virtual_devices,
+        cfg.input.input_method,
         cfg.input.shortcuts_inhibit,
         cfg.input.focus_follows_mouse
     ));

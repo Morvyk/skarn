@@ -436,7 +436,7 @@ impl Skarn {
             return;
         }
         // No keyboard, or a grab (a popup menu's) holds it.
-        if self.seat.get_keyboard().map_or(true, |keyboard| keyboard.is_grabbed()) {
+        if self.seat.get_keyboard().is_none() || self.keyboard_held() {
             return;
         }
         let Some(window) = self.pointer_window_at(self.pointer.current_location()) else {
