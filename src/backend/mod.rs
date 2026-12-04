@@ -349,7 +349,9 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
     if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
         warn!("config live reload is disabled: {err}");
     }
-    // The startup commands wait for the portal (2 s at most), so they can use it at once.
+    // The startup commands wait for the portal (2 s at most), so they can use it at once; the
+    // XDG autostart entries run with them.
+    state.autostart.armed = config.general.autostart;
     state.arm_startup_gate(config.general.startup.clone());
 }
 

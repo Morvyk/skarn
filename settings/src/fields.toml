@@ -22,6 +22,17 @@ source = "src/config/mod.rs"
 section = "Pointer"
 
 [[field]]
+path = ["general", "autostart"]
+kind = "bool"
+page = "General"
+label = "Run autostart entries"
+help = "Run the XDG autostart entries when Skarn starts: the desktop entries applications and you put in ~/.config/autostart, and the system's in /etc/xdg/autostart (a tray applet, a sync client, a chat program set to start at login). An entry in ~/.config/autostart replaces the system's entry of the same file name, so a copy there with Hidden=true switches one off. Entries that say they are for other desktops (OnlyShowIn, NotShowIn) are not run, nor those whose program is not installed. Read when Skarn starts."
+sample = "true"
+source = "src/config/mod.rs"
+default = "true"
+section = "Session"
+
+[[field]]
 path = ["general", "startup"]
 kind = "list"
 page = "General"

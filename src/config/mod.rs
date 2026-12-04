@@ -303,6 +303,8 @@ pub struct GeneralConfig {
     pub keyboard_rules: Option<String>,
     /// Commands run once at startup (e.g. a terminal or a bar), once the portal is ready.
     pub startup: Vec<String>,
+    /// Run the XDG autostart entries with them (see [`crate::autostart`]).
+    pub autostart: bool,
     /// Run XWayland so X11 applications work (`DISPLAY` is exported to clients).
     pub xwayland: bool,
     /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
@@ -427,6 +429,7 @@ impl Default for GeneralConfig {
             keyboard_options: None,
             keyboard_rules: None,
             startup: Vec::new(),
+            autostart: true,
             xwayland: true,
             portal: true,
             panel: true,

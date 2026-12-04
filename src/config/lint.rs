@@ -59,6 +59,9 @@ pub struct Facts {
     pub bluez: Installed,
     /// An adapter exists in `/sys/class/bluetooth`.
     pub bluetooth_adapter: bool,
+    /// The XDG autostart entries a session would run (their file names), and how many it would
+    /// leave alone ([`crate::autostart::preview`]).
+    pub autostart: (Vec<String>, usize),
 }
 
 /// Whether a daemon the panel talks to is installed.
@@ -125,6 +128,7 @@ impl Facts {
             network_manager: installed(&SYSTEM_SERVICE_DIRS.map(Path::new), "org.freedesktop.NetworkManager"),
             bluez: installed(&SYSTEM_SERVICE_DIRS.map(Path::new), "org.bluez"),
             bluetooth_adapter: std::fs::read_dir("/sys/class/bluetooth").is_ok_and(|mut dir| dir.next().is_some()),
+            autostart: crate::autostart::preview(),
         }
     }
 }
@@ -251,10 +255,11 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         .map(|(name, value)| format!("{}={value:?}", name.as_str()))
         .collect();
     lines.push(format!(
-        "  general: xwayland={} portal={} panel={} export_environment={} chromium_prefer_qt6={} chromium_keyring={} fullscreen_unfocus={} gtk_button_layout={:?} priority={} env=[{}]",
+        "  general: xwayland={} portal={} panel={} autostart={} export_environment={} chromium_prefer_qt6={} chromium_keyring={} fullscreen_unfocus={} gtk_button_layout={:?} priority={} env=[{}]",
         cfg.general.xwayland,
         cfg.general.portal,
         cfg.general.panel,
+        cfg.general.autostart,
         cfg.general.export_environment,
         cfg.general.chromium_prefer_qt6,
         cfg.general.chromium_keyring,
@@ -310,6 +315,10 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  snap: {}", cfg.snap.describe()));
     lines.push(format!("  night_light: {}", cfg.night_light.describe(cfg)));
     lines.push(format!("  lid: {}", cfg.lid.describe()));
+    lines.push(format!(
+        "  autostart: {}",
+        crate::autostart::describe(cfg.general.autostart, &facts.autostart.0, facts.autostart.1)
+    ));
     lines.push(format!("  shadows: {}", cfg.shadows.describe()));
     let panel_effects = &cfg.panel.effects;
     lines.push(format!("  blur: {}", cfg.blur.describe()));
@@ -904,6 +913,7 @@ mod tests {
             network_manager: Installed::Yes,
             bluez: Installed::Yes,
             bluetooth_adapter: true,
+            autostart: (vec!["nm-applet.desktop".into(), "chat.desktop".into()], 3),
         }
     }
 
@@ -1063,6 +1073,7 @@ mod tests {
             "snap",
             "night_light",
             "lid",
+            "autostart",
             "blur",
             "window_rules",
             "layer_rules",

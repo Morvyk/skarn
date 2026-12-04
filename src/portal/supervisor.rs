@@ -1062,11 +1062,13 @@ impl Skarn {
         self.run_startup_commands(commands);
     }
 
-    /// Spawns the startup commands, each through `sh -c`.
+    /// Spawns the startup commands, each through `sh -c`, and then the XDG autostart entries
+    /// when this session runs them ([`crate::autostart`]).
     fn run_startup_commands(&mut self, commands: Vec<String>) {
         for command in commands {
             self.spawn(&config::Command::Shell(command));
         }
+        self.run_autostart();
     }
 
     /// Compositor exit: SIGTERM to every portal process, without waiting. Its Wayland connection

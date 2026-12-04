@@ -41,6 +41,7 @@ mod ipc;
 mod layer;
 mod lock;
 mod lid;
+mod autostart;
 mod night_light;
 mod panel;
 mod gestures;

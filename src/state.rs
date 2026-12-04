@@ -483,6 +483,8 @@ pub struct Skarn {
     pub night_light: crate::night_light::NightLight,
     /// The laptop lid (see [`crate::lid`]).
     pub lid: crate::lid::Lid,
+    /// The XDG autostart entries still to run (see [`crate::autostart`]).
+    pub autostart: crate::autostart::Autostart,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -748,6 +750,7 @@ impl Skarn {
             idle,
             night_light: crate::night_light::NightLight::default(),
             lid: crate::lid::Lid::default(),
+            autostart: crate::autostart::Autostart::default(),
         })
     }
 

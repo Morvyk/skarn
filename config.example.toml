@@ -183,6 +183,16 @@ gtk_button_layout = "icon:minimize,maximize,close"
 startup = []
 # startup = ["waybar", "kitty"]
 
+# Run the XDG autostart entries as well: the desktop entries applications and you put
+# in ~/.config/autostart, and the system's in /etc/xdg/autostart (a tray applet, a
+# sync client, a chat program set to start at login). They start once, right after the
+# startup commands above. An entry in ~/.config/autostart replaces the system's entry
+# of the same file name, so a copy there with Hidden=true switches one off. Entries
+# that say they are for other desktops (OnlyShowIn, NotShowIn against
+# XDG_CURRENT_DESKTOP, which is "skarn") are not run, nor those whose program is not
+# installed (TryExec). false: none of them is run. Read when Skarn starts.
+autostart = true
+
 # Environment variables for every program Skarn starts (startup commands, spawn
 # bindings, the portal), and, with export_environment, for the programs D-Bus and
 # systemd start. A name may not be one Skarn sets itself: WAYLAND_DISPLAY, DISPLAY,
