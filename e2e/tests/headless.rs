@@ -886,7 +886,7 @@ scenario! {
             // SDR content only: the veil's luminance, blended as the session blends.
             veils.push(luminance(mean_nits(&readback_encoded(&s, "HEADLESS-1", Some(inside(&veil, out, 8))).1)));
 
-            let mut pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
+            let pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
             let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
             assert_eq!(ready["event"], "ready", "{ready}");
             s.wait_window(|w| w.app_id == "pq" && w.visible);
