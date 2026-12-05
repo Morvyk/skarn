@@ -39,7 +39,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        wayland_server::{Display, Resource},
+        wayland_server::{backend::DisconnectReason, Display, Resource},
     },
     utils::{Logical, Point, Transform},
 };
@@ -101,6 +101,20 @@ const BTN_LEFT: u32 = 0x110;
 /*
  * The compositor
  */
+
+impl Drop for Harness {
+    /// Disconnects the clients before the compositor goes, which a session's end has no need
+    /// to. A surface that is never destroyed keeps its own data (Smithay lists it among its own
+    /// children), and with them the textures of its buffers and the Vulkan device they are on:
+    /// a test process that leaves some fifty devices behind is refused the next one, and every
+    /// test after that which needs a renderer passes without having run.
+    fn drop(&mut self) {
+        // Not on the way out of a failed test: a second panic would abort the process.
+        if !std::thread::panicking() {
+            self.disconnect_clients();
+        }
+    }
+}
 
 /// One compositor at a time: [`Skarn::new`] sets `WAYLAND_DISPLAY` for the whole process.
 static COMPOSITOR: Mutex<()> = Mutex::new(());
@@ -256,6 +270,25 @@ impl Harness {
             .display_handle
             .flush_clients()
             .expect("the clients are flushed");
+    }
+
+    /// Disconnects every client and destroys what they had, as the display does for a client
+    /// that hung up.
+    fn disconnect_clients(&mut self) {
+        let handle = self.state.display_handle.backend_handle();
+        let mut clients = Vec::new();
+        handle.with_all_clients(|client| clients.push(client));
+        for client in clients {
+            handle.kill_client(client, DisconnectReason::ConnectionClosed);
+        }
+        // The display destroys the objects of dead clients after it handled a client's event:
+        // that of one more client, which hangs up at once.
+        let Ok((server, client)) = UnixStream::pair() else {
+            return;
+        };
+        self.state.accept_client(server, ClientRole::Regular);
+        drop(client);
+        let _ = self.event_loop.dispatch(Some(Duration::ZERO), &mut self.state);
     }
 
     /// A client with a seat, xdg-shell and shm.
@@ -902,6 +935,32 @@ impl App {
 /*
  * The tests
  */
+
+/// A compositor that goes takes its Vulkan device along while a client is still connected and
+/// its window is on the screen: the textures of the client's buffers keep no device.
+#[test]
+fn a_compositor_that_goes_takes_its_vulkan_device_along() {
+    use crate::color::icc::tests::{compositor, plug, settle, shown};
+    let Some(mut harness) = compositor("") else {
+        return;
+    };
+    plug(&mut harness, "DP-1=640x480@60");
+    let mut app = harness.connect();
+    app.window_filled(&mut harness, 100, 80, [37, 150, 201, 255]);
+    settle(&mut harness);
+    shown(&mut harness, "DP-1");
+    let devices: Vec<_> = harness
+        .state
+        .backend
+        .devices
+        .values()
+        .map(|device| device.renderer.device_watch())
+        .collect();
+    assert_eq!(devices.len(), 1);
+    drop(harness);
+    assert!(devices[0].upgrade().is_none(), "the Vulkan device outlived its compositor");
+    drop(app);
+}
 
 #[test]
 fn super_shift_e_through_keyboard_key_stops_the_loop() {

@@ -573,6 +573,14 @@ impl VulkanRenderer {
         conversion
     }
 
+    /// Tells whether the Vulkan device still exists once the renderer is gone: what was made
+    /// on it (textures, exports) keeps it.
+    #[cfg(test)]
+    pub(crate) fn device_watch(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+        let device: Arc<dyn std::any::Any + Send + Sync> = self.device.clone();
+        Arc::downgrade(&device)
+    }
+
     /// The name of the Vulkan physical device.
     pub fn device_name(&self) -> &str {
         &self.device.name
