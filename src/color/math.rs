@@ -563,6 +563,24 @@ pub fn presentation(output: &OutputColorState, brightness: f32, tint: [f32; 3]) 
     }
 }
 
+/// [`presentation`] of a picture that was composed in `source` and not in the output's own
+/// encoding (the linear working state of `[general] linear_blending`): the conversion that
+/// shows it, with the same multiplication of the output's linear light on the way, after the
+/// primaries and just before the encode. Composed in the output's encoding it is
+/// [`presentation`] itself, and with nothing to multiply by it is [`conversion`].
+pub fn presentation_from(source: &ImageDescription, output: &OutputColorState, brightness: f32, tint: [f32; 3]) -> Conversion {
+    if output.is_passthrough(source) {
+        return presentation(output, brightness, tint);
+    }
+    let mut shown = conversion(source, output);
+    if brightness == 1.0 && tint == NO_TINT {
+        return shown;
+    }
+    shown.dst_scale *= brightness;
+    shown.matrix = mul3(&[tint[0], 0.0, 0.0, 0.0, tint[1], 0.0, 0.0, 0.0, tint[2]], &shown.matrix);
+    shown
+}
+
 /// The colour temperature at which nothing is tinted: daylight, the white of every display
 /// Skarn drives.
 pub const NEUTRAL_KELVIN: f32 = 6500.0;
@@ -1085,6 +1103,66 @@ mod tests {
             }
             // Without a tint it is the brightness alone, bit for bit.
             assert_eq!(presentation(&state, 0.5, NO_TINT), presentation_brightness(&state, 0.5));
+        }
+    }
+
+    /// `[general] linear_blending`: a picture composed in an output's linear working state is
+    /// shown through one conversion, which is the output's encode and nothing else, so SDR
+    /// content that went through the working state ends where it ends without it; and the
+    /// final display resolve of such a picture is the one of a picture in the output's own
+    /// encoding, the same multiplication of the same light.
+    #[test]
+    fn a_picture_composed_in_linear_light_is_shown_and_resolved_as_one_in_the_output_s_encoding() {
+        use crate::render::blur::working_state;
+
+        let profiled = OutputColorState {
+            description: ImageDescription {
+                transfer: TransferFunction::Power(2.35),
+                primaries: Primaries::DISPLAY_P3,
+                ..ImageDescription::SDR_SRGB
+            },
+            ..OutputColorState::SDR
+        };
+        let vivid = OutputColorState {
+            sdr_saturation: 1.4,
+            sdr_white: 280.0,
+            ..hdr_output()
+        };
+        let piecewise = OutputColorState {
+            sdr_transfer: SdrTransfer::Srgb,
+            ..OutputColorState::SDR
+        };
+        for state in [OutputColorState::SDR, piecewise, profiled, hdr_output(), vivid] {
+            let working = working_state(&state);
+            // Composed in the output's own encoding: the resolve is the one it always was.
+            let tint = white_gains(3400.0, &state.description.primaries);
+            assert_eq!(presentation_from(&state.description, &state, 0.6, tint), presentation(&state, 0.6, tint));
+            assert_eq!(presentation_from(&state.description, &state, 1.0, NO_TINT), Conversion::IDENTITY);
+            // Composed in linear light with nothing to resolve: the conversion that shows it.
+            let shows = conversion(&working.description, &state);
+            assert_eq!(presentation_from(&working.description, &state, 1.0, NO_TINT), shows);
+            assert!(!shows.is_identity() && shows.tone.is_none());
+
+            let into = conversion(&ImageDescription::SDR_SRGB, &working);
+            let direct = conversion(&ImageDescription::SDR_SRGB, &state);
+            let resolve = presentation(&state, 0.6, tint);
+            let resolve_from = presentation_from(&working.description, &state, 0.6, tint);
+            for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.1, 0.1, 0.12], [0.9, 0.2, 0.05], [0.3, 0.7, 0.5]] {
+                let pixel = [rgb[0], rgb[1], rgb[2], 1.0];
+                // Through the working state and out of it: where the content ends directly.
+                let composed = convert_pixel(&into, pixel);
+                let shown = convert_pixel(&shows, composed);
+                let as_ever = convert_pixel(&direct, pixel);
+                for channel in 0..3 {
+                    assert!((shown[channel] - as_ever[channel]).abs() < 2e-4, "{rgb:?}: {shown:?} {as_ever:?}");
+                }
+                // And the resolve of the picture in linear light is the resolve of that.
+                let resolved = convert_pixel(&resolve_from, composed);
+                let as_ever = convert_pixel(&resolve, as_ever);
+                for channel in 0..3 {
+                    assert!((resolved[channel] - as_ever[channel]).abs() < 2e-4, "{rgb:?}: {resolved:?} {as_ever:?}");
+                }
+            }
         }
     }
 

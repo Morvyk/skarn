@@ -786,6 +786,8 @@ struct RenderContext<'a> {
     mirrored: bool,
     /// The output is shown magnified ([`crate::zoom`]).
     zoom: Option<crate::zoom::Zoom>,
+    /// `[general] linear_blending`.
+    linear_blending: bool,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -1043,7 +1045,17 @@ fn render_frame(
     let view = context
         .zoom
         .map(|zoom| crate::zoom::view(output.current_transform().transform_size(mode_size), zoom.factor, zoom.focus));
-    let resolved = !presentation.is_identity() || view.is_some();
+    // Blending in linear light, where it is asked for: the list is composed in the output's
+    // linear working state and encoded once. Never a frame that shows real HDR content: such a
+    // frame is composed as it always was, so that content stays what its metadata says to the
+    // bit. Nor one a fullscreen window covers, which is scanned out directly where it can be.
+    let linear = crate::backend::render_elements::blends_linear(
+        context.linear_blending,
+        content.hdr_content,
+        content.fullscreen_window,
+        renderer,
+    );
+    let resolved = !presentation.is_identity() || view.is_some() || linear;
     let flags = frame_flags(surface.disable_direct_scanout || resolved, surface.extra_frame_flags, color_state.is_hdr());
     stages.elements = started.elapsed();
     let blur_started = std::time::Instant::now();
@@ -1086,7 +1098,7 @@ fn render_frame(
         surface.sink.render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?
     } else {
         let (resolved, states) = super::brightness::compose(
-            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation, view,
+            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation, view, linear,
         )?;
         let mut frame = surface.sink.render_frame(renderer, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
         // Feedback still belongs to the original surfaces, all composited in the scene.
@@ -1565,6 +1577,7 @@ impl Skarn {
             cursor_plane_max,
             mirrored,
             zoom,
+            linear_blending: self.config.general.linear_blending,
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);

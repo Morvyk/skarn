@@ -268,7 +268,7 @@ fn compose_in(
 
 /// Draws `elements` (front to back) whole over `clear` into a new texture of `fourcc` and `size`,
 /// at scale 1, in the renderer's current colour state.
-fn draw(
+pub(crate) fn draw(
     renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     elements: &[SkarnRenderElement],

@@ -62,7 +62,7 @@ pub mod png;
 pub mod request;
 pub mod save;
 #[cfg(test)]
-mod hdr_tests;
+pub(crate) mod hdr_tests;
 #[cfg(test)]
 mod tests;
 pub mod worker;

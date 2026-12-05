@@ -873,6 +873,15 @@ pub struct OutputContent {
     pub xray_start: Option<usize>,
 }
 
+/// Whether a frame is composed in linear light: `[general] linear_blending` (`asked`), on a
+/// device that draws FP16, and neither real HDR content in the frame (`hdr_content`,
+/// [`OutputContent::hdr_content`]) nor a fullscreen window covering the output (`fullscreen`,
+/// [`OutputContent::fullscreen_window`]).
+pub fn blends_linear(asked: bool, hdr_content: bool, fullscreen: bool, renderer: &VulkanRenderer) -> bool {
+    let fp16 = smithay::backend::allocator::Fourcc::Abgr16161616f;
+    asked && !hdr_content && !fullscreen && renderer.offscreen_formats().contains(&fp16)
+}
+
 /// The index in `padded` of the element that was at `original` in the list before
 /// [`crate::backend::padding::Padding::apply`] put pads into it (or `padded.len()` when there are
 /// not that many elements).

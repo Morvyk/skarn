@@ -480,7 +480,7 @@ fn content_is_converted_to_the_monitor_s_primaries_and_curve() {
 }
 
 /// A headless compositor without a panel.
-fn compositor(config: &str) -> Option<Harness> {
+pub(crate) fn compositor(config: &str) -> Option<Harness> {
     let mut harness = Harness::new()?;
     if let Err(why) = headless_for_tests(&mut harness.state) {
         eprintln!("skipped: {why}");
@@ -491,13 +491,13 @@ fn compositor(config: &str) -> Option<Harness> {
 }
 
 /// Plugs a monitor in (`NAME=WxH@HZ[,hdr]`).
-fn plug(harness: &mut Harness, spec: &str) {
+pub(crate) fn plug(harness: &mut Harness, spec: &str) {
     let spec = HeadlessOutputSpec::parse(spec).unwrap();
     harness.state.add_headless_output(&spec).expect("the output is added");
 }
 
 /// A few turns of the event loop: the frames that are due are drawn and shown.
-fn settle(harness: &mut Harness) {
+pub(crate) fn settle(harness: &mut Harness) {
     harness.state.schedule_repaint_all();
     let until = Instant::now() + Duration::from_millis(150);
     while Instant::now() < until {
@@ -511,7 +511,7 @@ fn settle(harness: &mut Harness) {
 }
 
 /// Runs the `configure-output` the JSON `arguments` spell.
-fn configure(harness: &mut Harness, arguments: serde_json::Value) -> Result<(), String> {
+pub(crate) fn configure(harness: &mut Harness, arguments: serde_json::Value) -> Result<(), String> {
     let action: Action = serde_json::from_value(serde_json::json!({ "configure-output": arguments })).unwrap();
     match harness.state.run_action(&action, &ActionContext::bind()) {
         ActionStart::Done(Ok(_)) => Ok(()),
@@ -521,7 +521,7 @@ fn configure(harness: &mut Harness, arguments: serde_json::Value) -> Result<(), 
 }
 
 /// The colour state the output `name` is in, and whether it holds a profile.
-fn colour(harness: &Harness, name: &str) -> (OutputColorState, bool) {
+pub(crate) fn colour(harness: &Harness, name: &str) -> (OutputColorState, bool) {
     harness
         .state
         .backend
@@ -534,10 +534,10 @@ fn colour(harness: &Harness, name: &str) -> (OutputColorState, bool) {
 }
 
 /// A frame as an output shows it: width, height, format and bytes.
-type Frame = (i32, i32, Fourcc, Vec<u8>);
+pub(crate) type Frame = (i32, i32, Fourcc, Vec<u8>);
 
 /// What the output `name` shows: its framebuffer.
-fn shown(harness: &mut Harness, name: &str) -> Frame {
+pub(crate) fn shown(harness: &mut Harness, name: &str) -> Frame {
     let device = harness
         .state
         .backend
@@ -562,7 +562,7 @@ fn shown(harness: &mut Harness, name: &str) -> Frame {
 }
 
 /// How many pixels of an 8-bit frame are within `by` of the red, green and blue `rgb`.
-fn count(frame: &Frame, rgb: [u8; 3], by: u8) -> usize {
+pub(crate) fn count(frame: &Frame, rgb: [u8; 3], by: u8) -> usize {
     let (_, _, format, bytes) = frame;
     bytes
         .chunks_exact(4)

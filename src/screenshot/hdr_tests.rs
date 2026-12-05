@@ -86,7 +86,7 @@ fn client_area(harness: &Harness) -> Rectangle<i32, Logical> {
 }
 
 /// A private directory for the files screenshots write.
-fn scratch(name: &str) -> PathBuf {
+pub(crate) fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
         .join(format!("skarn-shot-hdr-tests-{}", std::process::id()))
         .join(name);
@@ -96,7 +96,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// Takes a screenshot of `target` saved at `path` and waits for it.
-fn save(harness: &mut Harness, target: ScreenshotTarget, path: &Path) -> ScreenshotDone {
+pub(crate) fn save(harness: &mut Harness, target: ScreenshotTarget, path: &Path) -> ScreenshotDone {
     let outcome: std::rc::Rc<std::cell::RefCell<Option<Result<ScreenshotDone, ScreenshotError>>>> = Default::default();
     let written = outcome.clone();
     let request = ScreenshotRequest {
@@ -126,17 +126,17 @@ fn save(harness: &mut Harness, target: ScreenshotTarget, path: &Path) -> Screens
 }
 
 /// A decoded PNG: size, channels, bits and samples (8-bit ones widened), and its `cICP`.
-struct Picture {
-    width: u32,
-    height: u32,
-    channels: usize,
-    bits: u8,
-    samples: Vec<u16>,
-    cicp: Option<(u8, u8, u8, bool)>,
+pub(crate) struct Picture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) channels: usize,
+    pub(crate) bits: u8,
+    pub(crate) samples: Vec<u16>,
+    pub(crate) cicp: Option<(u8, u8, u8, bool)>,
 }
 
 impl Picture {
-    fn read(path: &Path) -> Picture {
+    pub(crate) fn read(path: &Path) -> Picture {
         let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
         let mut reader = ::png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
@@ -168,7 +168,7 @@ impl Picture {
         }
     }
 
-    fn pixel(&self, x: i32, y: i32) -> &[u16] {
+    pub(crate) fn pixel(&self, x: i32, y: i32) -> &[u16] {
         let at = (y as usize * self.width as usize + x as usize) * self.channels;
         &self.samples[at..at + self.channels]
     }

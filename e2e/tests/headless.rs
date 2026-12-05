@@ -596,6 +596,50 @@ fn display_p3_profile() -> Vec<u8> {
 }
 
 scenario! {
+    /// HL-6g: `[general] linear_blending`: a white window at half opacity over the background
+    /// shows half of the light there, where it shows half of the code values without the key
+    /// (the display's SDR curve is a power of 2.2). The background beside it, which is opaque,
+    /// is the same bytes either way.
+    fn hl6g_linear_blending_blends_light_and_leaves_what_is_opaque() -> Result<(), Skip> {
+        gate()?;
+        let mut backgrounds = Vec::new();
+        for linear in [false, true] {
+            let s = SessionBuilder::new()
+                .config(&format!("[general]\nlinear_blending = {linear}\n"))
+                .start()?;
+            let _veil = s.solid_window_with("veil", [255, 255, 255], &["--size", "600x400", "--alpha", "0.5"]);
+            let window = s.wait_window(|w| w.app_id == "veil" && w.visible);
+            s.park_pointer();
+            s.wait_idle();
+            let g = window.geometry;
+            let at = |x: i32, y: i32| s.readback("HEADLESS-1", Some(LogicalRect::new(x - 4, y - 4, 8, 8))).pixel(4, 4);
+            let veil = at(g.x + g.width / 2, g.y + g.height / 2);
+            // Far from the window, its shadow and the parked pointer.
+            let behind = at(g.x + g.width + 300, g.y + g.height + 200);
+            backgrounds.push(behind);
+            let alpha = 128.0 / 255.0;
+            let expected = |behind: u8| -> f64 {
+                let behind = f64::from(behind) / 255.0;
+                if linear {
+                    (alpha + behind.powf(2.2) * (1.0 - alpha)).powf(1.0 / 2.2) * 255.0
+                } else {
+                    (alpha + behind * (1.0 - alpha)) * 255.0
+                }
+            };
+            for (shown, behind) in [(veil.0, behind.0), (veil.1, behind.1), (veil.2, behind.2)] {
+                let expected = expected(behind);
+                assert!(
+                    (f64::from(shown) - expected).abs() <= 1.5,
+                    "linear {linear}: the veil is {veil:?} over {behind:?}, not {expected:.1}"
+                );
+            }
+        }
+        assert_eq!(backgrounds[0], backgrounds[1], "what is opaque changed with the blending");
+        Ok(())
+    }
+}
+
+scenario! {
     /// HL-6f: an ICC profile in a running session: `configure-output` with `icc_profile` makes
     /// the display show content in the monitor's own primaries and curve (the readback), a
     /// capture stays sRGB, and clearing it makes the display an sRGB one again. A file that is
@@ -816,6 +860,47 @@ fn configure_hdr(s: &Session, settings: serde_json::Value, applied: impl Fn(&ska
     s.ipc().action(json!({ "configure-output": arguments })).expect("configure-output failed");
     wait_until("the output's new SDR mapping", PATIENCE, || applied(&output(&s.ipc().outputs(), "HEADLESS-1").hdr).then_some(()));
     s.wait_idle();
+}
+
+scenario! {
+    /// `[general] linear_blending` on an output in HDR mode: a frame with a PQ client in it is
+    /// composed as without the key, so the whole frame is the same samples in a session with
+    /// the key and in one without (the PQ client's, and the translucent sRGB window's beside
+    /// it). Without the PQ client the translucent window is blended in light, and lighter.
+    fn hl7_linear_blending_never_reaches_a_frame_with_a_pq_client() -> Result<(), Skip> {
+        gate()?;
+        let mut frames = Vec::new();
+        let mut veils = Vec::new();
+        for linear in [false, true] {
+            let s = SessionBuilder::new()
+                .no_outputs()
+                .hdr_output("HEADLESS-1", 1920, 1080, 60)
+                .config(&format!("[general]\nlinear_blending = {linear}\n[outputs.HEADLESS-1]\nhdr = \"on\"\n"))
+                .start()?;
+            let _veil = s.solid_window_with("veil", [255, 255, 255], &["--size", "300x200", "--alpha", "0.5"]);
+            let veil = s.wait_window(|w| w.app_id == "veil" && w.visible);
+            s.park_pointer();
+            s.wait_idle();
+            let outputs = s.ipc().outputs();
+            let out = output(&outputs, "HEADLESS-1");
+            // SDR content only: the veil's luminance, blended as the session blends.
+            veils.push(luminance(mean_nits(&readback_encoded(&s, "HEADLESS-1", Some(inside(&veil, out, 8))).1)));
+
+            let mut pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
+            let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+            assert_eq!(ready["event"], "ready", "{ready}");
+            s.wait_window(|w| w.app_id == "pq" && w.visible);
+            s.park_pointer();
+            s.wait_idle();
+            let (_, frame) = readback_encoded(&s, "HEADLESS-1", None);
+            assert_eq!(frame.depth, 16, "the output is in HDR mode");
+            frames.push(all_samples(&frame));
+        }
+        assert!(frames[0] == frames[1], "a frame with a PQ client in it changed with the blending");
+        // Half of white's light is far more than what half of its PQ signal stands for.
+        assert!(veils[1] > veils[0] * 2.0, "{veils:?}");
+        Ok(())
+    }
 }
 
 scenario! {

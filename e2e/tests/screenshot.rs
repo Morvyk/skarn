@@ -260,6 +260,37 @@ scenario! {
 }
 
 scenario! {
+    /// SH-5c: under `[general] linear_blending` the editor's frozen screen and the saved
+    /// screenshot are blended as the screen is: a white window at half opacity is the same
+    /// colour live, frozen inside the selection, and in the PNG, and that colour is half of the
+    /// light (far lighter than half of the code values).
+    fn sh5c_a_screenshot_is_blended_as_the_screen_is() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().config("[general]\nlinear_blending = true\n").start()?;
+        let _veil = s.solid_window_with("veil", [255, 255, 255], &["--size", "600x400", "--alpha", "0.5"]);
+        let window = s.wait_window(|w| w.app_id == "veil" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let live = patch(&s, &window).pixel(4, 4);
+        assert!(live.0 > 170, "{live:?} is half of the code values, not of the light");
+        assert!(patch(&s, &window).all_near(live, 0));
+        let before = saved(&s);
+        open_editor(&s, &window, live);
+        let (from, to) = inner(&window, 20);
+        drag(&s, from, to);
+        // Inside the selection the frozen screen shows undimmed: what the screen showed live.
+        wait_until("the frozen screen inside the selection", PATIENCE, || {
+            patch(&s, &window).all_near(live, 1).then_some(())
+        });
+        s.ctl().tap("Return");
+        let image = new_png(&s, &before);
+        assert!(image.width > 100 && image.height > 100, "{}", image.describe());
+        assert!(image.all_near(live, 1), "not the screen's {live:?}: {}", image.describe());
+        Ok(())
+    }
+}
+
+scenario! {
     /// SH-6: a screenshot is rendered offscreen: taking a still presents no frame on the output.
     fn sh6_a_still_presents_no_frame() -> Result<(), Skip> {
         gate()?;

@@ -4,6 +4,13 @@
 //!
 //! The same composed scene is what a zoomed output shows a part of ([`crate::zoom`]): the part
 //! is drawn over the whole screen, with the resolve when there is one and as it is otherwise.
+//!
+//! And it is where `[general] linear_blending` blends: the scene is then composed in the
+//! output's linear working state ([`working_state`], the blur's) instead of in the
+//! framebuffer's encoding. The renderer is told that state while the list is drawn, so every
+//! element is decoded to linear light by the conversion it is drawn with anyway and what is
+//! translucent is blended there; the resolve is then that scene's one conversion to the
+//! framebuffer's encoding, with the brightness and the tint in it.
 
 use super::{
     hdr::Presentation,
@@ -12,7 +19,7 @@ use super::{
 };
 use crate::{
     color::OutputColorState,
-    render::{VulkanRenderer, VulkanTexture},
+    render::{blur::working_state, VulkanRenderer, VulkanTexture},
 };
 use smithay::{
     backend::{
@@ -31,7 +38,8 @@ use smithay::{
 pub(super) struct Scene {
     size: Size<i32, Physical>,
     scale: f64,
-    color: OutputColorState,
+    /// The colour state the scene is composed in: the output's, or its linear working state.
+    space: OutputColorState,
     presentation: Presentation,
     /// The part of the scene the last frame showed ([`crate::zoom::view`]); `None`: all of it.
     view: Option<Rectangle<f64, Physical>>,
@@ -42,6 +50,11 @@ pub(super) struct Scene {
     drawn: bool,
 }
 
+/// Composes `elements` on `clear` into the scene in `slot` (made when there is none for the
+/// output's size, scale and colour state) and returns the element that shows it: the whole of it
+/// or the part `view`, through `presentation`. `linear`: composed in linear light. The renderer
+/// is set to the output's colour state, and is when this returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compose(
     slot: &mut Option<Scene>,
     renderer: &mut VulkanRenderer,
@@ -50,6 +63,7 @@ pub(super) fn compose(
     clear: Color32F,
     presentation: Presentation,
     view: Option<Rectangle<f64, Physical>>,
+    linear: bool,
 ) -> Result<(SkarnRenderElement, RenderElementStates), RenderFailure> {
     let mode = output
         .current_mode()
@@ -57,9 +71,10 @@ pub(super) fn compose(
     let size = output.current_transform().transform_size(mode.size);
     let scale = output.current_scale().fractional_scale();
     let color = renderer.output_color();
+    let space = if linear { working_state(&color) } else { color };
     let error = |e| super::surface::renderer_failure("brightness composition", &e);
     if slot.as_ref().map_or(true, |scene| {
-        scene.size != size || scene.scale != scale || scene.color != color
+        scene.size != size || scene.scale != scale || scene.space != space
     }) {
         let texture = renderer
             .create_buffer(Fourcc::Abgr16161616f, (size.w, size.h).into())
@@ -67,7 +82,7 @@ pub(super) fn compose(
         *slot = Some(Scene {
             size,
             scale,
-            color,
+            space,
             presentation,
             view,
             texture,
@@ -78,23 +93,20 @@ pub(super) fn compose(
         });
     }
     let scene = slot.as_mut().expect("scene just created");
-    let mut target = renderer.bind(&mut scene.texture).map_err(error)?;
     let was_drawn = std::mem::replace(&mut scene.drawn, false);
-    let result = scene
-        .tracker
-        .render_output(
-            renderer,
-            &mut target,
-            usize::from(was_drawn),
-            elements,
-            clear,
-        )
-        .map_err(|err| match err {
-            DamageError::Rendering(err) => error(err),
-            DamageError::OutputNoMode(_) => {
-                RenderFailure::Other("brightness scene has no mode".into())
-            }
-        })?;
+    // Every draw converts its source to the state the renderer is told, and so does the clear.
+    renderer.set_output_color(space);
+    let rendered = renderer.bind(&mut scene.texture).map_err(error).and_then(|mut target| {
+        scene
+            .tracker
+            .render_output(renderer, &mut target, usize::from(was_drawn), elements, clear)
+            .map_err(|err| match err {
+                DamageError::Rendering(err) => error(err),
+                DamageError::OutputNoMode(_) => RenderFailure::Other("brightness scene has no mode".into()),
+            })
+    });
+    renderer.set_output_color(color);
+    let result = rendered?;
     scene.drawn = was_drawn;
     if let Some(damage) = result.damage {
         scene.damage.add(
@@ -133,8 +145,10 @@ pub(super) fn compose(
         )),
         None => texture,
     };
+    // Tagged with what it was composed in: the output's own encoding is shown as it is, the
+    // working state through its conversion.
     Ok((
-        SkarnRenderElement::Physical(ColorManaged::passthrough(texture, &color)),
+        SkarnRenderElement::Physical(ColorManaged::new(texture, space.description, &color)),
         states,
     ))
 }

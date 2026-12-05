@@ -23,6 +23,8 @@
 
 pub mod apply;
 mod brightness;
+#[cfg(test)]
+mod blending_tests;
 pub mod damage;
 pub mod device;
 pub mod hdr;

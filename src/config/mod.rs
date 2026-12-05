@@ -342,6 +342,11 @@ pub struct GeneralConfig {
     /// The standing Skarn's main thread takes with the scheduler when the session starts:
     /// real-time, a high priority, or what it was started with ([`crate::priority`]).
     pub priority: crate::priority::Priority,
+    /// Blend what is translucent in linear light instead of in the framebuffer's encoding: a
+    /// frame is composed in the output's linear working state and encoded once
+    /// ([`crate::backend`], `brightness::compose`). Never a frame that shows real HDR content,
+    /// which is composed as without the key, nor one a fullscreen window covers.
+    pub linear_blending: bool,
 }
 
 /// `[general] gtk_button_layout`: a titlebar's buttons in the syntax of GTK's
@@ -441,6 +446,7 @@ impl Default for GeneralConfig {
             fullscreen_unfocus: FullscreenUnfocus::Lower,
             gtk_button_layout: GtkButtonLayout::default(),
             priority: crate::priority::Priority::default(),
+            linear_blending: false,
         }
     }
 }
@@ -2338,6 +2344,14 @@ mod tests {
                 ("DISPLAY", ":0".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn linear_blending_is_asked_for() {
+        assert!(!Config::default().general.linear_blending);
+        assert!(!parse("[general]\n").unwrap().general.linear_blending);
+        assert!(parse("[general]\nlinear_blending = true\n").unwrap().general.linear_blending);
+        assert!(parse("[general]\nlinear_blending = \"linear\"\n").is_err());
     }
 
     #[test]

@@ -160,8 +160,16 @@ impl Model {
 }
 
 /// The largest channel difference between the screen and the model over a grid inside `region`:
-/// the window (green, at `opacity`) over its backdrop.
-fn max_error(screen: &Image, model: &Model, region: Rectangle<i32, Physical>, opacity: f32, inset: [i32; 4]) -> f32 {
+/// the window (green, at `opacity`) over its backdrop, blended as framebuffer values, or in
+/// linear light (`linear`: `[general] linear_blending`).
+fn max_error(
+    screen: &Image,
+    model: &Model,
+    region: Rectangle<i32, Physical>,
+    opacity: f32,
+    inset: [i32; 4],
+    linear: bool,
+) -> f32 {
     // The window's green as the framebuffer holds it.
     let over = {
         let conversion = crate::color::math::conversion(&crate::color::ImageDescription::SDR_SRGB, &model.color);
@@ -177,9 +185,15 @@ fn max_error(screen: &Image, model: &Model, region: Rectangle<i32, Physical>, op
         while x < region.loc.x + region.size.w - right {
             let backdrop = model.at(x, y);
             let shown = pixel(screen, x, y);
+            let blend = |over: [f32; 3], backdrop: [f32; 3]| [0, 1, 2].map(|k| opacity * over[k] + (1.0 - opacity) * backdrop[k]);
+            let expected = if linear {
+                let light = |encoded| to_working(&model.color, &model.color.description, encoded);
+                from_working(&model.color, blend(light(over), light(backdrop)))
+            } else {
+                blend(over, backdrop)
+            };
             for k in 0..3 {
-                let expected = opacity * over[k] + (1.0 - opacity) * backdrop[k];
-                worst = worst.max((shown[k] - expected).abs());
+                worst = worst.max((shown[k] - expected[k]).abs());
             }
             samples += 1;
             x += 3;
@@ -191,9 +205,22 @@ fn max_error(screen: &Image, model: &Model, region: Rectangle<i32, Physical>, op
 }
 
 fn blurred_case(scale: f64, hdr: bool) {
-    let Some((mut world, parked)) = world_in(scale, hdr) else {
+    blurred_case_blended(scale, hdr, false);
+}
+
+/// [`blurred_case`], with what is translucent blended in linear light when `linear`
+/// (`[general] linear_blending`): the backdrop is the same picture, and the window is laid over
+/// it in light.
+fn blurred_case_blended(scale: f64, hdr: bool, linear: bool) {
+    let Some((mut world, mut parked)) = world_in(scale, hdr) else {
         return;
     };
+    if linear {
+        world.harness.state.config.general.linear_blending = true;
+        world.harness.state.schedule_repaint_all();
+        world.settle();
+        parked = world.socket.readback(&mut world.harness);
+    }
     let tolerance = if hdr { 0.004 } else { 2.0 / 255.0 };
     let before = world.jobs();
     // Blur on and half transparent (the backdrop only shows through a translucent window), over the
@@ -210,16 +237,21 @@ fn blurred_case(scale: f64, hdr: bool) {
     let region = world.region();
     let model = Model::new(&world, &parked, region);
     // Inside the rounded corners of the client area, which the frame behind shows through.
-    let error = max_error(&screen, &model, region, 0.5, [(10.0 * scale) as i32; 4]);
+    let error = max_error(&screen, &model, region, 0.5, [(10.0 * scale) as i32; 4], linear);
     eprintln!(
-        "scale {scale}, hdr {hdr}: the backdrop differs from the reference by {:.2}/255 at most",
+        "scale {scale}, hdr {hdr}, linear {linear}: the backdrop differs from the reference by {:.2}/255 at most",
         error * 255.0
     );
     assert!(
         error <= tolerance,
-        "scale {scale}, hdr {hdr}: {:.2}/255 off the reference",
+        "scale {scale}, hdr {hdr}, linear {linear}: {:.2}/255 off the reference",
         error * 255.0
     );
+    if linear {
+        // And the blending is in light: as framebuffer values the model is far off.
+        let encoded = max_error(&screen, &model, region, 0.5, [(10.0 * scale) as i32; 4], false);
+        assert!(encoded > 4.0 * tolerance, "blended as framebuffer values: {:.2}/255 off", encoded * 255.0);
+    }
     // The blur is there at all: near the edge between the two windows it is neither red nor blue.
     let edge = pixel(&screen, region.loc.x + 45, region.loc.y + 30);
     let (red_side, blue_side) = (
@@ -260,6 +292,16 @@ fn a_blurred_window_reads_back_the_reference_blur_on_a_pq_output_at_scale_1_5() 
 }
 
 /// Things the compositor may not do while nothing changes.
+#[test]
+fn a_blurred_window_is_laid_over_its_backdrop_in_linear_light_when_it_is_asked_for() {
+    blurred_case_blended(1.0, false, true);
+}
+
+#[test]
+fn a_blurred_window_is_laid_over_its_backdrop_in_linear_light_on_a_pq_output() {
+    blurred_case_blended(1.0, true, true);
+}
+
 #[test]
 fn idle_pointer_and_a_repaint_of_the_window_cost_no_job() {
     let Some((mut world, _parked)) = world(1.0) else {
@@ -800,7 +842,7 @@ fn client_request_case(scale: f64) {
         "scale {scale}: the left half stays as it was ({left_error})"
     );
     let model = Model::new(&world, &parked, right_px);
-    let right_error = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3]);
+    let right_error = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3], false);
     eprintln!(
         "scale {scale}: the requested half differs from the reference by {:.2}/255",
         right_error * 255.0
@@ -830,7 +872,7 @@ fn client_request_case(scale: f64) {
     );
     let screen = world.socket.readback(&mut world.harness);
     let model = Model::new(&world, &parked, right_px);
-    let allowed = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3]);
+    let allowed = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3], false);
     assert!(
         allowed <= 2.0 / 255.0,
         "scale {scale}: blur = \"client\" allows the request ({allowed})"
@@ -849,7 +891,7 @@ fn client_request_case(scale: f64) {
     apply_with(&mut world, "[[window_rule]]\nblur = true\n");
     let screen = world.socket.readback(&mut world.harness);
     let model = Model::new(&world, &parked, region);
-    let whole = max_error(&screen, &model, region, 0.5, [inset; 4]);
+    let whole = max_error(&screen, &model, region, 0.5, [inset; 4], false);
     assert!(
         whole <= 2.0 / 255.0,
         "scale {scale}: blur = true blurs the whole geometry ({whole})"

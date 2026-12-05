@@ -255,7 +255,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         .map(|(name, value)| format!("{}={value:?}", name.as_str()))
         .collect();
     lines.push(format!(
-        "  general: xwayland={} portal={} panel={} autostart={} export_environment={} chromium_prefer_qt6={} chromium_keyring={} fullscreen_unfocus={} gtk_button_layout={:?} priority={} env=[{}]",
+        "  general: xwayland={} portal={} panel={} autostart={} export_environment={} chromium_prefer_qt6={} chromium_keyring={} fullscreen_unfocus={} gtk_button_layout={:?} priority={} linear_blending={} env=[{}]",
         cfg.general.xwayland,
         cfg.general.portal,
         cfg.general.panel,
@@ -266,6 +266,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         cfg.general.fullscreen_unfocus.as_str(),
         cfg.general.gtk_button_layout.as_str(),
         cfg.general.priority.as_str(),
+        cfg.general.linear_blending,
         env_vars.join(", ")
     ));
     lines.push(format!(

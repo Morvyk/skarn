@@ -242,6 +242,27 @@ priority = "realtime"
 # popup of the panel taking the keyboard. A reload applies at once.
 fullscreen_unfocus = "lower"
 
+# Blend what is translucent in linear light: a window at half opacity lets half of the
+# light behind it through, as a pane of glass would, instead of half of the screen's
+# code values. Shadows, translucent windows, rounded edges and fades come out lighter
+# and without dark fringes, and they look the same on a screen in SDR mode and on one
+# in HDR mode (which otherwise blends as PQ signal, darker).
+#
+# Off by default: applications and themes are drawn for the usual blending, and it
+# costs. Every frame is composed in a 16-bit float picture and then encoded for the
+# screen, so nothing but a fullscreen window is on a hardware plane (the pointer is
+# drawn into the frame, as under a `brightness` below 1 or the night light).
+#
+# Two kinds of frames are composed exactly as without the key: one that shows real HDR
+# content (a PQ, HLG or scRGB surface), so that such content stays what its metadata
+# says to the bit, and one a fullscreen window covers, which is scanned out directly
+# where it can be. The screen's blending changes as such content or such a window comes
+# and goes.
+#
+# Screenshots are blended as the screen is. Screen sharing, screencopy clients (grim,
+# OBS), thumbnails and mirrored outputs are composed as before. A reload applies at once.
+linear_blending = false
+
 
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every

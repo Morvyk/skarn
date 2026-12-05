@@ -28,7 +28,7 @@ use smithay::{
             damage::{Error as DamageError, OutputDamageTracker},
             element::Id,
             sync::SyncPoint,
-            Bind, Offscreen,
+            Bind, Offscreen, Renderer,
         },
     },
     output::{Output, WeakOutput},
@@ -41,7 +41,7 @@ use crate::{
     backend::{
         device::OutputId,
         hdr::{OutputColor, DEFAULT_MAX_LUMINANCE},
-        render_elements::decoration_frame,
+        render_elements::{blends_linear, decoration_frame, ColorManaged, PhysicalTexture, SkarnRenderElement},
         Backend,
     },
     capture::{
@@ -51,7 +51,7 @@ use crate::{
     },
     color::{ImageDescription, OutputColorState, SdrTransfer},
     effects::context::BlurContext,
-    render::{VulkanError, VulkanRenderer, VulkanTexture},
+    render::{blur::working_state, VulkanError, VulkanRenderer, VulkanTexture},
     screenshot::request::ScreenshotError,
     state::Skarn,
 };
@@ -188,6 +188,31 @@ pub(crate) fn render_scene_into(
     Ok((texture, sync))
 }
 
+/// [`render_scene_into`] with what is translucent blended in linear light, as a screen under
+/// `[general] linear_blending` blends it: the scene is drawn into an FP16 texture in the working
+/// state of the renderer's colour state, and that picture is converted into the texture of
+/// `fourcc`. The renderer's colour state is what it was when this returns.
+pub(crate) fn render_scene_linear(
+    renderer: &mut VulkanRenderer,
+    scene: &CaptureScene,
+    paint_cursors: bool,
+    fourcc: Fourcc,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+) -> Result<(VulkanTexture, SyncPoint), VulkanError> {
+    let state = renderer.output_color();
+    let working = working_state(&state);
+    renderer.set_output_color(working);
+    let light = render_scene_into(renderer, scene, paint_cursors, Fourcc::Abgr16161616f, size, scale);
+    renderer.set_output_color(state);
+    // Both renders are on the renderer's queue, in this order: the second one's sync point is
+    // behind the first's.
+    let (light, _) = light?;
+    let picture = PhysicalTexture::new(Id::new(), renderer.context_id(), light, Rectangle::from_size(size), true);
+    let picture = SkarnRenderElement::Physical(ColorManaged::new(picture, working.description, &state));
+    super::compose::draw(renderer, size, &[picture], smithay::backend::renderer::Color32F::BLACK, fourcc)
+}
+
 /// A predicate naming the surfaces of the Wayland clients whose credentials pid is `pid` (the
 /// IPC's `hide_caller`, contract A36).
 pub(crate) fn client_of_pid(
@@ -320,17 +345,28 @@ impl Skarn {
                 scene.execute(&mut context, renderer, now);
             }
             let hdr_content = scene.hdr_content();
-            let (texture, sync) =
-                match render_scene_into(renderer, &scene, cursor, Fourcc::Abgr8888, plan.geometry.size, scale) {
-                    Ok(drawn) => drawn,
-                    Err(err) => {
-                        failure = Some(render_failed(err));
-                        break;
-                    }
-                };
+            // What the screen blends in linear light is blended so in its still and in the copy
+            // the editor shows: the frames of that screen are (`[general] linear_blending`).
+            let covered = crate::shell::fullscreen_window(&plan.output).is_some();
+            let linear = blends_linear(self.config.general.linear_blending, hdr_content, covered, renderer);
+            let render = if linear { render_scene_linear } else { render_scene_into };
+            let (texture, sync) = match render(renderer, &scene, cursor, Fourcc::Abgr8888, plan.geometry.size, scale) {
+                Ok(drawn) => drawn,
+                Err(err) => {
+                    failure = Some(render_failed(err));
+                    break;
+                }
+            };
             kept.push((fence_fd(&sync), scene.clone()));
             let mut hdr = None;
             if let Some((state, fourcc)) = plan.display {
+                // The copy is composed in the screen's working state, as its frames are, and
+                // tagged with that.
+                let (state, fourcc) = if linear {
+                    (working_state(&state), Fourcc::Abgr16161616f)
+                } else {
+                    (state, fourcc)
+                };
                 let view = if shares(&state, fourcc, hdr_content) {
                     Ok((texture.clone(), ImageDescription::SDR_SRGB))
                 } else {

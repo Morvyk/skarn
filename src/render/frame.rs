@@ -607,7 +607,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     fn take_conversion(&mut self) -> Conversion {
         let source = std::mem::replace(&mut self.source_color, ImageDescription::SDR_SRGB);
         if let Some((brightness, tint)) = self.presentation.take() {
-            return crate::color::math::presentation(&self.renderer.output_color(), brightness, tint);
+            // The composed picture: in the output's own encoding, or in its linear working state.
+            return crate::color::math::presentation_from(&source, &self.renderer.output_color(), brightness, tint);
         }
         self.renderer.conversion_for(&source)
     }
