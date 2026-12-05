@@ -5,15 +5,19 @@
 //! compositor and an offscreen target of the headless backend ([`HeadlessSink`]). Everything
 //! that is specific to KMS (modes, planes, connector properties, variable refresh rate) reaches
 //! the DRM output through [`OutputSink::drm`] and does nothing for other sinks.
+//!
+//! A third sink wraps either of the two: [`RemoteSink`], for an output of another GPU than the
+//! one Skarn composes on, whose frames are composed there and brought over
+//! ([`crate::backend::transfer`]).
 
 use std::sync::Once;
 
 use smithay::{
     backend::{
-        allocator::Fourcc,
+        allocator::{gbm::GbmDevice, Fourcc},
         drm::{
             compositor::{FrameFlags, PrimaryPlaneElement},
-            DrmError,
+            DrmDeviceFd, DrmError,
         },
         renderer::{
             damage::{Error as DamageError, OutputDamageTracker},
@@ -35,6 +39,7 @@ use super::{
     surface::{
         classify_frame_error, classify_render_error, renderer_failure, FrameUserData, RenderFailure, SkarnDrmOutput,
     },
+    transfer::{self, Crossing, Transfer},
 };
 use crate::render::{VulkanError, VulkanRenderer, VulkanTexture};
 
@@ -47,6 +52,81 @@ pub enum OutputSink {
     Drm(SkarnDrmOutput),
     /// An offscreen target of the headless backend, "flipped" by a timer.
     Headless(HeadlessSink),
+    /// One of the two on another GPU than the one Skarn composes on.
+    Remote(Box<RemoteSink>),
+}
+
+/// The sink of an output of another GPU than the one Skarn composes on: what shows its frames
+/// (a CRTC of that GPU, or a headless target of a second renderer), and the picture each frame
+/// is composed into on the composing GPU and brought over in ([`crate::backend::transfer`]).
+/// Everything but the render is the wrapped sink's.
+pub struct RemoteSink {
+    /// What shows the frames, drawn into by its own GPU's renderer. Never another `Remote`.
+    sink: OutputSink,
+    output: Output,
+    /// A GBM device of the composing GPU, to allocate the buffer the frames cross in; without
+    /// one they cross through memory.
+    gbm: Option<GbmDevice<DrmDeviceFd>>,
+    /// `SKARN_GPU_COPY`: always through memory.
+    copy: bool,
+    transfer: Option<Transfer>,
+}
+
+impl RemoteSink {
+    /// `sink`, which shows `output` on another GPU than the composing one (see the fields).
+    pub fn new(sink: OutputSink, output: Output, gbm: Option<GbmDevice<DrmDeviceFd>>, copy: bool) -> RemoteSink {
+        debug_assert!(!matches!(sink, OutputSink::Remote(_)), "a remote sink wraps a sink of its own GPU");
+        RemoteSink {
+            sink,
+            output,
+            gbm,
+            copy,
+            transfer: None,
+        }
+    }
+
+    /// How the frames cross; `None` before the first one.
+    pub fn crossing(&self) -> Option<Crossing> {
+        self.transfer.as_ref().map(Transfer::crossing)
+    }
+
+    /// The pictures that crossed since the transfer was made (a new size, scale or format makes
+    /// a new one), and the pixels of them.
+    pub fn crossed(&self) -> (u64, u64) {
+        self.transfer.as_ref().map(Transfer::crossed).unwrap_or_default()
+    }
+
+    /// Composes `elements` with `composer` and draws the picture of them into the sink's next
+    /// buffer with `presenter`, its own GPU's renderer.
+    fn render_frame(
+        &mut self,
+        composer: &mut VulkanRenderer,
+        presenter: &mut VulkanRenderer,
+        elements: &[SkarnRenderElement],
+        clear: Color32F,
+        flags: FrameFlags,
+        primary_commit: &mut Option<CommitCounter>,
+    ) -> Result<SinkFrame, RenderFailure> {
+        let color = composer.output_color();
+        let format = self.sink.format();
+        let (picture, states) = transfer::compose(
+            &mut self.transfer,
+            composer,
+            presenter,
+            self.gbm.as_ref(),
+            self.copy,
+            &self.output,
+            format,
+            elements,
+            clear,
+        )?;
+        // The picture is in the output's encoding already: shown as it is.
+        presenter.set_output_color(color);
+        let mut frame = self.sink.render_frame(presenter, None, &[picture], clear, flags, primary_commit)?;
+        // Feedback belongs to the surfaces, all composited in the picture.
+        frame.states = states;
+        Ok(frame)
+    }
 }
 
 /// What a render produced, independent of the sink.
@@ -64,9 +144,14 @@ impl OutputSink {
     /// when the sink cannot hand it on (KMS without in-fences), so the returned frame can always
     /// be queued at once. `primary_commit` is the accounting's memory of the primary plane's
     /// damage bag: which of its entries the last frame already counted.
+    ///
+    /// `renderer` is the one the elements were made with, the composing GPU's. `presenter` is
+    /// the renderer of the sink's own GPU where that is another ([`OutputSink::Remote`]), and
+    /// `None` otherwise.
     pub fn render_frame(
         &mut self,
         renderer: &mut VulkanRenderer,
+        presenter: Option<&mut VulkanRenderer>,
         elements: &[SkarnRenderElement],
         clear: Color32F,
         flags: FrameFlags,
@@ -117,6 +202,12 @@ impl OutputSink {
                 })
             }
             OutputSink::Headless(sink) => sink.render_frame(renderer, elements, clear),
+            OutputSink::Remote(remote) => match presenter {
+                Some(presenter) => remote.render_frame(renderer, presenter, elements, clear, flags, primary_commit),
+                None => Err(RenderFailure::Other(
+                    "a frame for another GPU needs that GPU's renderer".into(),
+                )),
+            },
         }
     }
 
@@ -129,6 +220,7 @@ impl OutputSink {
                 sink.queue_frame(data);
                 Ok(())
             }
+            OutputSink::Remote(remote) => remote.sink.queue_frame(data),
         }
     }
 
@@ -140,6 +232,7 @@ impl OutputSink {
                 .frame_submitted()
                 .map_err(|err| (classify_frame_error(&err), err.to_string())),
             OutputSink::Headless(sink) => Ok(sink.frame_submitted()),
+            OutputSink::Remote(remote) => remote.sink.frame_submitted(),
         }
     }
 
@@ -148,6 +241,13 @@ impl OutputSink {
         match self {
             OutputSink::Drm(drm_output) => drm_output.reset_buffers(),
             OutputSink::Headless(sink) => sink.reset_buffers(),
+            // Composed anew as well: who asks may have changed what the list is drawn with.
+            OutputSink::Remote(remote) => {
+                remote.sink.reset_buffers();
+                if let Some(transfer) = remote.transfer.as_mut() {
+                    transfer.reset();
+                }
+            }
         }
     }
 
@@ -155,9 +255,16 @@ impl OutputSink {
     /// disables the CRTC and its connector (`DrmCompositor::clear`, a modeset) and on drops the
     /// swapchain's buffers: the next queued frame re-enables the CRTC. A headless sink stops
     /// rendering and its target goes black, which is what a readback shows while it is off.
-    /// An inactive device answers [`RenderFailure::DeviceInactive`].
+    /// An inactive device answers [`RenderFailure::DeviceInactive`]. `renderer` is the one of
+    /// the sink's own GPU.
     pub fn set_power(&mut self, on: bool, renderer: &mut VulkanRenderer) -> Result<(), RenderFailure> {
         match self {
+            OutputSink::Remote(remote) => {
+                if let Some(transfer) = remote.transfer.as_mut() {
+                    transfer.reset();
+                }
+                remote.sink.set_power(on, renderer)
+            }
             OutputSink::Drm(drm_output) if on => {
                 drm_output.reset_buffers();
                 Ok(())
@@ -177,14 +284,16 @@ impl OutputSink {
         match self {
             OutputSink::Drm(drm_output) => drm_output.format(),
             OutputSink::Headless(sink) => sink.format,
+            OutputSink::Remote(remote) => remote.sink.format(),
         }
     }
 
-    /// The DRM output behind a KMS sink.
+    /// The DRM output behind a KMS sink, of this GPU or another.
     pub fn drm(&self) -> Option<&SkarnDrmOutput> {
         match self {
             OutputSink::Drm(drm_output) => Some(drm_output),
             OutputSink::Headless(_) => None,
+            OutputSink::Remote(remote) => remote.sink.drm(),
         }
     }
 
@@ -193,14 +302,16 @@ impl OutputSink {
         match self {
             OutputSink::Drm(drm_output) => Some(drm_output),
             OutputSink::Headless(_) => None,
+            OutputSink::Remote(remote) => remote.sink.drm_mut(),
         }
     }
 
-    /// The offscreen target behind a headless sink.
+    /// The offscreen target behind a headless sink, of this GPU's renderer or another's.
     pub fn headless(&self) -> Option<&HeadlessSink> {
         match self {
             OutputSink::Headless(sink) => Some(sink),
             OutputSink::Drm(_) => None,
+            OutputSink::Remote(remote) => remote.sink.headless(),
         }
     }
 
@@ -209,6 +320,15 @@ impl OutputSink {
         match self {
             OutputSink::Headless(sink) => Some(sink),
             OutputSink::Drm(_) => None,
+            OutputSink::Remote(remote) => remote.sink.headless_mut(),
+        }
+    }
+
+    /// The sink of an output of another GPU than the composing one.
+    pub fn remote(&self) -> Option<&RemoteSink> {
+        match self {
+            OutputSink::Remote(remote) => Some(remote),
+            _ => None,
         }
     }
 }

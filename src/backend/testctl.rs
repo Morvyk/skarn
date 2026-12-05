@@ -81,7 +81,7 @@ use smithay::{
 };
 use tracing::{debug, info, warn};
 
-use super::headless::{valid_name, HeadlessOutputError, HeadlessOutputSpec, REFRESH_MHZ_RANGE, SIZE_RANGE};
+use super::headless::{valid_name, HeadlessGpu, HeadlessOutputError, HeadlessOutputSpec, REFRESH_MHZ_RANGE, SIZE_RANGE};
 use crate::{
     client::RetryingListener,
     config::Chord,
@@ -502,6 +502,7 @@ pub fn output_spec(
         refresh_mhz,
         hdr,
         extra_modes: Vec::new(),
+        gpu: HeadlessGpu::Composing,
     })
 }
 

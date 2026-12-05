@@ -67,7 +67,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    backend::{apply::output_name, scanner, vrr::VrrMode},
+    backend::{scanner, vrr::VrrMode},
     capture::policy::{client_class, may_manage_windows},
     state::Skarn,
 };
@@ -449,7 +449,7 @@ impl Skarn {
                     });
                     let (width, height) = connector.size().unwrap_or((0, 0));
                     let size = (width as i32, height as i32);
-                    connectors.push((output_name(&connector), modes.collect(), size, Some((node, connector.handle()))));
+                    connectors.push((self.backend.output_name(node, &connector), modes.collect(), size, Some((node, connector.handle()))));
                 }
             }
         }

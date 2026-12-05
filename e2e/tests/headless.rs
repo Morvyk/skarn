@@ -904,6 +904,50 @@ scenario! {
 }
 
 scenario! {
+    /// An output of a second GPU (a second renderer of the compositor stands in for it): its
+    /// frames are composed on the first GPU and brought over, in a dma-buf and through memory.
+    /// A whole session on such an output, in HDR mode with a PQ client, a translucent sRGB
+    /// window and the pointer on it, reads back the very samples of the same session on an
+    /// output of the first GPU; so does a second output beside it in SDR, turned and scaled.
+    fn hl7_an_output_of_a_second_gpu_shows_what_the_first_composed() -> Result<(), Skip> {
+        gate()?;
+        let mut frames = Vec::new();
+        for gpu in [None, Some(false), Some(true)] {
+            let builder = SessionBuilder::new()
+                .no_outputs()
+                .hdr_output("HEADLESS-1", 1920, 1080, 60)
+                .output("HEADLESS-2", 800, 600, 60)
+                .config("[outputs.HEADLESS-1]\nhdr = \"on\"\n[outputs.HEADLESS-2]\ntransform = \"90\"\nscale = 1.25\n");
+            let builder = match gpu {
+                Some(copy) => builder.second_gpu("HEADLESS-1", copy).second_gpu("HEADLESS-2", copy),
+                None => builder,
+            };
+            let s = builder.start()?;
+            let pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
+            let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+            assert_eq!(ready["event"], "ready", "{ready}");
+            s.wait_window(|w| w.app_id == "pq" && w.visible);
+            let _veil = s.solid_window_with("veil", [255, 255, 255], &["--size", "300x200", "--alpha", "0.5"]);
+            s.wait_window(|w| w.app_id == "veil" && w.visible);
+            // The pointer on the HDR output, over the PQ client.
+            s.ctl().pointer_move(400.0, 300.0);
+            s.wait_idle();
+            let (encoded, first) = readback_encoded(&s, "HEADLESS-1", None);
+            assert_eq!(encoded, "pq16", "the output is in HDR mode");
+            let (_, second) = readback_encoded(&s, "HEADLESS-2", None);
+            // Read back as the screen shows it: upright, so turned a quarter.
+            assert_eq!((second.width, second.height), (600, 800));
+            frames.push((all_samples(&first), all_samples(&second)));
+        }
+        assert!(frames[0].0 == frames[1].0, "the HDR frame that crossed in a dma-buf is not the one composed");
+        assert!(frames[0].0 == frames[2].0, "the HDR frame that crossed through memory is not the one composed");
+        assert!(frames[0].1 == frames[1].1, "the turned frame that crossed in a dma-buf is not the one composed");
+        assert!(frames[0].1 == frames[2].1, "the turned frame that crossed through memory is not the one composed");
+        Ok(())
+    }
+}
+
+scenario! {
     /// The SDR mapping of an output in HDR mode (`sdr_saturation`, `sdr_white`), changed live,
     /// moves an sRGB window as it says and leaves the PQ window beside it bit for bit as it was:
     /// the saturation scales the colour's distance from its own luminance and keeps the

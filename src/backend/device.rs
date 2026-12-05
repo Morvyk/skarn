@@ -1,6 +1,11 @@
 //! Per-GPU state: the Vulkan renderer and the outputs (one [`SurfaceData`] per CRTC) and, on KMS,
 //! the DRM device, its GBM device and allocator and the connector scanner ([`KmsDevice`]).
 //!
+//! Every GPU of the seat that Skarn can render on is opened. One of them, the primary one,
+//! composes: every scene is made and drawn with its renderer. The outputs of the others are
+//! driven by their own KMS device and drawn into by their own renderer, which shows what the
+//! primary one composed ([`super::transfer`]).
+//!
 //! Connector setup honours the configuration ([`Skarn::output_config`]): disabled outputs are
 //! remembered in [`KmsDevice::disabled_outputs`] instead of being initialised, the mode, position,
 //! scale and transform come from the config, and the HDR capabilities (EDID, connector
@@ -40,11 +45,11 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    apply::{output_name, parse_scale, parse_transform, select_mode},
+    apply::{parse_scale, parse_transform, select_mode},
     hdr::{is_fp16, ColorChangeReason, ConnectorColorProps, OutputColor},
     render_elements::SkarnRenderElement,
     scanner::{self, DrmScanEvent, DrmScanner, EdidInfo, OutputIdentity},
-    sink::OutputSink,
+    sink::{OutputSink, RemoteSink},
     surface::{log_swapchain_format, SkarnDrmOutputManager, SurfaceData, SurfaceDmabufFeedback},
 };
 use crate::{
@@ -102,6 +107,56 @@ pub struct KmsDevice {
     pub registration_token: RegistrationToken,
     /// Connected connectors whose output is disabled by the configuration (`enabled = false`).
     pub disabled_outputs: HashSet<connector::Handle>,
+    /// How this GPU's outputs are named.
+    pub naming: Naming,
+}
+
+/// How the outputs of a GPU are named. Those of the first GPU have the kernel's names (`DP-1`).
+/// Every GPU numbers its connectors from one, so another GPU's `DP-1` may be a second `DP-1`: a
+/// name a GPU before it has is told apart by the GPU's tag, its driver (`DP-1-nvidia`).
+///
+/// What is taken is every connector of the GPUs before it, connected or not: the names depend
+/// on the GPUs alone and never on what is plugged in, so `[outputs.NAME]` means the same
+/// connector every time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Naming {
+    taken: HashSet<String>,
+    tag: String,
+}
+
+impl Naming {
+    /// The naming of a GPU with `tag`, after GPUs whose connectors have the names `taken`.
+    pub fn new(taken: HashSet<String>, tag: String) -> Naming {
+        Naming { taken, tag }
+    }
+
+    /// The output name of this GPU's connector with the kernel's name `plain`.
+    pub fn name(&self, plain: String) -> String {
+        if self.taken.contains(&plain) {
+            format!("{plain}-{}", self.tag)
+        } else {
+            plain
+        }
+    }
+
+    /// What tells a GPU with the kernel driver `driver` apart, where `used` are the tags of the
+    /// GPUs before it: the driver's name in the letters and digits of an output name (`nvidia`
+    /// for `nvidia-drm`, `virtiogpu`), with a number from the second GPU of a driver on.
+    pub fn tag(driver: &str, used: &[String]) -> String {
+        let driver = driver.to_ascii_lowercase();
+        let driver = driver.strip_suffix("-drm").unwrap_or(&driver);
+        let mut tag: String = driver.chars().filter(char::is_ascii_alphanumeric).collect();
+        if tag.is_empty() {
+            tag.push_str("gpu");
+        }
+        if !used.contains(&tag) {
+            return tag;
+        }
+        (2u32..)
+            .map(|n| format!("{tag}{n}"))
+            .find(|numbered| !used.contains(numbered))
+            .expect("a number that is not used")
+    }
 }
 
 /// Errors while adding a GPU.
@@ -201,10 +256,14 @@ fn surface_dmabuf_feedback(
 impl Skarn {
     /// Opens the GPU at `path`, creates its renderer and output manager and scans its connectors.
     pub(crate) fn device_added(&mut self, node: DrmNode, path: &Path) -> Result<(), DeviceAddError> {
-        if node != self.backend.primary_node {
-            info!(%node, ?path, "skipping secondary GPU (multi-GPU is not supported yet)");
-            return Ok(());
-        }
+        // A GPU other than the one Skarn composes on shows what that one composed
+        // ([`super::transfer`]). Its renderer first: a device Skarn cannot draw on (no Vulkan
+        // driver for it) is left as it was found, never opened and its screens never blanked.
+        let remote = self.backend.is_remote(node);
+        let own_renderer = match remote {
+            true => Some(VulkanRenderer::new(&node).map_err(DeviceAddError::Renderer)?),
+            false => None,
+        };
 
         let fd = self
             .backend
@@ -221,12 +280,37 @@ impl Skarn {
         let gbm = GbmDevice::new(fd).map_err(DeviceAddError::GbmDevice)?;
         info!(%node, atomic = drm.is_atomic(), "opened drm device");
 
-        let renderer = VulkanRenderer::new(&node).map_err(DeviceAddError::Renderer)?;
+        let renderer = match own_renderer {
+            Some(renderer) => renderer,
+            None => VulkanRenderer::new(&node).map_err(DeviceAddError::Renderer)?,
+        };
         let render_node = renderer.render_node().unwrap_or(node);
-        info!(%node, render_node = %render_node, "Vulkan renderer initialised");
-        // Screen captures render on this GPU: their sessions offer dma-bufs on its render node,
-        // in the layouts the renderer can render into.
-        self.capture.set_render_device(render_node, &renderer.render_formats());
+        info!(%node, render_node = %render_node, remote, "Vulkan renderer initialised");
+        if !remote {
+            // Screen captures render on the composing GPU: their sessions offer dma-bufs on its
+            // render node, in the layouts the renderer can render into.
+            self.capture.set_render_device(render_node, &renderer.render_formats());
+        }
+        // The names of this GPU's outputs, after those of the GPUs that are here already.
+        let naming = match remote {
+            false => Naming::default(),
+            true => {
+                let before: Vec<&KmsDevice> = self.backend.devices.values().filter_map(|device| device.kms.as_ref()).collect();
+                let taken: HashSet<String> = before
+                    .iter()
+                    .flat_map(|kms| {
+                        scanner::connector_names(kms.drm_output_manager.device())
+                            .into_iter()
+                            .map(|plain| kms.naming.name(plain))
+                    })
+                    .collect();
+                let used: Vec<String> = before.iter().map(|kms| kms.naming.tag.clone()).collect();
+                let driver = driver_name(&drm);
+                let naming = Naming::new(taken, Naming::tag(&driver, &used));
+                info!(%node, driver, tag = naming.tag, "a GPU beside the one Skarn composes on: its outputs show what that one composed");
+                naming
+            }
+        };
 
         let registration_token = self
             .handle
@@ -290,6 +374,7 @@ impl Skarn {
                     scanner: DrmScanner::new(),
                     registration_token,
                     disabled_outputs: HashSet::new(),
+                    naming,
                 }),
                 renderer,
                 dmabuf_formats,
@@ -362,7 +447,7 @@ impl Skarn {
     /// output name (or `"*"`): a disabled output is only remembered, otherwise the configured
     /// mode, position, scale, transform and HDR mode are applied.
     pub(crate) fn connector_connected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
-        let output_name = output_name(&connector);
+        let output_name = self.backend.output_name(node, &connector);
         if self.offer_for_lease(node, &connector, crtc, &output_name) {
             return;
         }
@@ -370,6 +455,14 @@ impl Skarn {
         let config = self.output_config_live(&output_name);
         // A screen of the session, or a mirror of one ([`crate::mirror`]).
         let mirror = self.mirror_source(&output_name);
+        // An output of another GPU than the composing one: what its frames cross in, and
+        // whether the composing GPU can draw FP16, which an HDR frame is.
+        let remote = self.backend.is_remote(node).then(|| {
+            let fp16 = self.backend.primary_device().is_some_and(|primary| {
+                primary.renderer.offscreen_formats().iter().any(|format| is_fp16(*format))
+            });
+            (self.backend.composer_gbm(), self.backend.options.gpu_copy, fp16)
+        });
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
@@ -452,7 +545,8 @@ impl Skarn {
             .renderer
             .render_formats()
             .iter()
-            .any(|format| is_fp16(format.code) && format.modifier != Modifier::Invalid);
+            .any(|format| is_fp16(format.code) && format.modifier != Modifier::Invalid)
+            && remote.as_ref().map_or(true, |(_, _, composer_fp16)| *composer_fp16);
 
         let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
         let output = Output::new(
@@ -566,9 +660,14 @@ impl Skarn {
         log_swapchain_format(&output_name, &drm_output);
         color.sdr_format = drm_output.format();
 
-        let dmabuf_feedback = drm_output.with_compositor(|compositor| {
-            surface_dmabuf_feedback(device.render_node, &device.dmabuf_formats, compositor.surface())
-        });
+        // Nothing of an output of another GPU is scanned out: its clients are told nothing of
+        // its planes, and keep the formats of the GPU that composes.
+        let dmabuf_feedback = match remote {
+            Some(_) => None,
+            None => drm_output.with_compositor(|compositor| {
+                surface_dmabuf_feedback(device.render_node, &device.dmabuf_formats, compositor.surface())
+            }),
+        };
 
         let extra_frame_flags = if self.backend.options.primary_scanout_any {
             FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
@@ -596,14 +695,19 @@ impl Skarn {
                 "tearing is allowed for a fullscreen window that asks for it"
             );
         }
+        let direct = OutputSink::Drm(drm_output);
+        let (sink, disable_direct_scanout) = match remote {
+            Some((gbm, copy, _)) => (OutputSink::Remote(Box::new(RemoteSink::new(direct, output.clone(), gbm, copy))), true),
+            None => (direct, self.backend.options.disable_direct_scanout),
+        };
         let mut surface = SurfaceData::new(
             output.clone(),
             connector.handle(),
             self.display_handle.clone(),
             global,
-            OutputSink::Drm(drm_output),
+            sink,
             dmabuf_feedback,
-            self.backend.options.disable_direct_scanout,
+            disable_direct_scanout,
             extra_frame_flags,
             color,
             vrr,
@@ -688,7 +792,7 @@ impl Skarn {
 
     /// Tears the output of an unplugged connector down.
     pub(crate) fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
-        let output_name = output_name(&connector);
+        let output_name = self.backend.output_name(node, &connector);
         info!(?crtc, "connector {output_name} disconnected");
         // A display that was on offer for lease had no output.
         if self
@@ -710,7 +814,7 @@ impl Skarn {
     /// connector stays known so `enabled = true` can bring it back through
     /// [`Skarn::connector_connected`].
     pub(crate) fn disable_output(&mut self, node: DrmNode, connector: &connector::Info, crtc: crtc::Handle) {
-        let output_name = output_name(connector);
+        let output_name = self.backend.output_name(node, connector);
         info!(?crtc, "output {output_name} disabled by the configuration");
         if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
             kms.disabled_outputs.insert(connector.handle());
@@ -851,10 +955,16 @@ fn describe_plane_formats(formats: &smithay::backend::allocator::format::FormatS
 
 /// Whether `device` is driven by NVIDIA's kernel driver (`nvidia-drm`).
 pub(super) fn is_nvidia(device: &impl smithay::reexports::drm::Device) -> bool {
+    driver_name(device).starts_with("nvidia")
+}
+
+/// The name of the kernel driver of `device` (`i915`, `amdgpu`, `nvidia-drm`); empty when it
+/// does not say.
+pub(super) fn driver_name(device: &impl smithay::reexports::drm::Device) -> String {
     device
         .get_driver()
-        .map(|driver| driver.name().to_string_lossy().starts_with("nvidia"))
-        .unwrap_or(false)
+        .map(|driver| driver.name().to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

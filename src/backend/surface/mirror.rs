@@ -203,10 +203,13 @@ pub(super) struct Drawn {
 }
 
 /// Draws the frame of the mirror `surface`: `shown` fitted into its screen over black, or black
-/// alone. Returns whether a frame was queued.
+/// alone. Returns whether a frame was queued. `renderer` is the one Skarn composes with, which
+/// drew the picture; `presenter` the renderer of the mirror's own GPU where that is another
+/// ([`crate::backend::transfer`]).
 pub(super) fn render_mirror_frame(
     surface: &mut SurfaceData,
     renderer: &mut VulkanRenderer,
+    presenter: Option<&mut VulkanRenderer>,
     shown: Option<Shown>,
 ) -> Result<bool, RenderFailure> {
     let _ = renderer.take_times();
@@ -253,7 +256,7 @@ pub(super) fn render_mirror_frame(
     let SinkFrame { rendered, .. } =
         surface
             .sink
-            .render_frame(renderer, &elements, black, flags, &mut surface.primary_commit)?;
+            .render_frame(renderer, presenter, &elements, black, flags, &mut surface.primary_commit)?;
     surface.color.hdr_content = hdr_content;
     if rendered {
         surface.sink.queue_frame(FrameUserData {
@@ -304,7 +307,9 @@ impl Skarn {
                 Some(generation) => shown.lock.is_some_and(|(of, _)| of >= generation),
                 None => true,
             });
-        let Some(device) = self.backend.devices.get_mut(&node) else {
+        let primary = self.backend.primary_node;
+        let Some((device, composer)) = crate::backend::device_and_composer(&mut self.backend.devices, primary, node)
+        else {
             return;
         };
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
@@ -315,7 +320,11 @@ impl Skarn {
             surface.needs_repaint = true;
             return;
         }
-        let result = render_mirror_frame(surface, &mut device.renderer, shown);
+        let (renderer, presenter) = match composer {
+            Some(composer) => (composer, Some(&mut device.renderer)),
+            None => (&mut device.renderer, None),
+        };
+        let result = render_mirror_frame(surface, renderer, presenter, shown);
         let frame_duration = frame_duration(output);
         match result {
             Ok(rendered) => {

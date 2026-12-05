@@ -254,7 +254,7 @@ impl Skarn {
             nodes.sort_by_key(|node| node.dev_id());
             for node in nodes {
                 for (connector, crtc) in self.connectors_in_order(node) {
-                    let name = crate::backend::apply::output_name(&connector);
+                    let name = self.backend.output_name(node, &connector);
                     if !is_internal(&name) || !self.lid_stale(&name) {
                         continue;
                     }

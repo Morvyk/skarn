@@ -311,6 +311,19 @@ impl<M: CrtcMapper> DrmScanner<M> {
     }
 }
 
+/// The kernel's names (`DP-1`) of every connector of `device`, connected or not.
+pub fn connector_names(device: &impl ControlDevice) -> Vec<String> {
+    let Ok(resources) = device.resource_handles() else {
+        return Vec::new();
+    };
+    resources
+        .connectors()
+        .iter()
+        .filter_map(|handle| device.get_connector(*handle, false).ok())
+        .map(|info| super::apply::output_name(&info))
+        .collect()
+}
+
 /// Whether the driver says a connector's display is no monitor of a desktop (the connector
 /// property `non-desktop`: a VR headset, above all). False where the property is missing.
 pub fn connector_non_desktop(device: &impl ControlDevice, connector: connector::Handle) -> bool {

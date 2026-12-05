@@ -21,7 +21,7 @@ use smithay::reexports::calloop::{
 use super::{server::Handled, ConnId, JobId};
 use crate::{
     backend::{
-        apply::{output_name, parse_mode_spec, pick_mode, ModeCandidate, OutputOverrides},
+        apply::{parse_mode_spec, pick_mode, ModeCandidate, OutputOverrides},
         hdr::ColorChangeReason,
     },
     color::ColorMode,
@@ -271,7 +271,7 @@ impl Skarn {
                         })
                         .collect();
                     outputs.push(OutputSettings {
-                        name: output_name(&connector),
+                        name: self.backend.output_name(node, &connector),
                         modes,
                         ..OutputSettings::default()
                     });
@@ -503,10 +503,10 @@ impl Skarn {
                         .map(move |(c, crtc)| (*node, c, crtc))
                 })
                 .collect();
-            connectors.sort_by_key(|(_, c, _)| !self.output_config(&output_name(c)).enabled);
+            connectors.sort_by_key(|(node, c, _)| !self.output_config(&self.backend.output_name(*node, c)).enabled);
             for (node, c, crtc) in connectors {
                 if let Err(e) = self.apply_connector_config(node, &c, crtc) {
-                    errors.push(format!("{}: {e}", output_name(&c)));
+                    errors.push(format!("{}: {e}", self.backend.output_name(node, &c)));
                 }
             }
         }
@@ -563,7 +563,8 @@ impl Skarn {
                 .flat_map(|n| {
                     self.connectors_in_order(n)
                         .into_iter()
-                        .map(|(c, _)| output_name(&c))
+                        .map(|(c, _)| self.backend.output_name(n, &c))
+                        .collect::<Vec<_>>()
                 })
                 .collect()
         };

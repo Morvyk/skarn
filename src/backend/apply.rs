@@ -523,7 +523,11 @@ impl OutputOverrides {
     }
 }
 
-/// The output name of a connector (`DP-1`, `HDMI-A-2`, ...).
+/// The kernel's name of a connector (`DP-1`, `HDMI-A-2`, ...): its output's name on the first
+/// GPU, and on another one unless a GPU before it has the name ([`Backend::output_name`],
+/// which is what names an output).
+///
+/// [`Backend::output_name`]: super::Backend::output_name
 pub fn output_name(connector: &connector::Info) -> String {
     format!("{}-{}", connector.interface().as_str(), connector.interface_id())
 }
@@ -613,7 +617,7 @@ impl Skarn {
         let found = nodes.into_iter().find_map(|node| {
             self.connectors_in_order(node)
                 .into_iter()
-                .find(|(connector, _)| output_name(connector) == name)
+                .find(|(connector, _)| self.backend.output_name(node, connector) == name)
                 .map(|(connector, crtc)| (node, connector, crtc))
         });
         let Some((node, connector, crtc)) = found else {
@@ -760,7 +764,7 @@ impl Skarn {
         connector: &connector::Info,
         crtc: crtc::Handle,
     ) -> Result<(), String> {
-        let name = output_name(connector);
+        let name = self.backend.output_name(node, connector);
         // With the closed lid's say ([`crate::lid`]).
         let config = self.output_config_live(&name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
@@ -943,7 +947,7 @@ impl Skarn {
                 else {
                     continue;
                 };
-                let position = self.output_config(&output_name(&connector)).position;
+                let position = self.output_config(&self.backend.output_name(node, &connector)).position;
                 outputs.push((surface.output.clone(), position));
             }
         }

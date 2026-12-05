@@ -526,6 +526,7 @@ fn output_specs_are_checked() {
             refresh_mhz: 60_000,
             hdr: true,
             extra_modes: Vec::new(),
+            gpu: crate::backend::headless::HeadlessGpu::Composing,
         })
     );
     assert!(output_spec("A", 64, 16384, 1_000, false).is_ok());

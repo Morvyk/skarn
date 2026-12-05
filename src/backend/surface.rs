@@ -823,9 +823,13 @@ fn primary_scanout_outputs(space: &Space<Window>, output: &Output) -> HashMap<Ob
 }
 
 /// Renders one frame for `surface`; the caller owns the borrows of the shared state.
+/// Draws the next frame of `surface`. `renderer` is the one Skarn composes with; `presenter`
+/// the renderer of the output's own GPU where that is another one
+/// ([`crate::backend::transfer`]), `None` otherwise.
 fn render_frame(
     surface: &mut SurfaceData,
     renderer: &mut VulkanRenderer,
+    presenter: Option<&mut VulkanRenderer>,
     context: RenderContext<'_>,
     wake: Wake,
 ) -> Result<RenderOutcome, RenderFailure> {
@@ -1095,12 +1099,17 @@ fn render_frame(
         planes,
     } = if !resolved {
         surface.brightness_scene = None;
-        surface.sink.render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?
+        surface
+            .sink
+            .render_frame(renderer, presenter, &elements, clear_color, flags, &mut surface.primary_commit)?
     } else {
         let (resolved, states) = super::brightness::compose(
             &mut surface.brightness_scene, renderer, &output, &elements, clear_color, presentation, view, linear,
         )?;
-        let mut frame = surface.sink.render_frame(renderer, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
+        let mut frame =
+            surface
+                .sink
+                .render_frame(renderer, presenter, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
         // Feedback still belongs to the original surfaces, all composited in the scene.
         frame.states = states;
         frame
@@ -1540,7 +1549,9 @@ impl Skarn {
         let mirrored = self.is_mirrored(&output.name());
         let zoom = self.zoom_for_frame(&output);
 
-        let Some(device) = self.backend.devices.get_mut(&node) else {
+        // The output's GPU and, where that is another, the one Skarn composes on.
+        let primary = self.backend.primary_node;
+        let Some((device, composer)) = super::device_and_composer(&mut self.backend.devices, primary, node) else {
             return;
         };
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
@@ -1555,7 +1566,9 @@ impl Skarn {
         }
 
         let started = std::time::Instant::now();
-        let cursor_plane_max = device.kms.as_ref().map(|kms| {
+        // The pointer of an output of another GPU is in the picture that GPU is handed: there
+        // is no cursor plane to make an image for.
+        let cursor_plane_max = device.kms.as_ref().filter(|_| composer.is_none()).map(|kms| {
             let size = kms.drm_output_manager.device().cursor_size();
             (size.w, size.h)
         });
@@ -1579,7 +1592,11 @@ impl Skarn {
             zoom,
             linear_blending: self.config.general.linear_blending,
         };
-        let result = render_frame(surface, &mut device.renderer, context, wake);
+        let (renderer, presenter) = match composer {
+            Some(composer) => (composer, Some(&mut device.renderer)),
+            None => (&mut device.renderer, None),
+        };
+        let result = render_frame(surface, renderer, presenter, context, wake);
         let frame_duration = frame_duration(&output);
 
         match result {

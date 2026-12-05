@@ -34,6 +34,9 @@ pub mod lease;
 mod lease_tests;
 pub mod overlay;
 pub mod pacing;
+pub mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 pub mod padding;
 pub mod render_elements;
 pub mod scanner;
@@ -52,6 +55,7 @@ use std::{
 
 use smithay::{
     backend::{
+        allocator::gbm::GbmDevice,
         drm::{DrmDeviceFd, DrmNode, NodeType},
         input::{DeviceCapability, InputEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -66,6 +70,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopHandle, Mode, PostAction},
+        drm::control::connector,
         input::Libinput,
         rustix,
         wayland_server::Display,
@@ -79,6 +84,28 @@ use tracing::{debug, error, info, warn};
 
 use crate::{config::Config, cursor::Cursor, render::VulkanRenderer, state::Skarn};
 use device::{Device, OutputId};
+
+/// The device of the GPU `node` and, where the frames of its outputs are composed on another
+/// GPU (`primary`, [`transfer`]), that GPU's renderer: the two a frame of such an output is
+/// drawn with. `None` when either is gone.
+pub(crate) fn device_and_composer(
+    devices: &mut HashMap<DrmNode, Device>,
+    primary: DrmNode,
+    node: DrmNode,
+) -> Option<(&mut Device, Option<&mut VulkanRenderer>)> {
+    if node == primary {
+        return devices.get_mut(&node).map(|device| (device, None));
+    }
+    let (mut own, mut composer) = (None, None);
+    for (key, device) in devices.iter_mut() {
+        if *key == node {
+            own = Some(device);
+        } else if *key == primary {
+            composer = Some(&mut device.renderer);
+        }
+    }
+    Some((own?, Some(composer?)))
+}
 
 /// Runtime switches read from the environment.
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,6 +127,10 @@ pub struct Options {
     /// `SKARN_HDR_10BIT`: prefer 10-bit PQ (`AB30`) when true, FP16 when false. Unset follows
     /// the output policy: 10-bit on NVIDIA outputs with VRR support, FP16 elsewhere.
     pub hdr_10bit: Option<bool>,
+    /// `SKARN_GPU_COPY`: the frames of an output of another GPU always reach it through memory,
+    /// never in a dma-buf the two GPUs share ([`transfer`]): for a pair of drivers that take
+    /// each other's buffers and show them wrong.
+    pub gpu_copy: bool,
 }
 
 impl Options {
@@ -114,6 +145,7 @@ impl Options {
             primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
             disable_hdr: env_flag("SKARN_DISABLE_HDR"),
             hdr_10bit: parse_env_flag(std::env::var("SKARN_HDR_10BIT").ok().as_deref()),
+            gpu_copy: env_flag("SKARN_GPU_COPY"),
         }
     }
 }
@@ -211,6 +243,48 @@ impl Backend {
         self.devices
             .get_mut(&self.primary_node)
             .map(|device| (&mut device.renderer, device.render_node))
+    }
+
+    /// The renderer every output's scene is made and composed with: the primary GPU's, whatever
+    /// GPU the output is of ([`transfer`]).
+    pub fn composer_mut(&mut self) -> Option<&mut VulkanRenderer> {
+        self.devices.get_mut(&self.primary_node).map(|device| &mut device.renderer)
+    }
+
+    /// Whether the outputs of the GPU `node` get their frames from another GPU, the one Skarn
+    /// composes on.
+    pub fn is_remote(&self, node: DrmNode) -> bool {
+        node != self.primary_node
+    }
+
+    /// A GBM device of the GPU Skarn composes on, to allocate the buffers frames cross to
+    /// another GPU in: the KMS device's, or the render node opened for it where there is no KMS
+    /// (headless). `None`, and why in the log, when there is none to be had.
+    pub(crate) fn composer_gbm(&self) -> Option<GbmDevice<DrmDeviceFd>> {
+        let device = self.primary_device()?;
+        if let Some(kms) = &device.kms {
+            return Some(kms.gbm.clone());
+        }
+        let opened = headless::open_render_node(device.render_node)
+            .and_then(|fd| GbmDevice::new(fd).map_err(|err| format!("no GBM device on {}: {err}", device.render_node)));
+        match opened {
+            Ok(gbm) => Some(gbm),
+            Err(err) => {
+                warn!("no buffers to share with another GPU: {err}");
+                None
+            }
+        }
+    }
+
+    /// The name of the output of `connector` of the GPU `node`: the kernel's (`DP-1`), and for
+    /// a GPU other than the first one a name that says which where the kernel's is taken
+    /// ([`device::Naming`]).
+    pub fn output_name(&self, node: DrmNode, connector: &connector::Info) -> String {
+        let plain = apply::output_name(connector);
+        match self.devices.get(&node).and_then(|device| device.kms.as_ref()) {
+            Some(kms) => kms.naming.name(plain),
+            None => plain,
+        }
     }
 
     /// Pushes the keyboard LED state to every keyboard.
@@ -605,7 +679,8 @@ fn init_udev(
     // A session started behind a closed lid (a docked laptop): no event tells of it.
     state.lid_sync(crate::lid::read_acpi(Path::new(crate::lid::ACPI_LIDS)));
 
-    // GPUs: the primary one first (it is the only one used right now).
+    // GPUs: the primary one first, which composes; then the others, whose outputs show what it
+    // composed ([`transfer`]). One Skarn cannot render on is skipped.
     let primary_node = state.backend.primary_node;
     let primary = udev_backend
         .device_list()

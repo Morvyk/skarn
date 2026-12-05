@@ -97,14 +97,17 @@ struct OutputSpec {
     hdr: bool,
     scale: Option<f64>,
     modes: Vec<String>,
+    /// `gpu2` or `gpu2-copy`: an output of a second GPU.
+    gpu: Option<&'static str>,
 }
 
 impl OutputSpec {
-    /// `NAME=WxH@HZ[,hdr]`, as `--output` takes it.
+    /// `NAME=WxH@HZ[,hdr][,gpu2|gpu2-copy]`, as `--output` takes it.
     fn arg(&self) -> String {
         let hdr = if self.hdr { ",hdr" } else { "" };
         let modes = if self.modes.is_empty() { String::new() } else { format!(",modes={}", self.modes.join(";")) };
-        format!("{}={}x{}@{}{hdr}{modes}", self.name, self.width, self.height, self.hz)
+        let gpu = self.gpu.map(|gpu| format!(",{gpu}")).unwrap_or_default();
+        format!("{}={}x{}@{}{hdr}{modes}{gpu}", self.name, self.width, self.height, self.hz)
     }
 }
 
@@ -147,6 +150,7 @@ impl SessionBuilder {
                 hdr: false,
                 scale: Some(1.5),
                 modes: Vec::new(),
+                gpu: None,
             }],
             snippets: Vec::new(),
             binds: Vec::new(),
@@ -177,6 +181,7 @@ impl SessionBuilder {
             hdr: false,
             scale: None,
             modes: Vec::new(),
+            gpu: None,
         });
         self
     }
@@ -197,6 +202,7 @@ impl SessionBuilder {
             hdr: true,
             scale: None,
             modes: Vec::new(),
+            gpu: None,
         });
         self
     }
@@ -204,6 +210,15 @@ impl SessionBuilder {
     /// Removes the outputs added so far (the default `HEADLESS-1` included).
     pub fn no_outputs(mut self) -> SessionBuilder {
         self.outputs.clear();
+        self
+    }
+
+    /// Makes an already added output one of a second GPU: a second renderer of the compositor
+    /// stands in for it, and the output's frames are composed on the first and brought over
+    /// as between two cards, in a dma-buf, or through memory with `copy`.
+    pub fn second_gpu(mut self, name: &str, copy: bool) -> SessionBuilder {
+        let spec = self.outputs.iter_mut().find(|output| output.name == name).expect("output exists");
+        spec.gpu = Some(if copy { "gpu2-copy" } else { "gpu2" });
         self
     }
 

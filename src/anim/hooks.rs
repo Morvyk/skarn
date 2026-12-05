@@ -15,10 +15,7 @@ use smithay::{
 
 use super::{model, Anim, GhostElements, Kind, Pending, Rect};
 use crate::{
-    backend::{
-        device::OutputId,
-        render_elements::{window_elements_at, OutputContent},
-    },
+    backend::render_elements::{window_elements_at, OutputContent},
     state::Skarn,
     window as win,
     workspace::model::WorkspaceId,
@@ -74,19 +71,19 @@ impl Skarn {
         if !window.alive() {
             return None;
         }
-        let id = output.user_data().get::<OutputId>()?;
         let color = self.backend.output_color_state(output);
         let geometry = self.space.output_geometry(output)?;
         let location = self.space.element_location(window)?;
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let device = self.backend.devices.get_mut(&id.node)?;
+        // Made with the renderer the output's frames are composed with, whatever GPU shows it.
+        let renderer = self.backend.composer_mut()?;
         let mut content = OutputContent::default();
         let (elements, frame) = window_elements_at(
             window,
             location,
             &mut self.decorations,
             geometry,
-            &mut device.renderer,
+            renderer,
             scale,
             &color,
             &mut content,

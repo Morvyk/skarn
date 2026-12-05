@@ -2,7 +2,7 @@
 //! KMS, for the end-to-end tests (04 §4.2).
 //!
 //! ```text
-//! skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH]
+//! skarn --headless [--output NAME=WxH[@HZ][,hdr][,gpu2|gpu2-copy]]... [--render-node PATH]
 //!                  [--socket NAME] [--test-socket PATH] [--ready-fd FD]
 //! ```
 //!
@@ -61,7 +61,7 @@ use super::{
     hdr::OutputColor,
     init_render_globals, main_loop,
     scanner::{HdrCapabilities, OutputIdentity},
-    sink::{HeadlessSink, OutputSink, HEADLESS_HDR_FORMATS, HEADLESS_SDR_FORMATS},
+    sink::{HeadlessSink, OutputSink, RemoteSink, HEADLESS_HDR_FORMATS, HEADLESS_SDR_FORMATS},
     surface::SurfaceData,
     vrr::{VrrMode, VrrState},
     Backend, Options,
@@ -93,10 +93,23 @@ const DPI: f64 = 96.0;
 const HDR_LUMINANCE: (f32, f32, f32) = (1000.0, 400.0, 0.0005);
 
 /// The usage line, for `--help` and usage errors.
-pub const USAGE: &str = "skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH] [--socket NAME] \
+pub const USAGE: &str = "skarn --headless [--output NAME=WxH[@HZ][,hdr][,gpu2|gpu2-copy]]... [--render-node PATH] [--socket NAME] \
                          [--test-socket PATH] [--ready-fd FD]";
 
-/// One `--output NAME=WxH[@HZ][,hdr]`.
+/// The GPU a headless output is an output of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadlessGpu {
+    /// The one Skarn composes on, as every output of a machine with one GPU is.
+    #[default]
+    Composing,
+    /// A second one (`gpu2`): a second renderer on the same render node, which stands in for
+    /// the GPU of a second card. Skarn composes the output's frames on the first and brings
+    /// them over as it does between two cards ([`super::transfer`]): in a dma-buf, or through
+    /// memory with `copy` (`gpu2-copy`), which is what two cards without a layout in common do.
+    Second { copy: bool },
+}
+
+/// One `--output NAME=WxH[@HZ][,hdr][,gpu2|gpu2-copy]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeadlessOutputSpec {
     /// The output's name (`[A-Za-z0-9-]{1,32}`).
@@ -112,6 +125,8 @@ pub struct HeadlessOutputSpec {
     pub hdr: bool,
     /// Extra explicitly advertised fixture modes; the first/native mode is preferred.
     pub extra_modes: Vec<WlMode>,
+    /// The GPU it is an output of.
+    pub gpu: HeadlessGpu,
 }
 
 impl HeadlessOutputSpec {
@@ -127,9 +142,13 @@ impl HeadlessOutputSpec {
         let mut parts = rest.split(',');
         let mode = parts.next().unwrap_or_default();
         let mut hdr = false;
+        let mut gpu = HeadlessGpu::Composing;
         let mut extra_modes = Vec::new();
         for flag in parts {
             if flag == "hdr" && !hdr { hdr = true; }
+            else if matches!(flag, "gpu2" | "gpu2-copy") && gpu == HeadlessGpu::Composing {
+                gpu = HeadlessGpu::Second { copy: flag == "gpu2-copy" };
+            }
             else if let Some(modes) = flag.strip_prefix("modes=") {
                 if !extra_modes.is_empty() { return Err(bad("duplicate mode list")); }
                 for mode in modes.split(';') {
@@ -172,6 +191,7 @@ impl HeadlessOutputSpec {
             refresh_mhz,
             hdr,
             extra_modes,
+            gpu,
         })
     }
 
@@ -302,6 +322,9 @@ pub struct HeadlessState {
     pub(crate) connectors: Vec<HeadlessOutputSpec>,
     /// The render node everything is rendered on; the outputs' device.
     pub render_node: DrmNode,
+    /// The device of the outputs of a second GPU ([`HeadlessGpu::Second`]), once there is one:
+    /// a second renderer on the same render node, under the GPU's other node.
+    pub second: Option<DrmNode>,
     /// The index of the next output's synthetic handles; never reused, so a late timer of a
     /// removed output cannot reach a new one.
     next_index: u32,
@@ -421,6 +444,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         headless: Some(HeadlessState {
             connectors: Vec::new(),
             render_node,
+            second: None,
             next_index: 0,
             test_socket: options.test_socket.clone(),
             testctl: None,
@@ -593,7 +617,7 @@ fn render_node_at(path: &Path, follow: bool) -> Result<DrmNode, String> {
 }
 
 /// Opens `node` for the explicit sync global (syncobjs live on any node of the GPU).
-fn open_render_node(node: DrmNode) -> Result<DrmDeviceFd, String> {
+pub(super) fn open_render_node(node: DrmNode) -> Result<DrmDeviceFd, String> {
     let path = node.dev_path().ok_or_else(|| format!("{node} has no device path"))?;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -628,6 +652,44 @@ fn add_render_device(state: &mut Skarn, render_node: DrmNode, renderer: VulkanRe
     );
 }
 
+/// The device of the outputs of a second GPU ([`HeadlessGpu::Second`]), made when the first of
+/// them comes: a renderer of its own on the render node, kept under the GPU's other node (its
+/// primary one), which is a GPU other than the composing one to everything that asks. It has no
+/// outputs of the clients' own: no dma-buf formats, no capture device.
+fn second_device(state: &mut Skarn) -> Result<DrmNode, VulkanError> {
+    let headless = state
+        .backend
+        .headless
+        .as_ref()
+        .ok_or_else(|| VulkanError::Other("not headless".into()))?;
+    if let Some(node) = headless.second {
+        return Ok(node);
+    }
+    let render_node = headless.render_node;
+    let node = render_node
+        .node_with_type(NodeType::Primary)
+        .and_then(Result::ok)
+        .filter(|node| *node != render_node)
+        .ok_or_else(|| VulkanError::Other(format!("{render_node} has no other node to keep a second GPU under")))?;
+    let renderer = VulkanRenderer::new(&render_node)?;
+    info!(%node, %render_node, "headless: a second renderer stands in for a second GPU");
+    state.backend.devices.insert(
+        node,
+        Device {
+            node,
+            render_node,
+            surfaces: HashMap::new(),
+            kms: None,
+            renderer,
+            dmabuf_formats: FormatSet::default(),
+        },
+    );
+    if let Some(headless) = state.backend.headless.as_mut() {
+        headless.second = Some(node);
+    }
+    Ok(node)
+}
+
 /// Makes the backend of a compositor a test built without devices (the seat harness's, which
 /// only names a render node) headless on a render node that renders, as [`run`] does: headless
 /// outputs can then be added to it, rendered and read back. An error when the machine has no
@@ -639,6 +701,7 @@ pub(crate) fn headless_for_tests(state: &mut Skarn) -> Result<(), String> {
     state.backend.primary_node = render_node;
     state.backend.headless = Some(HeadlessState {
         render_node,
+        second: None,
         next_index: 0,
         connectors: Vec::new(),
         test_socket: None,
@@ -708,10 +771,16 @@ impl Skarn {
         if config.vrr != VrrMode::Off {
             debug!(output = name, "[outputs] vrr does not apply to a headless output");
         }
-        let Some(headless) = self.backend.headless.as_mut() else {
+        // The GPU it is an output of: the composing one, or the stand-in for a second.
+        let node = match spec.gpu {
+            HeadlessGpu::Composing => self.backend.headless.as_ref().map(|headless| headless.render_node),
+            HeadlessGpu::Second { .. } => {
+                Some(second_device(self).map_err(|err| HeadlessOutputError::Target(name.clone(), err))?)
+            }
+        };
+        let (Some(headless), Some(node)) = (self.backend.headless.as_mut(), node) else {
             return Err(HeadlessOutputError::NotHeadless);
         };
-        let node = headless.render_node;
         let index = headless.next_index;
         headless.next_index += 1;
         let (Some(crtc), Some(connector)) = (
@@ -765,6 +834,19 @@ impl Skarn {
         let id = OutputId { node, crtc };
         map_new_output(&mut self.space, &output, mode, transform, scale, position, id, identity, mirror.is_none());
 
+        // An output of the second GPU: what its frames cross in, and whether the composing GPU
+        // can draw FP16, which an HDR frame is.
+        let remote = match spec.gpu {
+            HeadlessGpu::Composing => None,
+            HeadlessGpu::Second { copy } => {
+                let fp16 = self.backend.primary_device().is_some_and(|primary| {
+                    HEADLESS_HDR_FORMATS
+                        .iter()
+                        .any(|format| primary.renderer.offscreen_formats().contains(format))
+                });
+                Some((self.backend.composer_gbm(), copy || self.backend.options.gpu_copy, fp16))
+            }
+        };
         let Some(device) = self.backend.devices.get_mut(&node) else {
             self.space.unmap_output(&output);
             if let Some(global) = global {
@@ -775,7 +857,8 @@ impl Skarn {
         // HDR is a new offscreen target, not a swapchain of dma-bufs: FP16 must be one.
         let fp16_render = HEADLESS_HDR_FORMATS
             .iter()
-            .any(|format| device.renderer.offscreen_formats().contains(format));
+            .any(|format| device.renderer.offscreen_formats().contains(format))
+            && remote.as_ref().map_or(true, |(_, _, composer_fp16)| *composer_fp16);
         let sink = match HeadlessSink::new(&mut device.renderer, &output, mode.size, HEADLESS_SDR_FORMATS) {
             Ok(sink) => sink,
             Err(err) => {
@@ -802,12 +885,17 @@ impl Skarn {
             "headless output: HDR capabilities: {}",
             color.describe_capabilities()
         );
+        let sink = OutputSink::Headless(sink);
+        let sink = match remote {
+            Some((gbm, copy, _)) => OutputSink::Remote(Box::new(RemoteSink::new(sink, output.clone(), gbm, copy))),
+            None => sink,
+        };
         let surface = SurfaceData::new(
             output.clone(),
             connector,
             self.display_handle.clone(),
             global,
-            OutputSink::Headless(sink),
+            sink,
             None,
             // Nothing to scan out: every element is composited.
             true,
@@ -828,15 +916,14 @@ impl Skarn {
     /// virtual connector. Its advertised native mode stays the mode it supports.
     pub(crate) fn apply_headless_output_config(&mut self, name: &str) -> Result<(), String> {
         let headless = self.backend.headless.as_ref().ok_or("not headless")?;
-        let node = headless.render_node;
         let spec = headless.connectors.iter().find(|spec| spec.name == name).cloned().ok_or("no such headless connector")?;
         let config = self.output_config_live(name);
-        let output = self.backend.devices.get(&node).and_then(|device| device.surfaces.iter().find(|(_, surface)| surface.output.name() == name).map(|(crtc, surface)| (*crtc, surface.output.clone())));
+        let output = self.headless_output(name);
         if !config.enabled {
             if output.is_some() { self.disable_headless_output(name).map_err(|e| format!("{e:?}"))?; }
             return Ok(());
         }
-        let Some((crtc, output)) = output else {
+        let Some((node, crtc, output)) = output else {
             return self.create_headless_output(&spec).map(|_| ()).map_err(|e| format!("{e:?}"));
         };
         // A screen that is to mirror, or a mirror that is to be a screen or to show another
@@ -881,18 +968,22 @@ impl Skarn {
         }
     }
 
-    fn disable_headless_output(&mut self, name: &str) -> Result<(), HeadlessOutputError> {
-        let Some(node) = self.backend.headless.as_ref().map(|headless| headless.render_node) else {
-            return Err(HeadlessOutputError::NotHeadless);
-        };
-        let crtc = self.backend.devices.get(&node).and_then(|device| {
+    /// The headless output `name`, of whichever GPU: its device, its handle and the output.
+    fn headless_output(&self, name: &str) -> Option<(DrmNode, crtc::Handle, Output)> {
+        self.backend.devices.iter().find_map(|(node, device)| {
             device
                 .surfaces
                 .iter()
                 .find(|(_, surface)| surface.output.name() == name && surface.sink.headless().is_some())
-                .map(|(crtc, _)| *crtc)
-        });
-        let Some(crtc) = crtc else {
+                .map(|(crtc, surface)| (*node, *crtc, surface.output.clone()))
+        })
+    }
+
+    fn disable_headless_output(&mut self, name: &str) -> Result<(), HeadlessOutputError> {
+        if self.backend.headless.is_none() {
+            return Err(HeadlessOutputError::NotHeadless);
+        }
+        let Some((node, crtc, _)) = self.headless_output(name) else {
             return Err(HeadlessOutputError::NoSuchOutput(name.to_owned()));
         };
         info!(output = name, "removing the headless output");
@@ -927,6 +1018,7 @@ mod tests {
             refresh_mhz,
             hdr,
             extra_modes: Vec::new(),
+            gpu: HeadlessGpu::Composing,
         }
     }
 
@@ -951,6 +1043,14 @@ mod tests {
         assert_eq!(
             HeadlessOutputSpec::parse("C=800x600@1,hdr"),
             Ok(spec("C", 800, 600, 1_000, true))
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("D=800x600,gpu2"),
+            Ok(HeadlessOutputSpec { gpu: HeadlessGpu::Second { copy: false }, ..spec("D", 800, 600, 60_000, false) })
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("E=800x600@30,gpu2-copy,hdr"),
+            Ok(HeadlessOutputSpec { gpu: HeadlessGpu::Second { copy: true }, ..spec("E", 800, 600, 30_000, true) })
         );
         let name32 = "N".repeat(32);
         assert!(HeadlessOutputSpec::parse(&format!("{name32}=800x600")).is_ok());
@@ -978,6 +1078,9 @@ mod tests {
             "A=1920x1080@",
             "A=1920x1080,sdr",
             "A=1920x1080@60,hdr,hdr",
+            "A=1920x1080,gpu2,gpu2",
+            "A=1920x1080,gpu2,gpu2-copy",
+            "A=1920x1080,gpu3",
             "A=1920x1080,",
         ] {
             assert!(HeadlessOutputSpec::parse(bad).is_err(), "{bad} was accepted");

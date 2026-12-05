@@ -1656,17 +1656,13 @@ impl Skarn {
     /// A release schedules a repaint, after which [`Skarn::update_auto_hdr`] decides as usual.
     #[allow(dead_code)] // Called by the screenshot tool's freeze (SHOT.4, SHOT.7).
     pub(crate) fn set_color_hold(&mut self, outputs: &[String], hold: bool) {
-        let primary = self.backend.primary_node;
         let mut released = Vec::new();
         let mut cancelled = Vec::new();
-        for (node, device) in &mut self.backend.devices {
+        for device in self.backend.devices.values_mut() {
             for surface in device.surfaces.values_mut() {
                 let name = surface.output.name();
-                let chosen = if outputs.is_empty() {
-                    *node == primary
-                } else {
-                    outputs.contains(&name)
-                };
+                // No names: every output, of whichever GPU.
+                let chosen = outputs.is_empty() || outputs.contains(&name);
                 if !chosen || surface.color.hold == hold {
                     continue;
                 }

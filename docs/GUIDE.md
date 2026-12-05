@@ -936,7 +936,7 @@ damage, and writes PNGs into the directory.
 ## Headless mode and the end-to-end tests
 
 ```sh
-skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH] [--socket NAME] \
+skarn --headless [--output NAME=WxH[@HZ][,hdr][,gpu2|gpu2-copy]]... [--render-node PATH] [--socket NAME] \
                  [--test-socket PATH] [--ready-fd FD]
 ```
 
@@ -974,7 +974,8 @@ what only a real session on the real machine can check.
 | `XDG_CONFIG_HOME` | Config file location (`$XDG_CONFIG_HOME/skarn/config.toml`, default `~/.config/skarn/config.toml`) |
 | `XDG_STATE_HOME` | Log file location (`$XDG_STATE_HOME/skarn/`, default `~/.local/state/skarn/`) |
 | `XDG_RUNTIME_DIR` | Where the Wayland and IPC sockets go; it must be the user's own and mode 0700, or the IPC stays off |
-| `SKARN_DRM_DEVICE` | Path of the DRM device to use instead of udev's primary GPU |
+| `SKARN_DRM_DEVICE` | Path of the DRM device to compose on instead of udev's primary GPU. The outputs of the other GPUs show what it composed |
+| `SKARN_GPU_COPY=1` | Bring the frames of an output of another GPU over through memory, never in a dma-buf the two GPUs share: for a pair of drivers that take each other's buffers and show them wrong |
 | `SKARN_DISABLE_DIRECT_SCANOUT=1` | Always composite; never put client buffers on planes |
 | `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes on every GPU (on NVIDIA they are ignored by default) |
 | `SKARN_NVIDIA_OVERLAY_PLANES=1` | Use overlay planes on NVIDIA too (off by default there, as in KWin, anvil and cosmic-comp: a flip with an overlay plane can time out) |

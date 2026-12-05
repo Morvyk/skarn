@@ -405,11 +405,12 @@ impl Skarn {
         else {
             return;
         };
-        // The all-outputs source and the thumbnails are drawn on the primary GPU, the one it renders every
-        // output on.
-        let mirror = node == self.backend.primary_node
-            && (self.capture.is_capturing(&CaptureSource::AllOutputs)
-                || self.capture.thumbnails.needs_mirror(&output.downgrade()));
+        // Every output is composed on the primary GPU, whatever GPU shows it
+        // ([`crate::backend::transfer`]): its captures are drawn there, and so are the
+        // all-outputs source and the thumbnails.
+        let node = self.backend.primary_node;
+        let mirror = self.capture.is_capturing(&CaptureSource::AllOutputs)
+            || self.capture.thumbnails.needs_mirror(&output.downgrade());
         let mut frames: Vec<PendingFrame> = Vec::new();
         for session in self.capture.output_sessions(&output) {
             match self.capture.pending_frame(session) {
