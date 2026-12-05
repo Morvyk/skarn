@@ -156,6 +156,25 @@ macro_rules! delegate_drm_syncobj {
     };
 }
 
+macro_rules! delegate_drm_lease {
+    ($state:ty) => {
+        const _: () = {
+            use ::smithay::reexports::wayland_protocols::wp::drm_lease::v1::server::{
+                wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1, wp_drm_lease_device_v1::WpDrmLeaseDeviceV1,
+                wp_drm_lease_request_v1::WpDrmLeaseRequestV1, wp_drm_lease_v1::WpDrmLeaseV1,
+            };
+            use ::smithay::wayland::drm_lease as l;
+            $crate::dispatch::forward_global_dispatch!($state: [WpDrmLeaseDeviceV1: l::DrmLeaseDeviceGlobalData]);
+            $crate::dispatch::forward_dispatch!($state: [
+                WpDrmLeaseDeviceV1: l::DrmLeaseDeviceData,
+                WpDrmLeaseConnectorV1: l::DrmLeaseConnectorData,
+                WpDrmLeaseRequestV1: l::DrmLeaseRequestData,
+                WpDrmLeaseV1: l::DrmLeaseData,
+            ]);
+        };
+    };
+}
+
 macro_rules! delegate_seat {
     ($state:ty) => {
         const _: () = {
@@ -566,7 +585,8 @@ macro_rules! delegate_data_device {
 #[cfg(test)]
 pub(crate) use delegate_data_device;
 pub(crate) use {
-    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
+    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_dmabuf, delegate_drm_lease,
+    delegate_drm_syncobj,
     delegate_fifo, delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_idle_notify, delegate_keyboard_shortcuts_inhibit, delegate_layer_shell, delegate_output,
     delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation, delegate_relative_pointer, delegate_seat,

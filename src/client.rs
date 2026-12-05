@@ -171,6 +171,18 @@ pub fn may_create_security_contexts(role: Option<&ClientRole>) -> bool {
     matches!(role, Some(ClientRole::Regular | ClientRole::Portal))
 }
 
+/// Whether a client with `role` may see a GPU's lease global (`wp_drm_lease_device_v1`,
+/// [`crate::backend::lease`]); `xwayland`: it is XWayland, which has no role. A lease is the
+/// display itself, driven with KMS: the programs of the session may have it, XWayland for the
+/// X11 ones among them, and nothing in a sandbox, nor the portal and its helpers.
+pub fn may_lease_displays(role: Option<&ClientRole>, xwayland: bool) -> bool {
+    match role {
+        Some(ClientRole::Regular) => true,
+        Some(_) => false,
+        None => xwayland,
+    }
+}
+
 /// The process id at the other end of a client socket (`SO_PEERCRED`).
 pub(crate) fn peer_pid(stream: &UnixStream) -> Option<i32> {
     use std::os::fd::AsFd;
@@ -502,6 +514,20 @@ mod tests {
         for other in [&regular, &dialog, &sandbox, &xwayland] {
             assert!(!is_portal_client(other));
         }
+    }
+
+    #[test]
+    fn the_session_s_own_programs_and_xwayland_lease_displays_and_no_sandbox() {
+        let display = Display::<()>::new().unwrap();
+        let (regular, _peer) = test_client(&display, ClientState::default());
+        assert!(may_lease_displays(Some(&ClientRole::Regular), false));
+        // XWayland has no role; nor has a client Skarn knows nothing of, which gets nothing.
+        assert!(may_lease_displays(None, true));
+        assert!(!may_lease_displays(None, false));
+        assert!(!may_lease_displays(Some(&sandboxed(regular.id())), false));
+        assert!(!may_lease_displays(Some(&ClientRole::Portal), false));
+        assert!(!may_lease_displays(Some(&ClientRole::PortalDialog { dialog: 1 }), false));
+        assert!(!may_lease_displays(Some(&ClientRole::Typist), false));
     }
 
     #[test]

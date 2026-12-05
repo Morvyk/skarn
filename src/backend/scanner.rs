@@ -311,6 +311,28 @@ impl<M: CrtcMapper> DrmScanner<M> {
     }
 }
 
+/// Whether the driver says a connector's display is no monitor of a desktop (the connector
+/// property `non-desktop`: a VR headset, above all). False where the property is missing.
+pub fn connector_non_desktop(device: &impl ControlDevice, connector: connector::Handle) -> bool {
+    let Ok(props) = device.get_properties(connector) else {
+        return false;
+    };
+    for (handle, value) in props.iter() {
+        let Ok(info) = device.get_property(*handle) else {
+            continue;
+        };
+        if info.name().to_str() == Ok("non-desktop") {
+            return non_desktop_value(*value);
+        }
+    }
+    false
+}
+
+/// What a `non-desktop` property's raw value says (a range of 0 to 1).
+pub fn non_desktop_value(raw: u64) -> bool {
+    raw != 0
+}
+
 /// Reads the raw EDID blob of a connector, if the driver exposes one.
 pub fn connector_edid(device: &impl ControlDevice, connector: connector::Handle) -> Option<Vec<u8>> {
     let props = device.get_properties(connector).ok()?;
@@ -636,6 +658,12 @@ pub fn cta_min_luminance(value: u8, max_luminance: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connector_is_no_desktop_monitor_only_where_the_driver_says_so() {
+        assert!(!non_desktop_value(0));
+        assert!(non_desktop_value(1));
+    }
 
     fn edid_with(manufacturer: u16, product: u16, name: Option<&str>) -> Vec<u8> {
         let mut edid = vec![0u8; 128];

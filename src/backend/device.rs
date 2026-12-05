@@ -272,6 +272,12 @@ impl Skarn {
             renderer_formats,
         );
 
+        // What this GPU can lend: a global for it, on which its headsets are offered. One that
+        // was here before (the GPU was unplugged and is back) makes way for it.
+        if let Some(leasing) = super::lease::Leasing::new(&self.display_handle, node) {
+            self.backend.leasing.insert(node, leasing);
+        }
+
         self.backend.devices.insert(
             node,
             Device {
@@ -340,6 +346,9 @@ impl Skarn {
         for (connector, crtc) in crtcs {
             self.connector_disconnected(node, connector, crtc);
         }
+        if let Some(leasing) = self.backend.leasing.get_mut(&node) {
+            leasing.retire();
+        }
         if let Some(device) = self.backend.devices.remove(&node) {
             if let Some(kms) = &device.kms {
                 self.handle.remove(kms.registration_token);
@@ -354,6 +363,9 @@ impl Skarn {
     /// mode, position, scale, transform and HDR mode are applied.
     pub(crate) fn connector_connected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
         let output_name = output_name(&connector);
+        if self.offer_for_lease(node, &connector, crtc, &output_name) {
+            return;
+        }
         // With the closed lid's say ([`crate::lid`]).
         let config = self.output_config_live(&output_name);
         // A screen of the session, or a mirror of one ([`crate::mirror`]).
@@ -647,10 +659,46 @@ impl Skarn {
         }
     }
 
+    /// A display that is no monitor of a desktop (a VR headset) is no output of Skarn's: it is
+    /// offered on its GPU's lease global, with the CRTC the scan gave it, for the program that
+    /// drives it ([`super::lease`]). Returns whether `connector` is such a display. Where the
+    /// GPU has no lease global nothing is made of it at all: a headset is never part of the
+    /// desktop.
+    fn offer_for_lease(&mut self, node: DrmNode, connector: &connector::Info, crtc: crtc::Handle, name: &str) -> bool {
+        let Some(kms) = self.backend.devices.get(&node).and_then(|device| device.kms.as_ref()) else {
+            return false;
+        };
+        let drm_device = kms.drm_output_manager.device();
+        if !scanner::connector_non_desktop(drm_device, connector.handle()) {
+            return false;
+        }
+        let description = scanner::connector_edid(drm_device, connector.handle())
+            .and_then(|blob| scanner::parse_edid(&blob))
+            .map(|edid| format!("{} {}", edid.make(), edid.model()))
+            .unwrap_or_else(|| "Unknown".to_owned());
+        match self.backend.leasing.get_mut(&node) {
+            Some(leasing) => {
+                info!(?crtc, display = description, "connector {name} is no desktop monitor: offered for lease");
+                leasing.offer(connector.handle(), crtc, name.to_owned(), description);
+            }
+            None => warn!(display = description, "connector {name} is no desktop monitor and this GPU leases nothing: left alone"),
+        }
+        true
+    }
+
     /// Tears the output of an unplugged connector down.
     pub(crate) fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
         let output_name = output_name(&connector);
         info!(?crtc, "connector {output_name} disconnected");
+        // A display that was on offer for lease had no output.
+        if self
+            .backend
+            .leasing
+            .get_mut(&node)
+            .is_some_and(|leasing| leasing.withdraw(connector.handle()))
+        {
+            return;
+        }
         if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
             kms.disabled_outputs.remove(&connector.handle());
         }

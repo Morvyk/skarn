@@ -174,6 +174,7 @@ impl Harness {
             primary_gpu: node,
             primary_node: node,
             devices: Default::default(),
+            leasing: Default::default(),
             cursor: Cursor::fallback(),
             keyboards: Vec::new(),
             pointers: Vec::new(),

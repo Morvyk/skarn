@@ -29,6 +29,9 @@ pub mod damage;
 pub mod device;
 pub mod hdr;
 pub mod headless;
+pub mod lease;
+#[cfg(test)]
+mod lease_tests;
 pub mod overlay;
 pub mod pacing;
 pub mod padding;
@@ -135,6 +138,9 @@ pub struct Backend {
     pub primary_node: DrmNode,
     /// Opened GPUs by primary node.
     pub devices: HashMap<DrmNode, Device>,
+    /// The lease global of each GPU that has had one, with what it offers and what is leased
+    /// ([`lease`]). Kept when the GPU goes: the protocol's objects outlive it.
+    pub leasing: lease::Leasings,
     /// The compositor's pointer image.
     pub cursor: Cursor,
     /// Keyboard devices, for LED updates.
@@ -300,6 +306,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         primary_gpu,
         primary_node,
         devices: HashMap::new(),
+        leasing: HashMap::new(),
         cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
         pointers: Vec::new(),
@@ -553,6 +560,10 @@ fn init_udev(
                 for kms in state.backend.devices.values_mut().filter_map(|device| device.kms.as_mut()) {
                     kms.drm_output_manager.pause();
                 }
+                // Nothing can be leased of devices the session does not have.
+                for leasing in state.backend.leasing.values_mut() {
+                    leasing.suspend();
+                }
             }
             SessionEvent::ActivateSession => {
                 info!("session activated");
@@ -581,6 +592,9 @@ fn init_udev(
                     state.schedule_repaint_device(node);
                     state.reapply_output_color(node);
                     state.gamma_reapply(node);
+                    if let Some(leasing) = state.backend.leasing.get_mut(&node) {
+                        leasing.resume();
+                    }
                 }
                 // The lid may have moved while the session did not have the switch.
                 state.lid_sync(crate::lid::read_acpi(Path::new(crate::lid::ACPI_LIDS)));

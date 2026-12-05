@@ -456,6 +456,10 @@ impl DrmLeaseState {
                     lease_connector.name(name.clone());
                     lease_connector.description(description.clone());
                     lease_connector.connector_id(connector.into());
+                    // SKARN PATCH: the connector's own `done`, as where a device is bound and
+                    // where connectors come back (`send_info`): a client that waits for it never
+                    // took a headset plugged in while it ran.
+                    lease_connector.done();
                     instances.push(lease_connector);
                     instance.done();
                 }

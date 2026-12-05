@@ -412,6 +412,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         primary_gpu: render_node,
         primary_node: render_node,
         devices: HashMap::new(),
+        leasing: HashMap::new(),
         cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
         pointers: Vec::new(),
