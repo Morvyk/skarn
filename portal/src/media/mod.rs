@@ -300,6 +300,10 @@ impl MediaState {
             } => self.create_dialog_client(id, socket, &parent_window, modal, reply),
             MediaCommand::ReleaseDialogClient { id } => self.release_dialog_client(id),
             MediaCommand::NotifyResult { serial, result } => self.notify_result(serial, result),
+            MediaCommand::RemoteStart { session, req, reply } => self.remote_start(session, req, reply),
+            MediaCommand::RemoteStop { session } => self.remote_stop(&session),
+            MediaCommand::RemoteNotify { session, input } => self.remote_notify(&session, &input),
+            MediaCommand::RemoteConnectEis { session, reply } => self.remote_connect_eis(&session, reply),
             MediaCommand::Shutdown => {
                 tracing::debug!("the media thread shuts down");
                 self.running = false;
@@ -383,6 +387,12 @@ impl fmt::Display for MediaState {
             }
             if self.portal.has_notifier() {
                 writeln!(f, "skarn_notifier_v1: notifications")?;
+            }
+            if capabilities.remote_desktop {
+                writeln!(
+                    f,
+                    "skarn_remote_desktop_manager_v1: remote control of the keyboard, pointer and touchscreen"
+                )?;
             }
         } else {
             writeln!(

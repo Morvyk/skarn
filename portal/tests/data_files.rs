@@ -11,12 +11,15 @@ use xdg_desktop_portal_skarn::dbus::BUS_NAME;
 /// GlobalShortcuts is served whatever Skarn can do: without Skarn's shortcuts capability its
 /// BindShortcuts answers 2, as the frontend expects of a backend that cannot bind. So is
 /// FileChooser: without Skarn's dialog clients the chooser is unparented. And so is Screenshot:
-/// without Skarn's screenshot manager only a screenshot nobody is asked for is taken.
-const INTERFACES: [&str; 4] = [
+/// without Skarn's screenshot manager only a screenshot nobody is asked for is taken. And so is
+/// RemoteDesktop: without Skarn's remote desktop manager it offers no device, and the frontend
+/// refuses to select one.
+const INTERFACES: [&str; 5] = [
     "org.freedesktop.impl.portal.ScreenCast",
     "org.freedesktop.impl.portal.GlobalShortcuts",
     "org.freedesktop.impl.portal.FileChooser",
     "org.freedesktop.impl.portal.Screenshot",
+    "org.freedesktop.impl.portal.RemoteDesktop",
 ];
 
 /// The keys of `group` in a key file, without comments.

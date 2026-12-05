@@ -84,6 +84,7 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
             dialog_clients: true,
             cursor_sessions: false,
             screenshots: false,
+            remote_desktop: false,
         }
     );
 

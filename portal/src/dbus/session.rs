@@ -1,5 +1,5 @@
-//! Session objects: one per ScreenCast or GlobalShortcuts session, from CreateSession until it
-//! closes.
+//! Session objects: one per ScreenCast, GlobalShortcuts or RemoteDesktop session, from
+//! CreateSession until it closes.
 //!
 //! The frontend creates its proxy of `org.freedesktop.impl.portal.Session` at `session_handle`
 //! before it calls CreateSession, calls `Close` on it when the application closes the session or

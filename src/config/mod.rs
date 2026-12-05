@@ -1878,6 +1878,7 @@ impl Skarn {
         info!("keyboard layout: {}", settings.describe());
         self.keyboard_settings = settings;
         self.synthetic.forget_virtual_keymap();
+        self.remote_keymap_changed();
     }
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one

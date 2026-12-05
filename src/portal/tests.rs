@@ -659,6 +659,7 @@ impl Harness {
             | ModalOwner::Screenshot(_)
             | ModalOwner::Ipc { .. }
             | ModalOwner::Polkit(_)
+            | ModalOwner::Remote(_)
             | ModalOwner::Switcher => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
@@ -683,6 +684,7 @@ impl Harness {
             ModalOwner::Screenshot(id) => format!("s{id}"),
             ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
             ModalOwner::Polkit(req) => format!("k{req}"),
+            ModalOwner::Remote(_) => "r".to_owned(),
             ModalOwner::Switcher => "w".to_owned(),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()

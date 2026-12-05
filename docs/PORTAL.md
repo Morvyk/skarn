@@ -163,7 +163,7 @@ starts:
   ```ini
   [portal]
   DBusName=org.freedesktop.impl.portal.desktop.skarn
-  Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;
+  Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.RemoteDesktop;
   ```
 
 * `skarn-portals.conf` (under `xdg-desktop-portal/`) routes those interfaces to Skarn's portal and
@@ -176,11 +176,12 @@ starts:
   org.freedesktop.impl.portal.GlobalShortcuts=skarn
   org.freedesktop.impl.portal.FileChooser=skarn
   org.freedesktop.impl.portal.Screenshot=skarn
+  org.freedesktop.impl.portal.RemoteDesktop=skarn
   ```
 
 The frontend routes statically: an interface routed to a backend that does not serve it fails
 instead of falling back. So the files list exactly what the portal serves, and nothing is routed
-here before it is implemented (RemoteDesktop is not; neither is it in xdg-desktop-portal-gtk).
+here before it is implemented.
 
 `XDG_CURRENT_DESKTOP=skarn` is what makes the frontend read `skarn-portals.conf`. Skarn gives it to
 every child and exports it: an inherited value is kept when one of its `:`-separated entries is

@@ -490,11 +490,15 @@ impl Skarn {
             // Capture.
             Action::Screenshot(spec) => self.screenshot_arm(spec, origin),
             Action::StopSharing {} => {
-                let stopped = self.capture.active_sessions();
-                info!(sessions = stopped, "stop sharing requested by {origin}");
+                let captures = self.capture.active_sessions();
                 // The applications are told their sessions stopped; the capture pass then tells
                 // the sharing indicator, which goes.
                 self.capture.stop_all();
+                // Remote control ends with the sharing: who lets go of the screen lets go of the
+                // seat.
+                let remote = self.remote_stop_all();
+                info!(sessions = captures, remote, "stop sharing requested by {origin}");
+                let stopped = captures + remote;
                 ActionStart::Done(Ok(ActionReply {
                     stopped: Some(u32::try_from(stopped).unwrap_or(u32::MAX)),
                     ..ActionReply::default()

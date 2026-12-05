@@ -36,6 +36,7 @@ use crate::Exit;
 use crate::file_chooser::{self, FileChooser};
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle, NotifyRequest};
 use crate::notify::Notifier;
+use crate::remote_desktop::{self, RemoteDesktop};
 use crate::routing::{self, Routing};
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
@@ -334,6 +335,7 @@ async fn serve_interfaces(core: &Arc<PortalCore>) -> zbus::Result<()> {
     server.at(PORTAL_PATH, GlobalShortcuts::new(core)).await?;
     server.at(PORTAL_PATH, FileChooser::new(core)).await?;
     server.at(PORTAL_PATH, Screenshot::new(core)).await?;
+    server.at(PORTAL_PATH, RemoteDesktop::new(core)).await?;
     Ok(())
 }
 
@@ -435,6 +437,10 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
         }
         MediaEvent::DialogParentClosed { id } => {
             file_chooser::parent_closed(core, id).await;
+            None
+        }
+        MediaEvent::RemoteClosed { session } => {
+            remote_desktop::closed(core, &session).await;
             None
         }
     }

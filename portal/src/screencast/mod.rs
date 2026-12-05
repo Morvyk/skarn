@@ -10,6 +10,11 @@
 //! or went away, which stops its streams; or until its last stream ends (the monitor was
 //! unplugged, PipeWire went away), which closes it with `Closed`.
 //!
+//! An application that controls the seat shares its screen through its RemoteDesktop session:
+//! it calls SelectSources on that one, which is recorded there, and the session's own Start
+//! starts the streams (`remote_desktop/mod.rs`). Such a choice is never remembered, as the
+//! remote control is not.
+//!
 //! The frontend copies `version` once, when it first sees the portal's name, so the interface
 //! is served before the name is claimed; a frontend that reports version 0 started before, and
 //! is restarted (`session_env`). The source types and cursor modes are what Skarn offers:
@@ -30,7 +35,8 @@ use zbus::{fdo, interface};
 use crate::dbus::PortalCore;
 use crate::dbus::options::{self, Options, Reply, Response, Results};
 use crate::dismissals::Dismissals;
-use crate::media::api::{Capabilities, CastId, EndReason, SessionKey};
+use crate::media::api::{Capabilities, CastId, EndReason, PersistMode, SessionKey};
+use crate::remote_desktop::session::RemoteDesktopSession;
 use session::{ScreenCastSession, SelectOpts};
 
 /// The D-Bus name of the interface.
@@ -107,9 +113,27 @@ impl ScreenCast {
         let request = core.export_request(&handle, Some(session_handle.as_str())).await?;
         let opts = SelectOpts::parse(&options, core.capabilities());
         tracing::debug!(session = %session_handle, "SelectSources: {opts:?}");
-        let selected = core
-            .sessions()
-            .with::<ScreenCastSession, _>(&session_handle, |session| session.select(opts));
+        // The session is a ScreenCast one, or a RemoteDesktop one that shares its screen: the
+        // options go to whichever it is.
+        let sessions = core.sessions();
+        let mut opts = Some(opts);
+        let selected = sessions
+            .with::<ScreenCastSession, _>(&session_handle, |session| {
+                opts.take().map_or(Err("twice"), |opts| session.select(opts))
+            })
+            .or_else(|| {
+                sessions.with::<RemoteDesktopSession, _>(&session_handle, |session| {
+                    let Some(opts) = opts.take() else {
+                        return Err("twice");
+                    };
+                    // Remote control is asked for every time, and so is what it sees.
+                    session.select_sources(SelectOpts {
+                        persist_mode: PersistMode::None,
+                        restore_data: None,
+                        ..opts
+                    })
+                })
+            });
         let response = match selected {
             Some(Ok(())) => Response::Success,
             Some(Err(why)) => {
@@ -117,7 +141,7 @@ impl ScreenCast {
                 Response::Other
             }
             None => {
-                tracing::warn!(session = %session_handle, "SelectSources on no ScreenCast session");
+                tracing::warn!(session = %session_handle, "SelectSources on no ScreenCast or RemoteDesktop session");
                 Response::Other
             }
         };
@@ -230,9 +254,11 @@ pub async fn cast_ended(core: &PortalCore, session: &SessionKey, cast: CastId, r
         EndReason::StreamFailed => "its PipeWire stream failed",
         EndReason::PipeWireGone => "PipeWire went away",
     };
-    let last = core
-        .sessions()
-        .with::<ScreenCastSession, _>(session, |state| state.cast_ended(cast));
+    // A RemoteDesktop session that shares its screen ends with its last stream too.
+    let sessions = core.sessions();
+    let last = sessions
+        .with::<ScreenCastSession, _>(session, |state| state.cast_ended(cast))
+        .or_else(|| sessions.with::<RemoteDesktopSession, _>(session, |state| state.cast_ended(cast)));
     match last {
         Some(true) => {
             tracing::info!(%session, "the last stream ended ({why}): closing the session");

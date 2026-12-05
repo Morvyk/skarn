@@ -102,7 +102,7 @@ pub struct Started {
 /// the user just dismissed a picker of the application (`dismissals`). A parent window too long
 /// to be one is left out ([`options::parent_window`]). Returns the streams and how they are
 /// remembered, or the response the Start fails with.
-pub(super) async fn start(
+pub(crate) async fn start(
     media: &MediaHandle,
     capabilities: &Capabilities,
     dismissals: &Dismissals,

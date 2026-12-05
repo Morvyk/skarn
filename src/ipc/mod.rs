@@ -547,6 +547,7 @@ impl Skarn {
     pub fn ipc_refresh(&mut self) {
         self.output_preview_refresh();
         self.synthetic_refresh();
+        self.remote_refresh();
         if self.ipc.active.settle() {
             self.ipc.touch(Topic::Focus);
         }

@@ -1233,6 +1233,7 @@ fn versions_and_manager_opcodes_are_fixed() {
     use skarn_protocols::portal::v1::server::{
         skarn_color_picker_v1::SkarnColorPickerV1, skarn_notifier_v1::SkarnNotifierV1,
         skarn_portal_dialog_v1::SkarnPortalDialogV1, skarn_portal_manager_v1 as manager,
+        skarn_remote_desktop_manager_v1::SkarnRemoteDesktopManagerV1, skarn_remote_session_v1::SkarnRemoteSessionV1,
         skarn_screencast_picker_v1::SkarnScreencastPickerV1, skarn_screenshot_manager_v1::SkarnScreenshotManagerV1,
         skarn_shortcut_v1::SkarnShortcutV1, skarn_shortcuts_dialog_v1::SkarnShortcutsDialogV1,
     };
@@ -1247,6 +1248,8 @@ fn versions_and_manager_opcodes_are_fixed() {
         SkarnScreenshotManagerV1::interface(),
         SkarnColorPickerV1::interface(),
         SkarnNotifierV1::interface(),
+        SkarnRemoteDesktopManagerV1::interface(),
+        SkarnRemoteSessionV1::interface(),
     ] {
         assert_eq!(interface.version, 1, "{}", interface.name);
     }
@@ -1353,8 +1356,13 @@ mod wire {
         ),
     ];
 
-    /// The interfaces S1 appended to the protocol, in order.
-    pub const S1_APPENDED: &[&str] = &["skarn_notifier_v1"];
+    /// The interfaces appended to the protocol since, in order: S1's notifier, then remote
+    /// control (`tests/remote.rs` sends their messages).
+    pub const S1_APPENDED: &[&str] = &[
+        "skarn_notifier_v1",
+        "skarn_remote_desktop_manager_v1",
+        "skarn_remote_session_v1",
+    ];
 
     /// One line per interface, message, argument, enum and entry, in document order, with a
     /// message's opcode (its index among the interface's requests or events) and every

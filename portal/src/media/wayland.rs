@@ -15,6 +15,7 @@ use std::ops::RangeInclusive;
 
 use skarn_protocols::portal::v1::client::skarn_notifier_v1::SkarnNotifierV1;
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::SkarnPortalManagerV1;
+use skarn_protocols::portal::v1::client::skarn_remote_desktop_manager_v1::SkarnRemoteDesktopManagerV1;
 use skarn_protocols::portal::v1::client::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -252,6 +253,12 @@ pub(super) fn bind_global(
         && state.portal.bind_notifier(registry, qh, global, version)
     {
         wayland.singletons.insert(global, SkarnNotifierV1::interface().name);
+    } else if interface == SkarnRemoteDesktopManagerV1::interface().name
+        && state.portal.bind_remote(registry, qh, global, version)
+    {
+        wayland
+            .singletons
+            .insert(global, SkarnRemoteDesktopManagerV1::interface().name);
     }
 }
 

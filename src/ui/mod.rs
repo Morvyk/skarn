@@ -75,6 +75,7 @@
 //! made-up clock.
 
 pub mod color_picker;
+pub mod consent;
 pub mod grab;
 pub mod indicator;
 mod identify;
@@ -125,6 +126,7 @@ use smithay::{
 use tracing::{debug, warn};
 
 use self::{
+    consent::ConsentOutcome,
     grab::{UiKeyboardGrab, UiPointerGrab},
     kit::{
         centred,
@@ -169,6 +171,8 @@ pub enum ModalOwner {
     Shortcuts(ObjectId),
     /// A `skarn_color_picker_v1`.
     ColorPicker(ObjectId),
+    /// A `skarn_remote_session_v1` that waits for the user's answer ([`consent`]).
+    Remote(ObjectId),
     /// An interactive screenshot ([`crate::screenshot`]): Skarn's own, answered on the main loop.
     Screenshot(ScreenshotId),
     /// The IPC's `pick-color` or `pick-window` (`pick`) of connection `conn`, answered through
@@ -214,6 +218,9 @@ impl ModalOwner {
                 Cancel::Dismissed | Cancel::ParentClosed => ColorCancelReason::Dismissed,
                 Cancel::Unavailable => ColorCancelReason::Unavailable,
             })),
+            // The remote control dialog's window only chose its output too; nobody allowed
+            // anything, whatever the reason.
+            ModalOwner::Remote(_) => Outcome::Consent(ConsentOutcome::Deny(reason)),
             // Skarn's own: the screenshot maps the reason to its error itself.
             ModalOwner::Screenshot(_) => Outcome::Screenshot(ScreenshotOutcome::Cancel(reason)),
             // The IPC answers a pick nobody made with `null`, and one that could not be shown
@@ -316,6 +323,7 @@ pub enum Outcome {
     Picker(PickerOutcome),
     Shortcuts(ShortcutsOutcome),
     ColorPicker(ColorOutcome),
+    Consent(ConsentOutcome),
     Screenshot(ScreenshotOutcome),
     PickWindow(WindowOutcome),
     /// The polkit dialog's request is cancelled, for this reason (S2 CMP.15).
@@ -2184,6 +2192,14 @@ impl Skarn {
         }
     }
 
+    /// The visible dialog answers `outcome`, as its user has it answer: for the tests of what
+    /// follows an answer, which need not wait for a button's guard.
+    #[cfg(test)]
+    pub(crate) fn ui_answer_visible(&mut self, outcome: Outcome) {
+        self.ui.finish(Some(outcome));
+        self.ui_apply();
+    }
+
     /// Sends `outcome` to `owner`, whose dialog closed, through [`crate::portal::protocol`].
     fn ui_answer(&mut self, owner: ModalOwner, outcome: Outcome) {
         debug!(?owner, ?outcome, "dialog answer");
@@ -2197,6 +2213,7 @@ impl Skarn {
             (ModalOwner::ColorPicker(picker), Outcome::ColorPicker(outcome)) => {
                 crate::portal::protocol::answer_color_picker(&mut self.portal, &picker, outcome);
             }
+            (ModalOwner::Remote(session), Outcome::Consent(outcome)) => self.remote_consent_answered(&session, outcome),
             (ModalOwner::Screenshot(id), Outcome::Screenshot(outcome)) => self.screenshot_ui_answered(id, outcome),
             (ModalOwner::Ipc { conn, job, pick }, outcome) => self.ipc_pick_answered(conn, job, pick, outcome),
             (ModalOwner::Polkit(req), Outcome::Polkit(_)) => self.panel_polkit_answered(req),

@@ -125,6 +125,33 @@ pub fn screenshot_size(width: i32, height: i32) -> String {
     format!("{width} × {height}")
 }
 
+// ---- remote control dialog ----------------------------------------------------------------
+
+/// The remote control dialog's heading.
+pub const CONSENT_HEADING: &str = "Allow remote control?";
+
+/// The line under the heading; `app` is the application's name, when known.
+pub fn consent_body(app: Option<&str>) -> String {
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => format!("{app} wants to control this computer."),
+        None => "An application wants to control this computer.".to_owned(),
+    }
+}
+
+/// What an application that controls the keyboard may do.
+pub const CONSENT_KEYBOARD: &str = "Type on the keyboard, in any window";
+/// What an application that controls the pointer may do.
+pub const CONSENT_POINTER: &str = "Move the pointer, click and scroll";
+/// What an application that controls the touchscreen may do.
+pub const CONSENT_TOUCHSCREEN: &str = "Touch the screen";
+/// Under the list, a line each: how long it lasts, and when nothing gets through.
+pub const CONSENT_NOTE: [&str; 2] = [
+    "Lasts until the application stops or you stop sharing.",
+    "Nothing gets through while the screen is locked.",
+];
+/// The button that lets the application control the seat.
+pub const CONSENT_ALLOW: &str = "Allow";
+
 // ---- global shortcuts dialog --------------------------------------------------------------
 
 /// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts;
@@ -201,8 +228,12 @@ pub fn shortcuts_confirm(configure: bool) -> &'static str {
 
 // ---- sharing indicator --------------------------------------------------------------------
 
-/// The sharing indicator's label.
+/// The sharing indicator's label while the screen is captured…
 pub const SHARING: &str = "Sharing your screen";
+/// …while an application controls the keyboard, the pointer or the touchscreen…
+pub const REMOTE_CONTROL: &str = "Remote control is on";
+/// …and while both go on.
+pub const SHARING_AND_CONTROL: &str = "Sharing your screen, remote control is on";
 
 #[cfg(test)]
 mod tests {

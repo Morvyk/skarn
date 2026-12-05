@@ -68,7 +68,7 @@ pub mod typist;
 pub mod virtual_keyboard;
 pub mod virtual_pointer;
 #[cfg(test)]
-mod virtual_tests;
+pub(crate) mod virtual_tests;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -82,7 +82,7 @@ use skarn_ipc::{
     Action, ActionReply, ClassSet, ErrorCode,
 };
 use smithay::{
-    backend::input::{Axis, AxisSource, ButtonState, KeyState},
+    backend::input::{Axis, AxisSource, ButtonState, KeyState, TouchSlot},
     input::{
         keyboard::{KeyboardSource, Keycode, SerializedMods},
         pointer::AxisFrame,
@@ -118,6 +118,8 @@ pub const IPC_BURST: f64 = 200.0;
 /// A virtual keyboard or pointer that sends more events than this within one second is a flood,
 /// and its client is disconnected (02 §13.3).
 pub const FLOOD_LIMIT: f64 = 20_000.0;
+/// The fingers one source may have down at a time.
+pub const MAX_TOUCHES: u32 = 16;
 
 /// What produces a source's input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +132,14 @@ pub enum SourceKind {
     VirtualPointer(ObjectId),
     /// Skarn's own typist client (`type`, `send-keys`).
     Typist,
+    /// A remote desktop session the user allowed (`skarn_remote_session_v1`,
+    /// [`crate::portal::remote`]): what the portal's RemoteDesktop sends, and its libei
+    /// connections.
+    Remote(ObjectId),
+    /// One libei connection of such a session (`skarn_remote_session_v1.connect_eis`), by the
+    /// session and the connection's number: what one connection holds is released when it goes,
+    /// whatever the session's others hold.
+    RemoteEis(ObjectId, u32),
 }
 
 /// Why the gate is closed.
@@ -258,6 +268,8 @@ struct Source {
     keys: Vec<Keycode>,
     /// Pointer buttons likewise.
     buttons: Vec<u32>,
+    /// The fingers it has down, by its own numbers for them.
+    touches: Vec<u32>,
     /// A virtual keyboard's keys that are down (its own key codes).
     vk_keys: Vec<u32>,
     /// A virtual keyboard's modifier mask is not empty (depressed or latched modifiers).
@@ -375,6 +387,28 @@ impl SyntheticInput {
             .get(&id)
             .map(|source| (source.keys.clone(), source.buttons.clone()))
     }
+
+    /// Whether `id` holds the key `keycode`.
+    pub(crate) fn holds_key(&self, id: SyntheticId, keycode: Keycode) -> bool {
+        self.sources.get(&id).is_some_and(|source| source.keys.contains(&keycode))
+    }
+
+    /// How many sources there are.
+    #[cfg(test)]
+    pub(crate) fn sources(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Whether finger `slot` of `id` is down.
+    pub(crate) fn holds_touch(&self, id: SyntheticId, slot: u32) -> bool {
+        self.sources.get(&id).is_some_and(|source| source.touches.contains(&slot))
+    }
+}
+
+/// The seat's slot of finger `slot` of source `id`: apart from every touchscreen's fingers
+/// (libinput numbers them from 0) and from every other source's.
+fn seat_slot(id: SyntheticId, slot: u32) -> TouchSlot {
+    Some(0x4000_0000 | ((id & 0x00ff_ffff) << 4) | (slot % MAX_TOUCHES)).into()
 }
 
 /// The key events of a stroke: its modifiers, then its key.
@@ -397,6 +431,7 @@ impl Skarn {
                 kind,
                 keys: Vec::new(),
                 buttons: Vec::new(),
+                touches: Vec::new(),
                 vk_keys: Vec::new(),
                 vk_mods: false,
                 dropping: false,
@@ -555,6 +590,82 @@ impl Skarn {
         Ok(())
     }
 
+    /// Finger `slot` of source `id` goes down at `at` (global logical coordinates), or moves
+    /// there when it is down already. The seat must have a touchscreen
+    /// ([`Skarn::touch_set_virtual`]); a `slot` past [`MAX_TOUCHES`] is ignored.
+    pub fn synthetic_touch(&mut self, id: SyntheticId, slot: u32, at: Point<f64, Logical>) -> Result<(), SynthError> {
+        self.synthetic_admit(id)?;
+        if slot >= MAX_TOUCHES {
+            trace!(id, slot, "synthetic finger past the last slot: ignored");
+            return Ok(());
+        }
+        let time = self.synthetic_time_msec();
+        let touches = &mut self
+            .synthetic
+            .sources
+            .get_mut(&id)
+            .ok_or(SynthError::NoSuchSource)?
+            .touches;
+        if touches.contains(&slot) {
+            self.touch_motion(seat_slot(id, slot), at, time, InputSource::Synthetic(id));
+        } else {
+            touches.push(slot);
+            self.touch_down(seat_slot(id, slot), at, time, InputSource::Synthetic(id));
+        }
+        Ok(())
+    }
+
+    /// Finger `slot` of source `id` lifts: always delivered for a finger the source has down,
+    /// ignored for any other.
+    pub fn synthetic_touch_up(&mut self, id: SyntheticId, slot: u32) -> Result<(), SynthError> {
+        self.synthetic_touch_end(id, slot, false)
+    }
+
+    /// Finger `slot` of source `id` was no touch after all (the sender took it back): the
+    /// application is told so, under the rules of [`Skarn::synthetic_touch_up`].
+    pub fn synthetic_touch_cancel(&mut self, id: SyntheticId, slot: u32) -> Result<(), SynthError> {
+        self.synthetic_touch_end(id, slot, true)
+    }
+
+    fn synthetic_touch_end(&mut self, id: SyntheticId, slot: u32, cancelled: bool) -> Result<(), SynthError> {
+        let touches = &mut self
+            .synthetic
+            .sources
+            .get_mut(&id)
+            .ok_or(SynthError::NoSuchSource)?
+            .touches;
+        let Some(index) = touches.iter().position(|held| *held == slot) else {
+            return Ok(());
+        };
+        touches.remove(index);
+        let time = self.synthetic_time_msec();
+        if cancelled {
+            self.touch_cancel(seat_slot(id, slot), time, InputSource::Synthetic(id));
+        } else {
+            self.touch_up(seat_slot(id, slot), time, InputSource::Synthetic(id));
+        }
+        Ok(())
+    }
+
+    /// A scroll of source `id` by `dx` and `dy`: with `discrete` the notches of a wheel (1.0 is
+    /// one notch down or right), otherwise the logical pixels a finger moved on a touchpad.
+    pub(crate) fn synthetic_scroll(&mut self, id: SyntheticId, dx: f64, dy: f64, discrete: bool) -> Result<(), SynthError> {
+        let source = if discrete { ScrollSource::Wheel } else { ScrollSource::Finger };
+        let frame = scroll_frame(self.synthetic_time_msec(), dx, dy, discrete, source);
+        self.synthetic_axis(id, frame)
+    }
+
+    /// The fingers of source `id` left the touchpad: its scroll ends on both axes, and what was
+    /// scrolled may go on by itself (kinetic scrolling).
+    pub(crate) fn synthetic_scroll_stop(&mut self, id: SyntheticId) -> Result<(), SynthError> {
+        let time = smithay::backend::input::InputTime::from_millis(self.synthetic_time_msec());
+        let frame = AxisFrame::new(time)
+            .source(AxisSource::Finger)
+            .stop(Axis::Horizontal)
+            .stop(Axis::Vertical);
+        self.synthetic_axis(id, frame)
+    }
+
     /// Releases every key (last pressed first) and button source `id` holds.
     pub fn synthetic_release_all(&mut self, id: SyntheticId) {
         // Forced cleanup is cancellation, never a user-requested release action.
@@ -564,16 +675,23 @@ impl Skarn {
         };
         let keys = std::mem::take(&mut source.keys);
         let buttons = std::mem::take(&mut source.buttons);
-        if keys.is_empty() && buttons.is_empty() {
+        let touches = std::mem::take(&mut source.touches);
+        if keys.is_empty() && buttons.is_empty() && touches.is_empty() {
             return;
         }
         debug!(
             id,
             keys = keys.len(),
             buttons = buttons.len(),
+            touches = touches.len(),
             "releasing synthetic input"
         );
         let time = self.synthetic_time_msec();
+        // A finger nobody lifted is no tap: the application hears it was none.
+        for slot in touches {
+            self.touch_cancel(seat_slot(id, slot), time, InputSource::Synthetic(id));
+        }
+        self.touch_frame();
         for keycode in keys.into_iter().rev() {
             self.keyboard_key(
                 keycode,
@@ -660,21 +778,28 @@ impl Skarn {
     /// [`FLOOD_LIMIT`] within one second) disconnects `client` and answers `true`: the request
     /// is not to be handled.
     pub(crate) fn synthetic_flood(&mut self, id: SyntheticId, client: ClientId) -> bool {
-        let Some(source) = self.synthetic.sources.get_mut(&id) else {
-            return false;
-        };
-        if !source.flood.note(Instant::now()) {
+        if !self.synthetic_flooded(id) {
             return false;
         }
         warn!(
             ?client,
-            kind = ?source.kind,
+            id,
             "a virtual input device sent more than {FLOOD_LIMIT} events within a second: disconnecting its client"
         );
         self.display_handle
             .backend_handle()
             .kill_client(client, DisconnectReason::ConnectionClosed);
         true
+    }
+
+    /// Counts one event of source `id` against its flood guard, and says whether it is one too
+    /// many (more than [`FLOOD_LIMIT`] within one second). What then happens to the sender is the
+    /// caller's: a remote desktop session is ended, not the portal that carries it.
+    pub(crate) fn synthetic_flooded(&mut self, id: SyntheticId) -> bool {
+        self.synthetic
+            .sources
+            .get_mut(&id)
+            .is_some_and(|source| source.flood.note(Instant::now()))
     }
 
     /// Input of virtual device `id` was dropped (`reason`): logged once per burst.

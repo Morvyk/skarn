@@ -104,6 +104,7 @@ use std::{
 };
 
 use skarn_protocols::portal::v1::server::{
+    skarn_remote_desktop_manager_v1::Device as RemoteDevice,
     skarn_screencast_picker_v1::{PersistMode, SourceType},
     skarn_shortcut_v1::SkarnShortcutV1,
     skarn_shortcuts_dialog_v1::Mode as DialogMode,
@@ -129,6 +130,7 @@ use smithay::{
 use super::{
     card_origin,
     color_picker::{self, ColorPicker},
+    consent::{ConsentDialog, ConsentSpec},
     indicator::{self, Indicator},
     kit::{
         grow,
@@ -702,15 +704,19 @@ enum Sample {
     /// row's trigger is Skarn's now, so Allow is disabled, and the last row waits for a shortcut
     /// after a key that could type.
     Shortcuts,
+    /// The remote control dialog as a remote desktop server asks for the keyboard, the pointer
+    /// and the touchscreen: up for longer than its guard, so Allow works.
+    Consent,
 }
 
 impl Sample {
-    const ALL: [Sample; 5] = [
+    const ALL: [Sample; 6] = [
         Sample::PickerOneMonitor,
         Sample::PickerTwoMonitors,
         Sample::PickerThreeMonitors,
         Sample::Screenshot,
         Sample::Shortcuts,
+        Sample::Consent,
     ];
 
     fn name(self) -> &'static str {
@@ -720,6 +726,7 @@ impl Sample {
             Sample::PickerThreeMonitors => "picker-3-monitors",
             Sample::Screenshot => "screenshot-picker",
             Sample::Shortcuts => "shortcuts",
+            Sample::Consent => "remote-control",
         }
     }
 
@@ -801,7 +808,7 @@ impl Sample {
                 };
                 (spec, gimp, outputs, windows)
             }
-            Sample::Shortcuts => return None,
+            Sample::Shortcuts | Sample::Consent => return None,
         };
         let mut picker = ScreencastPicker::new(spec, app);
         picker.update(outputs, windows);
@@ -840,12 +847,38 @@ impl Sample {
         Some(dialog)
     }
 
+    /// The real remote control dialog of the sample, shown at 0 and up for longer than its
+    /// guard; `None` for the other dialogs.
+    fn consent(self) -> Option<ConsentDialog> {
+        if self != Sample::Consent {
+            return None;
+        }
+        let spec = ConsentSpec {
+            app_id: "org.example.RemoteDesktop".into(),
+            app_name: String::new(),
+            parent_window: String::new(),
+            devices: RemoteDevice::all(),
+        };
+        // Without its icon, as Skarn shows an application whose icon is not installed.
+        let server = AppInfo {
+            name: Some("Remote Desktop Server".into()),
+            icon: IconSource::default(),
+        };
+        let mut dialog = ConsentDialog::new(&spec, server);
+        dialog.shown(&mut WidgetState::default(), Duration::ZERO);
+        dialog.tick(picker::GUARD);
+        Some(dialog)
+    }
+
     /// The real dialog of the sample, as it appears.
     fn dialog(self) -> Box<dyn Dialog> {
-        match self.picker() {
-            Some(picker) => Box::new(picker),
-            None => Box::new(self.shortcuts().expect("the shortcuts sample")),
+        if let Some(picker) = self.picker() {
+            return Box::new(picker);
         }
+        if let Some(consent) = self.consent() {
+            return Box::new(consent);
+        }
+        Box::new(self.shortcuts().expect("the shortcuts sample"))
     }
 
     /// The dialog laid out for an output of logical size `host`, as it is rendered: the
@@ -854,6 +887,9 @@ impl Sample {
     fn layout(self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
         if let Some(picker) = self.picker() {
             return picker.layout(theme, state, host);
+        }
+        if let Some(consent) = self.consent() {
+            return consent.layout(theme, state, host);
         }
         let mut dialog = self.shortcuts().expect("the shortcuts sample");
         dialog.activate(chip_id(WAITING), Activation::Enter, picker::GUARD);
@@ -885,7 +921,7 @@ impl Sample {
                 .collect::<Vec<_>>()
         };
         match self {
-            Sample::PickerOneMonitor | Sample::Shortcuts => Vec::new(),
+            Sample::PickerOneMonitor | Sample::Shortcuts | Sample::Consent => Vec::new(),
             Sample::PickerTwoMonitors => {
                 let mut pictures = monitors(&MONITORS[..2], (448, 126).into());
                 for (index, window) in WINDOWS.iter().enumerate() {
@@ -921,7 +957,7 @@ impl Sample {
             if let Some(area) = frame.scrolls.first() {
                 nav::scroll(&frame, &mut state, middle(area.viewport), PICKER_SCROLL);
             }
-        } else {
+        } else if self == Sample::Shortcuts {
             // Tab to the row that waits (Enter made it wait, which is the dialog's business).
             for _ in 0..WAITING {
                 let frame = self.layout(theme, &state, host);
@@ -939,7 +975,7 @@ impl Sample {
             Sample::PickerOneMonitor => tile_id(&SourceKey::Output(LAPTOP.name.into())),
             Sample::PickerTwoMonitors | Sample::PickerThreeMonitors => tile_id(&SourceKey::AllOutputs),
             Sample::Screenshot => tile_id(&SourceKey::Output(MONITORS[1].name.into())),
-            Sample::Shortcuts => widget_id("button/cancel"),
+            Sample::Shortcuts | Sample::Consent => widget_id("button/cancel"),
         }
     }
 
@@ -951,6 +987,7 @@ impl Sample {
             Sample::PickerThreeMonitors => tile_id(&SourceKey::Output(MONITORS[0].name.into())),
             Sample::Screenshot => widget_id("button/share"),
             Sample::Shortcuts => chip_id(0),
+            Sample::Consent => widget_id("button/allow"),
         }
     }
 }

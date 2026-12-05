@@ -27,7 +27,9 @@
     portal's own dialog clients included, never sees the global; binding it
     anyway is the usual wl_registry error. A third global, skarn_notifier_v1,
     is advertised to the same client by a Skarn that sends desktop
-    notifications through the portal.
+    notifications through the portal, and a fourth,
+    skarn_remote_desktop_manager_v1, by a Skarn that lets applications control
+    the seat.
 
     The protocol carries what the standard protocols cannot express:
 
@@ -822,5 +824,232 @@
       <arg name="serial" type="uint"/>
       <arg name="reason" type="string"/>
     </request>
+  </interface>
+  <interface name="skarn_remote_desktop_manager_v1" version="1">
+    <description summary="remote control of the pointer, keyboard and touchscreen">
+      A fourth global of this protocol, advertised to exactly the same client
+      as skarn_portal_manager_v1, by a Skarn that lets applications control
+      the seat through the portal (org.freedesktop.portal.RemoteDesktop): its
+      presence is the capability.
+
+      The portal creates one skarn_remote_session_v1 for each RemoteDesktop
+      session an application starts. Skarn asks the user itself, in a dialog
+      no client can cover or answer, before any input of the session reaches
+      the seat.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_string" value="0" summary="a string argument is too long or not UTF-8"/>
+    </enum>
+
+    <enum name="device" bitfield="true">
+      <description summary="kinds of input a session may send">
+        The values are those of org.freedesktop.portal.RemoteDesktop's
+        device types.
+      </description>
+      <entry name="keyboard" value="1"/>
+      <entry name="pointer" value="2"/>
+      <entry name="touchscreen" value="4"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the remote desktop manager">
+        Sessions created through it are not affected.
+      </description>
+    </request>
+
+    <request name="create_session">
+      <description summary="ask the user to let an application control the seat">
+        Skarn shows its consent dialog, naming the application (app_name, or
+        the name it finds for app_id) and the devices asked for, on the output
+        of parent_window, and answers once with skarn_remote_session_v1.granted
+        or denied. Unknown bits of devices are ignored; with none left the
+        answer is denied (unavailable).
+      </description>
+      <arg name="id" type="new_id" interface="skarn_remote_session_v1"/>
+      <arg name="app_id" type="string"/>
+      <arg name="app_name" type="string"/>
+      <arg name="parent_window" type="string"/>
+      <arg name="devices" type="uint" enum="device"/>
+    </request>
+  </interface>
+
+  <interface name="skarn_remote_session_v1" version="1">
+    <description summary="one application's control of the seat">
+      Created by skarn_remote_desktop_manager_v1.create_session. Skarn answers
+      once with granted or denied. After granted the input requests below
+      reach the seat as if a device had sent them, for the devices granted: a
+      request for a device that was not granted is ignored. Before granted,
+      after denied and after closed every input request is ignored, which is
+      never an error: the answer and the requests travel apart.
+
+      Input is dropped while the session is locked or one of Skarn's own
+      dialogs is up, and whatever the session still holds then (keys, buttons,
+      touches) is released. It never reaches Skarn's own dialogs or the lock
+      screen, and never triggers Skarn's key bindings.
+
+      Destroying the object ends the session: what it holds is released, and
+      every connection handed out through connect_eis is closed. Destroying
+      it before the answer closes the dialog without one.
+
+      Positions (pointer_motion_absolute, touch_down, touch_motion) are
+      logical pixels inside a target: an output named by its wl_output name, a
+      window named by its ext_foreign_toplevel_handle_v1 identifier, or all
+      outputs as laid out (the all-outputs source), whose origin is the top
+      left corner of the box around them. A position in a target that is gone
+      is ignored.
+
+      Keys and buttons are Linux input event codes (KEY_A is 30, BTN_LEFT is
+      0x110). keyboard_keysym presses the key that types the keysym in the
+      seat's current layout, with the modifiers its level needs; a keysym no
+      key types is ignored.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_string" value="0" summary="a string argument is too long or not UTF-8"/>
+      <entry name="invalid_value" value="1" summary="a state, axis or target kind that does not exist"/>
+    </enum>
+
+    <enum name="deny_reason">
+      <entry name="dismissed" value="0" summary="the user refused"/>
+      <entry name="unavailable" value="1" summary="no output, no devices asked for, or too many Skarn dialogs queued"/>
+    </enum>
+
+    <enum name="state">
+      <entry name="released" value="0"/>
+      <entry name="pressed" value="1"/>
+    </enum>
+
+    <enum name="axis">
+      <entry name="vertical" value="0"/>
+      <entry name="horizontal" value="1"/>
+    </enum>
+
+    <enum name="target">
+      <entry name="output" value="0" summary="name is a wl_output name"/>
+      <entry name="toplevel" value="1" summary="name is a toplevel identifier"/>
+      <entry name="all_outputs" value="2" summary="every output as laid out; name is ignored"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="end the session"/>
+    </request>
+
+    <event name="granted">
+      <description summary="the user allowed the application to control the seat">
+        devices are those the session may send input for: the ones asked for
+        that this Skarn has.
+      </description>
+      <arg name="devices" type="uint" enum="skarn_remote_desktop_manager_v1.device"/>
+    </event>
+
+    <event name="denied">
+      <description summary="the application may not control the seat"/>
+      <arg name="reason" type="uint" enum="deny_reason"/>
+    </event>
+
+    <event name="closed">
+      <description summary="Skarn ended the session">
+        Sent after granted when the user took the control back (the
+        stop-sharing binding). What the session held is released; the object
+        is inert, and the portal closes the application's session.
+      </description>
+    </event>
+
+    <request name="pointer_motion">
+      <description summary="move the pointer by a distance, in logical pixels"/>
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+    </request>
+
+    <request name="pointer_motion_absolute">
+      <description summary="put the pointer at a position in a target"/>
+      <arg name="target" type="uint" enum="target"/>
+      <arg name="name" type="string"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="pointer_button">
+      <description summary="press or release a pointer button"/>
+      <arg name="button" type="uint"/>
+      <arg name="state" type="uint" enum="state"/>
+    </request>
+
+    <request name="pointer_axis">
+      <description summary="scroll smoothly">
+        dx and dy are logical pixels, as a touchpad scrolls. finish is 1 for
+        the last scroll of a gesture, after which kinetic scrolling may run.
+      </description>
+      <arg name="dx" type="fixed"/>
+      <arg name="dy" type="fixed"/>
+      <arg name="finish" type="uint"/>
+    </request>
+
+    <request name="pointer_axis_discrete">
+      <description summary="turn a wheel by whole notches">
+        steps is the number of notches, positive down or to the right.
+      </description>
+      <arg name="axis" type="uint" enum="axis"/>
+      <arg name="steps" type="int"/>
+    </request>
+
+    <request name="keyboard_keycode">
+      <description summary="press or release a key by its code"/>
+      <arg name="keycode" type="uint"/>
+      <arg name="state" type="uint" enum="state"/>
+    </request>
+
+    <request name="keyboard_keysym">
+      <description summary="press or release the key that types a keysym"/>
+      <arg name="keysym" type="uint"/>
+      <arg name="state" type="uint" enum="state"/>
+    </request>
+
+    <request name="touch_down">
+      <description summary="put a finger down at a position in a target">
+        slot names the finger until touch_up; a session has at most 16.
+      </description>
+      <arg name="target" type="uint" enum="target"/>
+      <arg name="name" type="string"/>
+      <arg name="slot" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_motion">
+      <description summary="move a finger that is down"/>
+      <arg name="target" type="uint" enum="target"/>
+      <arg name="name" type="string"/>
+      <arg name="slot" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_up">
+      <description summary="lift a finger"/>
+      <arg name="slot" type="uint"/>
+    </request>
+
+    <request name="connect_eis">
+      <description summary="ask for a libei connection to the session">
+        Skarn answers each connect_eis with one eis event, in order. The file
+        descriptor is a socket on which Skarn is an EIS server for a sender
+        context (libei): the application the portal hands it to creates the
+        devices the session was granted and sends its input through them,
+        under the same rules as the requests above. Before granted, after
+        denied or closed, and by a Skarn that cannot serve it, the answer is
+        eis_unavailable instead.
+      </description>
+    </request>
+
+    <event name="eis">
+      <description summary="a libei connection to the session"/>
+      <arg name="fd" type="fd"/>
+    </event>
+
+    <event name="eis_unavailable">
+      <description summary="no libei connection could be made"/>
+    </event>
   </interface>
 </protocol>

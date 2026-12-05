@@ -45,6 +45,10 @@ name = "roundtrip"
 required-features = ["server", "client"]
 
 [[test]]
+name = "remote"
+required-features = ["server", "client"]
+
+[[test]]
 name = "hyprland_export"
 required-features = ["server", "client"]
 

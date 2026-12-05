@@ -9,6 +9,10 @@
 //! does not. `[capture] indicator = false` hides it, also while it shows; the `stop-sharing`
 //! binding ends every session ([`CaptureState::stop_all`]), which hides it too.
 //!
+//! An application the user let control the seat ([`crate::portal::remote`]) is announced the
+//! same way, by the same pill: it counts as a session, and the label says what is going on
+//! ([`Announced`]): the screen is shared, the seat is controlled, or both.
+//!
 //! Like the dialogs it is an overlay ([`overlay_elements`]): in front of every client, never in
 //! a capture or a thumbnail, so it does not show up in the stream it announces. It takes no
 //! input, and clicks go to whatever is under it: a pill that stopped every stream when a click
@@ -27,7 +31,7 @@
 //!
 //! The pill has the dialogs' card colour and edge ([`Theme`], from `[decorations]`), a dot in
 //! the danger colour (`close_hover`, red by default) where a recording light would be, and the
-//! label ([`strings::SHARING`]) in the text colour. It is built with the widget kit and drawn by
+//! label ([`Announced::label`]) in the text colour. It is built with the widget kit and drawn by
 //! its painter, one per output: the label is measured and rasterised at each output's scale, so
 //! the pill fits it exactly and is sharp at fractional scales, and like everything the dialogs
 //! draw it is sRGB SDR content that HDR outputs convert. An output too narrow for the label gets
@@ -75,6 +79,40 @@ const PADDING: i32 = 6;
 /// The pill's widget. Its parts: the edge, the body, the dot and the label.
 const PILL: WidgetId = widget_id("indicator");
 
+/// What the indicator says is going on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Announced {
+    /// The screen is captured.
+    #[default]
+    Sharing,
+    /// An application controls the seat.
+    Control,
+    /// Both.
+    SharingAndControl,
+}
+
+impl Announced {
+    /// What `captures` image capture sessions and `remote` remote control sessions come to;
+    /// `None` when there is nothing to announce.
+    pub fn of(captures: usize, remote: usize) -> Option<Announced> {
+        match (captures > 0, remote > 0) {
+            (true, false) => Some(Announced::Sharing),
+            (false, true) => Some(Announced::Control),
+            (true, true) => Some(Announced::SharingAndControl),
+            (false, false) => None,
+        }
+    }
+
+    /// The pill's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Announced::Sharing => strings::SHARING,
+            Announced::Control => strings::REMOTE_CONTROL,
+            Announced::SharingAndControl => strings::SHARING_AND_CONTROL,
+        }
+    }
+}
+
 /// What the compositor does after [`Indicator::update`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Update {
@@ -109,6 +147,8 @@ struct OutputPill {
 pub struct Indicator {
     /// Since when image capture sessions have existed without a break; `None` while none does.
     since: Option<Duration>,
+    /// What the label says.
+    announced: Announced,
     /// Whether it shows.
     visible: bool,
     /// A timer is armed to update it once it is due.
@@ -147,6 +187,24 @@ impl Indicator {
         Update { repaint, arm }
     }
 
+    /// What the sessions there are come to: the label follows. Returns whether the pill shows
+    /// and must be drawn again for it.
+    pub fn announce(&mut self, announced: Announced) -> bool {
+        if self.announced == announced {
+            return false;
+        }
+        self.announced = announced;
+        // Laid out for the old label.
+        self.outputs.clear();
+        self.visible
+    }
+
+    /// What the label says.
+    #[cfg(test)]
+    pub fn announced(&self) -> Announced {
+        self.announced
+    }
+
     /// The timer armed for the indicator fired, or could not be armed.
     pub fn timer_ended(&mut self) {
         self.timer = false;
@@ -178,11 +236,12 @@ impl Indicator {
             host,
             scale: scale.x,
         };
+        let text = self.announced.label();
         let pill = self.outputs.entry(output.name()).or_default();
         if pill.key != Some(key) {
             // A config reload restyles it, a new mode or scale moves it.
             let theme = Theme::new(deco.config(), key.generation);
-            (pill.frame, pill.origin) = layout(&theme, label_width(deco, &theme, scale.x), host);
+            (pill.frame, pill.origin) = layout(&theme, text, label_width(deco, &theme, text, scale.x), host);
             pill.key = Some(key);
         }
         pill.painter.elements(
@@ -204,11 +263,11 @@ impl Indicator {
     }
 }
 
-/// The pill for a label `label` logical pixels wide (`None`: no text can be drawn, the dot
-/// alone), in the top-right corner of an output of logical size `host`: its frame and where it
-/// goes, output-local. A label wider than the output leaves room for is cut short (the painter
-/// ellipsises it).
-fn layout(theme: &Theme, label: Option<i32>, host: Size<i32, Logical>) -> (Frame, Point<i32, Logical>) {
+/// The pill for the label `text`, `label` logical pixels wide (`None`: no text can be drawn, the
+/// dot alone), in the top-right corner of an output of logical size `host`: its frame and where
+/// it goes, output-local. A label wider than the output leaves room for is cut short (the
+/// painter ellipsises it).
+fn layout(theme: &Theme, text: &str, label: Option<i32>, host: Size<i32, Logical>) -> (Frame, Point<i32, Logical>) {
     let h = theme.line(TextStyle::Heading) + 2 * PADDING;
     // The dot sits in the pill's rounded left end, as far from its top, bottom and left edges:
     // a third of the height, or a pixel more for a whole number of pixels on either side.
@@ -240,7 +299,7 @@ fn layout(theme: &Theme, label: Option<i32>, host: Size<i32, Logical>) -> (Frame
         frame.text(
             (PILL, 3),
             rect(label_x, 0, w - label_x - end, h),
-            strings::SHARING,
+            text,
             theme.font(TextStyle::Heading),
             theme.text,
             Align::Start,
@@ -249,10 +308,10 @@ fn layout(theme: &Theme, label: Option<i32>, host: Size<i32, Logical>) -> (Frame
     (frame, (host.w - MARGIN - w, MARGIN).into())
 }
 
-/// The label's width in logical pixels on an output at scale `sf`: the text as the painter
-/// rasterises it there, and a pixel to spare for the rounding of its rectangle's corners.
-/// `None` when no text can be drawn (no fonts).
-fn label_width(deco: &mut Decorations, theme: &Theme, sf: f64) -> Option<i32> {
+/// The width of the label `text` in logical pixels on an output at scale `sf`: the text as the
+/// painter rasterises it there, and a pixel to spare for the rounding of its rectangle's
+/// corners. `None` when no text can be drawn (no fonts).
+fn label_width(deco: &mut Decorations, theme: &Theme, text: &str, sf: f64) -> Option<i32> {
     // As the painter has the scale.
     let sf = sf.max(0.1);
     let font = theme.font(TextStyle::Heading);
@@ -263,13 +322,14 @@ fn label_width(deco: &mut Decorations, theme: &Theme, sf: f64) -> Option<i32> {
     };
     let image = deco
         .text_renderer()?
-        .render(strings::SHARING, &spec, u32::MAX, theme.text)?;
+        .render(text, &spec, u32::MAX, theme.text)?;
     Some(((f64::from(image.width) + 1.0) / sf).ceil() as i32)
 }
 
 impl Skarn {
-    /// The image capture sessions changed, or `[capture] indicator` may have (a config reload):
-    /// the sharing indicator follows, with a timer while it waits for [`DELAY`].
+    /// The image capture sessions or the remote control sessions changed, or
+    /// `[capture] indicator` may have (a config reload): the sharing indicator follows, with a
+    /// timer while it waits for [`DELAY`].
     pub(crate) fn ui_sharing_changed(&mut self) {
         let Some(after) = self.ui_sharing_update() else {
             return;
@@ -292,10 +352,16 @@ impl Skarn {
     /// is drawn again when it appeared or went. Returns when to update it again, if a timer is to
     /// be armed for it.
     fn ui_sharing_update(&mut self) -> Option<Duration> {
-        let sessions = self.capture.active_sessions();
+        let captures = self.capture.active_sessions();
+        // An application that controls the seat is announced like one that sees the screen.
+        let remote = self.portal.remote.granted();
+        let relabelled = Announced::of(captures, remote).is_some_and(|announced| self.ui.indicator.announce(announced));
         let enabled = self.config.capture.indicator;
-        let update = self.ui.indicator.update(sessions, enabled, self.clock.now().into());
-        if update.repaint {
+        let update = self
+            .ui
+            .indicator
+            .update(captures + remote, enabled, self.clock.now().into());
+        if update.repaint || relabelled {
             self.schedule_repaint_all();
         }
         update.arm
@@ -532,7 +598,7 @@ mod tests {
     fn the_pill_sits_in_the_top_right_corner() {
         let theme = theme();
         let host = Size::from((1920, 1080));
-        let (frame, origin) = layout(&theme, Some(120), host);
+        let (frame, origin) = layout(&theme, strings::SHARING, Some(120), host);
         // 13 px text: a 15 px line of the heading style, 6 px above and below it.
         let h = theme.line(TextStyle::Heading) + 2 * PADDING;
         assert_eq!(h, 27);
@@ -560,7 +626,7 @@ mod tests {
         let keys: HashSet<_> = frame.prims.iter().map(Prim::key).collect();
         assert_eq!(keys.len(), frame.prims.len(), "every part has its own key");
         // Layout is a pure function of the theme, the label and the output.
-        assert_eq!((frame.clone(), origin), layout(&theme, Some(120), host));
+        assert_eq!((frame.clone(), origin), layout(&theme, strings::SHARING, Some(120), host));
     }
 
     #[test]
@@ -571,7 +637,7 @@ mod tests {
                 ..DecorationsConfig::default()
             };
             let theme = Theme::new(&config, 1);
-            let (frame, _) = layout(&theme, Some(100), (1280, 720).into());
+            let (frame, _) = layout(&theme, strings::SHARING, Some(100), (1280, 720).into());
             let (dot, _) = fills(&frame)[2];
             assert_eq!(dot.loc.y * 2 + dot.size.h, frame.size.h, "at {font_size} px");
             assert!((dot.size.h - frame.size.h / 3).abs() <= 1, "at {font_size} px: {dot:?}");
@@ -582,7 +648,7 @@ mod tests {
     fn a_narrow_output_cuts_the_label_short() {
         let theme = theme();
         let host = Size::from((150, 300));
-        let (frame, origin) = layout(&theme, Some(400), host);
+        let (frame, origin) = layout(&theme, strings::SHARING, Some(400), host);
         assert_eq!(frame.size.w, host.w - 2 * MARGIN);
         assert_eq!(origin, Point::from((MARGIN, MARGIN)));
         let label = text(&frame).unwrap();
@@ -594,11 +660,54 @@ mod tests {
     fn without_fonts_the_pill_is_the_dot() {
         let theme = theme();
         let host = Size::from((1920, 1080));
-        let (frame, origin) = layout(&theme, None, host);
+        let (frame, origin) = layout(&theme, strings::SHARING, None, host);
         assert_eq!(frame.size.w, frame.size.h, "a circle");
         assert_eq!(origin.x + frame.size.w, host.w - MARGIN);
         assert!(text(&frame).is_none());
         let (dot, _) = fills(&frame)[2];
         assert_eq!(dot.loc.x, dot.loc.y, "centred");
+    }
+
+    #[test]
+    fn the_label_says_what_goes_on() {
+        assert_eq!(Announced::of(0, 0), None);
+        assert_eq!(Announced::of(2, 0), Some(Announced::Sharing));
+        assert_eq!(Announced::of(0, 1), Some(Announced::Control));
+        assert_eq!(Announced::of(1, 3), Some(Announced::SharingAndControl));
+        let labels = [
+            Announced::Sharing.label(),
+            Announced::Control.label(),
+            Announced::SharingAndControl.label(),
+        ];
+        assert_eq!(labels, [strings::SHARING, strings::REMOTE_CONTROL, strings::SHARING_AND_CONTROL]);
+        assert_eq!(labels.iter().collect::<HashSet<_>>().len(), 3, "each its own");
+
+        // The pill is drawn with the label it is given.
+        let theme = theme();
+        let (frame, _) = layout(&theme, strings::REMOTE_CONTROL, Some(120), (1920, 1080).into());
+        let drawn = frame.prims.iter().find_map(|prim| match prim {
+            Prim::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        });
+        assert_eq!(drawn.as_deref(), Some(strings::REMOTE_CONTROL));
+    }
+
+    #[test]
+    fn a_new_label_draws_a_visible_pill_again() {
+        // Remote control alone counts as a session: the pill shows after the delay.
+        let mut sharing = Sharing::new(true);
+        assert!(!sharing.indicator.announce(Announced::Control), "hidden: nothing to draw again");
+        sharing.sessions(1, ms(0));
+        sharing.run(ms(500));
+        assert!(sharing.indicator.visible());
+        assert_eq!(sharing.indicator.announced(), Announced::Control);
+        // The same again is no change; a screencast that joins is.
+        assert!(!sharing.indicator.announce(Announced::Control));
+        assert!(sharing.indicator.announce(Announced::SharingAndControl));
+        assert_eq!(sharing.indicator.announced(), Announced::SharingAndControl);
+        // It goes with the last session, and the label is kept for nobody to see.
+        sharing.sessions(0, ms(900));
+        assert!(!sharing.indicator.visible());
+        assert!(!sharing.indicator.announce(Announced::Sharing));
     }
 }

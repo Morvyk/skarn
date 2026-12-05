@@ -114,6 +114,10 @@ pub struct TouchState {
     unframed: bool,
     /// A finger was the last thing to point: no cursor is drawn ([`Skarn::refresh_cursor_status`]).
     pub hides_cursor: bool,
+    /// A touchscreen is plugged in.
+    plugged: bool,
+    /// The remote desktop sessions that may touch ([`Skarn::touch_set_virtual`]).
+    virtual_screens: usize,
 }
 
 impl TouchState {
@@ -133,8 +137,22 @@ impl TouchState {
 
 impl Skarn {
     /// Touchscreens are there (`present`) or the last one went: the seat has `wl_touch` only
-    /// with one.
+    /// with one, plugged in or a remote desktop session's.
     pub(crate) fn touch_set_present(&mut self, present: bool) {
+        self.touch.plugged = present;
+        self.touch_offer();
+    }
+
+    /// A remote desktop session that may touch began (`added`) or ended: while there is one the
+    /// seat has `wl_touch` as with a touchscreen plugged in.
+    pub(crate) fn touch_set_virtual(&mut self, added: bool) {
+        let screens = &mut self.touch.virtual_screens;
+        *screens = if added { *screens + 1 } else { screens.saturating_sub(1) };
+        self.touch_offer();
+    }
+
+    fn touch_offer(&mut self) {
+        let present = self.touch.plugged || self.touch.virtual_screens > 0;
         match (present, self.seat.get_touch().is_some()) {
             (true, false) => {
                 self.seat.add_touch();

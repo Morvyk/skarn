@@ -28,6 +28,14 @@
 //! ([`Skarn::notify`]), numbered per bound object from 1 as Skarn numbers them, and the portal's
 //! answers are logged (`sent N`, `failed N reason`).
 //!
+//! With [`Setup::remote_desktop`] it offers `skarn_remote_desktop_manager_v1`: a remote session
+//! is answered as [`Skarn::remote_answer`] says, by default `denied(unavailable)`, as Skarn
+//! without an output answers; every input request of one is logged (`remote …`), whatever it
+//! was answered, and a `connect_eis` of an allowed one gets a socket while
+//! [`Skarn::remote_eis`] is set, whose other end the fake keeps and writes to
+//! ([`Skarn::eis_write`]). The test ends the allowed sessions as the user does
+//! ([`Skarn::close_remotes`]).
+//!
 //! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
 //! stand-in for its rules: without the `shortcuts` capability every grab is
 //! `rejected(unavailable)` and every dialog `cancelled(unavailable)`; with it, a grab is
@@ -61,7 +69,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::fd::OwnedFd;
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
@@ -77,6 +86,10 @@ use skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::{self, SkarnPor
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
 };
+use skarn_protocols::portal::v1::server::skarn_remote_desktop_manager_v1::{
+    self, Device, SkarnRemoteDesktopManagerV1,
+};
+use skarn_protocols::portal::v1::server::skarn_remote_session_v1::{self, DenyReason, SkarnRemoteSessionV1};
 use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
 use skarn_protocols::portal::v1::server::skarn_screenshot_manager_v1::{self, SkarnScreenshotManagerV1};
 use skarn_protocols::portal::v1::server::skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1};
@@ -187,6 +200,8 @@ pub struct Setup {
     pub screenshots: bool,
     /// Whether it offers `skarn_notifier_v1`, as Skarn that sends notifications does.
     pub notifier: bool,
+    /// Whether it offers `skarn_remote_desktop_manager_v1`, as Skarn with remote control does.
+    pub remote_desktop: bool,
 }
 
 /// What the pointer looks like: its image, `0xAARRGGBB` premultiplied for every pixel, row
@@ -242,6 +257,7 @@ impl Default for Setup {
             seat: true,
             screenshots: false,
             notifier: false,
+            remote_desktop: false,
         }
     }
 }
@@ -299,6 +315,14 @@ pub struct Skarn {
     pointer_image: PointerImage,
     /// The bound notifiers, each with the serial of its last notification.
     notifiers: Vec<(SkarnNotifierV1, u32)>,
+    /// How remote sessions are answered when asked for.
+    pub remote_answer: RemoteAnswer,
+    /// Whether an allowed session's `connect_eis` gets a socket; without, `eis_unavailable`.
+    pub remote_eis: bool,
+    /// The remote sessions the portal has not destroyed.
+    remotes: Vec<RemoteSession>,
+    /// The fake's ends of the libei sockets it handed out.
+    eis_sockets: Vec<UnixStream>,
     log: Log,
 }
 
@@ -564,6 +588,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
     if setup.notifier {
         dh.create_global::<Skarn, SkarnNotifierV1, ()>(1, ());
     }
+    if setup.remote_desktop {
+        dh.create_global::<Skarn, SkarnRemoteDesktopManagerV1, ()>(1, ());
+    }
     let output_globals = setup
         .outputs
         .iter()
@@ -625,6 +652,10 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             pointer: HashMap::new(),
             pointer_image: PointerImage::arrow((16, 16), (1, 1), 0x202020),
             notifiers: Vec::new(),
+            remote_answer: RemoteAnswer::default(),
+            remote_eis: true,
+            remotes: Vec::new(),
+            eis_sockets: Vec::new(),
             log,
         },
         running: true,
@@ -664,6 +695,7 @@ plain_global!(ExtOutputImageCaptureSourceManagerV1);
 plain_global!(ExtForeignToplevelImageCaptureSourceManagerV1);
 plain_global!(ExtImageCopyCaptureManagerV1);
 plain_global!(SkarnScreenshotManagerV1);
+plain_global!(SkarnRemoteDesktopManagerV1);
 
 impl GlobalDispatch<WlShm, ()> for Skarn {
     fn bind(
@@ -2291,6 +2323,230 @@ impl Dispatch<SkarnColorPickerV1, ()> for Skarn {
             state.color_pickers.retain(|known| known != picker);
             state.log("skarn_color_picker_v1.destroy".into());
         }
+    }
+}
+
+/// How the fake answers a remote session once it is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteAnswer {
+    /// `denied(unavailable)`, as Skarn does without an output.
+    #[default]
+    Unavailable,
+    /// Not at all: the dialog stays up until the test answers it ([`Skarn::answer_remotes`]) or
+    /// the portal destroys the session.
+    Wait,
+    /// The user allowed it: `granted` with the devices asked for.
+    Allow,
+    /// The user refused: `denied(dismissed)`.
+    Refuse,
+}
+
+/// Where a remote session of the fake stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemotePhase {
+    Asking,
+    Granted,
+    /// Denied or closed.
+    Over,
+}
+
+/// One remote session the portal created.
+struct RemoteSession {
+    session: SkarnRemoteSessionV1,
+    /// The devices it asked for.
+    devices: Device,
+    phase: RemotePhase,
+}
+
+impl RemoteSession {
+    /// Answers the session with `answer`, if it still asks and `answer` is one.
+    fn answer(&mut self, answer: RemoteAnswer) {
+        if self.phase != RemotePhase::Asking {
+            return;
+        }
+        self.phase = match answer {
+            RemoteAnswer::Wait => return,
+            RemoteAnswer::Allow => {
+                self.session.granted(self.devices);
+                RemotePhase::Granted
+            }
+            RemoteAnswer::Refuse => {
+                self.session.denied(DenyReason::Dismissed);
+                RemotePhase::Over
+            }
+            RemoteAnswer::Unavailable => {
+                self.session.denied(DenyReason::Unavailable);
+                RemotePhase::Over
+            }
+        };
+    }
+}
+
+impl Skarn {
+    /// Answers the remote sessions that wait with `answer`.
+    pub fn answer_remotes(&mut self, answer: RemoteAnswer) {
+        for remote in &mut self.remotes {
+            remote.answer(answer);
+        }
+    }
+
+    /// How many remote sessions wait for an answer.
+    pub fn waiting_remotes(&self) -> usize {
+        self.remotes
+            .iter()
+            .filter(|remote| remote.phase == RemotePhase::Asking)
+            .count()
+    }
+
+    /// How many remote sessions control the seat.
+    pub fn granted_remotes(&self) -> usize {
+        self.remotes
+            .iter()
+            .filter(|remote| remote.phase == RemotePhase::Granted)
+            .count()
+    }
+
+    /// Ends every allowed remote session, as the user does with the stop-sharing binding:
+    /// `closed`, and the libei connections go.
+    pub fn close_remotes(&mut self) {
+        for remote in &mut self.remotes {
+            if remote.phase == RemotePhase::Granted {
+                remote.session.closed();
+                remote.phase = RemotePhase::Over;
+            }
+        }
+        self.eis_sockets.clear();
+    }
+
+    /// Writes `data` to the libei sockets handed out, for the test to find on the other end.
+    pub fn eis_write(&mut self, data: &[u8]) {
+        for socket in &mut self.eis_sockets {
+            socket.write_all(data).unwrap();
+        }
+    }
+}
+
+/// The remote desktop manager makes remote sessions, which are answered as
+/// [`Skarn::remote_answer`] says.
+impl Dispatch<SkarnRemoteDesktopManagerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _manager: &SkarnRemoteDesktopManagerV1,
+        request: skarn_remote_desktop_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_remote_desktop_manager_v1::Request;
+        match request {
+            Request::CreateSession {
+                id,
+                app_id,
+                app_name,
+                parent_window,
+                devices,
+            } => {
+                let session = data_init.init(id, ());
+                let devices = match devices {
+                    WEnum::Value(devices) => devices,
+                    WEnum::Unknown(bits) => Device::from_bits_truncate(bits),
+                };
+                state.log(format!(
+                    "create_remote_session {app_id:?} {app_name:?} {parent_window:?} {}",
+                    devices.bits()
+                ));
+                let mut remote = RemoteSession {
+                    session,
+                    devices,
+                    phase: RemotePhase::Asking,
+                };
+                remote.answer(state.remote_answer);
+                state.remotes.push(remote);
+            }
+            Request::Destroy => state.log("skarn_remote_desktop_manager_v1.destroy".into()),
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+/// Every input request is logged as it came; `connect_eis` is answered.
+impl Dispatch<SkarnRemoteSessionV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        session: &SkarnRemoteSessionV1,
+        request: skarn_remote_session_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_remote_session_v1::{Axis, Request, State, Target};
+        let state_name = |pressed: WEnum<State>| match pressed {
+            WEnum::Value(State::Pressed) => "pressed",
+            WEnum::Value(State::Released) => "released",
+            _ => "?",
+        };
+        let target_name = |target: WEnum<Target>, name: &str| match target {
+            WEnum::Value(Target::Output) => format!("output {name}"),
+            WEnum::Value(Target::Toplevel) => format!("toplevel {name}"),
+            WEnum::Value(Target::AllOutputs) => "all_outputs".to_owned(),
+            _ => "?".to_owned(),
+        };
+        let line = match request {
+            Request::Destroy => {
+                state.remotes.retain(|remote| remote.session != *session);
+                state.log("skarn_remote_session_v1.destroy".into());
+                return;
+            }
+            Request::PointerMotion { dx, dy } => format!("pointer_motion {dx} {dy}"),
+            Request::PointerMotionAbsolute { target, name, x, y } => {
+                format!("pointer_motion_absolute {} {x} {y}", target_name(target, &name))
+            }
+            Request::PointerButton { button, state } => format!("pointer_button {button} {}", state_name(state)),
+            Request::PointerAxis { dx, dy, finish } => format!("pointer_axis {dx} {dy} {finish}"),
+            Request::PointerAxisDiscrete { axis, steps } => {
+                let axis = match axis {
+                    WEnum::Value(Axis::Vertical) => "vertical",
+                    WEnum::Value(Axis::Horizontal) => "horizontal",
+                    _ => "?",
+                };
+                format!("pointer_axis_discrete {axis} {steps}")
+            }
+            Request::KeyboardKeycode { keycode, state } => format!("keyboard_keycode {keycode} {}", state_name(state)),
+            Request::KeyboardKeysym { keysym, state } => format!("keyboard_keysym {keysym} {}", state_name(state)),
+            Request::TouchDown {
+                target,
+                name,
+                slot,
+                x,
+                y,
+            } => format!("touch_down {} {slot} {x} {y}", target_name(target, &name)),
+            Request::TouchMotion {
+                target,
+                name,
+                slot,
+                x,
+                y,
+            } => format!("touch_motion {} {slot} {x} {y}", target_name(target, &name)),
+            Request::TouchUp { slot } => format!("touch_up {slot}"),
+            Request::ConnectEis => {
+                let granted = state
+                    .remotes
+                    .iter()
+                    .any(|remote| remote.session == *session && remote.phase == RemotePhase::Granted);
+                if granted && state.remote_eis {
+                    let (ours, theirs) = UnixStream::pair().unwrap();
+                    session.eis(theirs.as_fd());
+                    state.eis_sockets.push(ours);
+                } else {
+                    session.eis_unavailable();
+                }
+                "connect_eis".to_owned()
+            }
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        };
+        state.log(format!("remote {line}"));
     }
 }
 

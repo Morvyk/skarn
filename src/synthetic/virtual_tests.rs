@@ -63,13 +63,13 @@ const VK_MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
 const VP_MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
 
 /// Evdev codes of the keys and buttons the tests press.
-const KEY_A: u32 = 30;
-const KEY_B: u32 = 48;
+pub(crate) const KEY_A: u32 = 30;
+pub(crate) const KEY_B: u32 = 48;
 const KEY_E: u32 = 18;
-const KEY_SHIFT: u32 = 42;
+pub(crate) const KEY_SHIFT: u32 = 42;
 const KEY_SUPER: u32 = 125;
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
+pub(crate) const BTN_LEFT: u32 = 0x110;
+pub(crate) const BTN_RIGHT: u32 = 0x111;
 
 /*
  * The client
@@ -77,11 +77,11 @@ const BTN_RIGHT: u32 = 0x111;
 
 /// What the client received, written out.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     globals: Vec<(u32, String, u32)>,
     removed: Vec<u32>,
     syncs: usize,
-    events: Vec<String>,
+    pub(crate) events: Vec<String>,
 }
 
 impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
@@ -263,10 +263,10 @@ struct Roleless;
 impl ClientData for Roleless {}
 
 /// A client: an application, a tool, or both.
-struct Peer {
+pub(crate) struct Peer {
     conn: Connection,
     queue: EventQueue<Seen>,
-    qh: QueueHandle<Seen>,
+    pub(crate) qh: QueueHandle<Seen>,
     registry: WlRegistry,
     seen: Seen,
     /// Its server side.
@@ -278,7 +278,7 @@ struct Peer {
 impl Peer {
     /// A client inserted with `data` (Skarn's [`ClientState`] with a role, or none), which has
     /// listed the globals.
-    fn connect(harness: &mut Harness, data: Arc<dyn ClientData>) -> Peer {
+    pub(crate) fn connect(harness: &mut Harness, data: Arc<dyn ClientData>) -> Peer {
         let (server, client) = UnixStream::pair().expect("a socket pair");
         let server = harness
             .state
@@ -306,17 +306,17 @@ impl Peer {
     /// Ends the connection, as a client that exits does. Shut down, not only dropped: a child
     /// another test forks holds a copy of the socket until it executes its program, and until
     /// then a dropped end is still open to the display, which sees no disconnect.
-    fn disconnect(self) {
+    pub(crate) fn disconnect(self) {
         self.socket.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
-    fn with_role(harness: &mut Harness, role: ClientRole) -> Peer {
+    pub(crate) fn with_role(harness: &mut Harness, role: ClientRole) -> Peer {
         Peer::connect(harness, Arc::new(ClientState::with_role(role)))
     }
 
     /// Sends what is queued and returns once everything the compositor answered has been
     /// dispatched; `Err` once the compositor has disconnected the client.
-    fn try_sync(&mut self, harness: &mut Harness) -> Result<(), String> {
+    pub(crate) fn try_sync(&mut self, harness: &mut Harness) -> Result<(), String> {
         let syncs = self.seen.syncs;
         let _callback = self.conn.display().sync(&self.qh, ());
         for _ in 0..16 {
@@ -332,12 +332,12 @@ impl Peer {
         panic!("the compositor never answered wl_display.sync");
     }
 
-    fn sync(&mut self, harness: &mut Harness) {
+    pub(crate) fn sync(&mut self, harness: &mut Harness) {
         self.try_sync(harness).expect("the client is connected");
     }
 
     /// The version of `interface` the client is offered (listed and not told it is gone).
-    fn offered(&self, interface: &str) -> Option<u32> {
+    pub(crate) fn offered(&self, interface: &str) -> Option<u32> {
         self.seen
             .globals
             .iter()
@@ -345,7 +345,7 @@ impl Peer {
             .map(|(_, _, version)| *version)
     }
 
-    fn bind<I: Proxy + 'static>(&self, interface: &str, version: u32) -> I
+    pub(crate) fn bind<I: Proxy + 'static>(&self, interface: &str, version: u32) -> I
     where
         Seen: wayland_client::Dispatch<I, ()>,
     {
@@ -360,12 +360,12 @@ impl Peer {
     }
 
     /// The events received since the last call.
-    fn events(&mut self) -> Vec<String> {
+    pub(crate) fn events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen.events)
     }
 
     /// The events received since the last call whose name starts with `prefix`.
-    fn events_of(&mut self, harness: &mut Harness, prefix: &str) -> Vec<String> {
+    pub(crate) fn events_of(&mut self, harness: &mut Harness, prefix: &str) -> Vec<String> {
         self.sync(harness);
         self.events()
             .into_iter()
@@ -375,8 +375,8 @@ impl Peer {
 }
 
 /// An application with a window, its keyboard and pointer, and a data device.
-struct App {
-    peer: Peer,
+pub(crate) struct App {
+    pub(crate) peer: Peer,
     _surface: WlSurface,
     _xdg: (XdgSurface, XdgToplevel),
     _devices: (WlPointer, WlKeyboard, WlDataDevice),
@@ -385,7 +385,7 @@ struct App {
 impl App {
     /// A regular client with a 300 × 200 window, mapped; a person clicked it, so it has the
     /// keyboard focus and the pointer is over its centre. Returns the centre too.
-    fn new(harness: &mut Harness) -> (App, (f64, f64)) {
+    pub(crate) fn new(harness: &mut Harness) -> (App, (f64, f64)) {
         let mut peer = Peer::with_role(harness, ClientRole::Regular);
         let seat: WlSeat = peer.bind("wl_seat", 5);
         let compositor: WlCompositor = peer.bind("wl_compositor", 4);
@@ -455,7 +455,7 @@ impl App {
 
 /// A compositor offering virtual devices, with one 1920 × 1080 output; `None` without a render
 /// node.
-fn compositor() -> Option<Harness> {
+pub(crate) fn compositor() -> Option<Harness> {
     let mut harness = Harness::new()?;
     add_output(&mut harness, "A", (1920, 1080), (0, 0));
     harness.state.synthetic_set_virtual_devices(true);
@@ -463,7 +463,7 @@ fn compositor() -> Option<Harness> {
 }
 
 /// An output mapped into the space, with its `wl_output` global, as a backend adds one.
-fn add_output(harness: &mut Harness, name: &str, size: (i32, i32), location: (i32, i32)) {
+pub(crate) fn add_output(harness: &mut Harness, name: &str, size: (i32, i32), location: (i32, i32)) {
     let output = harness.add_output(name, size, location);
     // The global lives as long as the output: the harness does not remove outputs.
     let _global = output.create_global::<crate::state::Skarn>(&harness.state.display_handle);
@@ -522,11 +522,11 @@ fn upload_keymap(keyboard: &ZwpVirtualKeyboardV1) {
     );
 }
 
-fn key(code: u32, pressed: bool) -> String {
+pub(crate) fn key(code: u32, pressed: bool) -> String {
     format!("keyboard.key {code} {}", if pressed { "pressed" } else { "released" })
 }
 
-fn button(code: u32, pressed: bool) -> String {
+pub(crate) fn button(code: u32, pressed: bool) -> String {
     format!("pointer.button {code} {}", if pressed { "pressed" } else { "released" })
 }
 

@@ -17,16 +17,20 @@
 //! screenshots and colours the portal has a second global, `skarn_screenshot_manager_v1`, which
 //! shows the picker for a screenshot and Skarn's colour picker ([`protocol`]), and a third,
 //! `skarn_notifier_v1`, through which Skarn has the portal show desktop notifications
-//! ([`notify`]).
+//! ([`notify`]). A fourth, `skarn_remote_desktop_manager_v1`, carries the input of the
+//! applications the user lets control the seat ([`remote`]).
 
 pub mod dialog;
 pub mod notify;
 pub mod parent;
 pub mod protocol;
+pub mod remote;
 pub mod shared_env;
 pub mod shortcuts;
 pub mod supervisor;
 
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod tests;
 
@@ -70,11 +74,14 @@ pub struct PortalState {
     last_dialog: DialogId,
     /// The portal's notifiers, which Skarn's notifications go to.
     notifier: Notifier,
+    /// The remote control sessions the portal created.
+    pub remote: remote::RemoteSessions,
 }
 
 impl PortalState {
     /// The portal's state before anything runs, and the `skarn_portal_manager_v1`,
-    /// `skarn_screenshot_manager_v1` and `skarn_notifier_v1` globals. The process is started by
+    /// `skarn_screenshot_manager_v1`, `skarn_notifier_v1` and `skarn_remote_desktop_manager_v1`
+    /// globals. The process is started by
     /// [`Skarn::start_portal`](crate::state::Skarn::start_portal), once the outputs and XWayland
     /// are up.
     pub fn new(dh: &DisplayHandle, config: &GeneralConfig) -> Self {
@@ -90,6 +97,8 @@ impl PortalState {
         protocol::create_screenshot_global::<Skarn>(dh, allow_unprivileged);
         // The portal shows Skarn's notifications (the screenshot tool's, 03 §13).
         notify::create_notifier_global::<Skarn>(dh, allow_unprivileged);
+        // Applications the user allows type, point and touch through the portal's RemoteDesktop.
+        remote::create_remote_global(dh, allow_unprivileged);
         PortalState {
             supervisor: Supervisor::new(config),
             gate: StartupGate::default(),
@@ -100,6 +109,7 @@ impl PortalState {
             dialogs: HashMap::new(),
             last_dialog: 0,
             notifier: Notifier::default(),
+            remote: remote::RemoteSessions::default(),
         }
     }
 

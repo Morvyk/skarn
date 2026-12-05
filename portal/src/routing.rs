@@ -3,10 +3,11 @@
 //!
 //! The frontend reaches a backend only through two files, which it reads once, when it starts:
 //! `portals/skarn.portal`, which names the portal's bus name and the interfaces it implements,
-//! and `skarn-portals.conf`, which routes ScreenCast, Screenshot, GlobalShortcuts and FileChooser
-//! to it while `XDG_CURRENT_DESKTOP` names Skarn. Without them the frontend offers no ScreenCast at
-//! all, and applications show no way to share the screen. Packages install both system-wide
-//! (`make install`); a development build started with `cargo run` has nothing installed.
+//! and `skarn-portals.conf`, which routes ScreenCast, Screenshot, GlobalShortcuts, FileChooser and
+//! RemoteDesktop to it while `XDG_CURRENT_DESKTOP` names Skarn. Without them the frontend offers
+//! no ScreenCast at all, and applications show no way to share the screen. Packages install both
+//! system-wide (`make install`); a development build started with `cargo run` has nothing
+//! installed.
 //!
 //! So at startup the portal makes sure the frontend finds them ([`ensure`]). It looks where the
 //! frontend looks (`xdp-portal-config.c` of xdg-desktop-portal 1.22): for `skarn.portal` in
@@ -581,7 +582,7 @@ fn write_and_rename(temp: &Path, path: &Path, contents: &str) -> io::Result<()> 
 /// new text goes at the end, and its blob id at the end of the tests' `PORTAL_BLOBS`: one test
 /// checks that the last text is current, another that the texts are every one git has known for
 /// the file, so that none in between goes missing.
-const PORTAL_VERSIONS: [&str; 4] = [
+const PORTAL_VERSIONS: [&str; 5] = [
     // 5ca38a7 (the M2.5 merge, which M2 and M3 used): ScreenCast alone.
     "[portal]\n\
      DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
@@ -601,11 +602,17 @@ const PORTAL_VERSIONS: [&str; 4] = [
      DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
      Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;\
      org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;\n",
+    // RemoteDesktop too.
+    "[portal]\n\
+     DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
+     Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;\
+     org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;\
+     org.freedesktop.impl.portal.RemoteDesktop;\n",
 ];
 
 /// The texts `data/skarn-portals.conf` has had, the current one last (see [`PORTAL_VERSIONS`];
 /// their blob ids are the tests' `CONFIG_BLOBS`).
-const CONFIG_VERSIONS: [&str; 5] = [
+const CONFIG_VERSIONS: [&str; 6] = [
     // 598cba6 (M2.5 before its merge).
     "[preferred]\n\
      default=gtk\n\
@@ -655,6 +662,17 @@ const CONFIG_VERSIONS: [&str; 5] = [
      # The frontend routes statically: an interface routed here before the portal serves it fails\n\
      # instead of falling back, so each one is added as it is implemented.\n\
      # xdg-desktop-portal-gtk implements no RemoteDesktop, and Skarn does not either.\n\
+     # A secret backend can be added, e.g. org.freedesktop.impl.portal.Secret=gnome-keyring.\n",
+    // RemoteDesktop served.
+    "[preferred]\n\
+     default=gtk\n\
+     org.freedesktop.impl.portal.ScreenCast=skarn\n\
+     org.freedesktop.impl.portal.GlobalShortcuts=skarn\n\
+     org.freedesktop.impl.portal.FileChooser=skarn\n\
+     org.freedesktop.impl.portal.Screenshot=skarn\n\
+     org.freedesktop.impl.portal.RemoteDesktop=skarn\n\
+     # The frontend routes statically: an interface routed here before the portal serves it fails\n\
+     # instead of falling back, so each one is added as it is implemented.\n\
      # A secret backend can be added, e.g. org.freedesktop.impl.portal.Secret=gnome-keyring.\n",
 ];
 
@@ -849,7 +867,7 @@ mod tests {
         };
         assert_eq!(
             difference,
-            r#"it lacks "org.freedesktop.impl.portal.FileChooser=skarn", "org.freedesktop.impl.portal.Screenshot=skarn""#
+            r#"it lacks "org.freedesktop.impl.portal.FileChooser=skarn", "org.freedesktop.impl.portal.Screenshot=skarn", "org.freedesktop.impl.portal.RemoteDesktop=skarn""#
         );
         assert_eq!(read(&tree.managed(File::Config)), File::Config.contents());
         assert_eq!(routing.get(File::Portal).outcome, Outcome::Installed);
@@ -1184,20 +1202,22 @@ mod tests {
     /// prints for the file). Kept apart from the texts so that a copy of one missing from them,
     /// which the portal would take for the user's own and never update, fails a test (5ca38a7's,
     /// which routes ScreenCast alone, was missing until the M6 review).
-    const PORTAL_BLOBS: [&str; 4] = [
+    const PORTAL_BLOBS: [&str; 5] = [
         "0726ae2bca70b6fc52247d3aa802d714903e38f9", // 5ca38a7
         "12370768711ea9a7e317d2a06b9757f0d2943b37", // 8aed92e
         "a20fd6bd8ec47460d0ad5476bfae4b1f99df8a71", // b19e7bc
         "f112bc9c9e6e75bd4c41c632f3a1a10086697cbf", // 598cba6, ae638c8
+        "668af340e24b395f7f8e4904b547f3e71af431a2", // RemoteDesktop
     ];
 
     /// The same for `data/skarn-portals.conf`, in the order of [`CONFIG_VERSIONS`].
-    const CONFIG_BLOBS: [&str; 5] = [
+    const CONFIG_BLOBS: [&str; 6] = [
         "5d468f389d011069126e6e07be2a851cf721ebfc", // 598cba6
         "a46ec1645b4f49c53646687f487b9ddfb9d78f76", // 5ca38a7
         "80e62df243c48da1285d1195d8355952c873ce17", // 8aed92e
         "cd70e027ed32dc313e8534513d72012e6c0e4f3f", // b19e7bc
         "9d207dae16fb966bd879db7f27cd3b15140d80f8", // ae638c8
+        "639e631f9154df5f0cd9d5389227eafbd889ed08", // RemoteDesktop
     ];
 
     /// Git's id of a blob holding `text`: the SHA-1 of `blob <length>\0<text>`. Written out here

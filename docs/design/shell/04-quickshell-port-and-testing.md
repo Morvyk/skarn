@@ -1999,6 +1999,7 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 |----|----------|---------|
 | PO-1 | `portal = true` on the private bus | startup commands run after `ready` (a `touch` marker) |
 | PO-2 | ScreenCast of a window on a hidden workspace (debug build, `SKARN_PORTAL_AUTOPICK`) | frames arrive (RQ-WS-5) |
+| PO-3 | RemoteDesktop: the test is the frontend on the private bus, and answers Skarn's dialog with keys | allowed, the session's key and button reach the window; closed, it is no session; refused with Escape, Start is cancelled and its key goes nowhere |
 
 ### 4.8 Cost, runtime and CI
 

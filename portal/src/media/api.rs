@@ -65,6 +65,17 @@ bitflags! {
 }
 
 bitflags! {
+    /// RemoteDesktop device types as D-Bus spells them (`types`, `AvailableDeviceTypes`,
+    /// `devices`), which is how `skarn_remote_desktop_manager_v1.device` spells them too.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct DeviceTypes: u32 {
+        const KEYBOARD = 1;
+        const POINTER = 2;
+        const TOUCHSCREEN = 4;
+    }
+}
+
+bitflags! {
     /// The sources a picker offers, as `skarn_screencast_picker_v1.source_type` spells them.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct PickerTypes: u32 {
@@ -127,6 +138,20 @@ pub struct Capabilities {
     pub cursor_sessions: bool,
     /// Skarn shows screenshot pickers and its colour picker (`skarn_screenshot_manager_v1`).
     pub screenshots: bool,
+    /// Skarn lets applications control the seat (`skarn_remote_desktop_manager_v1`).
+    pub remote_desktop: bool,
+}
+
+impl Capabilities {
+    /// RemoteDesktop `AvailableDeviceTypes`: Skarn has a keyboard, a pointer and a touchscreen
+    /// for a session whenever it lets applications control the seat at all.
+    pub fn device_types(&self) -> DeviceTypes {
+        if self.remote_desktop {
+            DeviceTypes::all()
+        } else {
+            DeviceTypes::empty()
+        }
+    }
 }
 
 /// A live source the user chose or a restore resolved.
@@ -517,6 +542,81 @@ pub struct NotifyRequest {
     pub timeout: i32,
 }
 
+/// An application that asks to control the seat, which Skarn asks the user about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRequest {
+    /// The requesting application ("" for host applications without an id).
+    pub app_id: String,
+    /// Its human-readable name, or "" to have Skarn look it up from `app_id`.
+    pub app_name: String,
+    /// The requesting window in the xdg-desktop-portal syntax, or "": chooses the output the
+    /// dialog appears on.
+    pub parent_window: String,
+    /// What it asks to control: never empty.
+    pub devices: DeviceTypes,
+}
+
+/// Skarn's answer to an application that asked to control the seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RemoteAnswer {
+    /// The user allowed it, for these devices: those asked for that Skarn has.
+    Granted(DeviceTypes),
+    /// The user refused (response 1).
+    Denied,
+    /// Skarn cannot ask: no remote desktop manager, no output, or too many dialogs queued
+    /// (response 2).
+    Unavailable,
+}
+
+/// One input event of a session that controls the seat. Positions are logical pixels inside
+/// their target, a source the session shares; keys and buttons are Linux input event codes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteInput {
+    /// The pointer moved by a distance.
+    PointerMotion { dx: f64, dy: f64 },
+    /// The pointer is at a position in `target`.
+    PointerMotionAbsolute { target: SourceRef, x: f64, y: f64 },
+    PointerButton { button: u32, pressed: bool },
+    /// A smooth scroll, as a touchpad scrolls; `finish` ends the gesture.
+    PointerAxis { dx: f64, dy: f64, finish: bool },
+    /// A wheel turned by whole notches, positive down or to the right.
+    PointerAxisDiscrete { horizontal: bool, steps: i32 },
+    KeyboardKeycode { keycode: u32, pressed: bool },
+    /// The key that types `keysym` in the seat's layout.
+    KeyboardKeysym { keysym: u32, pressed: bool },
+    /// Finger `slot` went down at a position in `target`.
+    TouchDown {
+        target: SourceRef,
+        slot: u32,
+        x: f64,
+        y: f64,
+    },
+    TouchMotion {
+        target: SourceRef,
+        slot: u32,
+        x: f64,
+        y: f64,
+    },
+    TouchUp { slot: u32 },
+}
+
+impl RemoteInput {
+    /// The device that sends this.
+    pub fn device(&self) -> DeviceTypes {
+        match self {
+            RemoteInput::PointerMotion { .. }
+            | RemoteInput::PointerMotionAbsolute { .. }
+            | RemoteInput::PointerButton { .. }
+            | RemoteInput::PointerAxis { .. }
+            | RemoteInput::PointerAxisDiscrete { .. } => DeviceTypes::POINTER,
+            RemoteInput::KeyboardKeycode { .. } | RemoteInput::KeyboardKeysym { .. } => DeviceTypes::KEYBOARD,
+            RemoteInput::TouchDown { .. } | RemoteInput::TouchMotion { .. } | RemoteInput::TouchUp { .. } => {
+                DeviceTypes::TOUCHSCREEN
+            }
+        }
+    }
+}
+
 /// What the D-Bus side asks of the media thread.
 #[derive(Debug)]
 pub enum MediaCommand {
@@ -605,6 +705,25 @@ pub enum MediaCommand {
     /// Tell Skarn how notification `serial` went: shown (`sent`), or not (`failed`, with the
     /// reason for its log).
     NotifyResult { serial: u32, result: Result<(), String> },
+    /// Have Skarn ask the user whether the application of `session` may control the seat, and
+    /// answer with what they said. After a grant the session's input reaches the seat until
+    /// [`MediaCommand::RemoteStop`], or until Skarn ends it ([`MediaEvent::RemoteClosed`]).
+    RemoteStart {
+        session: SessionKey,
+        req: RemoteRequest,
+        reply: oneshot::Sender<RemoteAnswer>,
+    },
+    /// End the remote control of `session`: its dialog closes without an answer, or what it
+    /// holds is released and its libei connections close.
+    RemoteStop { session: SessionKey },
+    /// Send the seat one input event of `session`.
+    RemoteNotify { session: SessionKey, input: RemoteInput },
+    /// Ask for a libei connection to `session`, and answer with its socket, or with none when
+    /// there is none to have.
+    RemoteConnectEis {
+        session: SessionKey,
+        reply: oneshot::Sender<Option<OwnedFd>>,
+    },
     /// The portal is exiting: drop every stream and object and leave the loop.
     Shutdown,
 }
@@ -633,6 +752,8 @@ pub enum MediaEvent {
     /// Skarn asks for notification `serial` to be shown. The D-Bus side answers each with one
     /// [`MediaCommand::NotifyResult`].
     Notify { serial: u32, notification: NotifyRequest },
+    /// Skarn ended the remote control of `session` (the user took it back): the session closes.
+    RemoteClosed { session: SessionKey },
     /// One batch of variables to export to the session (an empty value unsets).
     Environment(Vec<(String, String)>),
     /// Skarn closed the Wayland connection: the portal exits normally.
@@ -772,6 +893,10 @@ mod tests {
             "AvailableCursorModes without Metadata"
         );
         assert_eq!((SourceTypes::MONITOR | SourceTypes::WINDOW).bits(), 3);
+        assert_eq!(
+            [DeviceTypes::KEYBOARD, DeviceTypes::POINTER, DeviceTypes::TOUCHSCREEN].map(|device| device.bits()),
+            [1, 2, 4]
+        );
         assert_eq!(
             [NotifyActions::OPEN, NotifyActions::SHOW_IN_FOLDER].map(|actions| actions.bits()),
             [1, 2]

@@ -69,6 +69,19 @@
 //! as an event, which shows it and answers with a command that becomes exactly one `sent` or
 //! `failed` for its serial ([`crate::notify`]). The actions the user invokes are the portal's
 //! to carry out; Skarn hears nothing of them.
+//!
+//! Remote control goes through the fourth global, `skarn_remote_desktop_manager_v1`, which a
+//! Skarn that lets applications control the seat offers (its presence is the capability). A
+//! RemoteDesktop Start creates one `skarn_remote_session_v1`, named by its D-Bus session; Skarn
+//! asks the user in a dialog of its own and answers once, `granted` with the devices or
+//! `denied`. After a grant the session's input goes to Skarn request by request, positions
+//! inside the output, window or all-outputs source they belong to; nothing here decides whether
+//! it reaches the seat, which is Skarn's to say (not while the screen is locked, never into
+//! Skarn's own dialogs). `connect_eis` asks for a libei connection, which Skarn answers in
+//! order with a socket or with none. Skarn may end a session (`closed`, the user took the
+//! control back), which the D-Bus side hears of as an event; stopping one destroys its object.
+//! A number that is not finite, or a name too long for a request, is left out rather than sent:
+//! Skarn raises protocol errors for what it cannot read, and they end the connection.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -80,6 +93,8 @@ use skarn_protocols::portal::v1::client::skarn_portal_dialog_v1::{self, SkarnPor
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
 };
+use skarn_protocols::portal::v1::client::skarn_remote_desktop_manager_v1::{Device, SkarnRemoteDesktopManagerV1};
+use skarn_protocols::portal::v1::client::skarn_remote_session_v1::{self, SkarnRemoteSessionV1};
 use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
     self, CancelReason, SkarnScreencastPickerV1, SourceType,
 };
@@ -93,9 +108,10 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 
 use super::MediaState;
 use super::api::{
-    Assignment, Capabilities, ColorPick, DialogMode, DialogParent, MediaEvent, NotifyActions, NotifyRequest,
-    NotifyUrgency, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel, PickerTypes, Registration, RejectReason,
-    ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest, SourceRef,
+    Assignment, Capabilities, ColorPick, DeviceTypes, DialogMode, DialogParent, MediaEvent, NotifyActions,
+    NotifyRequest, NotifyUrgency, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel, PickerTypes, Registration,
+    RejectReason, RemoteAnswer, RemoteInput, RemoteRequest, SessionKey, ShortcutKey, ShortcutsDialogOutcome,
+    ShortcutsDialogRequest, SourceRef,
 };
 use super::model::{Model, OutputIdentity};
 
@@ -123,6 +139,15 @@ pub const MAX_REASON: usize = 1024;
 
 /// Skarn refuses a shortcuts dialog with more rows.
 const MAX_DIALOG_ROWS: usize = 128;
+
+/// The largest distance or position a request carries: a `wl_fixed` has 23 bits before the
+/// point. Nothing a session sends comes near it; what does is cut to it.
+const FIXED_MAX: f64 = 8_388_607.0;
+
+/// `value` as a request carries it, cut to [`FIXED_MAX`]; `None` for one that is no number.
+pub fn fixed(value: f64) -> Option<f64> {
+    value.is_finite().then(|| value.clamp(-FIXED_MAX, FIXED_MAX))
+}
 
 /// How many bytes a request takes on the wire: the 8-byte header, `words` arguments of 32 bits
 /// (integers, enums, objects, new ids) and `strings`, each its length, its bytes and a NUL,
@@ -257,6 +282,16 @@ struct DialogClient {
     reply: Option<oneshot::Sender<DialogParent>>,
 }
 
+/// A session that controls the seat, or asks to.
+struct Remote {
+    session: SkarnRemoteSessionV1,
+    /// `None` once Skarn answered.
+    reply: Option<oneshot::Sender<RemoteAnswer>>,
+    /// The `connect_eis` requests Skarn has not answered, in order: it answers each with one
+    /// `eis` or `eis_unavailable`, in the order asked.
+    eis: VecDeque<oneshot::Sender<Option<OwnedFd>>>,
+}
+
 /// Where `ready` stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Ready {
@@ -297,6 +332,10 @@ pub struct SkarnPortal {
     color_pickers: HashMap<OpId, ColorPicker>,
     /// The notifier, when Skarn sends notifications.
     notifier: Option<SkarnNotifierV1>,
+    /// The remote desktop manager, when Skarn lets applications control the seat.
+    remote: Option<SkarnRemoteDesktopManagerV1>,
+    /// The sessions that control the seat or ask to, by their D-Bus session.
+    remotes: HashMap<SessionKey, Remote>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
 }
@@ -325,6 +364,8 @@ impl fmt::Debug for SkarnPortal {
             .field("screenshots", &self.screenshots)
             .field("color_pickers", &color_pickers)
             .field("notifier", &self.notifier)
+            .field("remote", &self.remote)
+            .field("remotes", &self.remotes.len())
             .field("autopick", &self.autopick)
             .finish()
     }
@@ -389,6 +430,188 @@ impl SkarnPortal {
         self.notifier.is_some()
     }
 
+    /// Binds the remote desktop manager global `global`. Returns whether it did: there is only
+    /// ever one.
+    pub(super) fn bind_remote(
+        &mut self,
+        registry: &WlRegistry,
+        qh: &QueueHandle<MediaState>,
+        global: u32,
+        version: u32,
+    ) -> bool {
+        if self.remote.is_some() {
+            tracing::warn!("ignoring a second skarn_remote_desktop_manager_v1 global ({global})");
+            return false;
+        }
+        let manager =
+            registry.bind::<SkarnRemoteDesktopManagerV1, (), MediaState>(global, version.min(VERSION), qh, ());
+        self.remote = Some(manager);
+        true
+    }
+
+    /// Whether Skarn lets applications control the seat through the portal.
+    pub fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Has Skarn ask the user whether the application `req` names may control the seat as
+    /// session `key`, and keeps `reply` for the answer, or hands `reply` back when nobody can be
+    /// asked: without the remote desktop manager, for no device at all, or for an application id
+    /// too long to send. A parent window or an application name that does not fit the request is
+    /// left out.
+    fn start_remote(
+        &mut self,
+        key: SessionKey,
+        req: &RemoteRequest,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<RemoteAnswer>,
+    ) -> Result<(), oneshot::Sender<RemoteAnswer>> {
+        let Some(manager) = &self.remote else {
+            tracing::debug!("no skarn_remote_desktop_manager_v1: nobody to ask about remote control");
+            return Err(reply);
+        };
+        let devices = Device::from_bits_truncate(req.devices.bits());
+        if devices.is_empty() {
+            tracing::warn!(session = %key, "remote control of no device was asked for");
+            return Err(reply);
+        }
+        // The new id and the devices beside the strings.
+        let create_size = |app_name: &str, parent_window: &str| {
+            request_size(2, &[Some(&req.app_id), Some(app_name), Some(parent_window)])
+        };
+        let mut app_name = req.app_name.as_str();
+        let mut parent_window = req.parent_window.as_str();
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the parent window of {} bytes out of the remote control dialog",
+                parent_window.len()
+            );
+            parent_window = "";
+        }
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the application name of {} bytes out of the remote control dialog",
+                app_name.len()
+            );
+            app_name = "";
+        }
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!(
+                "an application id of {} bytes: no remote control dialog",
+                req.app_id.len()
+            );
+            return Err(reply);
+        }
+        if let Some(old) = self.remotes.remove(&key) {
+            tracing::warn!(session = %key, "asking for remote control of a session that has it");
+            old.session.destroy();
+        }
+        let session = manager.create_session(
+            req.app_id.clone(),
+            app_name.to_owned(),
+            parent_window.to_owned(),
+            devices,
+            qh,
+            key.clone(),
+        );
+        tracing::debug!(session = %key, app_id = req.app_id, ?devices, "asking Skarn for remote control");
+        let remote = Remote {
+            session,
+            reply: Some(reply),
+            eis: VecDeque::new(),
+        };
+        self.remotes.insert(key, remote);
+        Ok(())
+    }
+
+    /// Ends the remote control of session `key`: destroying its object closes a dialog that is
+    /// still up, releases what the session holds, and closes its libei connections. Whoever
+    /// still waits for an answer of it hears that there is none.
+    fn stop_remote(&mut self, key: &str) {
+        if let Some(remote) = self.remotes.remove(key) {
+            match remote.reply {
+                Some(_) => tracing::debug!(session = key, "closing the remote control dialog: its Start was closed"),
+                None => tracing::debug!(session = key, "ending the remote control"),
+            }
+            remote.session.destroy();
+        }
+    }
+
+    /// Sends Skarn `input` of session `key`. Input of a session Skarn knows nothing of (it
+    /// ended, or was never allowed) goes nowhere, and so does a number that is none.
+    fn remote_notify(&self, key: &str, input: &RemoteInput) {
+        use skarn_remote_session_v1::{Axis, State, Target};
+        let Some(Remote { session, .. }) = self.remotes.get(key) else {
+            tracing::trace!(session = key, "input of a session without remote control");
+            return;
+        };
+        let state = |pressed: bool| if pressed { State::Pressed } else { State::Released };
+        // The target of a position as the request names it; none for a name too long to send
+        // beside a slot and a position.
+        let target = |target: &SourceRef| {
+            let (kind, name) = match target {
+                SourceRef::Output { name } => (Target::Output, name.as_str()),
+                SourceRef::Toplevel { identifier } => (Target::Toplevel, identifier.as_str()),
+                SourceRef::AllOutputs => (Target::AllOutputs, ""),
+            };
+            (request_size(4, &[Some(name)]) <= MAX_REQUEST).then(|| (kind, name.to_owned()))
+        };
+        // None for input that cannot be said in a request; nothing of it is sent then.
+        let send = || {
+            match input {
+                RemoteInput::PointerMotion { dx, dy } => session.pointer_motion(fixed(*dx)?, fixed(*dy)?),
+                RemoteInput::PointerMotionAbsolute { target: at, x, y } => {
+                    let (x, y) = (fixed(*x)?, fixed(*y)?);
+                    let (kind, name) = target(at)?;
+                    session.pointer_motion_absolute(kind, name, x, y);
+                }
+                RemoteInput::PointerButton { button, pressed } => session.pointer_button(*button, state(*pressed)),
+                RemoteInput::PointerAxis { dx, dy, finish } => {
+                    session.pointer_axis(fixed(*dx)?, fixed(*dy)?, u32::from(*finish));
+                }
+                RemoteInput::PointerAxisDiscrete { horizontal, steps } => {
+                    let axis = if *horizontal { Axis::Horizontal } else { Axis::Vertical };
+                    session.pointer_axis_discrete(axis, *steps);
+                }
+                RemoteInput::KeyboardKeycode { keycode, pressed } => {
+                    session.keyboard_keycode(*keycode, state(*pressed));
+                }
+                RemoteInput::KeyboardKeysym { keysym, pressed } => session.keyboard_keysym(*keysym, state(*pressed)),
+                RemoteInput::TouchDown { target: at, slot, x, y } => {
+                    let (x, y) = (fixed(*x)?, fixed(*y)?);
+                    let (kind, name) = target(at)?;
+                    session.touch_down(kind, name, *slot, x, y);
+                }
+                RemoteInput::TouchMotion { target: at, slot, x, y } => {
+                    let (x, y) = (fixed(*x)?, fixed(*y)?);
+                    let (kind, name) = target(at)?;
+                    session.touch_motion(kind, name, *slot, x, y);
+                }
+                RemoteInput::TouchUp { slot } => session.touch_up(*slot),
+            }
+            Some(())
+        };
+        if send().is_none() {
+            tracing::debug!(session = key, "leaving out input Skarn could not read: {input:?}");
+        }
+    }
+
+    /// Asks Skarn for a libei connection to session `key` and keeps `reply` for its answer, or
+    /// hands `reply` back for a session without remote control.
+    fn remote_connect_eis(
+        &mut self,
+        key: &str,
+        reply: oneshot::Sender<Option<OwnedFd>>,
+    ) -> Result<(), oneshot::Sender<Option<OwnedFd>>> {
+        let Some(remote) = self.remotes.get_mut(key) else {
+            tracing::debug!(session = key, "a libei connection to a session without remote control");
+            return Err(reply);
+        };
+        remote.session.connect_eis();
+        remote.eis.push_back(reply);
+        Ok(())
+    }
+
     /// Tells Skarn how notification `serial` went: `sent`, or `failed` with `reason` cut to
     /// [`MAX_REASON`] bytes, so that the request always fits a message.
     fn notify_result(&self, serial: u32, result: Result<(), String>) {
@@ -441,6 +664,7 @@ impl SkarnPortal {
         capabilities.dialog_clients = flags.contains(Capability::DialogClients);
         capabilities.cursor_sessions = flags.contains(Capability::CursorSessions);
         capabilities.screenshots = self.screenshots.is_some();
+        capabilities.remote_desktop = self.remote.is_some();
     }
 
     /// Tells Skarn that the portal serves (`ready`), once: at once when Skarn has sent its first
@@ -1021,6 +1245,139 @@ impl MediaState {
     pub fn notify_result(&mut self, serial: u32, result: Result<(), String>) {
         self.portal.notify_result(serial, result);
     }
+
+    /// Has Skarn ask the user whether the application of `session` may control the seat
+    /// (`MediaCommand::RemoteStart`), and answers `reply` with what they said: unavailable at
+    /// once when nobody can be asked.
+    pub fn remote_start(&mut self, session: SessionKey, req: RemoteRequest, reply: oneshot::Sender<RemoteAnswer>) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self.portal.start_remote(session, &req, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(RemoteAnswer::Unavailable);
+        }
+    }
+
+    /// Ends the remote control of `session`, asked for or allowed (`MediaCommand::RemoteStop`).
+    pub fn remote_stop(&mut self, session: &str) {
+        self.portal.stop_remote(session);
+    }
+
+    /// Sends Skarn one input event of `session` (`MediaCommand::RemoteNotify`).
+    pub fn remote_notify(&mut self, session: &str, input: &RemoteInput) {
+        self.portal.remote_notify(session, input);
+    }
+
+    /// Asks Skarn for a libei connection to `session` (`MediaCommand::RemoteConnectEis`), and
+    /// answers `reply` with its socket: with none at once for a session without remote control.
+    pub fn remote_connect_eis(&mut self, session: &str, reply: oneshot::Sender<Option<OwnedFd>>) {
+        if let Err(reply) = self.portal.remote_connect_eis(session, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(None);
+        }
+    }
+}
+
+// Its presence is the capability: it has no events.
+wayland_client::delegate_noop!(MediaState: SkarnRemoteDesktopManagerV1);
+
+/// The user data is the D-Bus session the remote control belongs to.
+impl Dispatch<SkarnRemoteSessionV1, SessionKey> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        session: &SkarnRemoteSessionV1,
+        event: skarn_remote_session_v1::Event,
+        key: &SessionKey,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_remote_session_v1::{DenyReason, Event};
+        let remotes = &mut state.portal.remotes;
+        // A session stopped meanwhile, or replaced by a newer one of the same name, has nobody
+        // to tell; a socket that came for it closes as it is dropped.
+        let Some(remote) = remotes.get_mut(key).filter(|remote| remote.session == *session) else {
+            return;
+        };
+        match event {
+            Event::Granted { devices } => {
+                let Some(reply) = remote.reply.take() else {
+                    return;
+                };
+                let devices = match devices {
+                    WEnum::Value(devices) => devices.bits(),
+                    WEnum::Unknown(bits) => bits,
+                };
+                let devices = DeviceTypes::from_bits_truncate(devices);
+                tracing::info!(session = %key, ?devices, "the user allowed remote control");
+                if reply.send(RemoteAnswer::Granted(devices)).is_err() {
+                    tracing::debug!(session = %key, "nobody waits for the answer: ending the remote control");
+                    remotes.remove(key);
+                    session.destroy();
+                }
+            }
+            Event::Denied { reason } => {
+                let answer = match reason {
+                    WEnum::Value(DenyReason::Dismissed) => RemoteAnswer::Denied,
+                    WEnum::Value(DenyReason::Unavailable) => RemoteAnswer::Unavailable,
+                    // An unknown value counts as the enum's first, as the protocol has it.
+                    reason => {
+                        tracing::warn!(session = %key, "Skarn denied remote control for an unknown reason: {reason:?}");
+                        RemoteAnswer::Denied
+                    }
+                };
+                tracing::info!(session = %key, "no remote control: {answer:?}");
+                let Some(Remote { reply, eis, .. }) = remotes.remove(key) else {
+                    return;
+                };
+                // The object is inert after its answer.
+                session.destroy();
+                for waiting in eis {
+                    let _ = waiting.send(None);
+                }
+                // The D-Bus side may have given up waiting.
+                if let Some(reply) = reply {
+                    let _ = reply.send(answer);
+                }
+            }
+            Event::Closed => {
+                let Some(Remote { reply, eis, .. }) = remotes.remove(key) else {
+                    return;
+                };
+                // The object is inert from here on.
+                session.destroy();
+                for waiting in eis {
+                    let _ = waiting.send(None);
+                }
+                match reply {
+                    // Skarn closes only what it allowed; should it not, the Start hears that
+                    // there is no remote control.
+                    Some(reply) => {
+                        let _ = reply.send(RemoteAnswer::Unavailable);
+                    }
+                    None => {
+                        tracing::info!(session = %key, "Skarn ended the remote control");
+                        // The D-Bus side may have ended first.
+                        let _ = state.events.send(MediaEvent::RemoteClosed { session: key.clone() });
+                    }
+                }
+            }
+            Event::Eis { fd } => match remote.eis.pop_front() {
+                // The D-Bus side may have given up waiting: the socket closes as it is dropped,
+                // which ends the connection in Skarn too.
+                Some(reply) => {
+                    let _ = reply.send(Some(fd));
+                }
+                None => tracing::warn!(session = %key, "Skarn sent a libei connection nobody asked for"),
+            },
+            Event::EisUnavailable => match remote.eis.pop_front() {
+                Some(reply) => {
+                    tracing::debug!(session = %key, "Skarn has no libei connection for the session");
+                    let _ = reply.send(None);
+                }
+                None => tracing::warn!(session = %key, "Skarn refused a libei connection nobody asked for"),
+            },
+            _ => {}
+        }
+    }
 }
 
 /// Skarn's notifications go to the D-Bus side, which answers each.
@@ -1544,6 +1901,19 @@ mod tests {
         assert_eq!(AutoPick::Output("DP-1".into()).output(&model).as_deref(), Some("DP-1"));
         assert_eq!(AutoPick::Output("DP-9".into()).output(&model), None);
         assert_eq!(AutoPick::First.output(&Model::default()), None);
+    }
+
+    #[test]
+    fn numbers_are_cut_to_what_a_request_carries() {
+        assert_eq!(fixed(1.5), Some(1.5));
+        assert_eq!(fixed(-0.0), Some(-0.0));
+        assert_eq!(fixed(1e12), Some(8_388_607.0));
+        assert_eq!(fixed(f64::MIN), Some(-8_388_607.0));
+        assert_eq!(fixed(f64::NAN), None);
+        assert_eq!(fixed(f64::INFINITY), None);
+        assert_eq!(fixed(f64::NEG_INFINITY), None);
+        // What is left fits the 32 bits of a wl_fixed.
+        assert!(8_388_607.0 * 256.0 <= f64::from(i32::MAX));
     }
 
     #[test]
