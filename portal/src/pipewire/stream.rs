@@ -35,8 +35,8 @@
 //! driver produced in the *previous* cycle. A driver that runs a cycle per frame would
 //! thus show every frame one frame late, and the last one of a burst only with the next
 //! change, and recycle a buffer before the consumer read it. A reliable driver (PipeWire 1.6)
-//! hands its buffers over in the cycle that produced them, and gets them back only once they
-//! were read. Older daemons ignore the property and have the lag.
+//! hands its buffers over in the cycle that produced them, and takes none back before it was
+//! read. Older daemons ignore the property and have the lag.
 //!
 //! A reliable stream hands a queued buffer over only in a cycle that finds the consumer done
 //! with the one before, though, and gives nothing back while a buffer waits: its dequeue then
@@ -49,6 +49,18 @@
 //! keeps the last buffer: on a busy machine, a cycle with nothing to hand over run right before
 //! the cycle of a buffer queued a moment later now and then left that buffer with the stream,
 //! and no later cycle handed it over.
+//!
+//! A buffer the consumer gave back comes to the stream only in exchange for another (PipeWire
+//! 1.6.12): the port of a reliable node hands a buffer to the link by swapping its id for the
+//! one the consumer left there, and a cycle that carries no buffer swaps nothing. The consumer
+//! in turn leaves a buffer there when it takes the next but one: it names the buffers it is
+//! done with as it takes a new one, and PipeWire carries that name to the link with the one
+//! after. So a buffer comes back two buffers after it went, from a consumer that gives each
+//! back as soon as it read it; one that keeps a frame until the next comes is a buffer later
+//! still. The stream asks for as many buffers as the first kind takes ([`params::BUFFERS`]). A
+//! cast that has none left all the same, and none that waits, gets none back whatever it does,
+//! for it has nothing to swap: it has PipeWire [replace them](Stream::renew_buffers) by one
+//! more.
 //!
 //! PipeWire's callbacks run inside its loop iteration and get only this stream's [`Shared`]
 //! state (03 §5.4): they record what happened as [`Change`]s, which the cast takes and acts on
@@ -177,6 +189,8 @@ struct Shared {
     waiting: bool,
     /// The layout of every data of every buffer, restored before a buffer is queued.
     layouts: HashMap<BufferId, Vec<Layout>>,
+    /// How many buffers more than at first the stream asks for ([`Stream::renew_buffers`]).
+    extra_buffers: i32,
 }
 
 impl Shared {
@@ -242,6 +256,7 @@ impl Stream {
             dequeued: HashSet::new(),
             waiting: false,
             layouts: HashMap::new(),
+            extra_buffers: 0,
         }));
         let listener = stream
             .add_local_listener_with_user_data(shared.clone())
@@ -288,6 +303,25 @@ impl Stream {
         self.shared.borrow_mut().offer = offer;
         self.stream.update_params(&mut params::pods(&formats))?;
         Ok(())
+    }
+
+    /// Has PipeWire and the consumer replace the stream's buffers, by one more than it asked for
+    /// before while that is fewer than it takes at most: for a stream that has none left and
+    /// none coming back (see the module documentation). The consumer chooses the format afresh,
+    /// as after any new offer.
+    pub fn renew_buffers(&mut self) -> Result<(), pw::Error> {
+        let (offer, count) = {
+            let mut shared = self.shared.borrow_mut();
+            let (_, _, max) = params::buffer_count(shared.cursor, 0);
+            let (before, _, _) = params::buffer_count(shared.cursor, shared.extra_buffers);
+            if before < max {
+                shared.extra_buffers += 1;
+            }
+            let (count, _, _) = params::buffer_count(shared.cursor, shared.extra_buffers);
+            (shared.offer.clone(), count)
+        };
+        tracing::debug!("PipeWire stream ran out of buffers: asking for {count}");
+        self.set_offer(offer)
     }
 
     /// What happened since the last call, in order.
@@ -480,7 +514,7 @@ fn param_changed(
         negotiated.size.1,
         negotiated.max_fps.map_or("any number of".into(), |fps| fps.to_string())
     );
-    let (planes, cursor) = {
+    let (planes, cursor, extra) = {
         let mut shared = shared.borrow_mut();
         shared.negotiated = Some(negotiated);
         shared.changes.push(Change::Format(Some(negotiated)));
@@ -489,10 +523,10 @@ fn param_changed(
             (Some(modifier), Some(device)) => device.plane_count(negotiated.format.fourcc, modifier),
             _ => 1,
         };
-        (planes, shared.cursor)
+        (planes, shared.cursor, shared.extra_buffers)
     };
     // Not borrowed: PipeWire may call back while it takes these.
-    let after = params::after_format(&negotiated, planes, cursor);
+    let after = params::after_format(&negotiated, planes, cursor, extra);
     if let Err(err) = stream.update_params(&mut params::pods(&after)) {
         shared
             .borrow_mut()

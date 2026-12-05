@@ -1061,6 +1061,35 @@ fn an_idle_source_runs_no_cycles_for_a_consumer_that_keeps_its_frame() {
     assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
 }
 
+/// Such a consumer gets every change of a source that goes on changing. A buffer it gave back
+/// reaches the stream a buffer later than from one that keeps none, in exchange for a buffer
+/// the stream sends: after three frames a stream of three buffers has none left to send, and
+/// so none coming back. The cast then has them replaced by four, which are enough.
+#[test]
+fn a_consumer_that_keeps_its_frame_gets_every_change_of_the_source() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let consumer = Consumer::start_holding(&run.pipewire, infos[0].node_id, 1000);
+    let first = consumer.frame();
+    assert_eq!(first.pixels, pattern((64, 32)));
+    wait_count(&run.skarn, "create_buffer 64x32 stride 256 Xrgb8888", 3);
+    let mut seq = first.seq;
+    for round in 1..=12u32 {
+        run.skarn
+            .with(move |skarn, _| skarn.paint("DP-1", [8, 4, 4, 4], round * 0x1f));
+        let frame = consumer.frame();
+        assert!(frame.seq > seq, "frame {round} is a new one");
+        seq = frame.seq;
+        assert_eq!(frame.pixels, image(&run.skarn, "DP-1"), "frame {round}");
+    }
+    // Once, for one buffer more: four went on going round.
+    assert_eq!(run.skarn.count("create_buffer 64x32 stride 256 Xrgb8888"), 3 + 4);
+}
+
 /*
  * The Metadata cursor mode
  */
@@ -1222,6 +1251,51 @@ fn a_metadata_cast_sends_the_pointer_beside_the_frames() {
     wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 2);
 }
 
+/// A consumer that takes three buffers and no more still hears of every move of the pointer
+/// over an idle source, if not as fast: Skarn holds one buffer for the next frame, and the two
+/// that carried the pointer alone come back only for others, which the cast does not have. It
+/// has all three replaced, as often as it runs out, and the frame the new ones begin with tells
+/// where the pointer is.
+#[test]
+fn the_pointer_reaches_a_consumer_of_three_buffers() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    let wants = Wants {
+        cursor: true,
+        buffers: Some(3),
+        ..Wants::shm(1000)
+    };
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    consumer.frame();
+    wait_count(&run.skarn, "create_buffer 64x32 stride 256 Xrgb8888", 3);
+    for step in 1..=6 {
+        run.skarn.with(move |skarn, _| skarn.point("DP-1", Some((step, 2 * step))));
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "the pointer at {step} never came");
+            let buffer = consumer.frame();
+            if buffer.pointer.map(|pointer| pointer.position) == Some((step, 2 * step)) {
+                break;
+            }
+        }
+    }
+    // The source's frames come as ever.
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [8, 4, 4, 4], 0x00ff00));
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "the change of the source never came");
+        let frame = consumer.frame();
+        if frame.chunk_size > 0 && frame.pixels == image(&run.skarn, "DP-1") {
+            assert_eq!(frame.pointer.map(|pointer| pointer.position), Some((6, 12)));
+            break;
+        }
+    }
+}
+
 /// A pointer that moves faster than the stream's rate goes at that rate, and its last position
 /// arrives: the buffers of the pointer alone are paced like frames, and each waits for the
 /// consumer to take the one before.
@@ -1266,6 +1340,9 @@ fn the_pointer_alone_goes_at_the_streams_rate() {
         "{} buffers in {elapsed:?} at 20 a second: {positions:?}",
         positions.len()
     );
+    // The stream's four buffers went round all the while: Skarn's, two on their way back from
+    // the consumer, and the one the pointer goes in. None had to be replaced.
+    assert_eq!(run.skarn.count("create_buffer 64x32 stride 256 Xrgb8888"), 4);
 }
 
 /// A consumer that does not ask for the pointer gets frames, and never a buffer without one.

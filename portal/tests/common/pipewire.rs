@@ -198,6 +198,8 @@ pub struct Wants {
     pub shm: bool,
     /// Whether it asks for the pointer's metadata (the Metadata cursor mode).
     pub cursor: bool,
+    /// How many buffers it takes, when it says: most consumers leave that to the producer.
+    pub buffers: Option<i32>,
 }
 
 impl Wants {
@@ -208,6 +210,7 @@ impl Wants {
             modifiers: Vec::new(),
             shm: true,
             cursor: false,
+            buffers: None,
         }
     }
 
@@ -218,6 +221,7 @@ impl Wants {
             modifiers: modifiers.to_vec(),
             shm,
             cursor: false,
+            buffers: None,
         }
     }
 }
@@ -426,6 +430,8 @@ struct ConsumerData {
     format: Option<Format>,
     /// It asks for the pointer.
     cursor: bool,
+    /// How many buffers it takes, when it says.
+    buffers: Option<i32>,
     habits: Habits,
     /// The buffer of the last frame, kept while `habits.hold`.
     held: Option<*mut pw::sys::pw_buffer>,
@@ -577,9 +583,10 @@ fn enum_format(max_fps: u32) -> Object {
 }
 
 /// What the consumer asks of the buffers once a format is chosen: dma-bufs for a format with a
-/// modifier, else memfds, and the header, damage and transform metadata; with `cursor` the
-/// pointer's too, as OBS asks for it: from 1 × 1 to 1024 × 1024 pixels, 64 × 64 preferred.
-fn buffer_params(dmabuf: bool, cursor: bool) -> Vec<Vec<u8>> {
+/// modifier, else memfds, `count` of them when it says, and the header, damage and transform
+/// metadata; with `cursor` the pointer's too, as OBS asks for it: from 1 × 1 to 1024 × 1024
+/// pixels, 64 × 64 preferred.
+fn buffer_params(dmabuf: bool, cursor: bool, count: Option<i32>) -> Vec<Vec<u8>> {
     let data_type = if dmabuf {
         sys::SPA_DATA_DmaBuf
     } else {
@@ -596,20 +603,24 @@ fn buffer_params(dmabuf: bool, cursor: bool) -> Vec<Vec<u8>> {
         })
     };
     let region = size_of::<sys::spa_meta_region>() as i32;
+    let mut buffers = vec![property(
+        sys::SPA_PARAM_BUFFERS_dataType,
+        Value::Choice(ChoiceValue::Int(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Flags {
+                default: 1 << data_type,
+                flags: vec![1 << data_type],
+            },
+        ))),
+    )];
+    if let Some(count) = count {
+        buffers.insert(0, property(sys::SPA_PARAM_BUFFERS_buffers, Value::Int(count)));
+    }
     let mut params = vec![
         serialize(Object {
             type_: sys::SPA_TYPE_OBJECT_ParamBuffers,
             id: sys::SPA_PARAM_Buffers,
-            properties: vec![property(
-                sys::SPA_PARAM_BUFFERS_dataType,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Flags {
-                        default: 1 << data_type,
-                        flags: vec![1 << data_type],
-                    },
-                ))),
-            )],
+            properties: buffers,
         }),
         meta(
             sys::SPA_META_Header,
@@ -871,6 +882,7 @@ fn consume(
         linker,
         format: None,
         cursor: wants.cursor,
+        buffers: wants.buffers,
         habits,
         held: None,
     };
@@ -895,7 +907,7 @@ fn consume(
             let (size, rate, max) = (info.size(), info.framerate(), info.max_framerate());
             let modifier = modifier(pod);
             // Asked for either way, as OBS does: the producer sets its own only once it chose.
-            let params = buffer_params(modifier.is_some(), data.cursor);
+            let params = buffer_params(modifier.is_some(), data.cursor, data.buffers);
             if let Some(Err(candidates)) = modifier {
                 data.format = None;
                 let _ = data.seen.send(Seen::Unfixed(candidates));

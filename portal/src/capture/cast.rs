@@ -20,6 +20,12 @@
 //! A frame queued while the consumer was still reading the one before waits in the stream for
 //! another graph cycle, which the cast runs every frame interval for as long as the stream says
 //! that a buffer waits, and ever more rarely after the first few; none while nothing waits.
+//! A buffer the consumer gave back reaches the stream only in exchange for a later one (see
+//! `stream.rs`), so a cast that has none left ([`Cast::out_of_buffers`]: every buffer is
+//! PipeWire's, or the pointer waits for one) gets none back: a consumer that keeps the last
+//! frame, as a GStreamer sink does, got three frames and no more. Such a cast has the stream
+//! replace its buffers by one more, a frame interval after the last buffer went and no more
+//! often than it renegotiates otherwise.
 //! While no consumer runs the stream (none linked yet, or it paused), what comes back and the
 //! frames the capture finishes are kept, so the capture soon has nothing to write into and
 //! stops. Once a consumer runs the stream again, the newest frame kept goes to it at once: Skarn
@@ -300,6 +306,8 @@ struct Cast {
     last_frame: (u64, Transform),
     /// No buffer was at hand for the pointer alone: it waits for one to come back.
     pointer_starved: bool,
+    /// The cast ran out of buffers: its next offer is for new ones ([`Cast::retry`]).
+    renew_buffers: bool,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
     /// Skarn is still to tell the logical size of the window captured (`query_toplevel`), which
@@ -363,11 +371,21 @@ impl Cast {
         self.stream.as_ref().is_some_and(|stream| stream.node().is_none())
     }
 
-    /// When the stream is to run another cycle for a buffer that waits in it, while a consumer
-    /// runs the stream: a frame interval after the last one at first, then later and later
-    /// ([`retry_wait`]).
+    /// Whether the cast has no buffer left while a consumer runs the stream: every one is
+    /// PipeWire's, so that the capture has none to write the next frame into, or the pointer
+    /// waits for one to go alone in.
+    fn out_of_buffers(&self) -> bool {
+        let all_out = !self.buffers.is_empty() && self.buffers.values().all(|buffer| buffer.place == Place::Stream);
+        self.streaming && (self.pointer_starved || all_out)
+    }
+
+    /// When the cast next does something about the buffers it sent, while a consumer runs the
+    /// stream: run another cycle for one that waits in the stream, or, with none waiting and none
+    /// left ([`Cast::out_of_buffers`]), ask for new ones. A frame interval after the last cycle
+    /// at first, then later and later ([`retry_wait`]).
     fn retry_at(&self) -> Option<Instant> {
-        let cycled_at = self.cycled_at.filter(|_| self.streaming && self.undelivered)?;
+        let stuck = self.undelivered || (self.out_of_buffers() && self.next_offer.is_none());
+        let cycled_at = self.cycled_at.filter(|_| self.streaming && stuck)?;
         Some(cycled_at + retry_wait(self.frame_interval, self.retries))
     }
 
@@ -379,6 +397,9 @@ impl Cast {
     /// Runs another cycle for a buffer that waits in the stream, once that is due
     /// ([`Cast::retry_at`]): a buffer queued while the consumer was still reading the one before
     /// waits for a cycle that finds it done, and nothing else would run one (see `stream.rs`).
+    /// With none waiting and none left, no cycle brings one back: the cast asks for new buffers
+    /// instead, one more of them, which goes out with the next renegotiation
+    /// ([`Cast::renegotiate`]).
     ///
     /// Called last in a round of [`Casts::service`], after what the round queued: a buffer
     /// queued ran its own cycle, which makes the retry wait again, rather than follow a retry
@@ -387,14 +408,25 @@ impl Cast {
         let Some(stream) = self.stream.as_ref().filter(|_| self.retry_due(now)) else {
             return;
         };
-        tracing::trace!(
-            cast = self.id,
-            retry = self.retries,
-            "a queued buffer waits for the consumer: running another cycle"
-        );
         self.cycled_at = Some(now);
         self.retries = self.retries.saturating_add(1);
-        stream.retrigger();
+        if self.undelivered {
+            tracing::trace!(
+                cast = self.id,
+                retry = self.retries - 1,
+                "a queued buffer waits for the consumer: running another cycle"
+            );
+            stream.retrigger();
+        } else {
+            tracing::debug!(
+                cast = self.id,
+                buffers = self.buffers.len(),
+                "no buffer left and none coming back: asking for new ones"
+            );
+            self.renew_buffers = true;
+            self.next_offer = Some(stream.offer());
+            self.throttle.request(now);
+        }
     }
 
     /// Takes what happened to the stream and the buffers the consumer gave back. Returns
@@ -502,6 +534,9 @@ impl Cast {
                 self.queued_at = None;
                 self.framed_at = None;
                 self.pointer_starved = false;
+                // No cycle ran for the new buffers yet: none of them is overdue.
+                self.cycled_at = None;
+                self.retries = 0;
                 if let Some(cursor) = &mut self.cursor {
                     cursor.pointer.tell_again();
                 }
@@ -731,10 +766,10 @@ impl Cast {
     /// went since the buffers came (that frame told it everything). It goes a frame interval
     /// after the last buffer, and two after the last frame (see the module documentation).
     ///
-    /// Whether the consumer took the last buffer cannot be told: a reliable stream gives it back
-    /// only once the consumer took the next. One queued behind it waits in the stream, whose
-    /// cycles the cast runs while it waits, and the capture's free buffers bound how many can
-    /// wait.
+    /// One queued behind a buffer the consumer still reads waits in the stream, whose cycles the
+    /// cast runs while it waits, and the capture's free buffers bound how many can wait. Without
+    /// a free one the pointer waits for one to come back, or for new ones
+    /// ([`Cast::out_of_buffers`]).
     fn pointer_due(&self) -> Option<Instant> {
         self.cursor.as_ref().filter(|cursor| cursor.pointer.changed())?;
         self.stream.as_ref().filter(|stream| stream.carries_pointer())?;
@@ -828,7 +863,9 @@ impl Cast {
         }
     }
 
-    /// Offers what new constraints asked for, once the throttle lets it.
+    /// Offers what new constraints asked for, once the throttle lets it; and when the cast ran
+    /// out of buffers ([`Cast::retry`]), offers what it offered before for new buffers, one more
+    /// of them. An offer of new constraints brings new buffers by itself.
     fn renegotiate(&mut self, now: Instant) -> Result<(), Ending> {
         if !self.throttle.fire(now) {
             return Ok(());
@@ -836,9 +873,9 @@ impl Cast {
         let (Some(offer), Some(stream)) = (self.next_offer.take(), self.stream.as_mut()) else {
             return Ok(());
         };
-        stream
-            .set_offer(offer)
-            .map_err(|err| Ending::stream(format!("PipeWire refused the new formats: {err}")))
+        let renew = std::mem::take(&mut self.renew_buffers) && offer == stream.offer();
+        let offered = if renew { stream.renew_buffers() } else { stream.set_offer(offer) };
+        offered.map_err(|err| Ending::stream(format!("PipeWire refused the new formats: {err}")))
     }
 
     /// When the cast next has something to do on its own: an offer to make, a node overdue, a
@@ -1301,6 +1338,7 @@ impl MediaState {
                 framed_at: None,
                 last_frame: (0, Transform::Normal),
                 pointer_starved: false,
+                renew_buffers: false,
                 started: false,
                 sizing: false,
                 dmabuf_broken: false,

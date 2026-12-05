@@ -41,15 +41,22 @@ use crate::capture::constraints::MOD_INVALID;
 use crate::capture::dmabuf::Device;
 use crate::capture::shm::BYTES_PER_PIXEL;
 
-/// How many buffers a stream asks for: one in Skarn's hands (a capture waits there until the
-/// source changes), one with the consumer, and one to spare, at least two and at most eight.
+/// How many buffers a stream asks for, at least and at most: one in Skarn's hands (a capture
+/// waits there until the source changes) and two on their way back, for a buffer comes back to
+/// the stream two buffers after it went (see `stream.rs`). A consumer that keeps buffers
+/// longer needs more: a cast that has none left asks for one more ([`buffer_count`]).
 pub const BUFFERS: (i32, i32, i32) = (3, 2, 8);
 
-/// How many buffers a stream of the Metadata cursor mode asks for: never fewer than three, for
-/// the spare one carries the pointer alone while the source is idle, when Skarn holds one and
-/// the consumer the other (a reliable stream's consumer keeps the last buffer it took until it
-/// takes the next).
-pub const POINTER_BUFFERS: (i32, i32, i32) = (3, 3, 8);
+/// How many buffers a stream of the Metadata cursor mode asks for: one more, which carries the
+/// pointer alone while the source is idle and Skarn holds its one; never fewer than three.
+pub const POINTER_BUFFERS: (i32, i32, i32) = (4, 3, 8);
+
+/// How many buffers a stream asks for (with `cursor`, one of the Metadata cursor mode) that
+/// ran out of them `extra` times: that many more, up to the most it takes.
+pub fn buffer_count(cursor: bool, extra: i32) -> (i32, i32, i32) {
+    let (default, min, max) = if cursor { POINTER_BUFFERS } else { BUFFERS };
+    (default.saturating_add(extra.max(0)).min(max), min, max)
+}
 
 /// The most damage rectangles a buffer carries; more are merged into the last one.
 pub const MAX_DAMAGE_RECTS: usize = 16;
@@ -348,10 +355,11 @@ pub fn metas(cursor: bool) -> Vec<Object> {
 }
 
 /// The params a stream sets once `negotiated` is fixed: its buffers (dma-bufs of `planes`
-/// planes when it has a modifier, else memfds), then its metadata; with `cursor` (the Metadata
-/// cursor mode) three buffers at least, and the pointer's metadata.
-pub fn after_format(negotiated: &Negotiated, planes: u32, cursor: bool) -> Vec<Vec<u8>> {
-    let count = if cursor { POINTER_BUFFERS } else { BUFFERS };
+/// planes when it has a modifier, else memfds; `extra` more than it first asked for, see
+/// [`buffer_count`]), then its metadata; with `cursor` (the Metadata cursor mode) three buffers
+/// at least, and the pointer's metadata.
+pub fn after_format(negotiated: &Negotiated, planes: u32, cursor: bool, extra: i32) -> Vec<Vec<u8>> {
+    let count = buffer_count(cursor, extra);
     let buffers = match negotiated.modifier {
         Some(_) => dmabuf_buffers(planes, count),
         None => shm_buffers(negotiated, count),
@@ -704,14 +712,14 @@ mod tests {
             max_fps: None,
             modifier: Some(BLOCK_LINEAR),
         };
-        let after = after_format(&negotiated, 1, false);
+        let after = after_format(&negotiated, 1, false, 0);
         assert_eq!(after.len(), 4);
         assert_eq!(after[0], serialize(&dmabuf_buffers(1, BUFFERS)));
         let shm = Negotiated {
             modifier: None,
             ..negotiated
         };
-        assert_eq!(after_format(&shm, 1, false)[0], serialize(&shm_buffers(&shm, BUFFERS)));
+        assert_eq!(after_format(&shm, 1, false, 0)[0], serialize(&shm_buffers(&shm, BUFFERS)));
     }
 
     #[test]
@@ -758,7 +766,7 @@ mod tests {
             max_fps: None,
             modifier: None,
         };
-        let after = after_format(&negotiated, 1, false);
+        let after = after_format(&negotiated, 1, false, 0);
         assert_eq!(after.len(), 4);
         assert_eq!(parse(&after[0]).id, sys::SPA_PARAM_Buffers, "the buffers first");
         assert_eq!(pods(&after).len(), 4);
@@ -788,21 +796,31 @@ mod tests {
             max_fps: None,
             modifier: None,
         };
-        let after = after_format(&negotiated, 1, true);
+        let after = after_format(&negotiated, 1, true, 0);
         assert_eq!(after.len(), 5);
         assert_eq!(after[4], with[3]);
-        // A spare buffer for the pointer alone, while Skarn and the consumer hold one each.
+        // One more buffer than without, for the pointer alone while Skarn holds one, the
+        // consumer one and one is on its way back.
         assert_eq!(after[0], serialize(&shm_buffers(&negotiated, POINTER_BUFFERS)));
         assert_eq!(
             find(&after[0], sys::SPA_PARAM_BUFFERS_buffers).unwrap().1,
             Value::Choice(ChoiceValue::Int(Choice(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Range {
-                    default: 3,
+                    default: 4,
                     min: 3,
                     max: 8
                 }
             )))
+        );
+        // A stream that ran out of buffers asks for more, never for more than it takes.
+        assert_eq!(buffer_count(false, 0), BUFFERS);
+        assert_eq!(buffer_count(false, 1), (4, 2, 8));
+        assert_eq!(buffer_count(true, 2), (6, 3, 8));
+        assert_eq!(buffer_count(true, 40), (8, 3, 8));
+        assert_eq!(
+            after_format(&negotiated, 1, true, 2)[0],
+            serialize(&shm_buffers(&negotiated, (6, 3, 8)))
         );
     }
 
