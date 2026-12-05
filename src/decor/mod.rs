@@ -1158,7 +1158,8 @@ impl Decorations {
 
     /// The raster thread answered: its result goes where it belongs (the icon loader's cache,
     /// the image store, the local offsets). Returns whether anything drawn may change (the
-    /// caller repaints).
+    /// caller repaints). Not for the local offsets: the panel's clock reads them, and draws what
+    /// shows the time again when they changed it.
     pub(crate) fn on_raster_done(&mut self, done: RasterDone) -> bool {
         self.raster.answered(&done);
         match done {
@@ -1177,6 +1178,7 @@ impl Decorations {
                 while self.local_offsets.len() > LOCAL_OFFSETS_KEPT {
                     self.local_offsets.pop_first();
                 }
+                return false;
             }
         }
         true
@@ -1243,7 +1245,11 @@ impl Decorations {
         match self.raster.submit(RasterJob::LocalOffsets { at: at.to_vec() }) {
             Submitted::Queued => false,
             Submitted::InFlight => false,
-            Submitted::Unavailable(job) => self.on_raster_done(raster::run(job)),
+            Submitted::Unavailable(job) => {
+                // Read here and now: answered.
+                self.on_raster_done(raster::run(job));
+                true
+            }
         }
     }
 
@@ -1836,9 +1842,18 @@ impl Skarn {
     /// The raster thread answered: what was waiting for it is drawn. The titlebars and the
     /// dialogs do not know which icons they asked for, so every output is repainted (an answer
     /// comes once per icon and size, so this is rare).
+    ///
+    /// The local offsets come every minute, for the minute after, and are the panel clock's
+    /// alone: it takes them with the panel's next flush, which draws again what shows the time
+    /// on the outputs where something does, and only when the offset is another. Repainting
+    /// every output for them woke each one once a minute, a fullscreen game's too.
     fn on_ui_raster_done(&mut self, done: RasterDone) {
+        let offsets = matches!(done, RasterDone::LocalOffsets(_));
         if self.decorations.on_raster_done(done) {
             self.schedule_repaint_all();
+        }
+        if offsets {
+            self.panel_host_flush();
         }
     }
 
