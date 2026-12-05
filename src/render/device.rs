@@ -6,7 +6,7 @@
 
 use std::ffi::{c_void, CStr};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::{ext, khr, vk};
 use smithay::backend::drm::DrmNode;
@@ -226,6 +226,8 @@ impl Device {
     pub fn new(selector: DeviceSelector<'_>) -> Result<Arc<Device>, VulkanError> {
         // SAFETY: loading libvulkan; the entry is kept alive inside `Device`.
         let entry = unsafe { ash::Entry::load() }?;
+        // Until the instance exists.
+        let lock = loader_lock();
 
         let want_validation = std::env::var("SKARN_VK_VALIDATION").map(|v| v == "1").unwrap_or(false);
         // SAFETY: plain enumeration calls on a loaded entry.
@@ -283,6 +285,7 @@ impl Device {
         }
         // SAFETY: all pointers in `instance_info` outlive the call.
         let instance = unsafe { entry.create_instance(&instance_info, None) }?;
+        drop(lock);
 
         let debug = if enable_debug {
             let loader = ext::debug_utils::Instance::new(&entry, &instance);
@@ -324,6 +327,7 @@ impl Device {
                         loader.destroy_debug_utils_messenger(messenger, None);
                     }
                     if let Some(instance) = self.instance.take() {
+                        let _lock = loader_lock();
                         instance.destroy_instance(None);
                     }
                 }
@@ -736,9 +740,21 @@ impl Drop for Device {
             if let Some((loader, messenger)) = self.debug.take() {
                 loader.destroy_debug_utils_messenger(messenger, None);
             }
+            let _lock = loader_lock();
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// One thread at a time has the Vulkan loader find, make or end an instance. The loader's global
+/// commands are not safe against each other while a driver is loaded: with libvulkan 1.4 and
+/// NVIDIA 620.85, `vkEnumerateInstanceExtensionProperties` called a null pointer when another
+/// thread's `vkCreateInstance` was negotiating with the driver, some eight times in a hundred.
+/// The compositor makes its devices on one thread and never meets that; a test process, with a
+/// device for each of its tests and a thread for each test, did.
+fn loader_lock() -> MutexGuard<'static, ()> {
+    static LOADER: Mutex<()> = Mutex::new(());
+    LOADER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

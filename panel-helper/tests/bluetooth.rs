@@ -862,10 +862,13 @@ fn log() -> &'static std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
             }
         }
         let buffer = Arc::new(Mutex::new(Vec::new()));
+        // Without the time: the tests look for the digits somebody typed in this log, and the
+        // microseconds of a few thousand lines hold any six of them now and then.
         let subscriber = tracing_subscriber::fmt()
             .with_writer(Sink(buffer.clone()))
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
+            .without_time()
             .finish();
         let _ = tracing::subscriber::set_global_default(subscriber);
         buffer
@@ -1263,6 +1266,10 @@ fn a_prompt_for_a_device_replaces_the_one_before() {
     rig.finish();
 }
 
+/// What is typed for a prompt that is gone. Nothing the log of the other tests holds by chance:
+/// it is one log for all of them, and four digits are in a line of it often enough.
+const TYPED: &[u8] = b"quince-7391-pin";
+
 #[test]
 fn a_secret_for_a_prompt_that_is_gone_is_dropped() {
     let _ = log();
@@ -1270,7 +1277,7 @@ fn a_secret_for_a_prompt_that_is_gone_is_dropped() {
     rig.ready();
     rig.send(ToHelper::PromptSecret {
         prompt: PromptRef::Bt(PromptId(77)),
-        secret: Secret::from_bytes(b"5555").unwrap(),
+        secret: Secret::from_bytes(TYPED).unwrap(),
     });
     assert_eq!(
         rig.request(Req::PromptDecision {
@@ -1284,7 +1291,7 @@ fn a_secret_for_a_prompt_that_is_gone_is_dropped() {
     wait_until("the drop to be logged", WAIT, || {
         logged("a typed secret for a Bluetooth prompt that is gone").then_some(())
     });
-    assert!(!logged("5555"));
+    assert!(!logged(std::str::from_utf8(TYPED).unwrap()));
     rig.finish();
 }
 

@@ -956,8 +956,12 @@ fn the_socket_is_0600_and_unlinked_when_dropped() {
 fn a_live_socket_is_refused_and_a_stale_one_replaced() {
     let dir = Dir::new("testctl-stale");
     let path = dir.0.join("test.sock");
-    // Left behind by a listener that went away.
-    drop(UnixListener::bind(&path).unwrap());
+    // Left behind by a listener that went away: bound, with nobody listening. (Not a listener
+    // of this test's own, dropped: a child another test forks holds a copy of every socket of
+    // the process until it execs, and that listener would listen on in it for a moment.)
+    let gone = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).unwrap();
+    rustix::net::bind(&gone, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+    drop(gone);
     assert!(path.exists());
     let (listener, file) = bind_socket(&path).unwrap();
     let _client = UnixStream::connect(&path).unwrap();

@@ -1129,8 +1129,12 @@ fn sessions_end_as_skarn_or_the_portal_ends_them() {
     assert_eq!(run.asked(SESSION, DeviceTypes::POINTER), RemoteAnswer::Denied);
     // No device at all is not sent.
     assert_eq!(run.asked(SESSION, DeviceTypes::empty()), RemoteAnswer::Unavailable);
-    run.skarn.wait_for("skarn_remote_session_v1.destroy").unwrap();
-    assert_eq!(run.skarn.count("skarn_remote_session_v1.destroy"), 2);
+    // Both objects go, each a moment after its answer was heard.
+    let deadline = Instant::now() + PATIENCE;
+    while run.skarn.count("skarn_remote_session_v1.destroy") != 2 {
+        assert!(Instant::now() < deadline, "{:?}", run.skarn.requests());
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         run.skarn
             .requests()

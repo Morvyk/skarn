@@ -416,11 +416,14 @@ fn a_known_network_is_activated_against_its_reference_access_point() {
         "{activate}"
     );
 
-    helper.wait("Activated", |r| {
-        r.rows
-            .get(&home)
-            .filter(|row| row.conn == ConnState::Activated)
-            .map(|_| ())
+    // NetworkManager says "activated" first and tells the rest after: the addresses, the link,
+    // and last the profile's new timestamp. Each reaches the row when the helper has read it.
+    helper.wait("Activated, with its details and the activation's stamp", |r| {
+        let row = r.rows.get(&home).filter(|row| row.conn == ConnState::Activated)?;
+        let info = row.active.as_ref()?;
+        let told = !info.ipv4.is_empty() && info.link_mbps.is_some() && info.channel.is_some();
+        let stamped = row.known.as_ref()?.last_used? > 1_700_000_000;
+        (told && stamped).then_some(())
     });
     let row = helper.replica.rows[&home].clone();
     let info = row.active.expect("details while activated");
@@ -428,10 +431,6 @@ fn a_known_network_is_activated_against_its_reference_access_point() {
     assert!(info.gateway4.is_some() && !info.dns.is_empty());
     assert_eq!(info.link_mbps, Some(866));
     assert_eq!(info.channel, Some(36));
-    assert!(
-        row.known.as_ref().unwrap().last_used.unwrap() > 1_700_000_000,
-        "stamped by the activation"
-    );
     let status = helper.replica.status.clone().unwrap();
     assert_eq!(status.primary, PrimaryLink::Wifi);
     let device = helper

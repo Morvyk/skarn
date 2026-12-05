@@ -2851,6 +2851,10 @@ mod test8 {
     /// does while it is up: it has no `panel-layout` anchors (L50).
     fn wait_dialog(s: &Session) {
         wait_until("the polkit dialog", PATIENCE, || (keyboard(s) == "dialog").then_some(()));
+        // And until it is on screen. The dialog holds the keyboard from the moment it opens, and
+        // its field takes what is typed from its first frame on: a password typed in between,
+        // which only a test is fast enough for, went nowhere, and the request waited for ever.
+        s.wait_idle();
     }
 
     /// Waits until no dialog holds the keyboard.

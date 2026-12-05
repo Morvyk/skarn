@@ -108,7 +108,9 @@ impl Drop for Harness {
     /// to. A surface that is never destroyed keeps its own data (Smithay lists it among its own
     /// children), and with them the textures of its buffers and the Vulkan device they are on:
     /// a test process that leaves some fifty devices behind is refused the next one, and every
-    /// test after that which needs a renderer passes without having run.
+    /// test after that which needs a renderer passes without having run. And it ends in a
+    /// segmentation fault after its `test result`: the driver takes itself down at exit while
+    /// the threads of the devices left behind still run.
     fn drop(&mut self) {
         // Not on the way out of a failed test: a second panic would abort the process.
         if !std::thread::panicking() {

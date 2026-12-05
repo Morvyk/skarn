@@ -1566,6 +1566,16 @@ mod tests {
         }
     }
 
+    /// Waits out the end of a minute of the real clock, when one is less than `margin` away:
+    /// the clock ticks at every minute by itself, which a test of other ticks would count.
+    fn clear_of_the_minute(margin: Duration) {
+        let into = SystemClocks.realtime_ms().rem_euclid(60_000) as u64;
+        let left = Duration::from_millis(60_000 - into);
+        if left < margin {
+            std::thread::sleep(left + ms(20));
+        }
+    }
+
     /// The real timers on a real event loop: the `timerfd` fires at its wall instant, a
     /// monotonic timer under an override, and `None` goes back to the `timerfd`.
     #[test]
@@ -1584,6 +1594,8 @@ mod tests {
             .unwrap();
         assert!(matches!(data.clock.armed(), Some(Deadline::Realtime { .. })));
 
+        // Not across the end of a real minute, whose own tick would come first.
+        clear_of_the_minute(Duration::from_secs(2));
         let want = SystemClocks.realtime_ms() + 30;
         data.clock.want_at(Some(want));
         run_until_tick(&mut event_loop, &mut data, Duration::from_secs(5));
@@ -1612,6 +1624,7 @@ mod tests {
             data.clock.armed()
         );
 
+        clear_of_the_minute(Duration::from_secs(2));
         data.clock.set_override(None, SystemClocks.monotonic());
         assert!(matches!(data.clock.armed(), Some(Deadline::Realtime { .. })));
         data.clock.want_at(Some(SystemClocks.realtime_ms() + 20));

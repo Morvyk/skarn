@@ -278,8 +278,17 @@ mod tests {
         let (last, _) = wire::decode_message::<ToSkarn>(messages.pop().unwrap()).unwrap();
         assert_eq!(last, ToSkarn::Done { seq: 999 });
 
+        // The end shows once every copy of the peer's socket is closed, and a child another
+        // test forks holds one until it execs.
         peer.close();
-        assert!(matches!(link.read().end, Some(LinkEnd::Closed)));
+        let give_up = Instant::now() + Duration::from_secs(5);
+        loop {
+            match link.read().end {
+                Some(LinkEnd::Closed) => break,
+                None if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(1)),
+                end => panic!("the link did not end as closed: {end:?}"),
+            }
+        }
     }
 
     #[test]
