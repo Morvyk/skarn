@@ -11,14 +11,15 @@
 //!   services read it and are tested without a bus.
 //! * [`ObjectWatcher`] feeds one from a connection: it subscribes first, then loads, so a change
 //!   that lands in between is replayed after the load (a replay converges: the signals are in
-//!   order and the last one wins).
+//!   order and the last one wins). In order they are because they come from one stream: an
+//!   object's arrival and the change that follows it must not be read from two.
 //! * [`presence`] and [`owner_changes`] say whether the daemon is installed and running, without
 //!   polling and without ever starting it (05 ND2, §4.3).
 
 use std::collections::{BTreeMap, HashMap};
 
 use futures_util::StreamExt;
-use futures_util::stream::{BoxStream, select};
+use futures_util::stream::BoxStream;
 use skarn_panel_proto::common::Unavailable;
 use zbus::fdo::{DBusProxy, ObjectManagerProxy};
 use zbus::message::Type as MessageType;
@@ -232,6 +233,13 @@ pub struct ObjectWatcher {
 impl ObjectWatcher {
     /// Subscribes to the ObjectManager signals at `root` and the `PropertiesChanged` signals
     /// beneath `namespace` that `name`'s owner sends, then loads `root`'s `GetManagedObjects`.
+    /// `namespace` is `root` or beneath it.
+    ///
+    /// The two kinds of signal come from one stream, of everything the owner signals at `root`
+    /// and beneath, and are picked out of it here. A stream for each, merged, hands them out in
+    /// turns rather than in the order they came: a device's access points, told right after the
+    /// device itself, were then a change of an object the cache had not heard of, which it
+    /// ignores, and the device stayed without them.
     pub async fn start(
         bus: &Connection,
         name: &'static str,
@@ -243,18 +251,32 @@ impl ObjectWatcher {
             .sender(name)?
             .interface("org.freedesktop.DBus.ObjectManager")?
             .path(root)?
-            .build();
+            .build()
+            .into_owned();
         let properties_rule = MatchRule::builder()
             .msg_type(MessageType::Signal)
             .sender(name)?
             .interface(PROPERTIES)?
             .member("PropertiesChanged")?
             .path_namespace(namespace)?
+            .build()
+            .into_owned();
+        let everything = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(name)?
+            .path_namespace(root)?
             .build();
-        let manager = MessageStream::for_match_rule(manager_rule, bus, None).await?;
-        let properties = MessageStream::for_match_rule(properties_rule, bus, None).await?;
-        let changes = select(manager, properties)
-            .filter_map(|message| async move { change_of(&message.ok()?) })
+        let changes = MessageStream::for_match_rule(everything, bus, None)
+            .await?
+            .filter_map(move |message| {
+                let change = message.ok().and_then(|message| {
+                    let wanted = [&manager_rule, &properties_rule]
+                        .into_iter()
+                        .any(|rule| rule.matches(&message).unwrap_or(false));
+                    wanted.then(|| change_of(&message)).flatten()
+                });
+                async move { change }
+            })
             .boxed();
 
         let proxy = ObjectManagerProxy::builder(bus)
