@@ -20,14 +20,15 @@
 //! why it is `pub(crate)`; its client writes down the keys it is sent for them.
 
 use std::{
+    cell::RefCell,
     os::{
         fd::AsFd,
         unix::fs::{DirBuilderExt, MetadataExt},
         unix::net::UnixStream,
     },
     path::PathBuf,
-    sync::{Mutex, MutexGuard, OnceLock},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -178,6 +179,7 @@ impl Harness {
     /// when the machine has no DRM node to name.
     pub(crate) fn new() -> Option<Harness> {
         let guard = COMPOSITOR.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Watchdog::restart();
         private_runtime_dir();
         let Some(node) = render_node() else {
             eprintln!("skipped: no DRM render node for the backend to name");
@@ -324,10 +326,23 @@ impl Harness {
     }
 }
 
+/// How long a watched test has, from the moment it got its compositor.
+const WATCHED: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// When the watchdog of the test on this thread bites, while it has one.
+    static DEADLINE: RefCell<Option<Arc<Mutex<Instant>>>> = const { RefCell::new(None) };
+}
+
 /// Fails a test that deadlocks rather than letting it hang: unless it is dropped within a
 /// minute, it prints `what` and aborts the test process. The compositor is not `Send`, so the
 /// test cannot run on a thread of its own to be timed out; and a test stuck on a lock keeps
 /// [`COMPOSITOR`] too, which would hang every harness test after it.
+///
+/// The minute starts again with every compositor the test gets ([`Harness::new`]). A test
+/// waits for [`COMPOSITOR`] behind every other test that wants one, once for each compositor it
+/// makes, and that wait is nobody's deadlock: a test that makes nine in a row, seven seconds of
+/// work, was aborted in a full run for the minute it had mostly spent waiting.
 pub(crate) struct Watchdog {
     _done: std::sync::mpsc::Sender<()>,
 }
@@ -335,16 +350,61 @@ pub(crate) struct Watchdog {
 impl Watchdog {
     pub(crate) fn new(what: &'static str) -> Watchdog {
         let (done, wait) = std::sync::mpsc::channel::<()>();
+        let deadline = Arc::new(Mutex::new(Instant::now() + WATCHED));
+        DEADLINE.with_borrow_mut(|own| *own = Some(deadline.clone()));
+        let due = move || *deadline.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         std::thread::spawn(move || {
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(60)) {
-                // Past the test harness's capture, which the abort would never print.
-                let message = format!("deadlock: {what} did not finish within a minute; aborting the tests\n");
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), message.as_bytes());
-                std::process::abort();
+            loop {
+                match wait.recv_timeout(due().saturating_duration_since(Instant::now())) {
+                    // The test got a compositor meanwhile.
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due() > Instant::now() => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Past the test harness's capture, which the abort would never print.
+                        let message = format!(
+                            "deadlock: {what} did not finish within a minute of getting its compositor; aborting the tests\n"
+                        );
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), message.as_bytes());
+                        std::process::abort();
+                    }
+                    // Dropped: the test is over.
+                    _ => return,
+                }
             }
         });
         Watchdog { _done: done }
     }
+
+    /// The test on this thread got the compositor: its minute starts now.
+    fn restart() {
+        DEADLINE.with_borrow(|own| {
+            if let Some(deadline) = own {
+                *deadline.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now() + WATCHED;
+            }
+        });
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // The next test on this thread has a watchdog of its own, or none.
+        let _ = DEADLINE.try_with(|own| own.borrow_mut().take());
+    }
+}
+
+#[test]
+fn a_watchdogs_minute_starts_again_with_the_compositor() {
+    let due = || DEADLINE.with_borrow(|own| own.as_ref().map(|deadline| *deadline.lock().unwrap()));
+    assert_eq!(due(), None);
+    // Without a watchdog there is nothing to push back.
+    Watchdog::restart();
+    assert_eq!(due(), None);
+    let watchdog = Watchdog::new("a_watchdogs_minute_starts_again_with_the_compositor");
+    let first = due().expect("the watchdog has a deadline");
+    std::thread::sleep(Duration::from_millis(2));
+    Watchdog::restart();
+    assert!(due().expect("the watchdog has a deadline") > first);
+    drop(watchdog);
+    assert_eq!(due(), None, "the thread's next test starts without one");
 }
 
 /*

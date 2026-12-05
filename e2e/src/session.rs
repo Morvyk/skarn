@@ -11,7 +11,8 @@
 //!
 //! **The config.** The harness writes `$XDG_CONFIG_HOME/skarn/config.toml` as one TOML document:
 //! its own settings (no environment export, the `us` layout, no portal, no XWayland and no panel
-//! unless asked, each output's scale, the private screenshot path), then every snippet of
+//! unless asked, none of the machine's autostart entries, each output's scale, the private
+//! screenshot path), then every snippet of
 //! [`SessionBuilder::config`] merged over them (a snippet's keys win), then one `[binds]` table:
 //! the per-output still binds (contract A32) and those of [`SessionBuilder::bind`]. Skarn's
 //! default binds stay in force. A snippet with a `[binds]` table is refused.
@@ -539,6 +540,7 @@ impl SessionBuilder {
     fn config_text(&self, pictures: &Path, panel: Option<&PanelDirs>) -> String {
         let mut config: toml::Table = toml::from_str(&format!(
             "[general]\nexport_environment = false\nkeyboard_layout = \"us\"\nportal = {}\nxwayland = {}\npanel = false\n\
+             autostart = false\n\
              [ipc]\nenable = true\n\
              [animations]\nenabled = false\n",
             self.portal, self.xwayland
@@ -1925,6 +1927,8 @@ mod tests {
         assert_eq!(general["keyboard_layout"].as_str(), Some("se"), "a snippet wins");
         assert_eq!(general["portal"].as_bool(), Some(false));
         assert_eq!(general["xwayland"].as_bool(), Some(false));
+        // /etc/xdg/autostart is the machine's, and what it starts outlives the session.
+        assert_eq!(general["autostart"].as_bool(), Some(false));
         assert_eq!(general["startup"].as_array().unwrap().len(), 1);
         let outputs = config["outputs"].as_table().unwrap();
         assert_eq!(outputs["HEADLESS-1"]["scale"].as_float(), Some(1.5));
