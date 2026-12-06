@@ -350,7 +350,12 @@ default uses (`Super+1`, `Print`, `Alt+F4`) is not available to them until `"non
 
 Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
 compositor once they exit, so they never become zombies; a program that cannot be started (a typo
-in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
+in a bind) is logged and nothing else happens. They end with Skarn: when it is told to
+exit, each program it started that still runs is sent `SIGTERM`, its whole process group, and Skarn
+goes on for as long as they take to end, three seconds at most; what is left then is killed.
+Nothing of a session stays behind after a logout without a window (and with the sound card, as a
+music player did). A program that is to outlive the session is started out of that group, with
+`setsid` or `systemd-run --user`. They inherit `WAYLAND_DISPLAY` and get
 `XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=skarn` and `XDG_CURRENT_DESKTOP=skarn` (an inherited
 value that lists `skarn`, like `skarn:wlroots`, is kept), `XCURSOR_THEME`/`XCURSOR_SIZE` when the
 config sets a cursor theme or size, `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see

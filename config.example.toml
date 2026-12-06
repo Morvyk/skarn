@@ -179,7 +179,11 @@ gtk_button_layout = "icon:minimize,maximize,close"
 # XDG_SESSION_DESKTOP=skarn, XDG_CURRENT_DESKTOP=skarn (a value Skarn inherited that
 # lists skarn, like "skarn:wlroots", is kept), XCURSOR_THEME / XCURSOR_SIZE when set
 # above, CHROME_EXTRA_FLAGS with --qt-version=6 (see chromium_prefer_qt6) and
-# GNOME_DESKTOP_SESSION_ID (see chromium_keyring). Default: nothing.
+# GNOME_DESKTOP_SESSION_ID (see chromium_keyring). What Skarn started ends with it:
+# when Skarn exits, each such program (these, the autostart entries, what a binding
+# or the launcher started) is asked to end, and killed if it still runs 3 s later.
+# One that is to stay is started with `setsid` or `systemd-run --user`.
+# Default: nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 

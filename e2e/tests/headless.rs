@@ -1281,6 +1281,66 @@ scenario! {
 }
 
 scenario! {
+    /// What Skarn started ends when Skarn does: a startup command, a program of the `spawn`
+    /// action with a child of its own, one that asks Skarn something on its way out and is
+    /// answered, and one that ignores being asked, which is killed after the grace. (None was
+    /// told anything. Most programs end by themselves when their display goes; a music player
+    /// did not, stayed behind without a window after a logout, and held the sound card's stream
+    /// so that nothing could play after the next login.)
+    fn hl8_what_skarn_started_ends_with_it() -> Result<(), Skip> {
+        gate()?;
+        let mut s = SessionBuilder::new()
+            .config("[general]\nstartup = [\"sleep 300\"]\n")
+            .start()?;
+        let answer = s.dirs().run.join("answer-on-the-way-out");
+        let spawn = |command: &str| -> u32 {
+            let reply = s
+                .ipc()
+                .action(json!({ "spawn": { "command": command, "env": { "ANSWER": answer.to_str().unwrap() } } }))
+                .expect("spawn");
+            reply["pid"].as_u64().expect("the pid of what was started") as u32
+        };
+        let family = spawn("sleep 301 & wait");
+        let deaf = spawn("trap '' TERM; sleep 302 & wait");
+        // As a program that closes its windows properly does: it needs Skarn once more.
+        let asks = spawn("trap '\"$SKARN_EXE\" msg outputs > \"$ANSWER\"; exit 0' TERM; sleep 303 & wait");
+        // Until each shell has its child (and its trap), and the startup command runs.
+        let sleeping = |seconds: &str| {
+            s.process_tree().into_iter().any(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|line| line.split(|b| *b == 0).eq([b"sleep".as_slice(), seconds.as_bytes(), b""]))
+            })
+        };
+        wait_until("the four programs", PATIENCE, || {
+            ["300", "301", "302", "303"].into_iter().all(sleeping).then_some(())
+        });
+        // Each leads a process group of its own: a group has members for as long as anything of
+        // the program runs.
+        let group_left = |leader: u32| {
+            let leader = rustix::process::Pid::from_raw(leader as i32).unwrap();
+            rustix::process::test_kill_process_group(leader).is_ok()
+        };
+        let groups = [family, deaf, asks];
+        assert!(groups.into_iter().all(group_left));
+
+        let started = std::time::Instant::now();
+        let status = s.stop_skarn();
+        let took = started.elapsed();
+        assert!(status.success(), "Skarn exited with {status}:\n{}", s.log_tail(40));
+        // The deaf one costs the grace (3 s), and nothing more than that.
+        assert!(took < Duration::from_secs(6), "Skarn took {took:?} to end");
+        let killed = s.log().lines().filter(|line| line.contains("did not end when asked")).count();
+        assert_eq!(killed, 1, "only the one that ignores the request is killed:\n{}", s.log_tail(40));
+        let answered = std::fs::read_to_string(&answer).unwrap_or_default();
+        assert!(answered.contains("HEADLESS-1"), "Skarn answered nothing while the programs ended: {answered:?}");
+        wait_until("what Skarn started to be gone", PATIENCE, || {
+            (!groups.into_iter().any(group_left) && s.leftover_processes().is_empty()).then_some(())
+        });
+        Ok(())
+    }
+}
+
+scenario! {
     /// The harness: the test clients' pixels, an X11 window on the session's XWayland.
     fn harness_x11_window_on_xwayland() -> Result<(), Skip> {
         gate()?;

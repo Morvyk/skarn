@@ -51,6 +51,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicI32, Ordering},
+    time::Instant,
 };
 
 use smithay::{
@@ -444,8 +445,28 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
 /// (headless: the GPU was lost).
 pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Skarn>) -> Result<(), String> {
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
-    while state.running {
-        if let Err(err) = event_loop.dispatch(None, &mut state) {
+    // What was started here ends here: a program without its display is of no use, and one
+    // that stays behind all the same keeps what it held (a stream to the sound card). Once
+    // Skarn is told to stop, those programs are asked to end, and this is until when they may
+    // take. The loop goes on meanwhile, so that one which closes its windows properly, or
+    // waits for an answer on its way out, gets what it waits for.
+    let mut ending: Option<Instant> = None;
+    let begin_ending = |state: &mut Skarn| {
+        info!("shutting down");
+        crate::config::ask_children_to_end(&mut state.children);
+        Instant::now() + crate::config::EXIT_GRACE
+    };
+    loop {
+        if !state.running {
+            let until = *ending.get_or_insert_with(|| begin_ending(&mut state));
+            // A lost GPU serves nobody: the rest of the wait is below.
+            if state.children.is_empty() || Instant::now() >= until || state.backend.fatal.is_some() {
+                break;
+            }
+        }
+        // While they end, the loop also turns to see that they did (they are reaped below).
+        let wait = ending.map(|_| crate::config::EXIT_POLL);
+        if let Err(err) = event_loop.dispatch(wait, &mut state) {
             error!("event loop error: {err}");
             state.running = false;
             break;
@@ -499,7 +520,10 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         }
     }
 
-    info!("shutting down");
+    // What still runs of the programs started here is killed: at once after their time in the
+    // loop above, after a wait of that long where the loop could not go on.
+    let until = ending.unwrap_or_else(|| begin_ending(&mut state));
+    crate::config::end_children_by(&mut state.children, until);
     // IPC clients hear `shutdown` and the socket goes before the portal stops.
     state.stop_ipc();
     state.stop_portal();

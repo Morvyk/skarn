@@ -1695,14 +1695,19 @@ pub fn inherited_var(name: &str) -> Option<String> {
 }
 
 /// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
-/// Returns how many were reaped. Exit statuses are logged (debug for success, warn otherwise).
+/// Returns how many were reaped. Exit statuses are logged: debug for success, info for one
+/// that was asked to end (`SIGTERM`, which Skarn itself sends when it exits,
+/// [`ask_children_to_end`]), warn otherwise.
 pub fn reap_children(children: &mut Vec<Child>) -> usize {
+    use std::os::unix::process::ExitStatusExt;
     let before = children.len();
     children.retain_mut(|child| match child.try_wait() {
         Ok(None) => true,
         Ok(Some(status)) => {
             if status.success() {
                 tracing::debug!(pid = child.id(), "child exited");
+            } else if status.signal() == Some(libc::SIGTERM) {
+                info!(pid = child.id(), "child ended when asked to");
             } else {
                 warn!(pid = child.id(), %status, "child exited");
             }
@@ -1714,6 +1719,62 @@ pub fn reap_children(children: &mut Vec<Child>) -> usize {
         }
     });
     before - children.len()
+}
+
+/// How long the programs Skarn started get to end when Skarn does, before what is left of them
+/// is killed ([`ask_children_to_end`], [`end_children_by`]). A browser that saves its session
+/// when asked needs a second or so; one that does not answer costs a logout this much.
+pub const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How often the main loop looks whether they ended, while it waits for them.
+pub const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Signals the whole process group of `child`, which it leads ([`spawn_command`]), so that what
+/// the program started goes with it. A group that is gone is no error.
+fn signal_group(child: &Child, signal: rustix::process::Signal) {
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pid, signal);
+    }
+}
+
+/// Asks `children`, the programs Skarn started and has not reaped, to end, when Skarn itself
+/// ends: `SIGTERM` to each one's process group. Returns how many were asked; those that had
+/// exited are reaped. [`end_children_by`] ends the wait.
+///
+/// A program whose display is gone has nothing left to show, and most end by themselves when
+/// the connection goes. Not all do. A music player stayed behind without a window, and its
+/// stream to the sound card with it, half-way through a negotiation it never finished: after
+/// the next login nothing could play. What it leaves running is the session's to end, as a
+/// logout does anywhere else. One that is to stay leaves the group (`setsid`).
+pub fn ask_children_to_end(children: &mut Vec<Child>) -> usize {
+    reap_children(children);
+    if !children.is_empty() {
+        info!(programs = children.len(), "ending the programs that were started here");
+    }
+    for child in children.iter() {
+        signal_group(child, rustix::process::Signal::TERM);
+    }
+    children.len()
+}
+
+/// Waits until `until` at the latest for `children` to exit, and kills what is left of them
+/// then, groups and all. Returns how many had to be killed. Nothing is served meanwhile: the
+/// main loop waits by itself while it can ([`EXIT_POLL`]), and what is left for this is the
+/// kill, or the whole wait when the loop cannot go on.
+pub fn end_children_by(children: &mut Vec<Child>, until: std::time::Instant) -> usize {
+    reap_children(children);
+    while !children.is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(EXIT_POLL);
+        reap_children(children);
+    }
+    let left = children.len();
+    for child in children.iter_mut() {
+        warn!(pid = child.id(), "a program did not end when asked: killed");
+        signal_group(child, rustix::process::Signal::KILL);
+        let _ = child.wait();
+    }
+    children.clear();
+    left
 }
 
 /// The cursor theme and size a loaded [`crate::cursor::Cursor`] was built from, kept on
@@ -3491,6 +3552,41 @@ button_hover = "#ffffff40"
         // A working directory that does not exist fails the spawn instead of running elsewhere.
         let missing = Path::new("/nonexistent/skarn-no-such-directory");
         assert!(spawn_command_in(&Command::Argv(vec!["/bin/true".into()]), [], Some(missing)).is_err());
+    }
+
+    /// The programs Skarn started end with it: asked first, and killed when they do not listen.
+    #[test]
+    fn started_programs_end_with_skarn() {
+        let polite = Command::Argv(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]);
+        // One that leaves a child of its own behind, and one that will not be told.
+        let family = Command::Argv(vec!["/bin/sh".into(), "-c".into(), "sleep 31 & wait".into()]);
+        let deaf = Command::Argv(vec!["/bin/sh".into(), "-c".into(), "trap '' TERM; sleep 32 & wait".into()]);
+        let mut children: Vec<Child> = [&polite, &family, &deaf]
+            .into_iter()
+            .map(|command| spawn_command(command, []).unwrap())
+            .collect();
+        let groups: Vec<u32> = children.iter().map(Child::id).collect();
+        // Until each shell runs its script (the trap is set).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        assert_eq!(ask_children_to_end(&mut children), 3);
+        let killed = end_children_by(&mut children, started + std::time::Duration::from_millis(600));
+        assert!(children.is_empty());
+        assert_eq!(killed, 1, "only the one that ignores the request is killed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Nothing of any of the three groups is left, their own children included.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let left = |group: u32| {
+            let pid = rustix::process::Pid::from_raw(group as i32).unwrap();
+            rustix::process::test_kill_process_group(pid).is_ok()
+        };
+        while groups.iter().any(|group| left(*group)) {
+            assert!(std::time::Instant::now() < deadline, "a started program outlived Skarn");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // And none where nothing runs.
+        assert_eq!(ask_children_to_end(&mut Vec::new()), 0);
+        assert_eq!(end_children_by(&mut Vec::new(), std::time::Instant::now()), 0);
     }
 
     /// A program Skarn starts has nothing of Skarn's open. Skarn's own descriptors are
