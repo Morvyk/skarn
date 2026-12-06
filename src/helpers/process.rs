@@ -118,6 +118,61 @@ fn is_executable(path: &Path) -> bool {
 // Starting and watching
 // ---------------------------------------------------------------------------------------------
 
+/// Held while a program is being started. Taking it marks every descriptor Skarn has open, but
+/// for stdin, stdout and stderr, close-on-exec, so that the program inherits what is handed to
+/// it after that (a helper's link, the portal's socket) and nothing else.
+///
+/// Skarn opens its own descriptors close-on-exec; the libraries it loads do not always (the
+/// NVIDIA driver keeps a pipe that is not), and every program started from the panel, XWayland
+/// and the helpers had those as well. It is held until the spawn returned so that, where
+/// programs are started from several threads at once (the tests), no other start can take away
+/// what this one hands on; Skarn itself starts them all on its main thread.
+pub struct Spawning(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+/// See [`Spawning`].
+pub fn about_to_spawn() -> Spawning {
+    static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = SPAWNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    close_strays_on_exec();
+    Spawning(guard)
+}
+
+/// Marks every open descriptor from 3 on close-on-exec.
+fn close_strays_on_exec() {
+    // SAFETY: a system call on this process's own descriptor table; with this flag it closes
+    // nothing here.
+    let marked = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC as libc::c_uint,
+        )
+    };
+    if marked == 0 {
+        return;
+    }
+    // A kernel without the flag (before 5.11): one by one.
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let open: Vec<i32> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in open {
+        // SAFETY: reading and setting the flags of a descriptor number; one that is closed by
+        // now (the directory's own) fails and is left.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 /// Starts `binary` as a helper with `link` as its end of the link socket (01 §3.2): Skarn's
 /// environment without `WAYLAND_DISPLAY`, `DISPLAY` and `SKARN_SOCKET`, then `env` (what every
 /// child gets, [`Skarn::child_env`](crate::state::Skarn::child_env), without the same three), then
@@ -134,6 +189,7 @@ fn is_executable(path: &Path) -> bool {
 /// peer first thing.
 #[cfg_attr(not(test), allow(dead_code))] // The panel's helpers (CORE.2, CORE.5).
 pub fn spawn_helper(binary: &Path, link: OwnedFd, env: &[(&str, String)]) -> io::Result<Child> {
+    let _spawning = about_to_spawn();
     rustix::io::fcntl_setfd(&link, rustix::io::FdFlags::empty())?;
     let mut command = std::process::Command::new(binary);
     command

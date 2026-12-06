@@ -173,8 +173,12 @@ fn capture_stderr() -> Result<Terminal, String> {
     use std::io::{BufRead, BufReader};
     use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
 
-    let terminal = rustix::io::dup(std::io::stderr().as_fd()).map_err(|err| format!("cannot duplicate stderr: {err}"))?;
-    let (read, write) = rustix::pipe::pipe().map_err(|err| format!("cannot create a pipe: {err}"))?;
+    // Neither is for the programs Skarn starts: they get the pipe as their stderr, not its
+    // reading end, and not the terminal.
+    let terminal = rustix::io::fcntl_dupfd_cloexec(std::io::stderr().as_fd(), 3)
+        .map_err(|err| format!("cannot duplicate stderr: {err}"))?;
+    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+        .map_err(|err| format!("cannot create a pipe: {err}"))?;
     rustix::stdio::dup2_stderr(write.as_fd()).map_err(|err| format!("cannot redirect stderr: {err}"))?;
     drop(write);
 

@@ -1313,6 +1313,8 @@ pub fn spawn_command_in<'a>(
     if let Some(cwd) = cwd {
         process.current_dir(cwd);
     }
+    // Nothing of Skarn's own goes with it (`helpers::process::Spawning`).
+    let _spawning = crate::helpers::process::about_to_spawn();
     process.spawn()
 }
 
@@ -3489,6 +3491,26 @@ button_hover = "#ffffff40"
         // A working directory that does not exist fails the spawn instead of running elsewhere.
         let missing = Path::new("/nonexistent/skarn-no-such-directory");
         assert!(spawn_command_in(&Command::Argv(vec!["/bin/true".into()]), [], Some(missing)).is_err());
+    }
+
+    /// A program Skarn starts has nothing of Skarn's open. Skarn's own descriptors are
+    /// close-on-exec; one a library left inheritable (the NVIDIA driver keeps such a pipe) went
+    /// to every program started from the panel.
+    #[test]
+    fn a_started_program_inherits_no_stray_descriptor() {
+        use std::os::fd::AsRawFd;
+        // As a library makes them: without the flag.
+        let (read, write) = rustix::pipe::pipe().unwrap();
+        let script = format!(
+            "test ! -e /proc/self/fd/{} && test ! -e /proc/self/fd/{}",
+            read.as_raw_fd(),
+            write.as_raw_fd()
+        );
+        let command = Command::Argv(vec!["/bin/sh".into(), "-c".into(), script]);
+        let mut child = spawn_command(&command, []).unwrap();
+        assert!(child.wait().unwrap().success(), "the program has the pipe");
+        // Skarn's own copies are as open as they were.
+        assert!(rustix::io::fcntl_getfd(&read).is_ok() && rustix::io::fcntl_getfd(&write).is_ok());
     }
 
     #[test]

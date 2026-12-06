@@ -181,6 +181,8 @@ impl Skarn {
             .into_iter()
             .map(|(key, value)| (key.to_string(), value))
             .collect();
+        // XWayland gets the sockets Smithay hands it and nothing else of Skarn's.
+        let _spawning = crate::helpers::process::about_to_spawn();
         let spawned = XWayland::spawn(
             &self.display_handle,
             None,

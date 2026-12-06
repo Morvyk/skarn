@@ -270,6 +270,7 @@ fn find_portal_binary(override_path: Option<PathBuf>, exe_dir: Option<&Path>, li
 /// a failed `exec` as an error. Every spawn happens on the main thread, so no other child can
 /// inherit it in between. Skarn's copy is closed on return, leaving the portal the only holder.
 fn spawn_portal_process(binary: &Path, socket: UnixStream, env: &[(&str, String)]) -> io::Result<Child> {
+    let _spawning = crate::helpers::process::about_to_spawn();
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::empty())?;
     std::process::Command::new(binary)
         .stdin(Stdio::null())
