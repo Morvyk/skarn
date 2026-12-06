@@ -60,6 +60,17 @@ A per-window rule (`[[window_rule]] fullscreen_unfocus`) was not added: the wind
 effects engine's (look fields folded and re-evaluated for painting); a behaviour field does not
 fit it cheaply.
 
+### Fullscreen and maximized
+
+A window can be both: maximized when it went fullscreen, or asked to be maximized while it is
+(games ask for the two in either order). Fullscreen comes first. The window has its whole output
+for as long as it is fullscreen, covering or not: it is left out when the maximized windows are
+fitted to a new work area (the bar's strip changes when a maximized window goes fullscreen, for
+the reactive bar floats again), a maximize or unmaximize request only changes the state it is
+told, and when it leaves fullscreen it fills the work area as that is then, or returns to the
+geometry it had before either. An X11 window that is fullscreen or maximized in `_NET_WM_STATE`
+before it is mapped opens that way (EWMH; SDL and Wine start a fullscreen game so).
+
 ### Other consumers
 
 * Pointer constraints: see the final notes; the lock is released when the pointer focus leaves

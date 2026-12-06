@@ -474,6 +474,22 @@ impl XwmHandler for Skarn {
             self.place_new_window(&window);
         }
         self.configure_x11_from_space(&window);
+        // The state it asked to open in: `_NET_WM_STATE` set before the window was mapped, which
+        // the window manager is to honour (EWMH), and which is how SDL and Wine open a game that
+        // starts fullscreen. Left as the property it came in, the window said it was fullscreen,
+        // was placed as any new window, in the work area beside the bar, and stayed there: a
+        // fullscreen window's size is the compositor's, so its own requests changed nothing.
+        // Where it was placed is what it returns to. (A rule that opened it has done the same.)
+        let (fullscreen, maximized) = window
+            .x11_surface()
+            .map_or((false, false), |surface| (surface.is_fullscreen(), surface.is_maximized()));
+        if fullscreen && !self.is_fullscreen_in_model(&window) {
+            debug!("an x11 window opens fullscreen");
+            self.fullscreen_window_request(&window, None);
+        } else if maximized && !fullscreen && opened.maximized != Some(true) {
+            debug!("an x11 window opens maximized");
+            self.maximize_window(&window);
+        }
         if let Some(surface) = window.x11_surface() {
             self.x11_helper_watch(surface.window_id());
         }

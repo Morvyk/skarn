@@ -3,12 +3,14 @@
 //!
 //! ```text
 //! e2e-x11-window [--class CLASS] [--title TITLE] [--size WxH] [--colour RRGGBB]
-//!                [--icon-colour RRGGBB] [--urgent]
+//!                [--icon-colour RRGGBB] [--urgent] [--state fullscreen|maximized]
 //! ```
 //!
 //! The window sets `WM_CLASS` (instance and class both `CLASS`), `WM_NAME` and `_NET_WM_NAME`,
 //! `_NET_WM_PID`, and with `--icon-colour` a 32×32 `_NET_WM_ICON` of that colour; `--urgent`
-//! sets the urgency hint of `WM_HINTS`. The X server paints it with its background pixel, so it
+//! sets the urgency hint of `WM_HINTS`. `--state` puts the state in `_NET_WM_STATE` before the
+//! window is mapped, the way SDL and Wine open a game that starts fullscreen (EWMH: the window
+//! manager honours what it finds there). The X server paints it with its background pixel, so it
 //! needs no drawing of its own. It prints `{"event":"mapped","window":ID}` once mapped and runs
 //! until killed or closed (`WM_DELETE_WINDOW`).
 
@@ -137,6 +139,18 @@ fn run(args: &[String]) -> Result<(), String> {
             &hints,
         )
         .map_err(|e| err(&e))?;
+    }
+    if let Some(state) = arg_value(args, "--state") {
+        let states = match state {
+            "fullscreen" => vec![atom("_NET_WM_STATE_FULLSCREEN")?],
+            "maximized" => vec![
+                atom("_NET_WM_STATE_MAXIMIZED_VERT")?,
+                atom("_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            ],
+            other => return Err(format!("--state {other}: fullscreen or maximized")),
+        };
+        conn.change_property32(PropMode::REPLACE, window, atom("_NET_WM_STATE")?, AtomEnum::ATOM, &states)
+            .map_err(|e| err(&e))?;
     }
     conn.map_window(window).map_err(|e| err(&e))?;
     conn.flush().map_err(|e| err(&e))?;

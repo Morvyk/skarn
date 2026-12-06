@@ -370,6 +370,81 @@ mod tests {
         assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 660)));
     }
 
+    /// A fullscreen window has its whole output, whatever the panel takes from the windows, and
+    /// also when it was maximized before it went fullscreen: it is still maximized then, as it
+    /// will be again when it leaves, and the maximized windows are fitted to the work area
+    /// whenever that changes. (Fitted with them, it stood above the bar until it was made
+    /// fullscreen anew.)
+    #[test]
+    fn a_fullscreen_window_keeps_its_output_when_the_work_area_changes() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        let output = harness.add_output("OUT-1", (1280, 720), (0, 0));
+        let mut app = harness.connect();
+        let toplevel = app.window(&mut harness, 400, 300);
+        let window = harness.state.space.elements().next().cloned().expect("the window");
+        let mut settle = |harness: &mut Harness| {
+            app.sync(harness);
+            toplevel.surface.commit();
+            app.sync(harness);
+        };
+        let asked = |window: &smithay::desktop::Window| {
+            let toplevel = window.toplevel().expect("a Wayland window");
+            let size = toplevel.with_pending_state(|state| state.size).expect("a size");
+            (size.w, size.h)
+        };
+        harness.state.maximize_window(&window);
+        settle(&mut harness);
+        let (wide, tall) = asked(&window);
+        harness.state.fullscreen_window_request(&window, None);
+        settle(&mut harness);
+        assert!(crate::window::is_fullscreen(&window) && crate::window::is_maximized(&window));
+        let place = |harness: &Harness| harness.state.space.element_location(&window).map(|at| (at.x, at.y));
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+
+        // The panel comes, and grows: the work area shrinks under the window, which stays.
+        let off = Config::without_panel();
+        let on = panel(true, &off);
+        apply(&mut harness, &off, &on);
+        assert_eq!(harness.state.work_area(&output), Some(rect(0, 0, 1280, 674)));
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+        let mut higher = on.clone();
+        higher.panel.height = 60;
+        apply(&mut harness, &on, &higher);
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+        // So it does when every maximized window is fitted again for another reason.
+        harness.state.refit_maximized(&output);
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+
+        // Out of fullscreen it is maximized in the work area as it is now, not as it was.
+        harness.state.unfullscreen_window(&window);
+        settle(&mut harness);
+        assert!(crate::window::is_maximized(&window) && !crate::window::is_fullscreen(&window));
+        assert_eq!(asked(&window), (wide, tall - 60));
+        // And from maximized it returns to what it was before either.
+        harness.state.unmaximize_window(&window);
+        settle(&mut harness);
+        assert_eq!(asked(&window), (400, 300));
+
+        // A game asks for both, in either order: fullscreen first, the window is told that it
+        // is maximized and keeps its output; no longer maximized, it still does, and leaves
+        // fullscreen as the window it was.
+        harness.state.fullscreen_window_request(&window, None);
+        settle(&mut harness);
+        harness.state.maximize_window(&window);
+        settle(&mut harness);
+        assert!(crate::window::is_fullscreen(&window) && crate::window::is_maximized(&window));
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+        harness.state.unmaximize_window(&window);
+        settle(&mut harness);
+        assert!(crate::window::is_fullscreen(&window) && !crate::window::is_maximized(&window));
+        assert_eq!((asked(&window), place(&harness)), ((1280, 720), Some((0, 0))));
+        harness.state.unfullscreen_window(&window);
+        settle(&mut harness);
+        assert_eq!(asked(&window), (400, 300));
+    }
+
     #[test]
     fn the_work_area_follows_the_bar_s_edge() {
         let Some(mut harness) = Harness::new() else {

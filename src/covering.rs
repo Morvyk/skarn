@@ -190,7 +190,7 @@ impl Skarn {
     }
 
     /// Whether the workspace model has `window` fullscreen (its configure may not be out yet).
-    fn is_fullscreen_in_model(&self, window: &Window) -> bool {
+    pub(crate) fn is_fullscreen_in_model(&self, window: &Window) -> bool {
         let set = &self.workspaces.set;
         set.workspace_of(window)
             .and_then(|id| set.get(id))

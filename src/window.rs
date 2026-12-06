@@ -292,6 +292,26 @@ pub fn set_maximized(window: &Window, maximized: bool, geometry: Option<Rectangl
     }
 }
 
+/// Tells the client it is maximized, or no longer, without another size: for a fullscreen
+/// window, which is maximized (or not) once it leaves fullscreen and keeps its output until
+/// then.
+pub fn mark_maximized(window: &Window, maximized: bool) {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(toplevel) => toplevel.with_pending_state(|state| {
+            if maximized {
+                state.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                state.states.unset(xdg_toplevel::State::Maximized);
+            }
+        }),
+        WindowSurface::X11(surface) => {
+            if let Err(err) = surface.set_maximized(maximized) {
+                warn!("cannot set the maximized state of the X11 window: {err}");
+            }
+        }
+    }
+}
+
 /// See [`set_maximized`].
 pub fn set_fullscreen(
     window: &Window,

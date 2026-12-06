@@ -978,8 +978,15 @@ impl Skarn {
         Some((output, Rectangle::new(geometry.loc + layout.client.loc, layout.client.size)))
     }
 
-    /// Re-sends the maximized size of `window` (after the titlebar height changed).
+    /// Re-sends the maximized size of `window` (after the titlebar height or the work area
+    /// changed). Not to a fullscreen window, which may be maximized as well (it was when it went
+    /// fullscreen, and will be when it leaves): it has its whole output until then, and is
+    /// fitted to the work area when it leaves ([`Skarn::unfullscreen_window`]). Fitted with the
+    /// others, a game stood above the bar from the moment the bar came back.
     pub fn remaximize(&mut self, window: &Window) {
+        if self.is_fullscreen_in_model(window) {
+            return;
+        }
         if let Some((_, geometry)) = self.maximized_geometry(window, None) {
             win::set_size(window, Some(geometry.size), Some(geometry));
             self.map_window(window, geometry.loc, false);
@@ -1011,6 +1018,16 @@ impl Skarn {
         if win::is_override_redirect(window) {
             return;
         }
+        // Fullscreen comes first: the window is maximized once it leaves fullscreen, and keeps
+        // its output until then (games ask for both, in either order).
+        if self.is_fullscreen_in_model(window) {
+            if !win::is_maximized_pending(window) {
+                win::mark_maximized(window, true);
+                win::send_configure(window, false);
+                self.on_window_changed(window, WindowChange::STATE);
+            }
+            return;
+        }
         // A reactive bar goes flush before the geometry is worked out, so the window is
         // configured once, to the area above the flush bar.
         if let Some((output, _)) = self.output_geometry_for_window(window, None) {
@@ -1036,6 +1053,14 @@ impl Skarn {
     /// client has not acknowledged yet).
     pub fn unmaximize_window(&mut self, window: &Window) {
         if !win::is_maximized(window) && !win::is_maximized_pending(window) {
+            return;
+        }
+        // Fullscreen comes first: the window keeps its output, and what it returns to from
+        // fullscreen is the geometry it had before it was maximized, which stays saved.
+        if self.is_fullscreen_in_model(window) {
+            win::mark_maximized(window, false);
+            win::send_configure(window, false);
+            self.on_window_changed(window, WindowChange::STATE);
             return;
         }
         let from = self.anim_frame_of(window);
@@ -1185,7 +1210,13 @@ impl Skarn {
         }
         self.workspaces.set.set_fullscreen(window, false);
         let from = self.anim_frame_of(window);
-        let saved = self.take_saved_geometry(window);
+        // A window that is maximized as well (it was before, or asked to be meanwhile) fills the
+        // work area as that is now, and keeps the geometry it returns to from maximized.
+        let saved = if win::is_maximized_pending(window) {
+            self.maximized_geometry(window, None).map(|(_, geometry)| geometry)
+        } else {
+            self.take_saved_geometry(window)
+        };
         win::set_fullscreen(window, false, saved, None);
         if let Some(rect) = saved {
             self.map_window(window, rect.loc, true);
