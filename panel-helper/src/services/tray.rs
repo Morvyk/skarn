@@ -1368,10 +1368,10 @@ async fn follow_watcher(bus: zbus::Connection, host: String, tx: mpsc::Unbounded
         tracing::warn!("cannot follow the other program's tray watcher");
         return;
     };
-    let (Ok(mut registered), Ok(mut unregistered)) = (
-        proxy.receive_signal("StatusNotifierItemRegistered").await,
-        proxy.receive_signal("StatusNotifierItemUnregistered").await,
-    ) else {
+    // One stream for both signals: read from a stream each, an item that went and came back at
+    // once (an application making its icon anew) could be seen to come and then to go, and was
+    // gone from the tray while it was registered.
+    let Ok(mut signals) = proxy.receive_all_signals().await else {
         return;
     };
     if let Err(err) = patiently(
@@ -1397,25 +1397,32 @@ async fn follow_watcher(bus: zbus::Connection, host: String, tx: mpsc::Unbounded
     if tx.send(Internal::Listed(items.clone())).is_err() {
         return;
     }
-    loop {
-        let changed = tokio::select! {
-            message = registered.next() => {
-                let Some(message) = message else { return };
-                let Ok(entry) = message.body().deserialize::<String>() else { continue };
-                match items.iter().position(|(known, _)| *known == entry) {
-                    Some(index) => items[index].1 = items[index].1.wrapping_add(1),
-                    None if items.len() < WATCHER_ITEMS => items.push((entry, 1)),
-                    None => continue,
+    while let Some(message) = signals.next().await {
+        let header = message.header();
+        let Some(member) = header.member().map(|member| member.as_str().to_owned()) else {
+            continue;
+        };
+        let Ok(entry) = message.body().deserialize::<String>() else {
+            continue;
+        };
+        let changed = match member.as_str() {
+            "StatusNotifierItemRegistered" => match items.iter().position(|(known, _)| *known == entry) {
+                Some(index) => {
+                    items[index].1 = items[index].1.wrapping_add(1);
+                    true
                 }
-                true
-            }
-            message = unregistered.next() => {
-                let Some(message) = message else { return };
-                let Ok(entry) = message.body().deserialize::<String>() else { continue };
+                None if items.len() < WATCHER_ITEMS => {
+                    items.push((entry, 1));
+                    true
+                }
+                None => false,
+            },
+            "StatusNotifierItemUnregistered" => {
                 let before = items.len();
                 items.retain(|(known, _)| *known != entry);
                 items.len() != before
             }
+            _ => false,
         };
         if changed && tx.send(Internal::Listed(items.clone())).is_err() {
             return;
@@ -2836,6 +2843,49 @@ mod tests {
         helper.finish();
         drop(watcher);
         drop(empty);
+    }
+
+    /// An item that leaves a foreign watcher and comes back at once (an application making its
+    /// icon anew) is in the tray: the watcher's two signals are read in the order they came.
+    /// Read from a stream each, they were taken in either order, and the item that had come back
+    /// was gone as often as not.
+    #[test]
+    fn an_item_that_leaves_a_foreign_watcher_and_comes_back_at_once_stays() {
+        let Ok(bus) = PrivateBus::session() else {
+            return;
+        };
+        let one = FakeSniItem::start(
+            bus.address(),
+            SniOptions {
+                id: "one".into(),
+                ..SniOptions::default()
+            },
+        );
+        let name = one.service_name().to_owned();
+        let (runtime, connection) = serve_foreign(bus.address(), vec![name.clone()]).unwrap();
+        let mut helper = Helper::start(bus.address(), true, WatchSet::empty());
+        helper.ready();
+        helper.item("the item", |item| item.sni_id == "one");
+        for round in 0..6 {
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    for member in ["StatusNotifierItemUnregistered", "StatusNotifierItemRegistered"] {
+                        connection
+                            .emit_signal(None::<&str>, WATCHER_PATH, WATCHER, member, &(name.as_str(),))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            // Whatever it was told in between, it ends with the item.
+            helper.quiet();
+            helper.quiet();
+            assert!(
+                helper.items.values().any(|item| item.sni_id == "one"),
+                "round {round}: the item that came back is gone"
+            );
+        }
+        helper.finish();
     }
 
     #[test]
