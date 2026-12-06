@@ -587,6 +587,9 @@ impl Skarn {
         // What an output that moved shows moves with it; only windows really left on no output
         // are placed again below.
         self.workspace_outputs_moved();
+        // A fullscreen window is as large as its output, whose mode, scale or turn may be others
+        // now (the maximized ones follow the work area, through the layers).
+        self.refit_fullscreen_all();
         self.fixup_window_positions();
         // X11 clients render at the output scale as a DPI (see `crate::xwayland`).
         self.update_xwayland_scale();

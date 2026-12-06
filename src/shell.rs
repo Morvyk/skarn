@@ -142,6 +142,15 @@ pub(crate) fn snapped_zone(window: &Window) -> Option<crate::snap::SnapZone> {
     with_window_state(window, |state| state.snapped)
 }
 
+/// How much of a window's frame, in logical pixels along each axis (or all of a smaller frame),
+/// has to be left in the work area of an output that changed for the window to stay where it
+/// is ([`Skarn::fixup_window_positions`]): enough of a titlebar to see and take hold of.
+const REACHABLE: (i32, i32) = (160, 80);
+
+/// An output's rectangle when its windows were last looked at, in the output's user data.
+#[derive(Default)]
+struct LastGeometry(std::cell::Cell<Option<Rectangle<i32, Logical>>>);
+
 fn with_window_state<T>(window: &Window, f: impl FnOnce(&mut WindowState) -> T) -> T {
     window.user_data().insert_if_missing(WindowStateCell::default);
     let cell = window
@@ -1112,14 +1121,7 @@ impl Skarn {
             win::set_maximized(window, false, None);
         }
         self.save_geometry(window);
-        let frame = zone.rect(area);
-        let client = if wants_decorations(window) {
-            let config = self.decorations.config();
-            let layout = FrameLayout::new(config, client_size_for_frame(config, frame.size, false), false, true);
-            Rectangle::new(frame.loc + layout.client.loc, layout.client.size)
-        } else {
-            frame
-        };
+        let client = self.snapped_client(window, zone, area);
         with_window_state(window, |state| state.snapped = Some(zone));
         win::set_tiled(window, zone.tiled());
         win::set_size(window, Some(client.size), Some(client));
@@ -1129,6 +1131,42 @@ impl Skarn {
         debug!(zone = zone.as_str(), output = output.name(), ?client, "window snapped");
         self.on_window_changed(window, WindowChange::STATE);
         self.schedule_repaint_all();
+    }
+
+    /// The client area of `window` snapped to `zone` of the work area `area`: the zone, less the
+    /// frame Skarn draws.
+    fn snapped_client(
+        &self,
+        window: &Window,
+        zone: crate::snap::SnapZone,
+        area: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let frame = zone.rect(area);
+        if !wants_decorations(window) {
+            return frame;
+        }
+        let config = self.decorations.config();
+        let layout = FrameLayout::new(config, client_size_for_frame(config, frame.size, false), false, true);
+        Rectangle::new(frame.loc + layout.client.loc, layout.client.size)
+    }
+
+    /// Fits `window`, snapped to `zone`, to that part of `output`'s work area as it is now (the
+    /// bar came or went, the output's mode or scale changed). What it returns to is untouched.
+    /// Not a fullscreen window, which has its whole output until it leaves fullscreen.
+    pub(crate) fn resnap(&mut self, window: &Window, zone: crate::snap::SnapZone, output: &Output) {
+        if self.is_fullscreen_in_model(window) || zone == crate::snap::SnapZone::Maximize {
+            return;
+        }
+        let Some(area) = self.work_area(output) else {
+            return;
+        };
+        let client = self.snapped_client(window, zone, area);
+        if self.space.element_location(window) == Some(client.loc) && window.geometry().size == client.size {
+            return;
+        }
+        win::set_size(window, Some(client.size), Some(client));
+        self.map_window(window, client.loc, false);
+        win::send_configure(window, false);
     }
 
     /// Restores a maximized or snapped `window` to the geometry it had before; nothing for a
@@ -1421,6 +1459,43 @@ impl Skarn {
         win::send_configure(window, false);
     }
 
+    /// Fits the fullscreen windows on screen to their outputs as those are now. An output's
+    /// size changes with its mode, its scale and its turn, and a fullscreen window left as it
+    /// was covered a part of the output, or more than there is of it (2560 x 1440 of a 4K
+    /// output whose scale went from 1.5 to 1). Those of hidden workspaces are fitted when they
+    /// are shown.
+    pub(crate) fn refit_fullscreen_all(&mut self) {
+        let set = &self.workspaces.set;
+        let shown: Vec<(Window, String)> = self
+            .space
+            .elements()
+            .filter_map(|window| {
+                let id = set.workspace_of(window)?;
+                let fullscreen = set.get(id)?.fullscreen.as_ref() == Some(window);
+                let output = set.shown_on(id)?;
+                fullscreen.then(|| (window.clone(), output.to_owned()))
+            })
+            .collect();
+        for (window, name) in shown {
+            let Some(output) = self.output_named(&name) else {
+                continue;
+            };
+            let Some(geometry) = self.space.output_geometry(&output) else {
+                continue;
+            };
+            let fits = self.space.element_location(&window) == Some(geometry.loc)
+                && window.geometry().size == geometry.size;
+            if fits {
+                continue;
+            }
+            let client_output = win::client_output(&window, &output, &self.display_handle);
+            win::set_fullscreen(&window, true, Some(geometry), client_output);
+            self.map_window(&window, geometry.loc, false);
+            win::send_configure(&window, false);
+            debug!(output = name, ?geometry, "a fullscreen window follows its output");
+        }
+    }
+
     /// Starts an interactive move of `window` from a titlebar drag or `xdg_toplevel.move`.
     /// A maximized window is restored under the pointer once the drag really starts
     /// ([`Skarn::restore_for_drag`]).
@@ -1564,27 +1639,66 @@ impl Skarn {
         with_decoration(window, |deco| deco.title = title);
     }
 
-    /// Re-places every window that is no longer on any output (after outputs changed).
+    /// Re-places every window that is no longer on any output (after outputs changed), and
+    /// brings back those an output that changed left with next to nothing on it.
+    ///
+    /// A window whose corner is off every output is centred. One whose corner is still on an
+    /// output that became smaller (another mode, a larger scale, a turn) may show a sliver of
+    /// itself in that output's far corner: when less than [`REACHABLE`] of its frame is left in
+    /// the work area, the frame is moved inside it. Outputs that did not change keep their
+    /// windows where the user put them, half off the screen or not.
     pub fn fixup_window_positions(&mut self) {
-        let outputs: Vec<Rectangle<i32, Logical>> = self
+        let outputs: Vec<(Output, Rectangle<i32, Logical>)> = self
             .space
             .outputs()
-            .filter_map(|o| self.space.output_geometry(o))
+            .filter_map(|output| Some((output.clone(), self.space.output_geometry(output)?)))
             .collect();
-        let orphaned: Vec<Window> = self
-            .space
-            .elements()
-            .filter(|window| {
-                let Some(location) = self.space.element_location(window) else {
-                    return false;
-                };
-                let origin = window.geometry().loc + location;
-                !outputs.iter().any(|geometry| geometry.contains(origin))
+        let changed: Vec<Output> = outputs
+            .iter()
+            .filter(|(output, geometry)| {
+                let last = output.user_data().get_or_insert(LastGeometry::default);
+                // The first look is no change: nothing was placed on it before.
+                last.0.replace(Some(*geometry)).is_some_and(|before| before != *geometry)
             })
-            .cloned()
+            .map(|(output, _)| output.clone())
             .collect();
-        for window in orphaned {
-            self.centre_window(&window, None);
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in windows {
+            let Some(location) = self.space.element_location(&window) else {
+                continue;
+            };
+            let origin = window.geometry().loc + location;
+            let Some((output, _)) = outputs.iter().find(|(_, geometry)| geometry.contains(origin)) else {
+                self.centre_window(&window, None);
+                continue;
+            };
+            let placed_by_state = win::is_override_redirect(&window)
+                || self.is_fullscreen_in_model(&window)
+                || win::is_maximized_pending(&window)
+                || snapped_zone(&window).is_some();
+            if placed_by_state || !changed.contains(output) {
+                continue;
+            }
+            let Some(area) = self.work_area(output) else {
+                continue;
+            };
+            let (size, client) = self.frame_size_and_offset(&window);
+            let frame = Rectangle::new(location - client, size);
+            let seen = frame.intersection(area).map_or((0, 0), |seen| (seen.size.w, seen.size.h));
+            if seen.0 >= REACHABLE.0.min(size.w) && seen.1 >= REACHABLE.1.min(size.h) {
+                continue;
+            }
+            // Wholly inside where it fits, else from the area's start, where its titlebar is.
+            let fit = |position: i32, length: i32, start: i32, room: i32| {
+                if length >= room { start } else { position.clamp(start, start + room - length) }
+            };
+            let corner = Point::from((
+                fit(frame.loc.x, size.w, area.loc.x, area.size.w),
+                fit(frame.loc.y, size.h, area.loc.y, area.size.h),
+            ));
+            debug!(?frame, ?area, "a window left off a changed output is brought back");
+            self.map_window(&window, corner + client, false);
+            self.configure_x11_from_space(&window);
         }
     }
 

@@ -118,8 +118,8 @@ impl Skarn {
         self.schedule_repaint_output(output);
     }
 
-    /// Re-fits the maximized windows on `output` if its work area moved since it was last looked
-    /// at ([`LastZone`]), and always when `changed` (a layer surface moved). The layers' zones
+    /// Re-fits the maximized and the snapped windows on `output` if its work area moved since it
+    /// was last looked at ([`LastZone`]), and always when `changed` (a layer surface moved). The layers' zones
     /// ([`Skarn::arrange_layers`]) and the panel's strip ([`Skarn::panel_zone_sync`]) both come
     /// through here, so what is compared is the one combined area.
     pub(crate) fn refit_if_moved(&mut self, output: &Output, changed: bool) {
@@ -133,6 +133,7 @@ impl Skarn {
             // The IPC's `outputs` carry the work area.
             self.ipc.touch(skarn_ipc::Topic::Outputs);
             self.refit_maximized(output);
+            self.refit_snapped(output);
         }
     }
 
@@ -156,6 +157,28 @@ impl Skarn {
             .collect();
         for window in maximized {
             self.remaximize(&window);
+        }
+    }
+
+    /// Fits the windows snapped on `output` to their part of its work area again: a half is
+    /// half of what there is now. The windows of the workspaces it shows, as with the maximized
+    /// ones; a fullscreen window keeps its output.
+    pub fn refit_snapped(&mut self, output: &Output) {
+        let set = &self.workspaces.set;
+        let snapped: Vec<_> = self
+            .space
+            .elements()
+            .filter_map(|window| Some((window, crate::shell::snapped_zone(window)?)))
+            .filter(
+                |(window, _)| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
+                    Some(shown) => shown == output.name(),
+                    None => self.space.outputs_for_element(window).first() == Some(output),
+                },
+            )
+            .map(|(window, zone)| (window.clone(), zone))
+            .collect();
+        for (window, zone) in snapped {
+            self.resnap(&window, zone, output);
         }
     }
 

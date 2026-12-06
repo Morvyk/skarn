@@ -428,3 +428,62 @@ scenario! {
         Ok(())
     }
 }
+
+scenario! {
+    /// The windows of an output follow a change of its size, here of its scale: 1.5 to 3 makes a
+    /// logical 2560 x 1440 one of 1280 x 720. A window snapped to the left half is the left half
+    /// of what there is now. A window wholly off the smaller screen is centred on it; one left
+    /// with a corner of itself in the screen's far corner is moved inside (it was left there,
+    /// a 30 x 30 sliver); one with enough of itself still on the screen stays where it was put.
+    fn settings_windows_follow_a_changed_output() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let out = "HEADLESS-1";
+        let frame = |s: &Session, name: &str| {
+            let window = s.wait_window(|w| w.app_id == name);
+            (window.frame.x, window.frame.y, window.frame.width, window.frame.height)
+        };
+        let mut clients = Vec::new();
+        for (name, at) in [("far", (2000, 1000)), ("edge", (1250, 690)), ("mid", (900, 500))] {
+            clients.push(s.solid_window_with(name, [0, 0, 255], &["--size", "500x400"]));
+            let window = s.wait_window(|w| w.app_id == name && w.visible);
+            s.ipc()
+                .action(serde_json::json!({ "move-window": { "id": window.id, "x": at.0, "y": at.1 } }))
+                .expect("move-window");
+        }
+        clients.push(s.solid_window_with("half", [0, 255, 0], &["--size", "500x400"]));
+        let half = s.wait_window(|w| w.app_id == "half" && w.visible);
+        s.ipc()
+            .action(serde_json::json!({ "snap-window": { "target": "left", "id": half.id } }))
+            .expect("snap-window");
+        wait_until("the snap", PATIENCE, || (frame(&s, "half") == (0, 0, 1280, 1440)).then_some(()));
+        s.wait_idle();
+        let (_, _, wide, tall) = frame(&s, "mid");
+
+        s.ipc()
+            .action(serde_json::json!({ "configure-output": { "output": out, "scale": 3.0 } }))
+            .expect("configure-output");
+        wait_until("the snapped window to follow", PATIENCE, || {
+            (frame(&s, "half") == (0, 0, 640, 720)).then_some(())
+        });
+        let logical = s.ipc().outputs()[0].logical;
+        assert_eq!((logical.width, logical.height), (1280, 720));
+        let inside = |(x, y, w, h): (i32, i32, i32, i32)| x >= 0 && y >= 0 && x + w <= 1280 && y + h <= 720;
+        let far = frame(&s, "far");
+        assert!(inside(far), "the window off the screen is on it again: {far:?}");
+        let edge = frame(&s, "edge");
+        assert_eq!(edge, (1280 - wide, 720 - tall, wide, tall), "the sliver in the corner is moved inside");
+        assert_eq!(frame(&s, "mid"), (900, 500, wide, tall), "what can be reached stays");
+
+        // Back: the half is a half of the larger screen again, and nothing else moves.
+        s.ipc()
+            .action(serde_json::json!({ "configure-output": { "output": out, "scale": 1.5 } }))
+            .expect("configure-output");
+        wait_until("the snapped window to follow", PATIENCE, || {
+            (frame(&s, "half") == (0, 0, 1280, 1440)).then_some(())
+        });
+        assert_eq!((frame(&s, "far"), frame(&s, "edge")), (far, edge));
+        assert_eq!(frame(&s, "mid"), (900, 500, wide, tall));
+        Ok(())
+    }
+}

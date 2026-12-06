@@ -232,3 +232,37 @@ scenario! {
         Ok(())
     }
 }
+
+scenario! {
+    /// FF-7: a fullscreen window is as large as its output whatever that becomes: the output's
+    /// scale goes from 1.5 to 1 and to 2 (a logical 3840 x 2160, then 1920 x 1080), and the
+    /// window has all of it each time, as the maximized one has the work area. (Only the
+    /// maximized windows were fitted again: the fullscreen one stayed 2560 x 1440, a part of the
+    /// larger output and more than the smaller.)
+    fn ff7_a_fullscreen_window_follows_its_outputs_size() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().panel().floating_bar().start()?;
+        let _full = s.solid_window_with("full", [255, 0, 0], &["--fullscreen"]);
+        let full = s.wait_window(|w| w.app_id == "full" && w.fullscreen && w.visible);
+        let place = |s: &Session| {
+            let window = s.wait_window(|w| w.id == full.id);
+            (window.geometry.x, window.geometry.y, window.geometry.width, window.geometry.height)
+        };
+        s.wait_idle();
+        assert_eq!(place(&s), (0, 0, 2560, 1440));
+        for (scale, size) in [(1.0, (3840, 2160)), (2.0, (1920, 1080)), (1.5, (2560, 1440))] {
+            s.ipc()
+                .action(json!({ "configure-output": { "output": OUT, "scale": scale } }))
+                .expect("configure-output");
+            wait_until("the window to follow", PATIENCE, || {
+                (place(&s) == (0, 0, size.0, size.1)).then_some(())
+            });
+            let logical = s.ipc().outputs()[0].logical;
+            assert_eq!((logical.width, logical.height), size, "at scale {scale}");
+            // And it covers: nothing of the desk beside it.
+            let seen = patch(&s, LogicalRect::new(size.0 - 4, size.1 - 4, 3, 3));
+            assert!(seen.all_near(Rgb(255, 0, 0), 1), "at scale {scale}: {}", seen.describe());
+        }
+        Ok(())
+    }
+}
