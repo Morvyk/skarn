@@ -57,7 +57,7 @@ use super::{
 };
 use crate::{
     capture::{views::MAX_THUMBNAIL_FPS, CaptureSource, CaptureState},
-    decor::{buttons::Glyph, IconSource},
+    decor::buttons::Glyph,
     panel::{
         component::{Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
         core::{
@@ -345,15 +345,6 @@ fn caption(window: &TaskWindow, desk: &DeskView) -> String {
     strings::task_preview_caption(&workspace, window.minimized)
 }
 
-/// The icon of `window`, as its titlebar draws it.
-fn window_icon(window: &TaskWindow, desk: &DeskView) -> IconSource {
-    desk.icons.get(&window.id).cloned().unwrap_or_else(|| IconSource {
-        name: window.icon.name.clone(),
-        app_id: window.app_id.clone(),
-        sandbox_app_id: window.sandbox.as_ref().and_then(|sandbox| sandbox.app_id.clone()),
-        ..IconSource::default()
-    })
-}
 
 /// A player's position (µs) at monotonic `now`: extrapolated from its sample while it plays,
 /// within its length.
@@ -509,7 +500,7 @@ impl TaskPreview {
         let header = block.header;
         let middle = header.loc.y + header.size.h / 2;
         let icon = rect(header.loc.x, middle - HEADER_ICON / 2, HEADER_ICON, HEADER_ICON);
-        frame.icon((id, PART_ICON), icon, &window_icon(&block.window, cx.desk));
+        frame.icon((id, PART_ICON), icon, &super::window_icon(&block.window, cx.desk));
         let caption = caption(&block.window, cx.desk);
         let caption_font = theme.font(PanelText::Caption);
         let caption_w = measure.width(&caption, caption_font).min(header.size.w / 2);

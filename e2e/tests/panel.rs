@@ -1724,6 +1724,70 @@ mod test7 {
         }
     }
 
+    scenario! {
+        /// The task menu's **Fullscreen**: an app without the focus is put fullscreen from its
+        /// cell and gets the focus with it, so that it has the whole output and the bar is under
+        /// it. With the focus on another window the bar is back, the row says **Leave
+        /// fullscreen**, and the window is as large as it was.
+        fn pn_12_the_task_menu_puts_an_app_fullscreen() -> Result<(), Skip> {
+            gate()?;
+            let s = builder().start()?;
+            s.require_ipc()?;
+            let _red = s.solid_window("fixture-app", [255, 0, 0]);
+            let red = s.wait_window(|w| w.app_id == "fixture-app" && w.visible);
+            let _blue = s.solid_window("other-app", [0, 0, 255]);
+            let blue = s.wait_window(|w| w.app_id == "other-app" && w.visible && w.focused);
+            let cell = wait_until("the app's cell", PATIENCE, || {
+                task_keys(&s).into_iter().find(|key| key.contains("fixture-app"))
+            });
+            // The row of the app's menu that says `label`, chosen.
+            let choose = |label: &str| {
+                right_click(&s, &cell);
+                let row = wait_until(&format!("the menu's row {label:?}"), PATIENCE, || {
+                    let layout = layout(&s);
+                    layout
+                        .anchors
+                        .iter()
+                        .find(|a| a.key.starts_with("menu:item:") && a.label.as_deref() == Some(label))
+                        .cloned()
+                });
+                let (x, y) = global(&s, row.rect);
+                s.ctl().click(x, y);
+            };
+            let strip = bar(&s);
+            let whole = s.ipc().outputs()[0].logical;
+
+            choose("Fullscreen");
+            let full = s.wait_window(|w| w.id == red.id && w.fullscreen && w.focused);
+            assert_eq!(
+                (full.geometry.x, full.geometry.y, full.geometry.width, full.geometry.height),
+                (0, 0, whole.width, whole.height),
+                "{full:?}"
+            );
+            park(&s);
+            // Nothing of the bar is left on the screen: the window is over it.
+            wait_until("the window over the bar", PATIENCE, || {
+                (share_of(&s, strip, Rgb(255, 0, 0)) > 0.99).then_some(())
+            });
+
+            // The other window focused: the bar is over the fullscreen one again, and its row
+            // leaves fullscreen.
+            s.ipc().action(json!({ "focus-window": { "id": blue.id } })).expect("focus-window");
+            s.wait_window(|w| w.id == blue.id && w.focused);
+            wait_until("the bar over the window", PATIENCE, || {
+                (share_of(&s, strip, Rgb(255, 0, 0)) < 0.5).then_some(())
+            });
+            choose("Leave fullscreen");
+            let back = s.wait_window(|w| w.id == red.id && !w.fullscreen);
+            assert_eq!(
+                (back.geometry.width, back.geometry.height),
+                (red.geometry.width, red.geometry.height),
+                "{back:?}"
+            );
+            Ok(())
+        }
+    }
+
     /// The keys of the bar's tray cells.
     fn tray_keys(s: &Session) -> Vec<String> {
         layout(s)

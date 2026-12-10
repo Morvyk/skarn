@@ -815,8 +815,11 @@ IPC `workspaces` shows 2 active on that output).
 * Order: a group keeps its slot while it exists; new groups are appended (Q `:86-90`). Within a
   group, windows sort by workspace number, then x, then y (Q `:91-95`).
 * Icon: the first window's `WindowIcon` descriptor (the titlebar's chain, S1 IPC.13): its own
-  pixels (`path`) → theme `name` → the entry's absolute `file` → `application-x-executable` (Q
-  `services/Windows.qml:21-31`).
+  pixels (`path`) → theme `name` → the entry's absolute `file` (Q `services/Windows.qml:21-31`) →
+  the mark of the protocol the window speaks (`decor::icons::ProtocolIcon`, set as the
+  `IconSource`'s `fallback` by `tasks::window_icon`): the icon theme's `wayland`, or `xorg` then
+  `x11`, else Skarn's own picture (`data/icons/`, built in), so that a cell is never empty. The
+  titlebars have no such fallback, and a pinned app that is not running is no window.
 * The `.desktop` entry of a group: `icon.desktop_id` (Skarn's match), else the `apps` domain
   entry whose id or `StartupWMClass` equals the app id case-insensitively.
 
@@ -869,9 +872,13 @@ IPC `workspaces` shows 2 active on that output).
 1. the entry's desktop actions (`[Desktop Action …]`: icon or the app icon, name) (P);
 2. **New window** (runs the entry again, `Launch{desktop_id}`) **[revisit]** — only with an entry;
 3. divider (when 1 or 2 are present);
-4. **Close window** (one window) / **Close all windows** (several) — always present (P
+4. **Fullscreen** / **Leave fullscreen** — one window, the group's active one, else the one
+   focused last: `FocusWindow(id)` then `FullscreenWindow(id, on)`, since a fullscreen window
+   covers the bar only while it has the focus; `FullscreenWindow(id, off)` to leave. Then the
+   **No screen cast** tick (the whole application);
+5. **Close window** (one window) / **Close all windows** (several) — always present (P
    "permanent close button");
-5. **Force kill** in `negative`, disabled without a pid (Q `bar/TaskButton.qml:287-297`) →
+6. **Force kill** in `negative`, disabled without a pid (Q `bar/TaskButton.qml:287-297`) →
    `KillWindow(id)` for each window (S1 `kill-window`).
 
 Keyboard: ↑/↓, Enter, Esc (kit menu).

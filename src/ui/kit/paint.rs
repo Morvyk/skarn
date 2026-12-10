@@ -1166,6 +1166,7 @@ fn icon_hash(source: &IconSource) -> u64 {
     source.app_id.hash(&mut hasher);
     source.sandbox_app_id.hash(&mut hasher);
     source.x11_class.hash(&mut hasher);
+    source.fallback.hash(&mut hasher);
     for (size, image) in source.buffers.iter().chain(&source.x11) {
         size.hash(&mut hasher);
         (Arc::as_ptr(image) as usize).hash(&mut hasher);
@@ -1953,6 +1954,12 @@ mod tests {
         assert_eq!(icon_hash(&a), icon_hash(&same));
         assert_ne!(icon_hash(&a), icon_hash(&other));
         assert_ne!(icon_hash(&a), icon_hash(&IconSource::default()));
+        // What stands in for a missing icon is part of what is drawn.
+        let marked = IconSource {
+            fallback: Some(crate::decor::icons::ProtocolIcon::X11),
+            ..a.clone()
+        };
+        assert_ne!(icon_hash(&a), icon_hash(&marked));
     }
 
     #[test]

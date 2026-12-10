@@ -387,7 +387,7 @@ fn svg_fit(fit: Fit) -> SvgFit {
 /// more than [`ICON_DOWNSCALE_OVER`] times the slot (a 256 px PNG for a 24 px slot), so the GPU
 /// samples it about 1:1. Blocks on the file system.
 pub fn load_icon(name: &str, px: u32, theme: &str) -> Option<Image> {
-    let image = icons::find_icon(name, px, theme).and_then(|path| icons::load_file(&path, px))?;
+    let image = icons::load_icon_file(name, px, theme)?;
     let limit = f64::from(px.max(1)) * ICON_DOWNSCALE_OVER;
     if f64::from(image.width.max(image.height)) <= limit {
         return Some(image);

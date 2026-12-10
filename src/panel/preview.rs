@@ -1947,7 +1947,17 @@ pub(crate) fn preview_task_menu(
         &format!("{name}: the menu above its cell"),
         at.loc.y + at.size.h == cell.loc.y - 5
             && at.size.w >= tasks::menu::MENU_WIDTH
-            && labels == ["New Tab", "New window", "Pin to panel", "", "No screen cast", "Close all windows", "Force kill"],
+            && labels
+                == [
+                    "New Tab",
+                    "New window",
+                    "Pin to panel",
+                    "",
+                    "Fullscreen",
+                    "No screen cast",
+                    "Close all windows",
+                    "Force kill",
+                ],
         format!("menu {at:?}, cell {cell:?}, {labels:?}"),
     );
     let pixels = read(renderer, &target, output.fourcc())?;
@@ -3568,8 +3578,14 @@ pub(crate) fn preview_power_grid(
         format!("damage {damage:?} within {reboot:?} and {line:?}"),
     );
     let pixels = read(renderer, &target, output.fourcc())?;
-    let path = dir.join(format!("{}.png", output.name("panel-power-armed")));
+    let armed_name = output.name("panel-power-armed");
+    let path = dir.join(format!("{armed_name}.png"));
     write_png(&path, output, &pixels)?;
+    // Against the model as the first render is, which also leaves the icons of the bar under the
+    // grid out of its golden: they are this machine's (a theme's, or the mark of a window that
+    // has none), and judged whole the golden held them.
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&armed_name, output, &pixels, &frames, &Pictures::none(), report);
     Ok(())
 }
 

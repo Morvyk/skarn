@@ -258,12 +258,17 @@ wheel over the pills moves to the previous or next one without wrapping; an urge
 ### Open applications
 
 One cell per application (its windows grouped), in the order they appeared, with an accent bar
-under the focused one and a dot per extra window. Left click focuses the application (again: the
-next window); middle click closes; right click opens a menu of its desktop actions, "New window",
-"Pin to panel" (or "Unpin from panel"), a "No screen cast" tick, "Close window" (or "Close all
-windows") and "Force kill". "No screen cast" keeps every window of the app, the ones it opens later
-included, out of screen captures: black there, as ever on your screen (`docs/GUIDE.md`, "Keeping a
-window out of captures").
+under the focused one and a dot per extra window. A cell shows its application's icon; a window
+that has none anywhere (no icon of its own, no desktop entry, nothing in the icon theme) shows the
+mark of the protocol it speaks instead, Wayland's or X11's, so that no cell is empty. The mark is
+your icon theme's `wayland` or `xorg` icon, and Skarn's own where the theme has none. Left click
+focuses the application (again: the next window); middle click closes; right click opens a menu of
+its desktop actions, "New window", "Pin to panel" (or "Unpin from panel"), "Fullscreen", a "No
+screen cast" tick, "Close window" (or "Close all windows") and "Force kill". "Fullscreen" is about
+one window, the application's active one, else the one it used last: it is focused and put
+fullscreen, and reads "Leave fullscreen" while that window is fullscreen. "No screen cast" keeps
+every window of the app, the ones it opens later included, out of screen captures: black there, as
+ever on your screen (`docs/GUIDE.md`, "Keeping a window out of captures").
 More cells than fit end in a `…` cell whose popup holds the rest.
 
 **Pinned apps** come first, in the order they were pinned, whether they run or not. A running pinned

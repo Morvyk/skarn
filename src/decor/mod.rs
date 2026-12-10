@@ -603,6 +603,9 @@ pub struct IconSource {
     pub sandbox_app_id: Option<String>,
     /// `WM_CLASS` class and instance of an X11 window; `None` for a Wayland window.
     pub x11_class: Option<(String, String)>,
+    /// What to show when none of the above gives an icon: the mark of the window's protocol.
+    /// `None` (the titlebars, everything that is not a window): nothing is shown then.
+    pub fallback: Option<icons::ProtocolIcon>,
 }
 
 impl IconSource {
@@ -1086,7 +1089,10 @@ impl Decorations {
                 return image;
             }
         }
-        None
+        // Nothing of its own: the mark of its protocol, where the caller asked for one.
+        source
+            .fallback
+            .and_then(|mark| self.icons.load_named(mark.reserved_name(), size_px))
     }
 
     /// Has jobs go to the `skarn-ui-raster` thread from now on, which answers through `sink`
@@ -1132,28 +1138,40 @@ impl Decorations {
             let Some(name) = name.filter(|name| !name.is_empty()) else {
                 continue;
             };
-            match self.icons.cached(name, size_px) {
-                Some(Some(image)) => return IconLookup::Ready(image),
-                Some(None) => continue,
-                None => {}
-            }
-            let job = RasterJob::Icon {
-                name: name.to_owned(),
-                px: size_px,
-                theme: self.icons.theme().to_owned(),
-                epoch: self.icon_epoch,
-            };
-            match self.raster.submit(job) {
-                Submitted::Queued | Submitted::InFlight => return IconLookup::Pending,
-                // The thread is gone: S1's lookup, here, for the rest of the session.
-                Submitted::Unavailable(_) => {
-                    if let Some(image) = self.icons.load_named(name, size_px) {
-                        return IconLookup::Ready(image);
-                    }
-                }
+            match self.named_icon_async(name, size_px) {
+                IconLookup::Missing => continue,
+                found => return found,
             }
         }
-        IconLookup::Missing
+        // Nothing of its own: the mark of its protocol, where the caller asked for one.
+        match source.fallback {
+            Some(mark) => self.named_icon_async(mark.reserved_name(), size_px),
+            None => IconLookup::Missing,
+        }
+    }
+
+    /// The icon `name` at `size_px` from the loader's cache, else asked of the raster thread
+    /// (`Pending`); `Missing` when it was looked for and is not there.
+    fn named_icon_async(&mut self, name: &str, size_px: u32) -> IconLookup {
+        match self.icons.cached(name, size_px) {
+            Some(Some(image)) => return IconLookup::Ready(image),
+            Some(None) => return IconLookup::Missing,
+            None => {}
+        }
+        let job = RasterJob::Icon {
+            name: name.to_owned(),
+            px: size_px,
+            theme: self.icons.theme().to_owned(),
+            epoch: self.icon_epoch,
+        };
+        match self.raster.submit(job) {
+            Submitted::Queued | Submitted::InFlight => IconLookup::Pending,
+            // The thread is gone: S1's lookup, here, for the rest of the session.
+            Submitted::Unavailable(_) => self
+                .icons
+                .load_named(name, size_px)
+                .map_or(IconLookup::Missing, IconLookup::Ready),
+        }
     }
 
     /// The raster thread answered: its result goes where it belongs (the icon loader's cache,
@@ -1795,6 +1813,9 @@ impl Skarn {
                 x11,
                 sandbox_app_id,
                 x11_class,
+                // A titlebar without an icon has none: the mark is for where a window is told
+                // by its icon alone (the opened apps add it, `panel::tasks::window_icon`).
+                fallback: None,
             });
         });
         self.ipc_icon_inputs_changed(window);
@@ -2269,6 +2290,63 @@ mod tests {
         };
         assert!(!deco.on_raster_done(late));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A window nothing gives an icon has none on its titlebar, and the mark of its protocol
+    /// where one was asked for (the opened apps), looked up where it is asked without the raster
+    /// thread and on that thread with it. An icon of its own comes first.
+    #[test]
+    fn a_window_without_an_icon_shows_its_protocols_mark_where_asked() {
+        use std::{sync::mpsc, time::Duration};
+
+        use icons::ProtocolIcon;
+
+        let config = DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        };
+        let bare = IconSource {
+            app_id: "net.example.no-such-application".into(),
+            ..IconSource::default()
+        };
+        let marked = |mark| IconSource {
+            fallback: Some(mark),
+            ..bare.clone()
+        };
+        let mut deco = Decorations::new(&config);
+        deco.set_icon_index(Arc::new(icons::DesktopIndex::scan(&[])));
+        assert!(deco.icon(&bare, 24).is_none(), "no icon, and none asked for in its place");
+        let wayland = deco.icon(&marked(ProtocolIcon::Wayland), 24).expect("Wayland's mark");
+        let x11 = deco.icon(&marked(ProtocolIcon::X11), 24).expect("X11's mark");
+        assert!(!wayland.is_empty() && !x11.is_empty());
+        assert_ne!(wayland.pixels, x11.pixels);
+        let own = Arc::new(Image::new(24, 24));
+        let with_own = IconSource {
+            buffers: vec![(24, own.clone())],
+            ..marked(ProtocolIcon::Wayland)
+        };
+        assert!(Arc::ptr_eq(&deco.icon(&with_own, 24).expect("its own icon"), &own));
+
+        // With the raster thread: asked for once, and there when the thread answered.
+        let mut deco = Decorations::new(&config);
+        deco.set_icon_index(Arc::new(icons::DesktopIndex::scan(&[])));
+        let (sender, answers) = mpsc::channel();
+        deco.enable_raster(Box::new(move |done| {
+            let _ = sender.send(done);
+        }));
+        assert!(matches!(deco.icon_async(&bare, 24), IconLookup::Missing));
+        let source = marked(ProtocolIcon::X11);
+        assert!(matches!(deco.icon_async(&source, 24), IconLookup::Pending));
+        assert!(matches!(deco.icon_async(&source, 24), IconLookup::Pending), "still pending");
+        let done = answers
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the raster thread answers");
+        assert!(deco.on_raster_done(done), "the answer repaints");
+        let IconLookup::Ready(image) = deco.icon_async(&source, 24) else {
+            panic!("the mark is in the cache now");
+        };
+        assert_eq!(image.pixels, x11.pixels, "the same picture either way");
+        assert!(matches!(deco.icon_async(&with_own, 24), IconLookup::Ready(image) if Arc::ptr_eq(&image, &own)));
     }
 
     #[test]

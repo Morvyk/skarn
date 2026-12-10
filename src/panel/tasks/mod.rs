@@ -70,7 +70,7 @@ use super::{
     theme::{PanelText, PanelTheme},
 };
 use crate::{
-    decor::{IconSource, Rgba},
+    decor::{icons::ProtocolIcon, IconSource, Rgba},
     ui::kit::{
         faded,
         layout::LayoutCx,
@@ -153,6 +153,23 @@ pub fn listed(window: &TaskWindow, desk: &DeskView) -> bool {
     !special && window.geometry.width > 1 && window.geometry.height > 1
 }
 
+/// The icon of `window` as the opened apps show it: the one its titlebar draws
+/// ([`DeskView::icons`]), and for a window nothing gives an icon the mark of the protocol it
+/// speaks, Wayland's or X11's ([`ProtocolIcon`]): a cell is told by its icon alone, and an empty
+/// one says nothing.
+pub fn window_icon(window: &TaskWindow, desk: &DeskView) -> IconSource {
+    let source = desk.icons.get(&window.id).cloned().unwrap_or_else(|| IconSource {
+        name: window.icon.name.clone(),
+        app_id: window.app_id.clone(),
+        sandbox_app_id: window.sandbox.as_ref().and_then(|sandbox| sandbox.app_id.clone()),
+        ..IconSource::default()
+    });
+    IconSource {
+        fallback: Some(ProtocolIcon::of_window(window.xwayland)),
+        ..source
+    }
+}
+
 /// The widget of the cell of the group `key`.
 pub fn task_widget(key: &str) -> WidgetId {
     widget_id(&format!("bar/task/{key}"))
@@ -188,6 +205,12 @@ impl TaskGroup {
             .max_by_key(|window| (window.focus_seq, window.created_seq))
     }
 
+    /// The window an action on the app that takes one window is about (the menu's
+    /// **Fullscreen**): the active one, else the one focused last.
+    pub fn current(&self) -> Option<&TaskWindow> {
+        self.windows.iter().find(|window| window.focused).or_else(|| self.latest())
+    }
+
     /// Whether one of its windows wants attention.
     pub fn urgent(&self) -> bool {
         self.windows.iter().any(|window| window.urgent)
@@ -216,12 +239,7 @@ impl TaskGroup {
                 ..IconSource::default()
             });
         };
-        desk.icons.get(&first.id).cloned().unwrap_or_else(|| IconSource {
-            name: first.icon.name.clone(),
-            app_id: first.app_id.clone(),
-            sandbox_app_id: first.sandbox.as_ref().and_then(|sandbox| sandbox.app_id.clone()),
-            ..IconSource::default()
-        })
+        window_icon(first, desk)
     }
 
     /// What a click with `button` on its cell asks for (03 §6.4.2, C14): the left button focuses

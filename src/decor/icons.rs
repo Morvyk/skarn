@@ -79,9 +79,7 @@ impl IconLoader {
         if let Some(cached) = self.cached(name, size_px) {
             return cached;
         }
-        let image = find_icon(name, size_px, &self.theme)
-            .and_then(|path| load_file(&path, size_px))
-            .map(Arc::new);
+        let image = load_icon_file(name, size_px, &self.theme).map(Arc::new);
         if image.is_none() {
             tracing::debug!(name, size_px, theme = %self.theme, "icon not found");
         }
@@ -158,6 +156,82 @@ pub fn find_icon(name: &str, size_px: u32, theme: &str) -> Option<PathBuf> {
         return path.is_file().then(|| path.to_path_buf());
     }
     theme_lookup(name, size_px, theme)
+}
+
+/// The mark of the protocol a window speaks: what stands for a window that has no icon of its
+/// own where it is told by its icon alone (a cell of the opened apps, which would be empty).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtocolIcon {
+    Wayland,
+    X11,
+}
+
+impl ProtocolIcon {
+    /// The mark of a window that is an X11 one (`xwayland`) or a Wayland one.
+    pub fn of_window(xwayland: bool) -> ProtocolIcon {
+        if xwayland {
+            ProtocolIcon::X11
+        } else {
+            ProtocolIcon::Wayland
+        }
+    }
+
+    /// The name the loaders know it by ([`load_icon_file`]), so that it is looked up, cached and
+    /// taken off the main thread as any named icon is. No theme has an icon of this name.
+    pub fn reserved_name(self) -> &'static str {
+        match self {
+            ProtocolIcon::Wayland => "skarn-protocol-wayland",
+            ProtocolIcon::X11 => "skarn-protocol-x11",
+        }
+    }
+
+    /// The mark `name` is the reserved name of.
+    fn of_reserved_name(name: &str) -> Option<ProtocolIcon> {
+        [ProtocolIcon::Wayland, ProtocolIcon::X11]
+            .into_iter()
+            .find(|mark| mark.reserved_name() == name)
+    }
+
+    /// The names icon themes have it under, best first.
+    pub fn theme_names(self) -> &'static [&'static str] {
+        match self {
+            ProtocolIcon::Wayland => &["wayland"],
+            ProtocolIcon::X11 => &["xorg", "x11"],
+        }
+    }
+
+    /// Skarn's own picture of it (`data/icons`), for a theme that has none.
+    pub fn builtin(self) -> &'static [u8] {
+        match self {
+            ProtocolIcon::Wayland => include_bytes!("../../data/icons/wayland.svg"),
+            ProtocolIcon::X11 => include_bytes!("../../data/icons/x11.svg"),
+        }
+    }
+
+    /// Its image for a slot of `size_px` pixels: the icon theme's (in `theme`, then the fallback
+    /// themes), else Skarn's own, which is always there. Blocks on the file system.
+    pub fn load(self, size_px: u32, theme: &str) -> Option<Image> {
+        self.theme_names()
+            .iter()
+            .find_map(|name| theme_lookup(name, size_px, theme).and_then(|path| load_file(&path, size_px)))
+            .or_else(|| match render_svg(self.builtin(), size_px.max(1)) {
+                Ok(image) => Some(image),
+                Err(err) => {
+                    tracing::warn!(mark = ?self, err, "cannot rasterise a built-in icon");
+                    None
+                }
+            })
+    }
+}
+
+/// The image of the icon `name` for about `size_px` pixels: the file [`find_icon`] finds,
+/// decoded ([`load_file`]); for a protocol mark's reserved name, [`ProtocolIcon::load`]. Blocks
+/// on the file system.
+pub fn load_icon_file(name: &str, size_px: u32, theme: &str) -> Option<Image> {
+    match ProtocolIcon::of_reserved_name(name) {
+        Some(mark) => mark.load(size_px, theme),
+        None => find_icon(name, size_px, theme).and_then(|path| load_file(&path, size_px)),
+    }
 }
 
 /// Finds the file of the theme icon `name` for about `size_px` pixels in `theme`, then in the
@@ -848,6 +922,35 @@ fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window nothing gives an icon is shown by the mark of its protocol: the icon theme's,
+    /// and Skarn's own where no theme has one, so that there always is one.
+    #[test]
+    fn the_protocol_marks_are_always_there() {
+        for mark in [ProtocolIcon::Wayland, ProtocolIcon::X11] {
+            // Skarn's own picture: a square of the size asked for, most of it filled.
+            for size in [16, 24, 36, 96] {
+                let image = render_svg(mark.builtin(), size).expect("the built-in picture renders");
+                assert_eq!((image.width, image.height), (size, size));
+                let opaque = image.pixels.chunks_exact(4).filter(|pixel| pixel[3] == 255).count();
+                assert!(opaque * 2 > (size * size) as usize, "{mark:?} at {size}: {opaque} opaque pixels");
+            }
+            assert_eq!(ProtocolIcon::of_reserved_name(mark.reserved_name()), Some(mark));
+            // By its reserved name, as the loaders take it, in a theme that does not exist: a
+            // fallback theme's where this machine has one, else Skarn's own.
+            let image = load_icon_file(mark.reserved_name(), 24, "skarn-no-such-theme").expect("always an image");
+            assert!(!image.is_empty());
+            // The name is no file's and no theme's.
+            assert!(find_icon(mark.reserved_name(), 24, "hicolor").is_none());
+        }
+        assert_eq!(ProtocolIcon::of_window(false), ProtocolIcon::Wayland);
+        assert_eq!(ProtocolIcon::of_window(true), ProtocolIcon::X11);
+        assert_eq!(ProtocolIcon::of_reserved_name("wayland"), None);
+        let own = |mark: ProtocolIcon| render_svg(mark.builtin(), 24).unwrap().pixels;
+        assert_ne!(own(ProtocolIcon::Wayland), own(ProtocolIcon::X11), "one is told from the other");
+        // Any other name is looked up as it was.
+        assert!(load_icon_file("skarn-no-such-icon", 24, "hicolor").is_none());
+    }
 
     fn encode_png(width: u32, height: u32, color: png::ColorType, depth: png::BitDepth, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

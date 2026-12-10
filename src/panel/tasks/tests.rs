@@ -264,6 +264,7 @@ fn menu_entries_with_and_without_actions() {
             "New window",
             "Pin to panel",
             "--",
+            "Fullscreen",
             "No screen cast",
             "Close all windows",
             "Force kill"
@@ -293,7 +294,7 @@ fn menu_entries_with_and_without_actions() {
     }
     assert!(entry(&stranger, &apps).is_none());
     let model = menu::model(&stranger, None);
-    assert_eq!(labels(&model), ["No screen cast", "Close window", "Force kill"]);
+    assert_eq!(labels(&model), ["Fullscreen", "No screen cast", "Close window", "Force kill"]);
 
     // The tick: off until every window of the app is marked, and it asks for the application
     // (`app`), once for each application id the group's windows have.
@@ -348,6 +349,103 @@ fn menu_entries_with_and_without_actions() {
         IconRef::Name("code".into()),
         apps.iter().find(|app| app.id.0 == "code").unwrap().icon
     );
+}
+
+/// A window nothing gives an icon is shown by the mark of the protocol it speaks, so that its
+/// cell is not empty; a pinned app that is not running is no window, and has its entry's icon
+/// or none.
+#[test]
+fn a_window_without_an_icon_is_shown_by_its_protocol() {
+    use crate::decor::icons::ProtocolIcon;
+
+    let mut desk = fixtures::desk();
+    let all = groups(&desk, &next_order(&[], &desk));
+    // What the titlebar draws, and the mark behind it.
+    let first = &all[0].windows[0];
+    let titlebar = desk.icons[&first.id].clone();
+    assert_eq!(titlebar.fallback, None, "a titlebar without an icon has none");
+    let shown = all[0].icon(&desk);
+    assert_eq!(shown.fallback, Some(ProtocolIcon::Wayland));
+    assert_eq!(IconSource { fallback: None, ..shown.clone() }, titlebar);
+    assert_eq!(window_icon(first, &desk), shown, "the preview shows the same");
+    // An X11 window, and one the desk has no icon facts of.
+    let mut x11 = window("w9", "", Some(9), "2", 10);
+    x11.xwayland = true;
+    assert_eq!(window_icon(&x11, &desk).fallback, Some(ProtocolIcon::X11));
+    desk.icons.clear();
+    assert_eq!(window_icon(first, &desk).fallback, Some(ProtocolIcon::Wayland));
+    assert_eq!(window_icon(first, &desk).app_id, first.app_id);
+    // Not a window.
+    let pinned = with_pinned(Vec::new(), &apps()[..1]);
+    assert!(pinned[0].windows.is_empty());
+    assert_eq!(pinned[0].icon(&desk).fallback, None);
+}
+
+/// **Fullscreen** is about one window of the app: the active one, else the one focused last. It
+/// is focused first (a fullscreen window without the focus stays behind the bar), and the row
+/// says and does the opposite once that window is fullscreen.
+#[test]
+fn menu_fullscreen_takes_the_apps_current_window() {
+    let desk = fixtures::desk();
+    let all = groups(&desk, &next_order(&[], &desk));
+    let label = |group: &TaskGroup| {
+        menu::model(group, None)
+            .item(FULLSCREEN)
+            .map(|item| item.label.clone())
+            .expect("the fullscreen entry")
+    };
+    let focus = |id: &str| {
+        Intent::Action(Action::FocusWindow {
+            id: Some(id.into()),
+            app_id: None,
+            title: None,
+            raise: true,
+            warp_pointer: false,
+        })
+    };
+    let fullscreen = |id: &str, state: Toggle| {
+        Intent::Action(Action::FullscreenWindow {
+            state,
+            id: Some(id.into()),
+            output: None,
+        })
+    };
+    // The focused app: its active window, not the first of its cell.
+    let active = all.iter().find(|group| group.active(&desk).is_some()).expect("a focused app");
+    let current = active.current().expect("its window").id.clone();
+    assert_eq!(Some(&current), desk.active_window.as_ref());
+    assert_eq!(label(active), "Fullscreen");
+    assert_eq!(
+        intents(active, None, FULLSCREEN),
+        [focus(&current), fullscreen(&current, Toggle::On)]
+    );
+    // An app without the focus: the window of it that had the focus last.
+    let mut other = all
+        .iter()
+        .find(|group| group.active(&desk).is_none() && group.windows.len() > 1)
+        .expect("an app with two windows and no focus")
+        .clone();
+    let (first, second) = (other.windows[0].id.clone(), other.windows[1].id.clone());
+    other.windows[0].focus_seq = 3;
+    other.windows[1].focus_seq = 7;
+    assert_eq!(intents(&other, None, FULLSCREEN), [focus(&second), fullscreen(&second, Toggle::On)]);
+    other.windows[0].focus_seq = 9;
+    assert_eq!(intents(&other, None, FULLSCREEN), [focus(&first), fullscreen(&first, Toggle::On)]);
+    // Fullscreen already: the row leaves it, and takes no focus for that. The app's other
+    // window being fullscreen changes nothing.
+    other.windows[1].fullscreen = true;
+    assert_eq!(label(&other), "Fullscreen");
+    other.windows[0].fullscreen = true;
+    assert_eq!(label(&other), "Leave fullscreen");
+    assert_eq!(intents(&other, None, FULLSCREEN), [fullscreen(&first, Toggle::Off)]);
+    // A pinned app that is not running has no such row.
+    let absent = TaskGroup {
+        key: "pin:absent".into(),
+        windows: Vec::new(),
+        pinned: None,
+    };
+    assert!(menu::model(&absent, None).item(FULLSCREEN).is_none());
+    assert!(intents(&absent, None, FULLSCREEN).is_empty());
 }
 
 #[test]

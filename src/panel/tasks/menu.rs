@@ -1,11 +1,14 @@
 //! The task menu (03 §6.4.4): what a right click on an opened app offers, 240 px wide, above
 //! its cell. In order: the desktop entry's own actions (`[Desktop Action …]`, each with its icon
 //! or the app's), **New window** (the entry launched again) and **Pin to panel** (or **Unpin from
-//! panel**) while the app has an entry, a separator after them, **No screen cast** (ticked while
+//! panel**) while the app has an entry, a separator after them, **Fullscreen** (or **Leave
+//! fullscreen**: one window, the app's active one, else the one focused last,
+//! [`TaskGroup::current`]; going fullscreen focuses it first, since a fullscreen window covers
+//! the bar only while it has the focus), **No screen cast** (ticked while
 //! screen captures show every window of the app black: `set-window-no-screencast` with `app`,
 //! which also covers the windows the app opens later), **Close window** or **Close all
 //! windows**, and **Force kill** in the danger colour, disabled when no window has a pid; a
-//! pinned app that is not running has none of the last three. The kit's menu does the keys
+//! pinned app that is not running has none of the last four. The kit's menu does the keys
 //! (↑/↓, Enter, Esc). Pinning is the component's to do ([`super::Tasks`]).
 //!
 //! The app's desktop entry is the one Skarn matched for its titlebar icon (`icon.desktop_id`),
@@ -33,6 +36,8 @@ const SEPARATOR: u32 = 4;
 pub const PIN: u32 = 5;
 /// **No screen cast**, a tick.
 pub const NO_SCREENCAST: u32 = 6;
+/// **Fullscreen** / **Leave fullscreen**.
+pub const FULLSCREEN: u32 = 7;
 pub const ACTIONS: u32 = 100;
 
 /// A desktop action of an app, as the menu shows and launches it.
@@ -127,6 +132,15 @@ pub fn model(group: &TaskGroup, entry: Option<&TaskApp>) -> MenuModel {
         }
     }
     if !group.windows.is_empty() {
+        let fullscreen = group.current().is_some_and(|window| window.fullscreen);
+        items.push(MenuItem::new(
+            FULLSCREEN,
+            if fullscreen {
+                strings::WINDOW_LEAVE_FULLSCREEN
+            } else {
+                strings::WINDOW_FULLSCREEN
+            },
+        ));
         items.push(MenuItem {
             kind: MenuKind::Check(no_screencast(group)),
             ..MenuItem::new(NO_SCREENCAST, strings::WINDOW_NO_SCREENCAST)
@@ -175,6 +189,35 @@ pub fn intents(group: &TaskGroup, entry: Option<&TaskApp>, item: u32) -> Vec<Int
                     })
                 })
                 .collect()
+        }
+        // The window's state as it is now decides, not a toggle. Going fullscreen takes the focus
+        // first, which also restores a minimised window and shows its workspace: without it the
+        // window would be fullscreen behind the bar.
+        FULLSCREEN => {
+            let Some(window) = group.current() else {
+                return Vec::new();
+            };
+            let id = Some(window.id.clone());
+            let fullscreen = |state| {
+                Intent::Action(Action::FullscreenWindow {
+                    state,
+                    id: id.clone(),
+                    output: None,
+                })
+            };
+            if window.fullscreen {
+                return vec![fullscreen(Toggle::Off)];
+            }
+            vec![
+                Intent::Action(Action::FocusWindow {
+                    id: id.clone(),
+                    app_id: None,
+                    title: None,
+                    raise: true,
+                    warp_pointer: false,
+                }),
+                fullscreen(Toggle::On),
+            ]
         }
         NEW_WINDOW => entry
             .map(|entry| Intent::Launch {
