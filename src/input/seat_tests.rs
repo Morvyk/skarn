@@ -78,7 +78,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup::{self, XdgPopup},
     xdg_positioner::XdgPositioner,
     xdg_surface::{self, XdgSurface},
-    xdg_toplevel::XdgToplevel,
+    xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
 };
 
@@ -421,6 +421,8 @@ struct Seen {
     events: Vec<String>,
     /// The serial of the last button event, for a menu's grab.
     serial: u32,
+    /// The toplevels that were asked to close (`xdg_toplevel.close`), by protocol id.
+    closes: Vec<u32>,
 }
 
 impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
@@ -676,7 +678,20 @@ delegate_noop!(Seen: ignore WlSeat);
 delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: WlShmPool);
 delegate_noop!(Seen: ignore WlBuffer);
-delegate_noop!(Seen: ignore XdgToplevel);
+impl wayland_client::Dispatch<XdgToplevel, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        toplevel: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Close = event {
+            seen.closes.push(wayland_client::Proxy::id(toplevel).protocol_id());
+        }
+    }
+}
 delegate_noop!(Seen: XdgPositioner);
 
 impl wayland_client::Dispatch<XdgPopup, ()> for Seen {
@@ -715,6 +730,14 @@ impl Toplevel {
     /// Asks for another title; takes effect at the next [`App::sync`].
     pub(crate) fn set_title(&self, title: &str) {
         self._toplevel.set_title(title.into());
+    }
+
+    /// Whether the compositor asked the window to close (`xdg_toplevel.close`), as `app` saw it
+    /// at its last [`App::sync`].
+    pub(crate) fn asked_to_close(&self, app: &App) -> bool {
+        app.seen
+            .closes
+            .contains(&wayland_client::Proxy::id(&self._toplevel).protocol_id())
     }
 
     /// Destroys the window, as a client that closes it does; takes effect at the next

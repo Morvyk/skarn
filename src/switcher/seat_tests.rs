@@ -484,6 +484,62 @@ fn the_pointer_selects_by_moving_and_a_click_confirms() {
     assert_eq!(rig.focused(), Some(target));
 }
 
+/// The close button on the tile under the pointer: the window is asked to close, the switcher
+/// stays up with the keyboard, and the tile goes when the window has; what is selected then is
+/// what Alt coming up switches to.
+#[test]
+fn the_close_button_of_a_tile_closes_its_window_and_the_switcher_stays() {
+    use crate::ui::switcher::close_id;
+
+    let Some(mut rig) = Rig::new(4) else {
+        return;
+    };
+    show_at_once(&mut rig);
+    let _watchdog = Watchdog::new("the switcher's close button");
+    rig.alt_tab();
+    let target = rig.windows[0].clone();
+    let identifier = rig.id_of(&target);
+    let host = rig.harness.state.ui.host().expect("a host output");
+    let origin = rig.harness.state.space.output_geometry(&host).unwrap().loc.to_f64();
+    // Onto the tile, then onto the button in its corner.
+    let tile = rig.harness.state.ui.centre_of(tile_id(&identifier)).expect("the tile");
+    rig.harness.state.pointer_motion_to(origin + tile, 10, InputSource::Physical);
+    rig.harness.dispatch();
+    let button = rig.harness.state.ui.centre_of(close_id(&identifier)).expect("its close button");
+    assert_ne!(button, tile);
+    rig.harness.state.pointer_motion_to(origin + button, 11, InputSource::Physical);
+    rig.harness.dispatch();
+    assert_eq!(rig.selected(), Some(target.clone()), "the button is a part of its tile");
+    rig.harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, 12, InputSource::Physical);
+    rig.harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, 13, InputSource::Physical);
+    rig.harness.dispatch();
+    rig.app.sync(&mut rig.harness);
+    assert!(rig.modal(), "the switcher stays");
+    let asked: Vec<bool> = rig
+        .toplevels
+        .iter()
+        .map(|toplevel| toplevel.as_ref().unwrap().asked_to_close(&rig.app))
+        .collect();
+    assert_eq!(asked, [true, false, false, false], "that window was asked to close, and no other");
+    // Asked is not gone: the tile is there until the window is.
+    assert_eq!(rig.offered().len(), 4);
+    rig.toplevels.remove(0).unwrap().destroy();
+    rig.windows.remove(0);
+    rig.app.sync(&mut rig.harness);
+    rig.turn();
+    assert!(rig.modal());
+    assert_eq!(rig.offered(), ["window 3", "window 2", "window 1"]);
+    let selected = rig.selected().expect("a tile is selected");
+    assert_ne!(selected, target);
+    rig.up(ALT);
+    assert!(!rig.modal());
+    assert_eq!(rig.focused(), Some(selected));
+}
+
 #[test]
 fn a_pointer_resting_under_the_card_does_not_take_the_selection() {
     let Some(mut rig) = Rig::new(4) else {

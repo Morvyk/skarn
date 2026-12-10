@@ -12,6 +12,10 @@
 //! * **Damage.** An idle second render damages nothing; Tab damages the two tiles whose ring it
 //!   moves and nothing else; the pointer onto another tile damages that tile and the one it took
 //!   the ring from.
+//! * **The close button.** The tile under the pointer shows its close button, and no other tile
+//!   does; the pointer onto the button turns it to the danger colour, keeps the ring where it is
+//!   and damages that tile alone. Written for the 7-window grid as
+//!   `switcher-7-<scale>x-<sdr|hdr>-close.png`.
 //! * **Other outputs.** A second output next to the host shows the scrim and nothing else.
 //! * **Answer.** Letting go of Alt answers with the window selected.
 
@@ -40,7 +44,7 @@ use crate::{
             widgets::RING_REACH,
             Frame, Theme, ThumbKey, WidgetId, WidgetState,
         },
-        switcher::{first_selection, tile_id, Entry, Hold, Spec, Switcher},
+        switcher::{close_id, first_selection, tile_id, Entry, Hold, Spec, Switcher},
         Activation, DamagedOutputs, Dialog, Modal, ModalOwner, Outcome, Reaction, SwitcherOutcome, Ui, UiCommand,
         UiKey,
     },
@@ -409,6 +413,69 @@ fn preview(
         focus == Some(tile_id(&entry(target_tile).identifier)) && !damage.is_empty() && inside(&damage, &allowed),
         format!("damage {damage:?} within {allowed:?}"),
     );
+
+    // The tile under the pointer shows its close button, and no other does.
+    let pointed = entry(target_tile).identifier;
+    let state = ui.widget_state().cloned().unwrap_or_default();
+    let pointed_frame = model_at(theme, host, count, target_tile, &state);
+    // A button's parts are always there, transparent until it shows.
+    let buttons = (0..count)
+        .filter(|index| {
+            let close = close_id(&entry(*index).identifier);
+            pointed_frame.prims.iter().any(|prim| match prim {
+                crate::ui::kit::Prim::Fill { key, color, .. } => key.0 == close && color.a > 0,
+                _ => false,
+            })
+        })
+        .collect::<Vec<usize>>();
+    if state.hover == Some(tile_id(&pointed)) {
+        report.check(
+            &format!("{name}: the tile under the pointer has a close button"),
+            buttons == [target_tile],
+            format!("tiles with a close button drawn: {buttons:?}, the pointer is on {target_tile}"),
+        );
+        let pixels = read(renderer, &target, output.fourcc())?;
+        check_pixels(
+            &format!("{name} under the pointer"),
+            output,
+            &pixels,
+            &[under[0], under[1], (&pointed_frame, origin)],
+            pictures,
+            report,
+        );
+        // Onto the button: it turns, the ring stays, and nothing but its tile is drawn again.
+        let close = close_id(&pointed);
+        if let Some(hit) = pointed_frame.hits.iter().rev().find(|hit| hit.id == close) {
+            ui.pointer_motion(origin.to_f64() + middle(hit.rect), Some(host_area));
+        }
+        let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
+        let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+        let allowed = [tile_area(&frame, origin, target_tile, scale)];
+        let state = ui.widget_state().cloned().unwrap_or_default();
+        report.check(
+            &format!("{name}: the pointer on the close button"),
+            state.hover == Some(close)
+                && state.focused == Some(tile_id(&pointed))
+                && !damage.is_empty()
+                && inside(&damage, &allowed),
+            format!("hover on the button {}, damage {damage:?} within {allowed:?}", state.hover == Some(close)),
+        );
+        let pixels = read(renderer, &target, output.fourcc())?;
+        let hot_frame = model_at(theme, host, count, target_tile, &state);
+        check_pixels(
+            &format!("{name} on the close button"),
+            output,
+            &pixels,
+            &[under[0], under[1], (&hot_frame, origin)],
+            pictures,
+            report,
+        );
+        if count == 7 {
+            let path = dir.join(format!("{name}-close.png"));
+            write_png(&path, output, &pixels)?;
+            println!("wrote {}", path.display());
+        }
+    }
 
     // The other output: the scrim over the desktop, and nothing else.
     let mut other = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;

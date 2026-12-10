@@ -21,6 +21,7 @@ in `src/switcher.rs` and `src/ui/switcher.rs`, and what to check on a real machi
 | arrows | move by the grid: left and right walk the tiles in reading order, up and down keep the column |
 | `Home`, `End` | the first and the last tile |
 | the pointer | moving onto a tile selects it; a click selects and confirms |
+| the ✕ on a tile | the tile under the pointer has a close button in the corner of its picture: a click closes that window and the switcher stays open |
 | `Enter` | confirms the selected window |
 | `Esc` | cancels |
 | releasing the modifiers | confirms: every modifier the switcher was opened with, so Alt for `Alt+Tab`, Super for `Super+Tab` |

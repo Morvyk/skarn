@@ -24,6 +24,10 @@
 //! * The pointer moving onto a tile selects it ([`Dialog::hover_changed`]: only when it moves, so
 //!   a pointer resting under the card does not take the selection from the keyboard); a click
 //!   selects and confirms.
+//! * The tile under the pointer shows a close button in the corner of its picture
+//!   ([`close_id`]). A click on it asks that window to close ([`Request::CloseWindow`]) and the
+//!   switcher stays: the tile goes when the window has. It is the pointer's alone, no key
+//!   reaches it.
 //! * Enter confirms. Esc cancels (the manager's own). Releasing every modifier the switcher was
 //!   opened with confirms, shown or not ([`Dialog::modifiers_released`]).
 //!
@@ -53,13 +57,13 @@ use smithay::{
 use super::{
     kit::{
         grid, rect, widget_id,
-        widgets::{card, scroll_view, switch_tile, switch_tile_height, Ctx, TileContent, TILE_PADDING},
+        widgets::{card, scroll_view, switch_tile, switch_tile_height, tile_close, Ctx, TileContent, TILE_PADDING},
         Frame, Theme, ThumbKey, WidgetId, WidgetState,
     },
     picker::has_icon,
     strings,
     thumbs::{self, ThumbSet},
-    Activation, Cancel, DamagedOutputs, Dialog, Outcome, Reaction, SwitcherOutcome, UiKey,
+    Activation, Cancel, DamagedOutputs, Dialog, Outcome, Reaction, Request, SwitcherOutcome, UiKey,
 };
 use crate::{
     capture::{CaptureSource, CaptureState},
@@ -114,6 +118,11 @@ impl Entry {
         tile_id(&self.identifier)
     }
 
+    /// The id of its tile's close button.
+    fn close(&self) -> WidgetId {
+        close_id(&self.identifier)
+    }
+
     /// What its tile is named: its title, else a name for a window without one.
     fn name(&self) -> &str {
         Some(self.title.trim())
@@ -125,6 +134,11 @@ impl Entry {
 /// The id of the tile of the window `identifier`.
 pub fn tile_id(identifier: &str) -> WidgetId {
     widget_id(&format!("switcher/tile/{identifier}"))
+}
+
+/// The id of the close button on the tile of the window `identifier`.
+pub fn close_id(identifier: &str) -> WidgetId {
+    widget_id(&format!("switcher/close/{identifier}"))
 }
 
 /// The modifiers whose release confirms: the ones held when the switcher opened.
@@ -375,6 +389,11 @@ impl Switcher {
     fn index_of(&self, id: WidgetId) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id() == id)
     }
+
+    /// The tile whose close button `id` names.
+    fn close_of(&self, id: WidgetId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.close() == id)
+    }
 }
 
 impl Dialog for Switcher {
@@ -415,6 +434,9 @@ impl Dialog for Switcher {
                 };
                 let selected = index == self.selected;
                 switch_tile(frame, &ctx, entry.id(), cell, &content, selected, self.spec.show_titles);
+                // After the tile, so that it is in front of it for the pointer.
+                let pointed = state.hover == Some(entry.id());
+                tile_close(frame, &ctx, entry.close(), cell, grid_size.slot, pointed);
             }
         });
         frame
@@ -469,8 +491,10 @@ impl Dialog for Switcher {
         }
     }
 
+    /// The pointer on a tile selects it, and so does the pointer on its close button: the
+    /// button is a part of the tile.
     fn hover_changed(&mut self, hover: Option<WidgetId>) -> bool {
-        match hover.and_then(|id| self.index_of(id)) {
+        match hover.and_then(|id| self.index_of(id).or_else(|| self.close_of(id))) {
             Some(index) => std::mem::replace(&mut self.selected, index) != index,
             None => false,
         }
@@ -481,6 +505,11 @@ impl Dialog for Switcher {
     }
 
     fn activate(&mut self, id: WidgetId, _how: Activation, _now: Duration) -> Reaction {
+        if let Some(entry) = self.close_of(id).and_then(|index| self.entries.get(index)) {
+            // The window is asked, and the switcher waits for what it does: its tile goes when
+            // the window has ([`Switcher::update`]).
+            return Reaction::Request(Request::CloseWindow(entry.identifier.clone()));
+        }
         match self.index_of(id) {
             Some(index) => {
                 self.selected = index;
@@ -857,6 +886,87 @@ mod tests {
             switcher.activate(widget_id("elsewhere"), Activation::Enter, ms(5)),
             Reaction::Ignored
         ));
+    }
+
+    /// The tile under the pointer has a close button in the corner of its picture, in front of
+    /// the tile for the pointer; a click on it asks for that window to be closed, and the
+    /// switcher stays as it is until the window has gone.
+    #[test]
+    fn the_tile_under_the_pointer_has_a_close_button_that_keeps_the_switcher() {
+        use crate::ui::kit::widgets::tile_close_rect;
+
+        let (mut switcher, _) = opened(4, 0, ms(0));
+        let host: Size<i32, Logical> = (1920, 1080).into();
+        // What shows of a button: its parts are always in the frame, transparent until it shows.
+        let drawn = |frame: &Frame, id: WidgetId| {
+            frame
+                .prims
+                .iter()
+                .filter(|prim| match prim {
+                    Prim::Fill { key, color, .. } | Prim::Glyph { key, color, .. } => key.0 == id && color.a > 0,
+                    _ => false,
+                })
+                .count()
+        };
+        let parts = |frame: &Frame, id: WidgetId| frame.prims.iter().filter(|prim| prim.key().0 == id).count();
+        let close = close_id("w2");
+        assert_ne!(close, tile_id("w2"));
+
+        // Nothing points at a tile: no button is drawn, and the corner is the button's all the
+        // same, so that the pointer coming there finds it.
+        let idle = switcher.layout(&theme(), &WidgetState::default(), host);
+        assert!((0..4).all(|n| drawn(&idle, close_id(&format!("w{n}"))) == 0));
+        let tile = idle.stop_of(tile_id("w2")).expect("the tile").rect;
+        let chrome = switch_tile_height(&theme(), 0, true);
+        let at = tile_close_rect(tile, tile.size.h - chrome);
+        let centre = (f64::from(at.loc.x + at.size.w / 2), f64::from(at.loc.y + at.size.h / 2));
+        assert_eq!(idle.hit_at(centre.into()).map(|hit| hit.id), Some(close));
+        let inside = (f64::from(tile.loc.x + tile.size.w / 2), f64::from(tile.loc.y + tile.size.h / 2));
+        assert_eq!(idle.hit_at(inside.into()).map(|hit| hit.id), Some(tile_id("w2")));
+        assert!(idle.stop_of(close).is_none(), "no key reaches it");
+
+        // The pointer on the tile: its button is drawn, and no other's.
+        let on_tile = WidgetState {
+            hover: Some(tile_id("w2")),
+            ..WidgetState::default()
+        };
+        let pointed = switcher.layout(&theme(), &on_tile, host);
+        assert_eq!(drawn(&pointed, close), 2, "its disc and its cross");
+        assert!([0, 1, 3].into_iter().all(|n| drawn(&pointed, close_id(&format!("w{n}"))) == 0));
+        // Showing it adds no part and takes none away: nothing else is drawn again for it.
+        assert_eq!(parts(&pointed, close), parts(&idle, close));
+        assert_eq!(pointed.prims.len(), idle.prims.len());
+        // On the button itself: still drawn, in the danger colour, and the tile is selected.
+        let on_button = WidgetState {
+            hover: Some(close),
+            ..WidgetState::default()
+        };
+        let hot = switcher.layout(&theme(), &on_button, host);
+        let fill = |frame: &Frame| {
+            frame.prims.iter().find_map(|prim| match prim {
+                Prim::Fill { key, color, .. } if key.0 == close => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(fill(&hot), Some(theme().danger));
+        assert_eq!(fill(&pointed), Some(theme().card.with_alpha(255)));
+        assert_eq!(hot.prims.len(), idle.prims.len());
+        assert!(switcher.hover_changed(Some(close)));
+        assert_eq!(selected(&switcher), "w2");
+
+        // A click: the window is to be closed, nothing is confirmed and nothing has gone yet.
+        let click = switcher.activate(close, Activation::Click { double: false }, ms(5));
+        assert!(matches!(click, Reaction::Request(Request::CloseWindow(ref identifier)) if identifier == "w2"));
+        assert_eq!(switcher.entries().len(), 4);
+        assert!(switcher.done().is_none());
+        // The window went: its tile and its button with it.
+        let fresh: Vec<Entry> = entries(4).into_iter().filter(|entry| entry.identifier != "w2").collect();
+        assert!(switcher.update(&fresh));
+        assert!(matches!(
+            switcher.activate(close, Activation::Click { double: false }, ms(6)),
+            Reaction::Ignored
+        ));
+        assert_eq!(selected(&switcher), "w3", "the tile that took its place");
     }
 
     #[test]

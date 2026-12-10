@@ -362,6 +362,25 @@ impl Skarn {
         }
     }
 
+    /// The close button of a tile: the window is asked to close, as its titlebar's button asks.
+    /// The switcher stays, and drops the tile when the window has gone
+    /// ([`Skarn::ui_window_closed`]); a window that asks first whether to save keeps its tile.
+    pub(crate) fn switcher_close(&mut self, identifier: &str) {
+        let window = self
+            .capture
+            .toplevel(identifier)
+            .map(|toplevel| toplevel.window.clone())
+            .filter(|window| window.alive());
+        match window {
+            Some(window) => {
+                debug!(identifier, "closing a window from the window switcher");
+                self.anim_close_requested(&window);
+                crate::window::send_close(&window);
+            }
+            None => debug!(identifier, "the window the switcher was to close is gone"),
+        }
+    }
+
     /// The tiles the switcher offers now, in order ([`Dialog::refresh`]).
     pub(crate) fn switcher_entries(&mut self) -> Vec<Entry> {
         let (candidates, _) = self.switcher_candidates();

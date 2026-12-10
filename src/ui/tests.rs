@@ -210,6 +210,8 @@ struct Asked {
     outputs: Option<Vec<String>>,
     /// The outputs the visible dialog asked to move its card to.
     hosts: Vec<String>,
+    /// What a dialog that stayed asked of the compositor.
+    requests: Vec<Request>,
 }
 
 /// A modal manager on a 1920 x 1080 output at the origin of the global space.
@@ -310,6 +312,7 @@ impl Harness {
                     UiCommand::Cursor(icon) => self.asked.cursors.push(icon),
                     UiCommand::Repeat { serial, after } => self.asked.repeats.push((serial, after)),
                     UiCommand::Regrab => self.asked.regrabs += 1,
+                    UiCommand::Request(request) => self.asked.requests.push(request),
                 }
             }
         }

@@ -33,8 +33,8 @@ pub mod list;
 use smithay::input::pointer::CursorIcon;
 
 use super::{
-    centred, faded, grow, inset, rect, widget_id, Align, Axis, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey,
-    WidgetId, WidgetState,
+    centred, faded, grow, inset, on_colour, rect, widget_id, Align, Axis, Frame, Rect, ScrollArea, TextStyle, Theme,
+    ThumbKey, WidgetId, WidgetState,
 };
 use crate::decor::{buttons::Glyph, IconSource, Rgba};
 
@@ -348,6 +348,10 @@ const TILE_CAPTION_GAP: i32 = 8;
 const TILE_ICON: i32 = 16;
 /// Size of the check badge on a selected tile.
 const CHECK_BADGE: i32 = 22;
+/// Size of the close button on a tile of the window switcher, and how far it keeps from the
+/// corner of the picture.
+pub const TILE_CLOSE: i32 = 24;
+const TILE_CLOSE_MARGIN: i32 = 4;
 
 /// The height of a tile whose picture slot is `thumb_height` high.
 pub fn tile_height(theme: &Theme, thumb_height: i32) -> i32 {
@@ -499,6 +503,47 @@ pub fn switch_tile(
     }
     frame.hit(id, r, CursorIcon::Pointer);
     frame.stop(id, r);
+}
+
+/// Where the close button of a tile at `r` is: the top right corner of its picture.
+pub fn tile_close_rect(r: Rect, thumb_height: i32) -> Rect {
+    let slot = tile_slot(r, thumb_height);
+    rect(
+        slot.loc.x + slot.size.w - TILE_CLOSE - TILE_CLOSE_MARGIN,
+        slot.loc.y + TILE_CLOSE_MARGIN,
+        TILE_CLOSE,
+        TILE_CLOSE,
+    )
+}
+
+/// The close button of the tile at `r` ([`switch_tile`]): widget `id`, a round one over the
+/// corner of the picture ([`tile_close_rect`]), in front of the tile for the pointer. It always
+/// takes the pointer there, and shows when `shown` (the pointer is on its tile): the card's
+/// colour with the close glyph, the danger colour once the pointer is on the button itself. Its
+/// parts are always in the frame, transparent while it does not show, as a hover highlight's
+/// are: a part that came and went would move every element behind it in the order they are
+/// drawn in, the scrim included, and the whole output would be drawn again. It is no focus
+/// stop: the keys are the tiles'.
+pub fn tile_close(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, thumb_height: i32, shown: bool) {
+    let theme = ctx.theme;
+    let at = tile_close_rect(r, thumb_height);
+    let (back, mark) = if ctx.hovered(id) {
+        (theme.danger, on_colour(theme.danger))
+    } else if shown {
+        (theme.card.with_alpha(255), theme.text)
+    } else {
+        (OFF, OFF)
+    };
+    let pressed = if ctx.pressed(id) {
+        theme.hover_overlay(true)
+    } else {
+        OFF
+    };
+    let round = radii(TILE_CLOSE as f32 / 2.0);
+    frame.fill((id, PART_BODY), at, back, round);
+    frame.fill((id, PART_HOVER), at, pressed, round);
+    frame.glyph((id, PART_OWN), inset(at, 7), Glyph::Close, mark);
+    frame.hit(id, at, CursorIcon::Pointer);
 }
 
 /// What a chip shows.

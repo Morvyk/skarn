@@ -81,6 +81,11 @@ selection; letting go of the modifiers raises and focuses the selected window, E
 * `hover_changed(hover) -> bool`: called only when the pointer *moves*, not when the card appears or scrolls
   under a pointer at rest (`Ui::pointer_placed` vs `pointer_motion`), so a parked pointer does not take the
   selection from the keyboard.
+* `Reaction::Request(Request)`: a dialog that stays asks the compositor for something. The switcher's one
+  request is `CloseWindow(identifier)`, from the close button of the tile under the pointer (the kit's
+  `tile_close`: its own widget in front of the tile, no focus stop, its parts always in the frame and
+  transparent until it shows, so that showing it draws its tile again and nothing else). The window is asked
+  as its titlebar's button asks; the tile goes when the window has (`ui_window_closed`).
 * `selection() -> Option<WidgetId>`: the manager keeps the keyboard focus on it and scrolls it into view
   when it changes (once the tile is laid out, so a card that appears later scrolls then).
 * `repeats(key) -> bool`: a key the dialog took that the manager replays into `Dialog::key` at the keyboard's

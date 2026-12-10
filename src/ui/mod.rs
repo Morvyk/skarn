@@ -414,6 +414,15 @@ pub enum Reaction {
     Changed,
     /// The dialog is done: `outcome` goes to its owner, and it closes.
     Answer(Outcome),
+    /// The dialog stays, and asks the compositor for something ([`Request`]).
+    Request(Request),
+}
+
+/// What a dialog that stays up asks of the compositor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Ask the window of this toplevel identifier to close (the window switcher's close button).
+    CloseWindow(String),
 }
 
 /// A key pressed while dialogs are up.
@@ -817,6 +826,8 @@ enum UiCommand {
     Repeat { serial: u64, after: Duration },
     /// Something else took the keyboard or the pointer from the dialogs: take them back.
     Regrab,
+    /// The visible dialog asks for something and stays.
+    Request(Request),
 }
 
 /// A dialog and who asked for it.
@@ -1369,6 +1380,7 @@ impl Ui {
             Reaction::Ignored => {}
             Reaction::Changed => self.changed(),
             Reaction::Answer(outcome) => self.answer(outcome, now),
+            Reaction::Request(request) => self.commands.push(UiCommand::Request(request)),
         }
         self.dialog_called();
     }
@@ -1990,7 +2002,11 @@ impl Ui {
         let (theme, active) = (self.theme.clone()?, self.active.as_mut()?);
         active.ensure_layout(&theme);
         let layout = active.layout.as_ref()?;
-        let at = layout.frame.stop_of(id)?.rect;
+        // A widget that is no focus stop (a tile's close button) is where the pointer finds it.
+        let at = layout.frame.stop_of(id).map(|stop| stop.rect).or_else(|| {
+            let hit = layout.frame.hits.iter().rev().find(|hit| hit.id == id)?;
+            Some(hit.rect)
+        })?;
         let origin = active.entry.dialog.card_origin(layout.key.host, layout.frame.size);
         Some(origin.to_f64() + at.loc.to_f64() + Point::from((f64::from(at.size.w) / 2.0, f64::from(at.size.h) / 2.0)))
     }
@@ -2167,6 +2183,7 @@ impl Skarn {
                     UiCommand::Cursor(icon) => self.ui_set_cursor(icon),
                     UiCommand::Repeat { serial, after } => self.ui_arm_repeat(serial, after),
                     UiCommand::Regrab => self.ui_regrab(),
+                    UiCommand::Request(Request::CloseWindow(identifier)) => self.switcher_close(&identifier),
                 }
             }
         }
